@@ -2,6 +2,7 @@
     all(target_os = "windows", not(debug_assertions)),
     windows_subsystem = "windows"
 )]
+#![recursion_limit = "512"]
 
 //! Snail's GPUI app: views, models, theme application, actions/keymap (plan.md §2).
 
@@ -85,6 +86,7 @@ fn main() {
         std::process::exit(0);
     }
     let fixture_mode = args.iter().any(|arg| arg == "--fixture");
+    let mail_scroll_bench = args.iter().any(|arg| arg == "--bench-mail-scroll");
     let test_notification = args.iter().any(|arg| arg == "--test-notification");
     if fixture_mode {
         let store = Store::open(&paths).expect("open the fixture store");
@@ -94,8 +96,18 @@ fn main() {
             })
             .unwrap_or(0);
         if count == 0 {
-            let report = snail_core::fixture::generate(&store, &FixtureSpec::default())
-                .expect("generate the fixture");
+            let spec = if mail_scroll_bench {
+                FixtureSpec {
+                    accounts: 1,
+                    mailboxes: 1,
+                    messages: 200_000,
+                    events: 0,
+                }
+            } else {
+                FixtureSpec::default()
+            };
+            let report =
+                snail_core::fixture::generate(&store, &spec).expect("generate the fixture");
             log::info!("generated fixture: {} messages", report.messages);
         }
     }
@@ -108,7 +120,18 @@ fn main() {
             startup::mark("app_launched");
             // Windows toast attribution and taskbar grouping require a stable process identity.
             // Set it before GPUI initialization opens a window or any service posts a notification.
-            cx.set_app_identity(snail_core::paths::APP_ID, "Snail");
+            cx.set_app_identity(
+                if fixture_mode {
+                    "dev.snail.fixture"
+                } else {
+                    snail_core::paths::APP_ID
+                },
+                if fixture_mode {
+                    "Snail Fixture"
+                } else {
+                    "Snail"
+                },
+            );
             gpui_kit::init(cx);
             startup::mark("gpui_init");
 
@@ -141,13 +164,25 @@ fn main() {
                     sync_model::SyncHub::global(cx),
                 ) {
                     hub.update(cx, |hub, cx| hub.open_message(id, cx));
+                } else if let (Some((event_id, occurrence_start)), Some(hub)) = (
+                    notify::reminder_from_tag(&response.tag),
+                    sync_model::SyncHub::global(cx),
+                ) {
+                    hub.update(cx, |hub, cx| {
+                        hub.open_calendar_event(event_id, occurrence_start, cx)
+                    });
                 }
             });
-            let bounds = Bounds::centered(None, size(px(1240.), px(820.)), cx);
+            let initial_width = if std::env::var_os("SNAIL_COMPACT_WINDOW").is_some() {
+                760.
+            } else {
+                1240.
+            };
+            let bounds = Bounds::centered(None, size(px(initial_width), px(820.)), cx);
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(900.), px(600.))),
+                    window_min_size: Some(size(px(680.), px(600.))),
                     // Otherwise labwc and other compositors draw their own title bar over ours
                     // (plan.md §1.2, E1.2).
                     window_decorations: Some(WindowDecorations::Client),

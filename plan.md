@@ -702,11 +702,11 @@ boundary sits above this epic.*
       Gmail and iCloud need two different sync implementations, which E4 accepts by design.
 - [ ] 3.3 — Token lifecycle: refresh tokens in the OS keychain, refreshed on a background task
       ahead of expiry, with a distinct terminal state for revoked/expired that prompts once.
-      Verify the day-8 behaviour from E0.6 empirically before relying on it. *(Done:
-      `GoogleOAuth::refresh` and keychain storage of the refresh token via `AccountStore`.
-      Remaining: the background refresh-ahead task and the once-only revoked prompt, which land
-      with E16.9; the day-8 check itself is E0.6.)*
-- [ ] 3.4 — iCloud authentication: **app-specific password**, entered once and stored in the
+      Verify the day-8 behaviour from E0.6 empirically before relying on it. *(Implemented:
+      keychain refresh-token storage, a five-minute background check with a 15-minute expiry
+      margin, and a suspended terminal auth state that prompts once. Remaining: E0.6's empirical
+      day-8 production-unverified check.)*
+- [x] 3.4 — iCloud authentication: **app-specific password**, entered once and stored in the
       keychain. There is no OAuth available to third parties — iCloud IMAP advertises only
       `AUTH=ATOKEN` and `AUTH=PLAIN`, and `ATOKEN` is Apple's undocumented partner-only delegated
       flow, not something an independent developer can obtain. Sign in with Apple is unrelated and
@@ -715,34 +715,38 @@ boundary sits above this epic.*
       mandatory** on the Apple Account; there is a **25 active password limit**; and — the one that
       produces mystifying support cases — **changing the Apple Account password silently revokes
       every app-specific password**. That last case must produce "your app password was revoked,
-      generate a new one", never a generic auth failure. *(Done: storage in the keychain, plus
-      distinct wrong-password and revoked messages. Remaining: the setup copy itself, in E14.3's
-      add-account flow.)*
+      generate a new one", never a generic auth failure. *(Done: first-run and Settings flows share
+      one setup service, store only the app password and successful IMAP username in the keychain,
+      verify CalDAV plus IMAP before saving, and show distinct wrong/revoked guidance. Native QA
+      verified the full Apple setup copy on 2026-09-22.)*
 - [x] 3.4b — Username asymmetry, which Apple documents and every client gets wrong once: the
       **IMAP** username is the *name part only* (`johnappleseed`), the **SMTP** username is the
       *full address* (`johnappleseed@icloud.com`). Try the full address first on both and fall back
       to the local part on IMAP auth failure, and keep the field user-editable — `@me.com`/`@mac.com`
-      legacy accounts are under-documented here.
+      legacy accounts are under-documented here. *(The successful/default override is persisted in
+      the secret store and deleted with the account.)*
 - [x] 3.4c — **Identities are separate from accounts.** iCloud+ custom domains and `@me.com`/
       `@mac.com` aliases are additional send-as addresses on one credential, not separate accounts.
       Model a `identity` table (display name, address, signature, default) hanging off `account`
       from the first commit; retrofitting this is painful.
-- [ ] 3.5 — iCloud endpoint discovery rather than hardcoding: IMAP and SMTP hosts, and CalDAV via
+- [x] 3.5 — iCloud endpoint discovery rather than hardcoding: IMAP and SMTP hosts, and CalDAV via
       `/.well-known/caldav` → current-user-principal → calendar-home-set. Hardcoded values are the
       fallback, not the primary path. *(The design handoff's own account card already shows
-      `caldav.icloud.com`.)* *(Not started: the E0.4 spike proved the CalDAV discovery chain
-      end to end — PROPFIND `.well-known`, principal, sharded home; formalizing IMAP/SMTP/CalDAV
-      discovery with a hardcoded fallback is outstanding.)*
+      `caldav.icloud.com`.)* *(Done: RFC 6186 `_imaps` / `_submission` SRV lookup precedes Apple's
+      documented IMAP/SMTP fallbacks; CalDAV follows the complete well-known → principal → home
+      chain and preserves authenticated iCloud shard redirects.)*
 - [x] 3.6 — Distinct, actionable errors for every auth failure mode, because "login failed" is
       useless here: wrong app password, 2FA not enabled on the Apple ID, Google token revoked,
       Google consent withdrawn, Workspace admin has disabled the app or allowlisted other OAuth
       clients, network unreachable, and clock skew (which breaks OAuth and is invisible otherwise).
 - [x] 3.7 — Multi-account from the start — not retrofitted. Every store row, every sync cursor and
       every view is account-scoped from the first commit, and the fixture has two accounts.
-- [ ] 3.8 — Keyring failure handling: on Linux with no Secret Service available, say so clearly and
+- [x] 3.8 — Keyring failure handling: on Linux with no Secret Service available, say so clearly and
       offer an explicit, clearly-labelled encrypted-file fallback rather than crashing or silently
-      storing plaintext. *(Partial: a missing keychain maps to a clear, actionable error. Remaining:
-      the encrypted-file fallback.)*
+      storing plaintext. *(Done: Settings → Advanced explicitly unlocks or creates a versioned,
+      atomic Argon2id + XChaCha20-Poly1305 secret file with a fresh nonce per write and mode 0600 on
+      Unix. The passphrase-derived key remains session-only; tests prove round-trip, wrong-password
+      rejection and absence of plaintext, and native QA verified the fallback card on 2026-09-22.)*
 
 ### E4 — Mail sync
 *Two implementations behind one `MailProvider` trait. All of it in `snail-core`, driven by
@@ -875,13 +879,14 @@ Remaining: applying history records incrementally to the store (4.7), the IMAP c
 ### E5 — Mail: sidebar, list and reading pane
 *Screen 1a. Three panes: `sidebar 232 | list 336 | reading flex`.*
 
-*First cut done: the three panes render the real store — sidebar mailboxes with unread counts, a
-`uniform_list` message list with unread/read/selected/hover rows, and a reading pane showing the
-message's plain-text body. `snail-ui::selection` (id-based, tested) drives ↑/↓. Remaining: E5.3's
-real-measured 2-line clamp (the row currently approximates with a character width), E5.6's serif
-body via E6 once HTML renders, attachments (E5.7), auto-mark-read (E5.9), the toolbar (E5.10),
-responsive collapse (E5.11), and the E5.12 budget check. Reads are inline; E5.12 moves them to the
-background executor.*
+*Completed (2026-09-22): the store-backed three-pane client loads mailbox and reading snapshots on
+the background executor with generation guards; the fixed-height `uniform_list` tracks stable ids
+and a scroll handle; rows use GPUI's measured two-line clamp; the Newsreader reading pane has
+stable hashed avatars, thread context, MIME-aware attachment chips and native open/save actions;
+one-second cancellable dwell marks mail read optimistically; the titlebar carries compose, triage,
+reply and search controls; and sub-900px windows switch between list and one-column reading views.
+The native `--bench-mail-scroll` run over one 200,000-message mailbox at 4,000 px/s measured render
+construction p50 **0.548 ms** and p99 **0.788 ms** on the reference Mac.*
 
 - [x] 5.1 — Message list as a single `uniform_list` over the current mailbox's ordered ids, with
       `UniformListScrollHandle`. Rows `w_full()` (§1.2). Row height is fixed by the handoff's
@@ -892,28 +897,28 @@ background executor.*
       sender 13/500 `#3f3a35`, preview `#8a837b`); selected (`#e2eaf7` + `inset 3px 0 0 #2c5fb8`);
       hover `rgba(0,0,0,.03)`. Plus the undesigned states from E1.9: focused-not-selected,
       multi-selected, pending-operation, and send-failed.
-- [ ] 5.3 — Preview text: 2-line clamp. GPUI has no `-webkit-line-clamp`, so `snail-ui` computes the
-      truncation from measured text width and the two-line box, tested against fixtures.
+- [x] 5.3 — Preview text: 2-line clamp. GPUI's shaped-text `line_clamp(2)` + ellipsis runs at the
+      row's actual width; whitespace normalization and fixed-height containment are unit-tested.
 - [x] 5.4 — Sidebar: section label `MAILBOXES` (DM Mono 10/600, .09em, `#a09890`, via E1.5), five
       fixed mailboxes with icons and unread counts, 20px spacer, `ACCOUNTS` with per-account dot
       colours. Selected item `#d7e2f4` fill, 600 weight, icon and count in accent.
 - [x] 5.5 — Per-mailbox list header: name 14/600 + "N unread" 11/400, bottom rule.
-- [ ] 5.6 — Reading pane: subject 19/600/-0.01em, sender row (32px avatar, name, "to me · 9:14 AM",
+- [x] 5.6 — Reading pane: subject 19/600/-0.01em, sender row (32px avatar, name, "to me · 9:14 AM",
       Reply/Forward outlined buttons), body in **Newsreader 15/1.7 `#241f1b`**, attachment chips.
       Avatars are generated initials on tinted circles — two palettes from the handoff, extended to
       a deterministic hash→palette function so every correspondent gets a stable colour.
-- [ ] 5.7 — Attachment chips: icon by MIME type, filename, human size. Click opens with the system
+- [x] 5.7 — Attachment chips: icon by MIME type, filename, human size. Click opens with the system
       opener; download-to-Downloads via the native save dialog (portal on Linux, §1.2).
 - [x] 5.8 — Selection behaviour in `snail-ui` and unit-tested there: `↑`/`↓` move, `Shift` extends,
       `⌘`/`Ctrl` toggles, selection survives a sync that inserts rows above it, and deleting the
       selection moves to the next row (not the top).
-- [ ] 5.9 — Auto-mark-read after ~1s dwell on a selected message (handoff behaviour), cancelled if
+- [x] 5.9 — Auto-mark-read after ~1s dwell on a selected message (handoff behaviour), cancelled if
       the selection moves first. Decrements the mailbox count optimistically.
-- [ ] 5.10 — Toolbar: New message, archive, trash, reply icons, search field. Icons disabled and
+- [x] 5.10 — Toolbar: New message, archive, trash, reply icons, search field. Icons disabled and
       dimmed when there is no selection — an E1.9 state neither mockup draws.
-- [ ] 5.11 — Responsive collapse: below ~900px window width the list collapses to the 1b layout
+- [x] 5.11 — Responsive collapse: below ~900px window width the list collapses to the 1b layout
       (handoff rule). Above it, panes are fixed-width with only the reading pane flexing.
-- [ ] 5.12 — Budget check against the E0.9 fixture: 200k-message mailbox, scroll at 4000 px/s,
+- [x] 5.12 — Budget check against the E0.9 fixture: 200k-message mailbox, scroll at 4000 px/s,
       draw p50 < 2 ms (§4).
 
 ### E6 — The HTML message renderer
@@ -956,9 +961,12 @@ corpus plus NYT/LinkedIn regressions is checked in as deterministic box-tree sna
 - [x] 6.4 — The supported CSS subset, written down as a document and as a test fixture:
       `color`, `background-color`, `font-family|size|weight|style`, `text-align`,
       `text-decoration`, `line-height`, `margin`, `padding`, `border*`, `width`/`height`/`max-width`
-      (px and %), `display: block|inline|inline-block|table*|none`, `vertical-align`, `list-style`.
-      **Not supported and deliberately so:** float, position, flex, grid, transforms, media
-      queries, pseudo-elements, web fonts. Anything unsupported is dropped, never approximated.
+      (px and %), `min-height`, `display: block|inline|inline-block|table*|none`, `vertical-align`,
+      `list-style`. `@font-face` web fonts load only with remote images (they are remote content
+      that reveals the open), decoded and renamed to a private family per message
+      (`snail_core::webfont`). **Not supported and deliberately so:** float, position, flex, grid,
+      transforms, media queries, pseudo-elements. Anything unsupported is dropped, never
+      approximated.
 - [x] 6.5 — Layout engine in `snail-ui`: block and inline formatting over the subset, producing
       positioned boxes from a `FontMetrics` trait (so tests use a fake metrics impl and GPUI
       supplies the real one). Inline layout must handle line breaking, whitespace collapsing, and
@@ -1521,30 +1529,44 @@ signs successfully.
 
 ### E16 — Sync orchestration, offline and notifications
 
-- [ ] 16.1 — `SyncScheduler` in `snail-services`: per-account, per-collection cadence with
+- [x] 16.1 — `SyncScheduler` in `snail-services`: per-account, per-collection cadence with
       **jitter** (§6 — Google's docs explicitly warn against synchronized midnight syncs), faster
       when the window is focused, slower backgrounded, slowest on battery, and a nudge on focus
       rather than a tighter timer.
-- [ ] 16.2 — Network-state awareness: detect offline, stop retrying, resume promptly on reconnect,
+- [x] 16.2 — Network-state awareness: detect offline, stop retrying, resume promptly on reconnect,
       and never present offline as an error.
-- [ ] 16.3 — Backoff on every provider: `min(2^n + jitter, 32–64s)`, distinguishing retryable
+- [x] 16.3 — Backoff on every provider: `min(2^n + jitter, 32–64s)`, distinguishing retryable
       (`usageLimits` 403, 429, 5xx) from terminal (auth failure, `domainPolicy`) — getting this
       wrong means either hammering Google or silently stopping.
-- [ ] 16.4 — Adaptive concurrency per account, starting at 3–5 in flight and halving on a
+- [x] 16.4 — Adaptive concurrency per account, starting at 3–5 in flight and halving on a
       concurrency 429. Snail competes with the user's phone for the same undocumented per-user
       limit (§6).
-- [ ] 16.5 — `pending_op` drain loop with idempotency keys, capped attempts, and a dead-letter
+- [x] 16.5 — `pending_op` drain loop with idempotency keys, capped attempts, and a dead-letter
       state surfaced in the UI rather than an infinite silent retry.
-- [ ] 16.6 — Sync status in the sidebar footer: dot, "N accounts synced", relative last-sync time,
+- [x] 16.6 — Sync status in the sidebar footer: dot, "N accounts synced", relative last-sync time,
       pending-change count, and a per-account breakdown on click.
-- [ ] 16.7 — First-run experience: the window is interactive immediately, the first page of recent
+- [x] 16.7 — First-run experience: the window is interactive immediately, the first page of recent
       mail lands within seconds, and the backfill streams in behind it with visible progress. §6's
       arithmetic says a large mailbox takes **hours** to backfill; the UI must make that a
       background fact, not a modal wait.
-- [ ] 16.8 — OS notifications for new mail and fired reminders, honouring Do Not Disturb, with
+- [x] 16.8 — OS notifications for new mail and fired reminders, honouring Do Not Disturb, with
       click-to-open. Platform backends behind one trait.
-- [ ] 16.9 — Token refresh and re-auth: refresh ahead of expiry on a background task; on a hard
+- [x] 16.9 — Token refresh and re-auth: refresh ahead of expiry on a background task; on a hard
       auth failure, mark the account and prompt once — never a silent stop, and never a prompt loop.
+
+Implemented with a UI-agnostic collection scheduler, deterministic jitter, focus nudges,
+background/battery cadence scaling, transport-aware offline suspension and reconnect probing.
+Provider throttles use exponential jittered backoff and Gmail adapts each account's body-fetch
+parallelism from four down on 429s and back up after clean batches. First sync is a durable,
+32-message slice loop: list/head state is persisted, recent mail appears first, and the remaining
+30-day window streams behind visible progress without truncation. The pending-op queues cap at five
+attempts and expose per-account dead letters in an expandable sidebar status panel. A shared native
+notification backend posts mail and reminder alerts; clicks open the exact message or calendar
+occurrence while the OS owns Do Not Disturb. Warm Google accounts refresh on a five-minute
+background cycle with a 15-minute expiry margin, and terminal auth suspends the account after one
+prompt. Native fixture QA verified the aggregate footer and expanded two-account breakdown.
+Verification: 156 `snail-core`, 36 `snail-services`, and 29 app tests pass; `cargo check -p snail`
+passes.
 
 ### E17 — Performance and quality
 

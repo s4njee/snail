@@ -557,12 +557,17 @@ fn trusted_redirect(from: &Url, to: &Url) -> bool {
 }
 
 fn retry_delay(response: &Response, attempt: usize) -> Duration {
+    let base = 2_u64.pow((attempt as u32 + 1).min(5));
+    let jitter_ms = ((response.status().as_u16() as u64 * 7919) + attempt as u64 * 104_729) % 1001;
+    let exponential = Duration::from_secs(base) + Duration::from_millis(jitter_ms);
     response
         .headers()
         .get(RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
         .and_then(|value| retry_after_value(value, chrono::Utc::now().timestamp()))
-        .unwrap_or_else(|| Duration::from_secs(1_u64 << attempt.min(6)))
+        .unwrap_or(exponential)
+        .max(exponential)
+        .min(Duration::from_secs(64))
 }
 
 fn retry_after_value(value: &str, now_utc: i64) -> Option<Duration> {

@@ -99,7 +99,9 @@ impl AuthError {
                  again."
                     .into(),
             AuthError::KeychainUnavailable(inner) =>
-                format!("No OS keychain is available ({inner})."),
+                format!(
+                    "No OS keychain is available ({inner}). On Linux, start Secret Service or open Settings → Advanced and explicitly unlock the encrypted-file fallback."
+                ),
             AuthError::Cancelled => "Sign-in was cancelled.".into(),
             AuthError::Other(inner) => inner.clone(),
         }
@@ -164,7 +166,9 @@ pub struct Tokens {
 
 impl Tokens {
     pub fn is_fresh(&self) -> bool {
-        now_epoch() + 60 < self.expires_at
+        // Leave enough room for a long provider pass; the background refresher checks every five
+        // minutes and renews before a token can expire mid-sync (E16.9).
+        now_epoch() + 15 * 60 < self.expires_at
     }
 }
 
@@ -652,6 +656,10 @@ impl AccountStore {
         format!("icloud:app-password:{address}")
     }
 
+    pub fn icloud_imap_username_key(address: &str) -> String {
+        format!("icloud:imap-username:{address}")
+    }
+
     pub fn pgp_passphrase_key(fingerprint: &str) -> String {
         format!("pgp:passphrase:{fingerprint}")
     }
@@ -673,11 +681,26 @@ impl AccountStore {
         self.secrets.get(&Self::icloud_password_key(address))
     }
 
+    pub fn set_icloud_imap_username(&self, address: &str, username: &str) -> Result<()> {
+        self.secrets
+            .set(&Self::icloud_imap_username_key(address), username)
+    }
+
+    pub fn icloud_imap_username(&self, address: &str) -> Result<Option<String>> {
+        self.secrets.get(&Self::icloud_imap_username_key(address))
+    }
+
     /// Remove every secret for an account (E14.9).
     pub fn forget(&self, kind: &str, address: &str) -> Result<()> {
         match kind {
             "gmail" | "google" => self.secrets.delete(&Self::google_refresh_key(address)),
-            "icloud" => self.secrets.delete(&Self::icloud_password_key(address)),
+            "icloud" => {
+                let password = self.secrets.delete(&Self::icloud_password_key(address));
+                let username = self
+                    .secrets
+                    .delete(&Self::icloud_imap_username_key(address));
+                password.and(username)
+            }
             _ => Ok(()),
         }
     }
@@ -878,6 +901,9 @@ mod tests {
         accounts
             .set_icloud_app_password("me@icloud.com", "abcd-efgh-ijkl-mnop")
             .unwrap();
+        accounts
+            .set_icloud_imap_username("me@icloud.com", "legacy-user")
+            .unwrap();
         assert_eq!(
             accounts
                 .icloud_app_password("me@icloud.com")
@@ -885,8 +911,19 @@ mod tests {
                 .as_deref(),
             Some("abcd-efgh-ijkl-mnop")
         );
+        assert_eq!(
+            accounts
+                .icloud_imap_username("me@icloud.com")
+                .unwrap()
+                .as_deref(),
+            Some("legacy-user")
+        );
         accounts.forget("icloud", "me@icloud.com").unwrap();
         assert_eq!(accounts.icloud_app_password("me@icloud.com").unwrap(), None);
+        assert_eq!(
+            accounts.icloud_imap_username("me@icloud.com").unwrap(),
+            None
+        );
     }
 
     #[test]

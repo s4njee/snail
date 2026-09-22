@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
-use snail_core::calendar::CalendarProvider;
 use snail_core::paths::Paths;
 use snail_core::store::Store;
 use snail_services::auth::AccountStore;
@@ -196,6 +195,17 @@ impl SettingsModel {
         self.store.clear_cache()
     }
 
+    pub fn unlock_encrypted_secret_fallback(&self, passphrase: &str) -> Result<()> {
+        snail_services::secrets::KeyringStore::unlock_encrypted_fallback(
+            self.paths.config.join("secrets.enc"),
+            passphrase,
+        )
+    }
+
+    pub fn encrypted_secret_fallback_unlocked(&self) -> bool {
+        snail_services::secrets::KeyringStore::encrypted_fallback_unlocked()
+    }
+
     pub fn rebuild_search(&self) -> Result<()> {
         self.store.rebuild_search_index()
     }
@@ -209,59 +219,21 @@ impl SettingsModel {
             .remove_account(&account.kind, &account.address, account.id)
     }
 
-    /// iCloud uses one app-specific password for CalDAV, IMAP and SMTP. CalDAV discovery is the
-    /// credential check available today; only after it succeeds do we persist the password and
-    /// account. Canonical mailboxes are staged disabled/enabled choices before any mail pull.
-    pub fn connect_icloud(&self, address: &str, password: &str, now: i64) -> Result<i64> {
-        let address = address.trim();
-        let password = password.trim();
-        anyhow::ensure!(
-            address.contains('@'),
-            "Enter the full iCloud email address."
-        );
-        anyhow::ensure!(!password.is_empty(), "Enter an app-specific password.");
-        let client = snail_core::providers::caldav::CalDavClient::new(address, password)?;
-        let discovery = client.discover_calendars(None).map_err(|error| {
-            if error
-                .downcast_ref::<snail_core::providers::caldav::CalDavError>()
-                .is_some_and(|error| {
-                    error.kind
-                        == snail_core::providers::caldav::CalDavErrorKind::CredentialRevoked
-                })
-            {
-                anyhow::anyhow!(
-                    "iCloud rejected that app-specific password. Generate a new one at account.apple.com; changing your Apple Account password revokes every existing app password."
-                )
-            } else {
-                error
-            }
-        })?;
-        let mailboxes = snail_services::icloud_imap::discover_mailboxes(address, password)
-            .map_err(|error| {
-                if error
-                    .downcast_ref::<snail_services::auth::AuthError>()
-                    .is_some()
-                {
-                    anyhow::anyhow!(
-                        "iCloud rejected that app-specific password. Generate a new one at account.apple.com."
-                    )
-                } else {
-                    error
-                }
-            })?;
-        anyhow::ensure!(
-            !mailboxes.is_empty(),
-            "iCloud connected but returned no selectable mailboxes."
-        );
-        let account_id = self.accounts.add_account("icloud", address, None, now)?;
-        self.accounts.set_icloud_app_password(address, password)?;
-        self.store
-            .apply_calendar_discovery(account_id, "caldav", &discovery, now)?;
-        for mailbox in mailboxes {
-            self.store
-                .ensure_mailbox(account_id, &mailbox.name, &mailbox.kind)?;
-        }
-        Ok(account_id)
+    pub fn connect_icloud(
+        &self,
+        address: &str,
+        password: &str,
+        username: Option<&str>,
+        now: i64,
+    ) -> Result<i64> {
+        Ok(snail_services::icloud_account::connect(
+            &self.accounts,
+            address,
+            password,
+            username,
+            now,
+        )?
+        .account_id)
     }
 }
 

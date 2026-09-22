@@ -5,9 +5,12 @@
 
 pub mod auth;
 pub mod calendar_sync;
+pub mod icloud_account;
 pub mod icloud_imap;
+pub mod network;
 pub mod outbox;
 pub mod pgp;
 pub mod reminders;
+pub mod scheduler;
 pub mod secrets;
 pub mod sync;

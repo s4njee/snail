@@ -1,5 +1,5 @@
-//! First run: connect a Gmail account (plan.md E3.1, E14.3). Shown in place of the mailbox until
-//! an account exists, and again when the user reconnects one.
+//! First run: connect Google or iCloud (plan.md E3.1/E3.4, E14.3). Shown in place of the mailbox
+//! until an account exists, and again when the user reconnects one.
 //!
 //! Two steps, because Google requires both. First the **OAuth client** — a personal Snail uses
 //! the owner's own Google Cloud "Desktop app" client, chosen as the JSON file the console
@@ -22,17 +22,24 @@ use crate::sync_model::{SetupCollectionKind, SyncHub};
 
 const CONSOLE_URL: &str = "https://console.cloud.google.com/apis/credentials";
 const GMAIL_API_URL: &str = "https://console.cloud.google.com/apis/library/gmail.googleapis.com";
+const APPLE_ACCOUNT_URL: &str = "https://account.apple.com/";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
     /// Reading the keychain for a saved client.
     Loading,
+    /// Choose the account provider before asking for provider-specific credentials.
+    Provider,
     /// No client yet: choose or paste one.
     Client,
     /// Ready to sign in.
     SignIn,
     /// The browser is open; waiting for Google to redirect back.
     Waiting,
+    /// Enter the iCloud address and app-specific password.
+    ICloud,
+    /// CalDAV and IMAP discovery are running off the UI thread.
+    ICloudWaiting,
     /// OAuth and discovery succeeded; no message or event has been pulled yet.
     Choose,
 }
@@ -45,6 +52,9 @@ pub struct Onboarding {
     paste: bool,
     client_id: Entity<InputState>,
     client_secret: Entity<InputState>,
+    icloud_address: Entity<InputState>,
+    icloud_password: Entity<InputState>,
+    icloud_username: Entity<InputState>,
     error: Option<String>,
     cancel: Option<Arc<AtomicBool>>,
     /// Bumped per sign-in attempt, so a superseded attempt's late result is ignored.
@@ -62,20 +72,22 @@ impl Onboarding {
                 .placeholder("Client secret")
                 .masked(true)
         });
+        let icloud_address =
+            cx.new(|cx| InputState::new(window, cx).placeholder("name@icloud.com"));
+        let icloud_password = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("xxxx-xxxx-xxxx-xxxx")
+                .masked(true)
+        });
+        let icloud_username = cx
+            .new(|cx| InputState::new(window, cx).placeholder("IMAP username (optional override)"));
         let load = hub.update(cx, |hub, cx| hub.load_client(cx));
         cx.spawn(async move |this, cx| {
             let client = load.await;
             this.update(cx, |this, cx| {
-                let ready = client.is_some();
                 this.client = client;
-                if ready {
-                    // A client is already configured, so there is nothing to ask: go straight to
-                    // Google's consent page. The waiting screen offers cancel and retry.
-                    this.sign_in(cx);
-                } else {
-                    this.step = Step::Client;
-                    cx.notify();
-                }
+                this.step = Step::Provider;
+                cx.notify();
             })
             .ok();
         })
@@ -87,11 +99,40 @@ impl Onboarding {
             paste: false,
             client_id,
             client_secret,
+            icloud_address,
+            icloud_password,
+            icloud_username,
             error: None,
             cancel: None,
             attempt: 0,
             connected_address: None,
         }
+    }
+
+    fn choose_google(&mut self, cx: &mut Context<Self>) {
+        self.error = None;
+        self.step = if self.client.is_some() {
+            Step::SignIn
+        } else {
+            Step::Client
+        };
+        cx.notify();
+    }
+
+    fn choose_icloud(&mut self, cx: &mut Context<Self>) {
+        self.error = None;
+        self.step = Step::ICloud;
+        cx.notify();
+    }
+
+    fn show_provider(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.attempt += 1;
+        self.error = None;
+        self.step = Step::Provider;
+        cx.notify();
     }
 
     /// "Choose client JSON…": the file Google Cloud Console's "Download JSON" gives you.
@@ -205,6 +246,41 @@ impl Onboarding {
         cx.notify();
     }
 
+    fn connect_icloud(&mut self, cx: &mut Context<Self>) {
+        let address = self.icloud_address.read(cx).value().to_string();
+        let password = self.icloud_password.read(cx).value().to_string();
+        let username = self.icloud_username.read(cx).value().to_string();
+        self.error = None;
+        self.step = Step::ICloudWaiting;
+        self.attempt += 1;
+        let attempt = self.attempt;
+        let connect = self.hub.update(cx, |hub, cx| {
+            hub.connect_icloud(address, password, username, cx)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = connect.await;
+            this.update(cx, |this, cx| {
+                if this.attempt != attempt {
+                    return;
+                }
+                match result {
+                    Ok(address) => {
+                        this.connected_address = Some(address);
+                        this.step = Step::Choose;
+                    }
+                    Err(error) => {
+                        this.error = Some(error);
+                        this.step = Step::ICloud;
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn change_client(&mut self, cx: &mut Context<Self>) {
         self.step = Step::Client;
         self.error = None;
@@ -305,7 +381,13 @@ impl Render for Onboarding {
         let reconnecting = self.hub.read(cx).has_accounts();
 
         let (label, title, body): (&str, &str, String) = match self.step {
-            Step::Loading => ("Gmail", "Connect Gmail", "Checking the keychain…".into()),
+            Step::Loading => ("Accounts", "Connect an account", "Checking the keychain…".into()),
+            Step::Provider => (
+                "First run",
+                "Connect an account",
+                "Choose a provider. Snail connects directly to Google or Apple and keeps your credentials in the operating system's secure store."
+                    .into(),
+            ),
             Step::Client => (
                 "Step 1 of 3",
                 "Connect your Google Cloud client",
@@ -334,6 +416,24 @@ impl Render for Onboarding {
                  your mailboxes and calendars before downloading their contents."
                     .into(),
             ),
+            Step::ICloud => (
+                "iCloud",
+                if reconnecting {
+                    "Connect iCloud again"
+                } else {
+                    "Connect iCloud"
+                },
+                format!(
+                    "Use an app-specific password, not your Apple Account password. Snail stores it in {} and verifies both Calendar and Mail before saving the account.",
+                    keychain_name()
+                ),
+            ),
+            Step::ICloudWaiting => (
+                "iCloud",
+                "Checking your iCloud account…",
+                "Snail is discovering the CalDAV account, IMAP login, mailboxes, and service endpoints. Nothing is downloaded until you choose what to sync."
+                    .into(),
+            ),
             Step::Choose => (
                 "Step 3 of 3",
                 "Choose what to sync",
@@ -342,7 +442,7 @@ impl Render for Onboarding {
                      start the first sync.",
                     self.connected_address
                         .as_deref()
-                        .unwrap_or("Your Google account")
+                        .unwrap_or("Your account")
                 ),
             ),
         };
@@ -350,6 +450,49 @@ impl Render for Onboarding {
         let mut content = div().flex().flex_col().gap_4();
         match self.step {
             Step::Loading => {}
+            Step::Provider => {
+                content = content
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .p_4()
+                            .rounded(px(palette.radii.card))
+                            .border_1()
+                            .border_color(style::color(palette.colors.border_soft))
+                            .child(style::text("Google", TextRole::EventTitle, cx))
+                            .child(style::text(
+                                "Gmail and Google Calendar through your personal OAuth client.",
+                                TextRole::ReadingMeta,
+                                cx,
+                            ))
+                            .child(primary_button("Continue with Google", cx).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.choose_google(cx)),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .p_4()
+                            .rounded(px(palette.radii.card))
+                            .border_1()
+                            .border_color(style::color(palette.colors.border_soft))
+                            .child(style::text("iCloud", TextRole::EventTitle, cx))
+                            .child(style::text(
+                                "iCloud Mail and Calendar with an Apple app-specific password.",
+                                TextRole::ReadingMeta,
+                                cx,
+                            ))
+                            .child(primary_button("Continue with iCloud", cx).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.choose_icloud(cx)),
+                            )),
+                    );
+            }
             Step::Client => {
                 let steps = div()
                     .flex()
@@ -486,6 +629,82 @@ impl Render for Onboarding {
                         ),
                 );
             }
+            Step::ICloud => {
+                content = content
+                    .child(instruction(
+                        1,
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(style::text(
+                                "At account.apple.com, open Sign-In and Security → App-Specific Passwords, then create one for Snail.",
+                                TextRole::ReadingMeta,
+                                cx,
+                            ))
+                            .child(link("Open Apple Account ↗", APPLE_ACCOUNT_URL, cx))
+                            .into_any_element(),
+                        cx,
+                    ))
+                    .child(instruction(
+                        2,
+                        style::text(
+                            "Two-factor authentication is required. Apple permits 25 active app passwords, and changing your Apple Account password revokes all of them.",
+                            TextRole::ReadingMeta,
+                            cx,
+                        )
+                        .into_any_element(),
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(style::text("iCloud email", TextRole::ComposeLabel, cx))
+                            .child(Input::new(&self.icloud_address))
+                            .child(style::text(
+                                "App-specific password",
+                                TextRole::ComposeLabel,
+                                cx,
+                            ))
+                            .child(Input::new(&self.icloud_password))
+                            .child(style::text(
+                                "IMAP username override (optional)",
+                                TextRole::ComposeLabel,
+                                cx,
+                            ))
+                            .child(Input::new(&self.icloud_username))
+                            .child(style::text(
+                                "Usually Snail tries the full address, then its name part. Legacy @me.com, @mac.com, and custom-domain accounts can override the IMAP username.",
+                                TextRole::SidebarCount,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                primary_button("Connect iCloud", cx).on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| this.connect_icloud(cx)),
+                                ),
+                            )
+                            .child(
+                                secondary_button("Back", cx).on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| this.show_provider(cx)),
+                                ),
+                            ),
+                    );
+            }
+            Step::ICloudWaiting => {
+                content = content.child(secondary_button("Back", cx).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.show_provider(cx)),
+                ));
+            }
             Step::Choose => {
                 let collections = self.hub.read(cx).setup_collections();
                 let mut choices = div()
@@ -533,6 +752,15 @@ impl Render for Onboarding {
                         .on_click(cx.listener(|this, _, _, cx| this.finish_setup(cx))),
                 );
             }
+        }
+
+        if matches!(self.step, Step::Client | Step::SignIn) {
+            content = content.child(
+                secondary_button("Choose another provider", cx).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.show_provider(cx)),
+                ),
+            );
         }
 
         let error = self.error.clone().map(|error| {

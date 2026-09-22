@@ -81,6 +81,9 @@ pub struct SettingsWorkspace {
     signature: Entity<TextareaState>,
     icloud_address: Entity<InputState>,
     icloud_password: Entity<InputState>,
+    icloud_username: Entity<InputState>,
+    fallback_passphrase: Entity<InputState>,
+    fallback_unlocked: bool,
     add_provider: bool,
     add_icloud: bool,
     remove_confirm: Option<i64>,
@@ -122,6 +125,14 @@ impl SettingsWorkspace {
                 .placeholder("xxxx-xxxx-xxxx-xxxx")
                 .masked(true)
         });
+        let username = cx
+            .new(|cx| InputState::new(window, cx).placeholder("IMAP username (optional override)"));
+        let fallback_passphrase = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Encrypted-file passphrase")
+                .masked(true)
+        });
+        let fallback_unlocked = model.encrypted_secret_fallback_unlocked();
         let subscriptions = vec![cx.subscribe(&signature, |this, _, event, cx| {
             if matches!(event, InputEvent::Change) {
                 this.notice = None;
@@ -140,6 +151,9 @@ impl SettingsWorkspace {
             signature,
             icloud_address: address,
             icloud_password: password,
+            icloud_username: username,
+            fallback_passphrase,
+            fallback_unlocked,
             add_provider: false,
             add_icloud: false,
             remove_confirm: None,
@@ -240,11 +254,17 @@ impl SettingsWorkspace {
         }
         let address = self.icloud_address.read(cx).value().to_string();
         let password = self.icloud_password.read(cx).value().to_string();
+        let username = self.icloud_username.read(cx).value().to_string();
         let model = self.model.clone();
         self.busy = true;
         self.error = None;
         let task = cx.background_executor().spawn(async move {
-            model.connect_icloud(&address, &password, chrono::Utc::now().timestamp())
+            model.connect_icloud(
+                &address,
+                &password,
+                Some(&username),
+                chrono::Utc::now().timestamp(),
+            )
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -263,6 +283,41 @@ impl SettingsWorkspace {
                         );
                     }
                     Err(error) => this.error = Some(format!("Could not connect iCloud: {error:#}")),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn unlock_secret_fallback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let passphrase = self.fallback_passphrase.read(cx).value().to_string();
+        let model = self.model.clone();
+        self.busy = true;
+        self.error = None;
+        let task = cx
+            .background_executor()
+            .spawn(async move { model.unlock_encrypted_secret_fallback(&passphrase) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                match result {
+                    Ok(()) => {
+                        this.fallback_unlocked = true;
+                        this.fallback_passphrase
+                            .update(cx, |state, cx| state.set_value("", window, cx));
+                        this.notice =
+                            Some("Encrypted secret storage is unlocked for this session.".into());
+                    }
+                    Err(error) => {
+                        this.error = Some(format!("Could not unlock encrypted storage: {error:#}"))
+                    }
                 }
                 cx.notify();
             })
@@ -675,6 +730,12 @@ impl SettingsWorkspace {
             ))
             .child(Input::new(&self.icloud_address))
             .child(Input::new(&self.icloud_password))
+            .child(Input::new(&self.icloud_username))
+            .child(style::text(
+                "Usually Snail tries the full address, then its name part. Legacy @me.com, @mac.com, and custom-domain accounts can override the IMAP username here.",
+                TextRole::SidebarCount,
+                cx,
+            ))
             .child(
                 div()
                     .flex()
@@ -1080,6 +1141,47 @@ impl SettingsWorkspace {
                     cx,
                 )),
         );
+        content = content.child(
+            div()
+                .p_4()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .rounded(px(palette.radii.card))
+                .border_1()
+                .border_color(style::color(palette.colors.border_soft))
+                .child(style::text(
+                    "Encrypted-file secret fallback",
+                    TextRole::EventTitle,
+                    cx,
+                ))
+                .child(style::text(
+                    "For Linux systems without Secret Service. This explicitly switches Snail to an Argon2id + XChaCha20-Poly1305 encrypted file; plaintext is never written. The passphrase stays only in memory, must be entered after every launch, and cannot be recovered.",
+                    TextRole::ReadingMeta,
+                    cx,
+                ))
+                .when(!self.fallback_unlocked, |this| {
+                    this.child(Input::new(&self.fallback_passphrase)).child(
+                        div().flex().justify_end().child(
+                            primary_button(
+                                if self.busy { "Unlocking…" } else { "Unlock or create" },
+                                palette,
+                                cx,
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.unlock_secret_fallback(window, cx)
+                            })),
+                        ),
+                    )
+                })
+                .when(self.fallback_unlocked, |this| {
+                    this.child(style::text(
+                        "Unlocked for this session",
+                        TextRole::SidebarItemSelected,
+                        cx,
+                    ))
+                }),
+        );
         content = content
             .child(advanced_action(
                 "Clear cache",
@@ -1339,7 +1441,8 @@ fn account_status(status: &SyncStatus, last_sync: Option<i64>) -> (String, Hsla)
     match status {
         SyncStatus::Syncing { .. } => ("syncing".into(), rgb(0xa16207).into()),
         SyncStatus::Offline(_) => ("offline".into(), rgb(0x8a837b).into()),
-        SyncStatus::NeedsSignIn { .. } | SyncStatus::NoClient => {
+        SyncStatus::Retrying(_) => ("retrying".into(), rgb(0xa16207).into()),
+        SyncStatus::Attention(_) | SyncStatus::NeedsSignIn { .. } | SyncStatus::NoClient => {
             ("needs attention".into(), rgb(0xc2410c).into())
         }
         _ => {

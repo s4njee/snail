@@ -44,6 +44,17 @@ pub struct Attachment {
     pub size: usize,
 }
 
+/// Return one decoded attachment body by its stable MIME attachment index. The caller already has
+/// the metadata from [`ParsedMessage::attachments`]; bytes stay in the content-addressed raw
+/// message until the user opens or saves the attachment (E5.7).
+pub fn attachment_bytes(raw: &[u8], index: usize) -> Option<Vec<u8>> {
+    let message = MessageParser::default().parse(raw)?;
+    message
+        .attachments()
+        .nth(index)
+        .map(|part| part.contents().to_vec())
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ParsedMessage {
     pub message_id: Option<String>,
@@ -580,6 +591,8 @@ Content-Disposition: attachment; filename=\"report.pdf\"\r\n\r\nPDFBYTES\r\n--BB
             Some("report.pdf")
         );
         assert!(parsed.attachments[0].size > 0);
+        assert_eq!(attachment_bytes(raw, 0).as_deref(), Some(&b"PDFBYTES"[..]));
+        assert!(attachment_bytes(raw, 1).is_none());
     }
 
     #[test]

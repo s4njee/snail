@@ -9,7 +9,7 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use rusqlite::types::Value;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::cache::CacheStore;
 use crate::paths::Paths;
@@ -1592,6 +1592,48 @@ impl Store {
                 failed: count("failed")?,
                 dead: count("dead")?,
             })
+        })
+    }
+
+    pub fn op_counts_for_account(&self, account_id: i64) -> Result<OpCounts> {
+        self.with_db(|conn| {
+            let count = |state: &str| -> rusqlite::Result<i64> {
+                conn.query_row(
+                    "SELECT count(*) FROM pending_op WHERE account_id = ?1 AND state = ?2",
+                    params![account_id, state],
+                    |row| row.get(0),
+                )
+            };
+            Ok(OpCounts {
+                pending: count("pending")?,
+                failed: count("failed")?,
+                dead: count("dead")?,
+            })
+        })
+    }
+
+    pub fn account_last_sync(&self, account_id: i64) -> Result<Option<i64>> {
+        self.with_db(|conn| {
+            Ok(conn.query_row(
+                "SELECT max(last_sync) FROM sync_state WHERE account_id = ?1",
+                [account_id],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
+    pub fn latest_dead_op_error(&self, account_id: i64) -> Result<Option<String>> {
+        self.with_db(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT last_error FROM pending_op
+                     WHERE account_id = ?1 AND state = 'dead'
+                     ORDER BY updated_at DESC LIMIT 1",
+                    [account_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten())
         })
     }
 

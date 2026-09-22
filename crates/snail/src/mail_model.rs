@@ -2,8 +2,8 @@
 //! crate that touches the store, which is what keeps `store::tests::no_view_module_reaches_the_store`
 //! honest.
 //!
-//! First cut: these reads are local and fast, so they run inline. E5.12 moves them onto the
-//! background executor with a generation guard (§2).
+//! The shell runs list and reading snapshots on the background executor with a generation guard;
+//! no SQLite or MIME parsing is performed while GPUI is drawing the mailbox (E5.12).
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -32,6 +32,22 @@ pub struct CryptoReading {
     /// Decrypted RFC822/MIME entity. This value exists in task/UI memory only and never reaches
     /// `Store`, `Cache`, draft autosave, or FTS.
     pub plaintext: Option<Vec<u8>>,
+}
+
+pub struct MailListSnapshot {
+    pub mailboxes: Vec<MailboxRow>,
+    pub selected_mailbox: usize,
+    pub rows: Vec<MessageRow>,
+    pub rolled_back: usize,
+    pub send_failed: i64,
+    pub send_pending: i64,
+}
+
+pub struct MailReadingSource {
+    pub row: MessageRow,
+    pub raw: Vec<u8>,
+    pub parsed: ParsedMessage,
+    pub thread: Vec<MessageRow>,
 }
 
 impl MailModel {
@@ -250,8 +266,58 @@ impl MailModel {
         self.store.page(mailbox_id, limit, 0).unwrap_or_default()
     }
 
+    /// Everything the list needs, fetched under the store boundary on a background thread. A
+    /// mailbox may contain hundreds of thousands of rows; the resulting `Arc<Vec<_>>` is retained
+    /// by the shell while `uniform_list` constructs only the visible elements.
+    pub fn list_snapshot(
+        &self,
+        selected_mailbox: usize,
+        group_threads: bool,
+        limit: u32,
+    ) -> MailListSnapshot {
+        let rolled_back = self.rollback_failed_triage();
+        let mailboxes = self.mailboxes();
+        let selected_mailbox = selected_mailbox.min(mailboxes.len().saturating_sub(1));
+        let rows = match mailboxes.get(selected_mailbox) {
+            Some(mailbox) if group_threads => self
+                .thread_page(mailbox.id, limit)
+                .into_iter()
+                .filter_map(|thread| self.message(thread.newest_id))
+                .collect(),
+            Some(mailbox) => self.page(mailbox.id, limit),
+            None => Vec::new(),
+        };
+        let (send_failed, send_pending) = self.send_queue();
+        MailListSnapshot {
+            mailboxes,
+            selected_mailbox,
+            rows,
+            rolled_back,
+            send_failed,
+            send_pending,
+        }
+    }
+
     pub fn message(&self, id: i64) -> Option<MessageRow> {
         self.store.message(id).ok().flatten()
+    }
+
+    /// Read and parse the open message away from GPUI's render thread. HTML shaping still happens
+    /// in the window context, but disk, SQLite and MIME work do not.
+    pub fn reading_source(&self, id: i64, preference: BodyPreference) -> Option<MailReadingSource> {
+        let row = self.message(id)?;
+        let raw = self.raw(id)?;
+        let parsed = snail_core::mime::parse_raw_with_preference(&raw, preference).ok()?;
+        let thread = self
+            .thread_id_of(id)
+            .map(|thread_id| self.thread_messages(thread_id))
+            .unwrap_or_default();
+        Some(MailReadingSource {
+            row,
+            raw,
+            parsed,
+            thread,
+        })
     }
 
     /// Parse a message's cached raw MIME. `None` means the cache file is gone (re-fetch is E2.3).
@@ -450,23 +516,39 @@ impl MailModel {
     /// Fetch a remote image, served from the content-addressed cache when it has been seen (E6.8).
     /// Runs on whatever thread calls it — the shell calls it from the background executor.
     pub fn fetch_remote_image(&self, url: &str) -> Option<Vec<u8>> {
+        use std::io::Read as _;
+        const MAX_BYTES: u64 = 10 * 1024 * 1024;
+        // One client for every fetch, so the parallel fetches of a message's images reuse
+        // connections to the hosts they share instead of handshaking once per image.
+        static CLIENT: std::sync::LazyLock<Option<reqwest::blocking::Client>> =
+            std::sync::LazyLock::new(|| {
+                reqwest::blocking::Client::builder()
+                    .timeout(std::time::Duration::from_secs(15))
+                    .build()
+                    .ok()
+            });
         if let Ok(Some(cached)) = self.store.cache().get_alias(url) {
             return Some(cached);
         }
-        let response = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
-            .ok()?
+        let response = CLIENT
+            .as_ref()?
             .get(url)
             .header(reqwest::header::ACCEPT_ENCODING, "gzip")
             .header(reqwest::header::USER_AGENT, "snail/0.1 (gzip)")
             .send()
             .ok()?;
-        if !response.status().is_success() {
+        if !response.status().is_success()
+            || response.content_length().is_some_and(|length| length > MAX_BYTES)
+        {
             return None;
         }
-        let bytes = response.bytes().ok()?.to_vec();
-        if bytes.len() > 10 * 1024 * 1024 {
+        // Stop reading at the limit rather than downloading an oversized body first.
+        let mut bytes = Vec::new();
+        response
+            .take(MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() as u64 > MAX_BYTES {
             return None;
         }
         let _ = self.store.cache().put_alias(url, &bytes);

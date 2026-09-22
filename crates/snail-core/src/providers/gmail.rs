@@ -3,6 +3,7 @@
 //! The live calls live behind `MailProvider`; here are the URL shapes, the history parsing, the
 //! cursor discipline, and the error classification that decide what the syncer does next.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::labels::MailboxKind;
@@ -164,6 +165,8 @@ pub enum ApiError {
     WorkspaceBlocked,
     /// 401: the token is no longer accepted.
     Auth,
+    /// DNS, connect, or transport failure. Unlike provider throttling, this indicates offline.
+    Network,
     Other,
 }
 
@@ -379,19 +382,30 @@ pub struct BackfillReport {
     pub head_history_id: Option<u64>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BackfillStepReport {
+    pub inserted: usize,
+    pub processed: usize,
+    pub discovered: usize,
+    pub complete: bool,
+    pub head_history_id: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct BackfillCursor {
+    query: String,
+    head_history_id: Option<u64>,
+    pending_ids: Vec<String>,
+    next_page_token: Option<String>,
+    processed: usize,
+    discovered: usize,
+}
+
 /// Gmail's per-user budget under the quota model in force since 2026-05-01 (plan.md §6.5).
 pub const USER_UNITS_PER_MINUTE: f64 = 6_000.0;
 
-/// Back-off after a throttle. The window is a minute, so the later steps wait most of one out.
-const RETRY_DELAYS: [Duration; 7] = [
-    Duration::from_secs(2),
-    Duration::from_secs(5),
-    Duration::from_secs(10),
-    Duration::from_secs(20),
-    Duration::from_secs(40),
-    Duration::from_secs(60),
-    Duration::ZERO,
-];
+const MAX_RETRIES: usize = 7;
+const RETRY_CAP: Duration = Duration::from_secs(32);
 
 /// What a call costs against the per-user quota (plan.md §6.5). Unknown calls are charged like a
 /// message fetch rather than for free.
@@ -495,6 +509,40 @@ pub struct GmailClient {
     http: reqwest::blocking::Client,
     tokens: Arc<dyn TokenSource>,
     quota: QuotaLimiter,
+    concurrency: std::sync::Mutex<AdaptiveConcurrency>,
+    retry_seed: u64,
+}
+
+static NEXT_RETRY_SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug)]
+struct AdaptiveConcurrency {
+    current: usize,
+    clean_batches: u8,
+}
+
+impl Default for AdaptiveConcurrency {
+    fn default() -> Self {
+        Self {
+            current: FETCH_BATCH,
+            clean_batches: 0,
+        }
+    }
+}
+
+impl AdaptiveConcurrency {
+    fn throttled(&mut self) {
+        self.current = (self.current / 2).max(1);
+        self.clean_batches = 0;
+    }
+
+    fn clean_batch(&mut self) {
+        self.clean_batches = self.clean_batches.saturating_add(1);
+        if self.clean_batches >= 3 && self.current < MAX_FETCH_CONCURRENCY {
+            self.current += 1;
+            self.clean_batches = 0;
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -528,6 +576,8 @@ impl GmailClient {
             http,
             tokens,
             quota: QuotaLimiter::new(USER_UNITS_PER_MINUTE * 0.9),
+            concurrency: std::sync::Mutex::new(AdaptiveConcurrency::default()),
+            retry_seed: NEXT_RETRY_SEED.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         })
     }
 
@@ -555,7 +605,7 @@ impl GmailClient {
 
     fn get_json_once(&self, url: &str) -> Result<Value, GmailError> {
         let response = self.get(url)?.send().map_err(|error| GmailError {
-            kind: ApiError::Other,
+            kind: ApiError::Network,
             status: 0,
             message: error.to_string(),
         })?;
@@ -585,7 +635,7 @@ impl GmailClient {
             .json(&body)
             .send()
             .map_err(|error| GmailError {
-                kind: ApiError::Other,
+                kind: ApiError::Network,
                 status: 0,
                 message: error.to_string(),
             })?;
@@ -601,14 +651,20 @@ impl GmailClient {
         mut attempt_fn: impl FnMut() -> Result<T, GmailError>,
     ) -> Result<T, GmailError> {
         let mut last: Option<GmailError> = None;
-        for (attempt, delay) in RETRY_DELAYS.iter().enumerate() {
+        for attempt in 0..MAX_RETRIES {
             match attempt_fn() {
                 Ok(value) => return Ok(value),
-                Err(error)
-                    if error.kind == ApiError::Retryable && attempt + 1 < RETRY_DELAYS.len() =>
-                {
+                Err(error) if error.kind == ApiError::Retryable && attempt + 1 < MAX_RETRIES => {
+                    if error.status == 429 {
+                        self.concurrency.lock().unwrap().throttled();
+                    }
+                    let delay = gmail_retry_delay_with_seed(
+                        attempt as u8 + 1,
+                        error.status,
+                        self.retry_seed,
+                    );
                     log::warn!("Gmail throttled ({}); pausing {:?}", error.message, delay);
-                    self.quota.pause(*delay);
+                    self.quota.pause(delay);
                     last = Some(error);
                 }
                 Err(error) => return Err(error),
@@ -619,6 +675,12 @@ impl GmailClient {
             status: 0,
             message: "exhausted retries".into(),
         }))
+    }
+
+    /// Current per-account fetch parallelism. A concurrency 429 halves it immediately; clean
+    /// batches recover one slot at a time up to five.
+    pub fn fetch_concurrency(&self) -> usize {
+        self.concurrency.lock().unwrap().current
     }
 
     pub fn profile(&self) -> Result<Profile> {
@@ -751,6 +813,87 @@ impl GmailClient {
         })
     }
 
+    /// Fetch a small, resumable slice of a first sync. The first list page is persisted before
+    /// bodies are fetched, so the UI gets new mail within seconds and the rest of a large 30-day
+    /// window streams through later passes without losing the head cursor on a crash.
+    pub fn backfill_step(
+        &self,
+        store: &Store,
+        account_id: i64,
+        mailbox_id: Option<i64>,
+        query: &str,
+        step_limit: usize,
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<BackfillStepReport> {
+        let state = store.get_sync_state(account_id, "gmail", "")?;
+        let mut cursor = state
+            .as_ref()
+            .and_then(|state| state.cursor_json.as_deref())
+            .and_then(|json| serde_json::from_str::<BackfillCursor>(json).ok())
+            .filter(|cursor| cursor.query == query)
+            .unwrap_or_else(|| BackfillCursor {
+                query: query.to_string(),
+                head_history_id: None,
+                pending_ids: Vec::new(),
+                next_page_token: None,
+                processed: 0,
+                discovered: 0,
+            });
+
+        if cursor.head_history_id.is_none() {
+            cursor.head_history_id = self.profile()?.history_id;
+            let page = self.list_ids(query, None)?;
+            cursor.discovered += page.ids.len();
+            cursor.pending_ids = page.ids;
+            cursor.next_page_token = page.next_page_token;
+        } else if cursor.pending_ids.is_empty()
+            && let Some(page_token) = cursor.next_page_token.take()
+        {
+            let page = self.list_ids(query, Some(&page_token))?;
+            cursor.discovered += page.ids.len();
+            cursor.pending_ids = page.ids;
+            cursor.next_page_token = page.next_page_token;
+        }
+
+        let take = step_limit.max(1).min(cursor.pending_ids.len());
+        let ids = cursor.pending_ids[..take].to_vec();
+        let inserted = self.import_ids(store, account_id, mailbox_id, &ids, &mut |done, _| {
+            progress(cursor.processed + done, cursor.discovered)
+        })?;
+        cursor.pending_ids.drain(..take);
+        cursor.processed += take;
+        progress(cursor.processed, cursor.discovered);
+
+        let complete = cursor.pending_ids.is_empty() && cursor.next_page_token.is_none();
+        let now = now_epoch();
+        if complete {
+            store.set_sync_state(&SyncState {
+                account_id,
+                kind: "gmail".into(),
+                collection: String::new(),
+                history_id: cursor.head_history_id.map(|id| id as i64),
+                last_sync: Some(now),
+                ..Default::default()
+            })?;
+        } else {
+            store.set_sync_state(&SyncState {
+                account_id,
+                kind: "gmail".into(),
+                collection: String::new(),
+                cursor_json: Some(serde_json::to_string(&cursor)?),
+                last_sync: Some(now),
+                ..Default::default()
+            })?;
+        }
+        Ok(BackfillStepReport {
+            inserted,
+            processed: cursor.processed,
+            discovered: cursor.discovered,
+            complete,
+            head_history_id: cursor.head_history_id,
+        })
+    }
+
     /// Fetch and insert every id not already stored, [`FETCH_BATCH`] at a time in parallel, in
     /// the order given. A message that is gone by the time it is fetched (404) is skipped; any
     /// other failure aborts, so the caller does not commit a cursor past a message it never got.
@@ -770,7 +913,9 @@ impl GmailClient {
         }
         let mut inserted = 0;
         let mut done = 0;
-        for batch in wanted.chunks(FETCH_BATCH) {
+        while done < wanted.len() {
+            let limit = self.fetch_concurrency().min(wanted.len() - done);
+            let batch = &wanted[done..done + limit];
             let fetched: Vec<Result<(MessageMeta, Vec<u8>), GmailError>> =
                 std::thread::scope(|scope| {
                     let handles: Vec<_> = batch
@@ -804,6 +949,7 @@ impl GmailClient {
                 }
             }
             done += batch.len();
+            self.concurrency.lock().unwrap().clean_batch();
             store.recount_account(account_id)?;
             progress(done, wanted.len());
         }
@@ -866,6 +1012,23 @@ impl GmailClient {
 /// just enough to hide each request's latency, and stays clear of Gmail's undocumented
 /// concurrent-request 429.
 pub const FETCH_BATCH: usize = 4;
+pub const MAX_FETCH_CONCURRENCY: usize = 5;
+
+/// Exponential provider backoff with bounded jitter. The status participates in the jitter so
+/// independent accounts are unlikely to retry in lockstep, while tests remain deterministic.
+pub fn gmail_retry_delay(attempt: u8, status: u16) -> Duration {
+    gmail_retry_delay_with_seed(attempt, status, 0)
+}
+
+fn gmail_retry_delay_with_seed(attempt: u8, status: u16, seed: u64) -> Duration {
+    let exponent = u32::from(attempt.min(5));
+    let base = Duration::from_secs(2_u64.pow(exponent));
+    let jitter_ms = (u64::from(status).wrapping_mul(7919)
+        + u64::from(attempt) * 104_729
+        + seed.wrapping_mul(65_537))
+        % 1001;
+    (base + Duration::from_millis(jitter_ms)).min(RETRY_CAP)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ApplyReport {
@@ -1548,5 +1711,28 @@ mod tests {
         );
         assert_eq!(classify(401, "", ""), ApiError::Auth);
         assert_eq!(classify(400, "badRequest", ""), ApiError::Other);
+    }
+
+    #[test]
+    fn provider_backoff_is_exponential_jittered_and_capped() {
+        let delays: Vec<_> = (1..=9)
+            .map(|attempt| gmail_retry_delay(attempt, 429))
+            .collect();
+        assert!(delays[0] >= Duration::from_secs(2));
+        assert!(delays.windows(2).all(|pair| pair[1] >= pair[0]));
+        assert_eq!(*delays.last().unwrap(), Duration::from_secs(32));
+    }
+
+    #[test]
+    fn adaptive_fetch_parallelism_halves_and_recovers_gradually() {
+        let mut concurrency = AdaptiveConcurrency::default();
+        assert_eq!(concurrency.current, 4);
+        concurrency.throttled();
+        assert_eq!(concurrency.current, 2);
+        concurrency.clean_batch();
+        concurrency.clean_batch();
+        assert_eq!(concurrency.current, 2);
+        concurrency.clean_batch();
+        assert_eq!(concurrency.current, 3);
     }
 }

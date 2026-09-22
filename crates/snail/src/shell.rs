@@ -26,15 +26,19 @@ use crate::calendar_view::CalendarWorkspace;
 use crate::commands::RunCommand;
 use crate::dev_overlay::DevOverlay;
 use crate::icons::{Icon, icon};
-use crate::mail_model::{MailModel, MailboxRow, MessageRow, SearchHit};
+use crate::mail_model::{MailModel, MailReadingSource, MailboxRow, MessageRow, SearchHit};
 use crate::onboarding::Onboarding;
 use crate::settings;
 use crate::settings_model::SettingsModel;
 use crate::settings_view::{SettingsEvent, SettingsWorkspace};
 use crate::style::{self, ThemePref};
-use crate::sync_model::{OpenMessage, SyncChanged, SyncHub, SyncStatus};
+use crate::sync_model::{
+    AccountSyncSummary, OpenCalendarAt, OpenMessage, SyncChanged, SyncHub, SyncStatus,
+};
 
-const PAGE: u32 = 200;
+/// A full mailbox's lightweight row metadata. 200k rows is the explicit E5.12 fixture ceiling;
+/// `uniform_list` still constructs only the visible elements.
+const LIST_LIMIT: u32 = 250_000;
 
 struct Reading {
     subject: String,
@@ -43,6 +47,11 @@ struct Reading {
     meta: String,
     crypto: VerificationState,
     invite: Option<snail_core::calendar::CalendarEvent>,
+    unread: bool,
+    raw: Arc<Vec<u8>>,
+    attachments: Vec<snail_core::mime::Attachment>,
+    thread: Vec<MessageRow>,
+    mailbox: Option<String>,
     body: BodyKind,
 }
 
@@ -68,6 +77,85 @@ struct RemoteImage {
     width: f32,
     height: f32,
     bgra: Vec<u8>,
+}
+
+/// A message's `@font-face` face, fetched with its images and renamed to a private family
+/// (`snail_core::webfont`), waiting to be registered with the text system.
+struct RemoteFont {
+    generation: u64,
+    tokens: Vec<String>,
+    family: String,
+    alias: String,
+    bytes: Vec<u8>,
+}
+
+/// One piece of remote content to fetch for the open message.
+enum RemoteJob {
+    Image { token: String, url: String },
+    Font(snail_core::webfont::FontRequest),
+}
+
+/// What a fetch worker hands back; `None` when the download or decode failed.
+enum RemoteOutcome {
+    Image(Option<RemoteImage>),
+    Font(Option<RemoteFont>),
+}
+
+/// How many remote fetches run at once. Mail usually spreads its images over a few hosts; this
+/// keeps a slow one from holding up the rest without opening dozens of connections.
+const REMOTE_WORKERS: usize = 6;
+
+/// The fastest the reading pane re-lays out as images arrive. Each image is shown on the next
+/// relayout after it lands, but a message with forty images does not lay out forty times.
+const REMOTE_RELAYOUT_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How long the "couldn't be loaded" notice stays after the last fetch finishes.
+const REMOTE_FAILURE_NOTICE: Duration = Duration::from_secs(4);
+
+/// Progress of the open message's remote images, for the status overlay.
+struct RemoteProgress {
+    generation: u64,
+    /// Images only: fonts load alongside them but are not counted in the overlay.
+    total: usize,
+    done: usize,
+    failed: usize,
+    /// Set when the reader moves to another message, so the workers stop taking new work.
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    finished: bool,
+}
+
+/// Download and decode one piece of remote content. Blocking; runs on a fetch worker.
+fn run_remote_job(mail: &MailModel, job: RemoteJob, generation: u64) -> RemoteOutcome {
+    match job {
+        RemoteJob::Image { token, url } => RemoteOutcome::Image(
+            mail.fetch_remote_image(&url)
+                .and_then(|bytes| crate::html_view::decode_to_bgra(&bytes))
+                .map(|(width, height, bgra)| RemoteImage {
+                    generation,
+                    token,
+                    width,
+                    height,
+                    bgra,
+                }),
+        ),
+        RemoteJob::Font(font) => {
+            // The first source that decodes wins, as `src` lists its choices in order.
+            let bytes = font.sources.iter().find_map(|(_, url)| {
+                let fetched = mail.fetch_remote_image(url)?;
+                snail_core::webfont::prepare(&fetched, &font.alias)
+            });
+            if bytes.is_none() {
+                log::info!("remote: font for {:?} did not load", font.family);
+            }
+            RemoteOutcome::Font(bytes.map(|bytes| RemoteFont {
+                generation,
+                tokens: font.sources.iter().map(|(token, _)| token.clone()).collect(),
+                family: font.family,
+                alias: font.alias,
+                bytes,
+            }))
+        }
+    }
 }
 
 /// A transient undo affordance after a triage action (E8.5), covering a whole batch (E8.7).
@@ -123,11 +211,23 @@ pub struct Shell {
     mailboxes: Vec<MailboxRow>,
     selected_mailbox: usize,
     rows: Arc<Vec<MessageRow>>,
+    row_ids: Arc<Vec<i64>>,
+    list_scroll: UniformListScrollHandle,
+    list_collapsed: bool,
+    list_loading: bool,
+    list_generation: u64,
     selection: Selection,
     reading: Option<Reading>,
+    pending_reading: Option<(u64, MailReadingSource)>,
+    reading_loading: bool,
     /// Remote images are blocked by default (E6.2); F4 or `SNAIL_REMOTE_IMAGES=1` unblocks.
     remote_enabled: bool,
     pending_remote: Vec<RemoteImage>,
+    pending_fonts: Vec<RemoteFont>,
+    remote_progress: Option<RemoteProgress>,
+    /// When fetched images were last laid out, and whether a later relayout is already booked.
+    remote_last_layout: Option<Instant>,
+    remote_layout_scheduled: bool,
     generation: u64,
     reading_scroll: ScrollHandle,
     /// The inline reply box (E7.5).
@@ -171,10 +271,18 @@ pub struct Shell {
     sync: Entity<SyncHub>,
     _sync_sub: Subscription,
     _open_sub: Subscription,
+    _open_calendar_sub: Subscription,
+    sync_details_open: bool,
     /// The connect-an-account flow, alive only while it is on screen (E14.3).
     onboarding: Option<Entity<Onboarding>>,
     /// Marks the open message read after a short dwell (the handoff's ~1s); replacing it cancels.
     mark_read: Option<Task<()>>,
+    send_failed: i64,
+    send_pending: i64,
+    mail_scroll_bench: bool,
+    mail_scroll_bench_started: Option<Instant>,
+    mail_scroll_bench_reported: bool,
+    mail_draws: crate::frame_stats::FrameWindow,
 }
 
 /// How long a message must stay open before it counts as read.
@@ -198,6 +306,9 @@ impl Shell {
         let reading_focus = cx.focus_handle();
         window.focus(&focus, cx);
         let activation = cx.observe_window_activation(window, |this, window, cx| {
+            let active = window.is_window_active();
+            this.sync
+                .update(cx, |hub, cx| hub.set_foreground(active, cx));
             if window.is_window_active() && window.focused(cx).is_none() {
                 window.focus(&this.focus, cx);
             }
@@ -247,6 +358,17 @@ impl Shell {
                 this.open_message(open.0, window, cx);
             },
         );
+        let open_calendar_sub = cx.subscribe_in(
+            &sync,
+            window,
+            |this, _hub, open: &OpenCalendarAt, window, cx| {
+                this.workspace = WorkspaceMode::Calendar;
+                this.calendar.update(cx, |calendar, cx| {
+                    calendar.open_event(open.event_id, open.occurrence_start, window, cx)
+                });
+                cx.notify();
+            },
+        );
         let sync_sub = cx.subscribe_in(&sync, window, |this, _hub, _: &SyncChanged, window, cx| {
             this.sync_refresh(window, cx);
             cx.notify();
@@ -267,13 +389,18 @@ impl Shell {
             },
         );
         let general = settings::general(cx);
+        let mail_scroll_bench = std::env::args().any(|arg| arg == "--bench-mail-scroll");
+        let mut overlay = DevOverlay::new();
+        if mail_scroll_bench {
+            overlay.visible = true;
+        }
         let mut shell = Self {
             focus,
             list_focus,
             reading_focus,
             _activation: activation,
             _focus_lost: focus_lost,
-            overlay: DevOverlay::new(),
+            overlay,
             _appearance: appearance,
             _search_sub: search_sub,
             mail,
@@ -285,17 +412,28 @@ impl Shell {
             mailboxes: Vec::new(),
             selected_mailbox: 0,
             rows: Arc::new(Vec::new()),
+            row_ids: Arc::new(Vec::new()),
+            list_scroll: UniformListScrollHandle::new(),
+            list_collapsed: false,
+            list_loading: true,
+            list_generation: 0,
             selection: Selection::new(),
             reading: None,
+            pending_reading: None,
+            reading_loading: false,
             remote_enabled: general.load_remote_images
                 || std::env::var_os("SNAIL_REMOTE_IMAGES").is_some(),
             pending_remote: Vec::new(),
+            pending_fonts: Vec::new(),
+            remote_progress: None,
+            remote_last_layout: None,
+            remote_layout_scheduled: false,
             generation: 0,
             reading_scroll: ScrollHandle::new(),
             inline_reply,
             inline_open: false,
             undo: None,
-            group_threads: general.group_by_thread,
+            group_threads: general.group_by_thread && !mail_scroll_bench,
             move_picker: None,
             search_input,
             search_query: String::new(),
@@ -316,10 +454,18 @@ impl Shell {
             sync,
             _sync_sub: sync_sub,
             _open_sub: open_sub,
+            _open_calendar_sub: open_calendar_sub,
+            sync_details_open: false,
             onboarding: None,
             mark_read: None,
+            send_failed: 0,
+            send_pending: 0,
+            mail_scroll_bench,
+            mail_scroll_bench_started: None,
+            mail_scroll_bench_reported: false,
+            mail_draws: crate::frame_stats::FrameWindow::default(),
         };
-        shell.reload(window, cx);
+        shell.reload(cx);
         shell.rebuild_palette();
         // Harvest contacts once on the background executor so autocomplete has data (E7.3).
         {
@@ -341,7 +487,7 @@ impl Shell {
                 if repaired > 0 {
                     log::info!("repaired {repaired} message preview(s)");
                     this.update(cx, |this, cx| {
-                        this.refresh_rows(cx);
+                        this.reload(cx);
                         cx.notify();
                     })
                     .ok();
@@ -352,97 +498,135 @@ impl Shell {
         shell
     }
 
-    /// Read mailboxes and the selected mailbox's page. Local and fast; E5.12 moves it off-thread.
-    fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.refresh_rows(cx) {
-            self.load_reading(window, cx);
-        }
+    /// Read the complete mailbox metadata on the background executor. A generation guard prevents
+    /// a slow previous mailbox from replacing a newer selection (E5.12 / §2).
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        self.list_generation = self.list_generation.wrapping_add(1);
+        let generation = self.list_generation;
+        self.list_loading = true;
+        let mail = self.mail.clone();
+        let selected = self.selected_mailbox;
+        let group_threads = self.group_threads;
+        let task = cx
+            .background_executor()
+            .spawn(async move { mail.list_snapshot(selected, group_threads, LIST_LIMIT) });
+        cx.spawn(async move |this, cx| {
+            let snapshot = task.await;
+            this.update(cx, |this, cx| {
+                if this.list_generation != generation {
+                    return;
+                }
+                this.list_loading = false;
+                if snapshot.rolled_back > 0 {
+                    this.undo = Some(UndoBar {
+                        ops: Vec::new(),
+                        label: format!(
+                            "{} change(s) couldn't be applied and were rolled back",
+                            snapshot.rolled_back
+                        ),
+                        at: Instant::now(),
+                    });
+                }
+                let open = this.reading_id;
+                this.mailboxes = snapshot.mailboxes;
+                this.selected_mailbox = snapshot.selected_mailbox;
+                this.send_failed = snapshot.send_failed;
+                this.send_pending = snapshot.send_pending;
+                crate::dock::set_unread(
+                    this.mailboxes
+                        .iter()
+                        .filter(|mailbox| mailbox.kind == "inbox")
+                        .map(|mailbox| mailbox.unread)
+                        .sum(),
+                );
+                this.rows = Arc::new(snapshot.rows);
+                this.row_ids = Arc::new(this.rows.iter().map(|row| row.id).collect());
+                log::info!(
+                    "shell: {} mailboxes; {} messages in mailbox #{}",
+                    this.mailboxes.len(),
+                    this.rows.len(),
+                    this.selected_mailbox
+                );
+                if this.search.is_some() {
+                    this.run_search(cx);
+                    cx.notify();
+                    return;
+                }
+                this.selection.reconcile(&this.row_ids);
+                if this.selection.cursor().is_none()
+                    && let Some(first) = this.row_ids.first()
+                {
+                    this.selection.select_in(&this.row_ids, *first);
+                }
+                if this.selection.cursor() != open || this.reading.is_none() {
+                    this.load_reading(cx);
+                }
+                this.rebuild_palette();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
     }
 
-    /// Sync changed the store: refresh the list, but leave the open message alone — re-laying it
-    /// out would jump its scroll back to the top every time mail arrived. It is reloaded only if
-    /// it is gone, or the cursor moved because it was.
-    fn sync_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let open = self.reading_id;
-        if !self.refresh_rows(cx) {
-            return;
-        }
-        let still_there = open.is_some_and(|id| self.mail.message(id).is_some());
-        if self.selection.cursor() != open || !still_there || self.reading.is_none() {
-            self.load_reading(window, cx);
-        }
+    /// Sync changed the store: refresh metadata in the background and keep the open reading pane
+    /// unless reconciliation moves its stable id.
+    fn sync_refresh(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.reload(cx);
     }
 
-    /// Re-read mailboxes and rows and reconcile the selection. False when a search owns the list
-    /// (the search is re-run instead), so there is no reading to reload.
-    fn refresh_rows(&mut self, cx: &mut Context<Self>) -> bool {
-        // If the provider rejected a triage op, put the row back and say so (E8.4).
-        let rolled_back = self.mail.rollback_failed_triage();
-        if rolled_back > 0 {
-            self.undo = Some(UndoBar {
-                ops: Vec::new(),
-                label: format!("{rolled_back} change(s) couldn't be applied and were rolled back"),
-                at: Instant::now(),
-            });
-        }
-        self.mailboxes = self.mail.mailboxes();
-        // The Dock badge is the Inbox's unread count, across accounts (E16.8).
-        crate::dock::set_unread(
-            self.mailboxes
-                .iter()
-                .filter(|mailbox| mailbox.kind == "inbox")
-                .map(|mailbox| mailbox.unread)
-                .sum(),
-        );
-        if self.selected_mailbox >= self.mailboxes.len() {
-            self.selected_mailbox = 0;
-        }
-        let rows = match self.mailboxes.get(self.selected_mailbox) {
-            // Group by thread: one row per thread, its newest message (E8.3).
-            Some(mailbox) if self.group_threads => self
-                .mail
-                .thread_page(mailbox.id, PAGE)
-                .into_iter()
-                .filter_map(|thread| self.mail.message(thread.newest_id))
-                .collect(),
-            Some(mailbox) => self.mail.page(mailbox.id, PAGE),
-            None => Vec::new(),
-        };
-        self.rows = Arc::new(rows);
-        log::info!(
-            "shell: {} mailboxes; {} messages in mailbox #{}",
-            self.mailboxes.len(),
-            self.rows.len(),
-            self.selected_mailbox
-        );
-        if self.search.is_some() {
-            // The list is showing results, so refresh them instead of the mailbox rows (E9.6): a
-            // triage that emptied a result must disappear from the results.
-            self.run_search(cx);
-            return false;
-        }
-        let ids: Vec<i64> = self.rows.iter().map(|row| row.id).collect();
-        self.selection.reconcile(&ids);
-        if self.selection.cursor().is_none() {
-            if let Some(first) = ids.first() {
-                self.selection.select_in(&ids, *first);
-            }
-        }
-        true
-    }
-
-    fn select_mailbox(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn select_mailbox(&mut self, index: usize, _window: &mut Window, cx: &mut Context<Self>) {
         self.selected_mailbox = index;
         self.selection = Selection::new();
-        self.reload(window, cx);
+        self.list_scroll
+            .scroll_to_item_strict(0, ScrollStrategy::Top);
+        self.reload(cx);
     }
 
     /// Select a message that may not be a row of the list — a collapsed row of the thread view
     /// (E8.2) — and open it.
     fn select_message(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         self.selection.select(id);
-        self.load_reading(window, cx);
+        let _ = window;
+        self.load_reading(cx);
         cx.notify();
+    }
+
+    fn return_to_list(&mut self, cx: &mut Context<Self>) {
+        self.selection = Selection::new();
+        self.reading = None;
+        self.reading_id = None;
+        self.pending_reading = None;
+        self.reading_loading = false;
+        self.mark_read = None;
+        self.list_collapsed = false;
+        cx.notify();
+    }
+
+    fn tick_mail_scroll_benchmark(&mut self) {
+        if !self.mail_scroll_bench || self.mail_scroll_bench_reported || self.rows.len() < 200_000 {
+            return;
+        }
+        let started = *self
+            .mail_scroll_bench_started
+            .get_or_insert_with(Instant::now);
+        let elapsed = started.elapsed();
+        let item = ((elapsed.as_secs_f64() * 4_000.0)
+            / f64::from(snail_ui::text::message_row_height())) as usize;
+        self.list_scroll.scroll_to_item_strict(
+            item.min(self.rows.len().saturating_sub(1)),
+            ScrollStrategy::Top,
+        );
+        if elapsed >= Duration::from_secs(6) {
+            self.mail_scroll_bench_reported = true;
+            log::info!(
+                "E5.12 mail-scroll: rows={} speed=4000px/s draw_p50={:.3}ms draw_p99={:.3}ms",
+                self.rows.len(),
+                self.mail_draws.percentile_ms(50.0).unwrap_or(f64::NAN),
+                self.mail_draws.percentile_ms(99.0).unwrap_or(f64::NAN),
+            );
+        }
     }
 
     fn rebuild_palette(&mut self) {
@@ -589,11 +773,11 @@ impl Shell {
         match id {
             CommandId::PreviousMessage => {
                 self.selection.move_by(-1, &ids);
-                self.load_reading(window, cx);
+                self.load_reading(cx);
             }
             CommandId::NextMessage => {
                 self.selection.move_by(1, &ids);
-                self.load_reading(window, cx);
+                self.load_reading(cx);
             }
             CommandId::ConfirmSelection => return false,
             CommandId::Compose => crate::compose::open(self.mail.clone(), Default::default(), cx),
@@ -617,15 +801,15 @@ impl Shell {
             CommandId::MoveToMailbox => self.open_move_picker(cx),
             CommandId::ToggleThreadGrouping => {
                 self.group_threads = !self.group_threads;
-                self.reload(window, cx);
+                self.reload(cx);
             }
             CommandId::ToggleRemoteImages => {
                 self.remote_enabled = !self.remote_enabled;
-                self.load_reading(window, cx);
+                self.load_reading(cx);
             }
             CommandId::ToggleBodyPreference => {
                 settings::toggle_body_preference(cx);
-                self.load_reading(window, cx);
+                self.load_reading(cx);
             }
             CommandId::FocusSearch => {
                 self.workspace = WorkspaceMode::Mail;
@@ -667,18 +851,64 @@ impl Shell {
         true
     }
 
-    fn load_reading(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.generation += 1;
+    fn load_reading(&mut self, cx: &mut Context<Self>) {
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
         self.pending_remote.clear();
+        self.pending_fonts.clear();
+        if let Some(progress) = self.remote_progress.take() {
+            progress
+                .cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.pending_reading = None;
         self.reading_scroll.set_offset(point(px(0.0), px(0.0)));
-        self.reading = self
-            .selection
-            .cursor()
-            .and_then(|id| self.read_message(id, window, cx));
-        self.reading_id = self.selection.cursor();
+        let Some(id) = self.selection.cursor() else {
+            self.reading = None;
+            self.reading_id = None;
+            self.reading_loading = false;
+            self.mark_read = None;
+            cx.notify();
+            return;
+        };
+        self.reading_id = Some(id);
+        self.reading = None;
+        self.reading_loading = true;
+        let mail = self.mail.clone();
+        let preference = settings::body_preference(cx);
+        let task = cx
+            .background_executor()
+            .spawn(async move { mail.reading_source(id, preference) });
+        cx.spawn(async move |this, cx| {
+            let source = task.await;
+            this.update(cx, |this, cx| {
+                if this.generation != generation || this.reading_id != Some(id) {
+                    return;
+                }
+                this.reading_loading = false;
+                this.pending_reading = source.map(|source| (generation, source));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn apply_pending_reading(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((generation, source)) = self.pending_reading.take() else {
+            return;
+        };
+        if generation != self.generation || self.reading_id != Some(source.row.id) {
+            return;
+        }
+        self.reading = self.build_reading(source, window, cx);
         self.schedule_mark_read(cx);
         self.schedule_pgp_analysis(cx);
+        self.schedule_remote_images(cx);
+    }
 
+    fn schedule_remote_images(&mut self, cx: &mut Context<Self>) {
         // If a message has remote images and the user has unblocked them, fetch on the background
         // executor; the result lands in `pending_remote` and is applied on the next render (E6.8).
         let sender_allowed = self
@@ -690,24 +920,49 @@ impl Shell {
         {
             return;
         }
-        let urls = match &self.reading {
+        // Already fetching for this message: a second pass would queue the same URLs again.
+        if self
+            .remote_progress
+            .as_ref()
+            .is_some_and(|progress| progress.generation == self.generation && !progress.finished)
+        {
+            return;
+        }
+        // Web fonts are remote content too, so they load under exactly the same rule.
+        let (urls, fonts) = match &self.reading {
             Some(Reading {
                 body: BodyKind::Html {
                     document, images, ..
                 },
                 ..
-            }) => document
-                .remote_resources
-                .iter()
-                .map(|resource| (resource.token.clone(), resource.url.clone()))
-                .into_iter()
-                .filter(|(token, _)| !images.contains(token))
-                .collect::<Vec<_>>(),
-            _ => Vec::new(),
+            }) => {
+                let fonts = snail_core::webfont::font_requests(document);
+                let font_tokens: std::collections::HashSet<&str> = fonts
+                    .iter()
+                    .flat_map(|font| font.sources.iter().map(|(token, _)| token.as_str()))
+                    .collect();
+                let urls = document
+                    .remote_resources
+                    .iter()
+                    .filter(|resource| !font_tokens.contains(resource.token.as_str()))
+                    .map(|resource| (resource.token.clone(), resource.url.clone()))
+                    .filter(|(token, _)| !images.contains(token))
+                    .collect::<Vec<_>>();
+                let fonts = fonts
+                    .into_iter()
+                    .filter(|font| !images.contains(&font.sources[0].0))
+                    .collect::<Vec<_>>();
+                (urls, fonts)
+            }
+            _ => (Vec::new(), Vec::new()),
         };
-        if !urls.is_empty() {
-            log::info!("html: fetching {} remote image(s)", urls.len());
-            self.fetch_remote(urls, cx);
+        if !urls.is_empty() || !fonts.is_empty() {
+            log::info!(
+                "html: fetching {} remote image(s) and {} font(s)",
+                urls.len(),
+                fonts.len()
+            );
+            self.fetch_remote(urls, fonts, cx);
         }
     }
 
@@ -715,10 +970,12 @@ impl Shell {
     /// returns display-only memory; it never writes decrypted bytes through `MailModel`'s store.
     fn schedule_pgp_analysis(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.reading_id else { return };
-        let Some(raw) = self.mail.raw(id) else { return };
+        let Some(raw) = self.reading.as_ref().map(|reading| reading.raw.clone()) else {
+            return;
+        };
         let mail = self.mail.clone();
         let task = cx.background_executor().spawn(async move {
-            let result = mail.analyze_pgp(&raw);
+            let result = mail.analyze_pgp(raw.as_slice());
             let display_plain = result.plaintext.as_deref().and_then(|plaintext| {
                 snail_core::mime::parse_raw(plaintext)
                     .ok()
@@ -756,7 +1013,7 @@ impl Shell {
             if let Some(index) = self.mailboxes.iter().position(|row| row.id == mailbox) {
                 self.selected_mailbox = index;
                 self.selection = Selection::new();
-                self.refresh_rows(cx);
+                self.reload(cx);
             }
         }
         self.select_message(id, window, cx);
@@ -770,7 +1027,7 @@ impl Shell {
         let Some(id) = self.reading_id else {
             return;
         };
-        if !self.mail.message(id).is_some_and(|row| row.unread) {
+        if !self.reading.as_ref().is_some_and(|reading| reading.unread) {
             return;
         }
         self.mark_read = Some(cx.spawn(async move |this, cx| {
@@ -779,47 +1036,157 @@ impl Shell {
                 if this.reading_id != Some(id) {
                     return;
                 }
+                if let Some(reading) = &mut this.reading {
+                    reading.unread = false;
+                }
+                if let Some(row) = Arc::make_mut(&mut this.rows)
+                    .iter_mut()
+                    .find(|row| row.id == id)
+                {
+                    row.unread = false;
+                }
+                if let Some(mailbox) = this.mailboxes.get_mut(this.selected_mailbox) {
+                    mailbox.unread = mailbox.unread.saturating_sub(1);
+                }
                 this.mail
                     .triage(id, &snail_core::triage::TriageAction::MarkRead(true));
                 // Read here, so its notification is no longer news.
                 cx.dismiss_system_notification(&crate::notify::message_tag(id));
                 this.mark_read = None;
                 // Refresh counts and the row's dot without touching the open message.
-                this.refresh_rows(cx);
+                this.reload(cx);
                 cx.notify();
             })
             .ok();
         }));
     }
 
-    fn fetch_remote(&mut self, urls: Vec<(String, String)>, cx: &mut Context<Self>) {
-        let mail = self.mail.clone();
+    /// Fetch the open message's remote images and fonts on a small pool of background workers.
+    /// Each result is handed to the UI as soon as it is decoded, so images appear one by one in
+    /// document order instead of all at once when the slowest has arrived.
+    fn fetch_remote(
+        &mut self,
+        urls: Vec<(String, String)>,
+        fonts: Vec<snail_core::webfont::FontRequest>,
+        cx: &mut Context<Self>,
+    ) {
+        use futures::StreamExt as _;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         let generation = self.generation;
-        let task = cx.background_executor().spawn(async move {
-            let mut out = Vec::new();
-            for (token, url) in urls {
-                if let Some(bytes) = mail.fetch_remote_image(&url) {
-                    if let Some((width, height, bgra)) = crate::html_view::decode_to_bgra(&bytes) {
-                        out.push(RemoteImage {
-                            generation,
-                            token,
-                            width,
-                            height,
-                            bgra,
-                        });
+        let total = urls.len();
+        // Fonts first: text reflows once when they land, better before the images than after.
+        let jobs: std::collections::VecDeque<RemoteJob> = fonts
+            .into_iter()
+            .map(RemoteJob::Font)
+            .chain(
+                urls.into_iter()
+                    .map(|(token, url)| RemoteJob::Image { token, url }),
+            )
+            .collect();
+        let workers = REMOTE_WORKERS.min(jobs.len());
+        let queue = Arc::new(std::sync::Mutex::new(jobs));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (sender, mut receiver) = futures::channel::mpsc::unbounded::<RemoteOutcome>();
+        for _ in 0..workers {
+            let queue = queue.clone();
+            let cancel = cancel.clone();
+            let sender = sender.clone();
+            let mail = self.mail.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    while !cancel.load(Ordering::Relaxed) {
+                        let job = queue
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .pop_front();
+                        let Some(job) = job else { break };
+                        if sender
+                            .unbounded_send(run_remote_job(&mail, job, generation))
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
-                }
-            }
-            out
+                })
+                .detach();
+        }
+        drop(sender);
+        self.remote_progress = Some(RemoteProgress {
+            generation,
+            total,
+            done: 0,
+            failed: 0,
+            cancel,
+            finished: false,
         });
         cx.spawn(async move |this, cx| {
-            let fetched = task.await;
-            log::info!("remote: {} image(s) decoded", fetched.len());
-            this.update(cx, |this, cx| {
-                this.pending_remote.extend(fetched);
-                cx.notify();
-            })
-            .ok();
+            while let Some(outcome) = receiver.next().await {
+                let current = this
+                    .update(cx, |this, cx| {
+                        let Some(progress) = this
+                            .remote_progress
+                            .as_mut()
+                            .filter(|progress| progress.generation == generation)
+                        else {
+                            return false;
+                        };
+                        match outcome {
+                            RemoteOutcome::Image(Some(image)) => {
+                                progress.done += 1;
+                                this.pending_remote.push(image);
+                            }
+                            RemoteOutcome::Image(None) => {
+                                progress.done += 1;
+                                progress.failed += 1;
+                            }
+                            RemoteOutcome::Font(Some(font)) => this.pending_fonts.push(font),
+                            RemoteOutcome::Font(None) => {}
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !current {
+                    // Another message is open; dropping the receiver stops the workers.
+                    return;
+                }
+            }
+            let failed = this
+                .update(cx, |this, cx| {
+                    let progress = this
+                        .remote_progress
+                        .as_mut()
+                        .filter(|progress| progress.generation == generation)?;
+                    progress.finished = true;
+                    log::info!(
+                        "remote: {} of {} image(s) loaded",
+                        progress.done - progress.failed,
+                        progress.total
+                    );
+                    let failed = progress.failed;
+                    if failed == 0 {
+                        this.remote_progress = None;
+                    }
+                    cx.notify();
+                    Some(failed)
+                })
+                .ok()
+                .flatten();
+            if failed.is_some_and(|failed| failed > 0) {
+                cx.background_executor().timer(REMOTE_FAILURE_NOTICE).await;
+                this.update(cx, |this, cx| {
+                    if this
+                        .remote_progress
+                        .as_ref()
+                        .is_some_and(|progress| progress.generation == generation)
+                    {
+                        this.remote_progress = None;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
         })
         .detach();
     }
@@ -913,11 +1280,32 @@ impl Shell {
 
     /// Turn fetched remote images into gpui images and re-lay out the reading pane. Runs in render,
     /// where the window is available for text metrics.
-    fn apply_pending_images(&mut self, window: &mut Window, cx: &mut App) {
-        if self.pending_remote.is_empty() {
+    fn apply_pending_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_remote.is_empty() && self.pending_fonts.is_empty() {
             return;
         }
+        // Images that land within one interval of the last relayout wait for the next one.
+        if let Some(elapsed) = self.remote_last_layout.map(|last| last.elapsed())
+            && elapsed < REMOTE_RELAYOUT_INTERVAL
+        {
+            if !self.remote_layout_scheduled {
+                self.remote_layout_scheduled = true;
+                let wait = REMOTE_RELAYOUT_INTERVAL - elapsed;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(wait).await;
+                    this.update(cx, |this, cx| {
+                        this.remote_layout_scheduled = false;
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+            return;
+        }
+        self.remote_last_layout = Some(Instant::now());
         let pending = std::mem::take(&mut self.pending_remote);
+        let fonts = std::mem::take(&mut self.pending_fonts);
         let width = self.html_layout_width();
         let generation = self.generation;
         let mut applied = 0;
@@ -933,6 +1321,15 @@ impl Shell {
             ..
         }) = &mut self.reading
         {
+            for font in fonts {
+                if font.generation != generation {
+                    continue;
+                }
+                if crate::html_view::register_web_font(font.bytes, cx) {
+                    images.insert_font(&font.tokens, &font.family, &font.alias);
+                    applied += 1;
+                }
+            }
             for remote in pending {
                 if remote.generation != generation {
                     continue;
@@ -956,24 +1353,28 @@ impl Shell {
             }
         }
         if applied > 0 {
-            log::info!("remote: applied {applied} image(s)");
+            log::info!("remote: applied {applied} image(s) and font(s)");
         }
     }
 
-    fn read_message(&self, id: i64, window: &mut Window, cx: &mut App) -> Option<Reading> {
-        let row = self.mail.message(id)?;
-        let raw = self.mail.raw(id);
-        let invite = raw.as_deref().and_then(snail_core::mime::calendar_invite);
-        let parsed = self
-            .mail
-            .parsed_with_preference(id, settings::body_preference(cx))?;
+    fn build_reading(
+        &self,
+        source: MailReadingSource,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Reading> {
+        let MailReadingSource {
+            row,
+            raw,
+            parsed,
+            thread,
+        } = source;
+        let invite = snail_core::mime::calendar_invite(&raw);
+        let attachments = parsed.attachments.clone();
         let fallback_plain = parsed.plain.clone();
         let body = match parsed.body {
             snail_core::mime::Body::Html(html) => {
-                let images = match self.mail.raw(id) {
-                    Some(raw) => crate::html_view::Images::from_message(&raw),
-                    None => crate::html_view::Images::default(),
-                };
+                let images = crate::html_view::Images::from_message(&raw);
                 let document = crate::html_view::prepare_document(&html);
                 let has_quotes = crate::html_view::has_quoted_content(&document);
                 match crate::html_view::layout_document(
@@ -1010,6 +1411,10 @@ impl Shell {
             ),
         };
         let sender_addr = row.from_addr.clone();
+        let mailbox = self
+            .mailboxes
+            .get(self.selected_mailbox)
+            .map(|mailbox| mailbox.name.clone());
         Some(Reading {
             subject: row.subject.unwrap_or_else(|| "(no subject)".into()),
             from: row
@@ -1019,10 +1424,15 @@ impl Shell {
             sender_addr,
             meta: row
                 .date
-                .map(|date| format!("{date}"))
-                .unwrap_or_else(|| "(no date)".into()),
+                .map(|date| format!("to me · {}", reading_timestamp(date)))
+                .unwrap_or_else(|| "to me".into()),
             crypto: VerificationState::NotSigned,
             invite,
+            unread: row.unread,
+            raw: Arc::new(raw),
+            attachments,
+            thread,
+            mailbox,
             body,
         })
     }
@@ -1062,7 +1472,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn allow_sender_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn allow_sender_images(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(sender) = self
             .reading
             .as_ref()
@@ -1071,7 +1481,7 @@ impl Shell {
             return;
         };
         settings::allow_images_from(&sender, cx);
-        self.load_reading(window, cx);
+        self.load_reading(cx);
         cx.notify();
     }
 
@@ -1087,6 +1497,56 @@ impl Shell {
             Ok(path) => cx.open_with_system(&path),
             Err(error) => log::warn!("could not write browser message: {error}"),
         }
+    }
+
+    /// Decode only the requested MIME part, persist it in a scoped temporary directory, then ask
+    /// the OS to open it with the user's default application (E5.7).
+    fn open_attachment(&mut self, index: usize, filename: String, cx: &mut Context<Self>) {
+        let Some(raw) = self.reading.as_ref().map(|reading| reading.raw.clone()) else {
+            return;
+        };
+        let safe = safe_attachment_name(&filename);
+        let task = cx.background_executor().spawn(async move {
+            let bytes = snail_core::mime::attachment_bytes(raw.as_slice(), index)
+                .ok_or_else(|| anyhow::anyhow!("attachment {index} is unavailable"))?;
+            let directory = std::env::temp_dir().join("snail-attachments");
+            std::fs::create_dir_all(&directory)?;
+            let path = directory.join(format!("{:016x}-{safe}", rand::random::<u64>()));
+            snail_core::atomic_file::atomic_write(&path, &bytes)?;
+            anyhow::Ok(path)
+        });
+        cx.spawn(async move |this, cx| match task.await {
+            Ok(path) => {
+                this.update(cx, |_this, cx| cx.open_with_system(&path)).ok();
+            }
+            Err(error) => log::warn!("could not open attachment: {error:#}"),
+        })
+        .detach();
+    }
+
+    /// Choose a native destination before decoding and atomically writing the selected part.
+    fn save_attachment(&mut self, index: usize, filename: String, cx: &mut Context<Self>) {
+        let mut dialog = rfd::FileDialog::new().set_file_name(safe_attachment_name(&filename));
+        if let Some(downloads) = dirs::download_dir() {
+            dialog = dialog.set_directory(downloads);
+        }
+        let Some(path) = dialog.save_file() else {
+            return;
+        };
+        let Some(raw) = self.reading.as_ref().map(|reading| reading.raw.clone()) else {
+            return;
+        };
+        cx.background_executor()
+            .spawn(async move {
+                let Some(bytes) = snail_core::mime::attachment_bytes(raw.as_slice(), index) else {
+                    log::warn!("attachment {index} is unavailable");
+                    return;
+                };
+                if let Err(error) = snail_core::atomic_file::atomic_write(&path, &bytes) {
+                    log::warn!("could not save attachment: {error}");
+                }
+            })
+            .detach();
     }
 
     fn palette_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1271,10 +1731,14 @@ impl Shell {
     fn titlebar(
         &self,
         palette: &snail_ui::theme::Theme,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let calendar_view = self.calendar.read(cx).view();
+        let window_width: f32 = window.bounds().size.width.into();
+        let compact =
+            self.workspace == WorkspaceMode::Mail && (window_width < 900.0 || self.list_collapsed);
+        let has_selection = self.selection.cursor().is_some();
         div()
             .h(px(palette.metrics.titlebar_h))
             .flex_none()
@@ -1286,54 +1750,96 @@ impl Shell {
             .border_b_1()
             .border_color(style::color(palette.colors.border_hairline))
             .window_control_area(WindowControlArea::Drag)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .when(cfg!(target_os = "macos"), |this| this.pl(px(78.0)))
-                    .child(style::text("Snail", TextRole::ListHeaderTitle, cx))
-                    .child(self.workspace_button("workspace-mail", "Mail", WorkspaceMode::Mail, cx))
-                    .child(self.workspace_button(
-                        "workspace-calendar",
-                        "Calendar",
-                        WorkspaceMode::Calendar,
-                        cx,
-                    ))
-                    .child(self.workspace_button(
-                        "workspace-settings",
-                        "Settings",
-                        WorkspaceMode::Settings,
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .id("command-palette-button")
-                            .h(px(30.0))
-                            .px_3()
-                            .flex()
-                            .items_center()
-                            .rounded(px(palette.radii.button))
-                            .cursor_pointer()
-                            .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if this.palette_open {
-                                    this.close_palette(window, cx);
-                                } else {
-                                    this.open_palette(window, cx);
-                                }
-                            }))
-                            .child(style::text(
-                                if cfg!(target_os = "macos") {
-                                    "Search…  ⌘K"
-                                } else {
-                                    "Search…  Ctrl+K"
-                                },
-                                TextRole::ButtonLabel,
-                                cx,
-                            )),
-                    ),
-            )
+            .when(!compact, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .when(cfg!(target_os = "macos"), |this| this.pl(px(78.0)))
+                        .child(style::text("Snail", TextRole::ListHeaderTitle, cx))
+                        .child(self.workspace_button(
+                            "workspace-mail",
+                            "Mail",
+                            WorkspaceMode::Mail,
+                            cx,
+                        ))
+                        .child(self.workspace_button(
+                            "workspace-calendar",
+                            "Calendar",
+                            WorkspaceMode::Calendar,
+                            cx,
+                        ))
+                        .child(self.workspace_button(
+                            "workspace-settings",
+                            "Settings",
+                            WorkspaceMode::Settings,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .id("command-palette-button")
+                                .h(px(30.0))
+                                .px_3()
+                                .flex()
+                                .items_center()
+                                .rounded(px(palette.radii.button))
+                                .cursor_pointer()
+                                .hover(|this| this.bg(style::color(palette.colors.sunken)))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if this.palette_open {
+                                        this.close_palette(window, cx);
+                                    } else {
+                                        this.open_palette(window, cx);
+                                    }
+                                }))
+                                .child(style::text(
+                                    if cfg!(target_os = "macos") {
+                                        "Search…  ⌘K"
+                                    } else {
+                                        "Search…  Ctrl+K"
+                                    },
+                                    TextRole::ButtonLabel,
+                                    cx,
+                                )),
+                        ),
+                )
+            })
+            .when(compact, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .when(cfg!(target_os = "macos"), |this| this.pl(px(78.0)))
+                        .when(self.reading.is_some(), |this| {
+                            this.child(
+                                div()
+                                    .id("return-to-list")
+                                    .size(px(30.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(palette.radii.button))
+                                    .cursor_pointer()
+                                    .hover(|this| this.bg(style::color(palette.colors.sunken)))
+                                    .on_click(cx.listener(|this, _, _, cx| this.return_to_list(cx)))
+                                    .child(
+                                        icon(Icon::Back)
+                                            .text_color(style::color(palette.colors.secondary)),
+                                    ),
+                            )
+                        })
+                        .child(style::text(
+                            self.reading
+                                .as_ref()
+                                .map(|reading| reading.subject.clone())
+                                .unwrap_or_else(|| "Mail".into()),
+                            TextRole::ListHeaderTitle,
+                            cx,
+                        )),
+                )
+            })
             .when(self.workspace == WorkspaceMode::Calendar, |this| {
                 this.child(
                     div()
@@ -1361,6 +1867,128 @@ impl Shell {
                                 })
                                 .child(style::text(view.label(), TextRole::ButtonLabel, cx))
                         })),
+                )
+            })
+            .when(self.workspace == WorkspaceMode::Mail, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .when(!compact, |this| {
+                            this.child(
+                                div()
+                                    .id("compose-toolbar")
+                                    .h(px(30.0))
+                                    .px_3()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .rounded(px(palette.radii.button))
+                                    .bg(style::color(palette.colors.accent))
+                                    .text_color(style::color(palette.colors.canvas))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        crate::compose::open(
+                                            this.mail.clone(),
+                                            Default::default(),
+                                            cx,
+                                        )
+                                    }))
+                                    .child(icon(Icon::Plus))
+                                    .child(style::text("New message", TextRole::ButtonLabel, cx)),
+                            )
+                            .child(
+                                div()
+                                    .id("toggle-message-list")
+                                    .size(px(30.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(palette.radii.button))
+                                    .cursor_pointer()
+                                    .hover(|this| this.bg(style::color(palette.colors.sunken)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.list_collapsed = !this.list_collapsed;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        icon(Icon::List)
+                                            .text_color(style::color(palette.colors.secondary)),
+                                    ),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("archive-toolbar")
+                                .size(px(30.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(palette.radii.button))
+                                .opacity(if has_selection { 1.0 } else { 0.35 })
+                                .when(has_selection, |this| {
+                                    this.cursor_pointer()
+                                        .hover(|this| this.bg(style::color(palette.colors.sunken)))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.execute_command(CommandId::Archive, window, cx);
+                                        }))
+                                })
+                                .child(
+                                    icon(Icon::Archive)
+                                        .text_color(style::color(palette.colors.secondary)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("trash-toolbar")
+                                .size(px(30.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(palette.radii.button))
+                                .opacity(if has_selection { 1.0 } else { 0.35 })
+                                .when(has_selection, |this| {
+                                    this.cursor_pointer()
+                                        .hover(|this| this.bg(style::color(palette.colors.sunken)))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.execute_command(CommandId::Trash, window, cx);
+                                        }))
+                                })
+                                .child(
+                                    icon(Icon::Trash)
+                                        .text_color(style::color(palette.colors.secondary)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("reply-toolbar")
+                                .size(px(30.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(palette.radii.button))
+                                .opacity(if has_selection { 1.0 } else { 0.35 })
+                                .when(has_selection, |this| {
+                                    this.cursor_pointer()
+                                        .hover(|this| this.bg(style::color(palette.colors.sunken)))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.execute_command(CommandId::Reply, window, cx);
+                                        }))
+                                })
+                                .child(
+                                    icon(Icon::Reply)
+                                        .text_color(style::color(palette.colors.secondary)),
+                                ),
+                        )
+                        .when(!compact, |this| {
+                            this.child(
+                                div()
+                                    .w(px(220.0))
+                                    .key_context("Search")
+                                    .child(Input::new(&self.search_input)),
+                            )
+                        }),
                 )
             })
             .child(
@@ -1506,8 +2134,11 @@ impl Shell {
             }))
             .child(div().flex_1())
             .child(self.sync_footer(palette, cx))
-            .when(self.mail.pending_sends() > 0, |this| {
-                let (failed, pending) = self.mail.send_queue();
+            .when(self.sync_details_open, |this| {
+                this.child(self.sync_details(palette, cx))
+            })
+            .when(self.send_failed + self.send_pending > 0, |this| {
+                let (failed, pending) = (self.send_failed, self.send_pending);
                 this.child(
                     div()
                         .px_2()
@@ -1546,11 +2177,13 @@ impl Shell {
             .into_any_element()
     }
 
-    /// One line of sync state at the foot of the sidebar; the sign-in case is a button.
+    /// Compact aggregate state; clicking it expands the per-account breakdown (E16.6).
     fn sync_footer(&self, palette: &snail_ui::theme::Theme, cx: &mut Context<Self>) -> AnyElement {
-        let status = self.sync.read(cx).status().clone();
-        let (line, action) = match &status {
-            SyncStatus::Starting => (String::new(), false),
+        let hub = self.sync.read(cx);
+        let status = hub.status().clone();
+        let overview = hub.overview();
+        let (state_line, action) = match &status {
+            SyncStatus::Starting => ("Waiting to sync".into(), false),
             SyncStatus::Syncing {
                 first: true,
                 done,
@@ -1558,59 +2191,157 @@ impl Shell {
             } if *total > 0 => (format!("Bringing in mail · {done} of {total}"), false),
             SyncStatus::Syncing { first: true, .. } => ("Bringing in mail…".into(), false),
             SyncStatus::Syncing { .. } => ("Checking for mail…".into(), false),
-            SyncStatus::UpToDate { at } => (
-                if at.elapsed() < Duration::from_secs(60) {
-                    "Up to date".into()
-                } else {
-                    format!("Updated {} min ago", at.elapsed().as_secs() / 60)
-                },
-                false,
-            ),
-            // Throttling is not being offline, and says why the count stopped moving.
-            SyncStatus::Offline(error) if error.contains("Quota exceeded") => {
-                ("Gmail rate limit · resuming shortly".into(), false)
-            }
+            SyncStatus::UpToDate { .. } => ("Up to date".into(), false),
             SyncStatus::Offline(_) => ("Offline · will retry".into(), false),
+            SyncStatus::Retrying(_) => ("Provider busy · retrying shortly".into(), false),
+            SyncStatus::Attention(_) => ("Sync needs attention".into(), false),
             SyncStatus::NeedsSignIn { .. } => ("Sign in to Gmail again ›".into(), true),
             SyncStatus::NoClient => ("Set up Gmail ›".into(), true),
         };
-        if line.is_empty() {
-            return div().into_any_element();
+        let account_word = if overview.accounts == 1 {
+            "account"
+        } else {
+            "accounts"
+        };
+        let mut meta = format!("{} {account_word} synced", overview.accounts);
+        if let Some(last_sync) = overview.last_sync {
+            meta.push_str(" · ");
+            meta.push_str(&relative_sync_time(last_sync));
+        }
+        if overview.pending > 0 {
+            meta.push_str(&format!(" · {} changes pending", overview.pending));
+        }
+        if overview.dead > 0 {
+            meta.push_str(&format!(" · {} failed", overview.dead));
         }
         let tooltip = match &status {
             SyncStatus::Offline(error) => Some(error.clone()),
+            SyncStatus::Retrying(error) | SyncStatus::Attention(error) => Some(error.clone()),
             SyncStatus::NeedsSignIn { address, message } => Some(format!("{address}: {message}")),
             _ => None,
-        };
-        let role = if action {
-            TextRole::SidebarItemSelected
-        } else {
-            TextRole::SidebarCount
         };
         div()
             .id("sync-status")
             .px_2()
-            .py_1()
+            .py_2()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .rounded(px(palette.radii.button))
+            .hover(|this| this.bg(style::color(palette.colors.accent_tint)))
             .when(action, |this| {
-                this.cursor_pointer()
-                    .rounded(px(palette.radii.button))
-                    .hover(|this| this.bg(style::color(palette.colors.accent_tint)))
-                    .on_click(cx.listener(|this, _, _, cx| {
+                this.cursor_pointer().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
                         this.sync.update(cx, |hub, cx| hub.begin_reconnect(cx));
-                    }))
+                    }),
+                )
             })
             .when(!action, |this| {
-                this.cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.sync.update(cx, |hub, cx| hub.sync_now(cx));
-                    }))
+                this.cursor_pointer().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.sync_details_open = !this.sync_details_open;
+                        cx.notify();
+                    }),
+                )
             })
             .when_some(tooltip, |this, tooltip| {
                 this.tooltip(move |window, cx| {
                     gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
                 })
             })
-            .child(style::text(line, role, cx).truncate())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .size(px(7.0))
+                            .rounded_full()
+                            .bg(sync_dot_color(&status)),
+                    )
+                    .child(style::text(state_line, TextRole::SidebarItem, cx).truncate()),
+            )
+            .child(style::text(meta, TextRole::SidebarCount, cx).truncate())
+            .into_any_element()
+    }
+
+    fn sync_details(&self, palette: &snail_ui::theme::Theme, cx: &mut Context<Self>) -> AnyElement {
+        let accounts = self.sync.read(cx).account_summaries();
+        div()
+            .id("sync-details")
+            .mx_2()
+            .mb_2()
+            .p_2()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .rounded(px(palette.radii.card))
+            .border_1()
+            .border_color(style::color(palette.colors.border_soft))
+            .children(
+                accounts
+                    .into_iter()
+                    .map(|account| self.sync_account_detail(account, palette, cx)),
+            )
+            .child(
+                div()
+                    .id("sync-now")
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.sync.update(cx, |hub, cx| hub.sync_now(cx));
+                        }),
+                    )
+                    .child(style::text("Sync now", TextRole::SidebarItemSelected, cx)),
+            )
+            .into_any_element()
+    }
+
+    fn sync_account_detail(
+        &self,
+        account: AccountSyncSummary,
+        _palette: &snail_ui::theme::Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut meta = sync_status_label(&account.status).to_string();
+        if let Some(last_sync) = account.last_sync {
+            meta.push_str(" · ");
+            meta.push_str(&relative_sync_time(last_sync));
+        }
+        if account.pending > 0 {
+            meta.push_str(&format!(" · {} pending", account.pending));
+        }
+        if account.dead > 0 {
+            meta.push_str(&format!(" · {} failed permanently", account.dead));
+        }
+        div()
+            .id(("sync-account", account.id as usize))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .size(px(6.0))
+                            .rounded_full()
+                            .bg(sync_dot_color(&account.status)),
+                    )
+                    .child(style::text(account.address, TextRole::SidebarItem, cx).truncate()),
+            )
+            .child(style::text(meta, TextRole::SidebarCount, cx).truncate())
+            .when_some(account.last_error, |this, error| {
+                this.tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(error.clone()).build(window, cx)
+                })
+            })
             .into_any_element()
     }
 
@@ -1728,18 +2459,12 @@ impl Shell {
                     .justify_between()
                     .child(style::text(title, TextRole::ListHeaderTitle, cx))
                     .child(style::text(meta, TextRole::ListHeaderMeta, cx)),
-            )
-            // Search always sits in the header, so an active query is visible and Escape-able (E9.6).
-            .child(
-                div()
-                    .key_context("Search")
-                    .child(Input::new(&self.search_input)),
             );
 
         let body = if let Some(search) = &self.search {
             Self::search_results(palette, search, selection, weak, cx)
         } else if self.rows.is_empty() {
-            let state = if self.sync.read(cx).is_first_sync() {
+            let state = if self.list_loading || self.sync.read(cx).is_first_sync() {
                 EmptyState::FirstSync
             } else {
                 EmptyState::EmptyMailbox
@@ -1750,7 +2475,7 @@ impl Shell {
                 .into_any_element()
         } else {
             let rows = self.rows.clone();
-            let row_ids = Arc::new(self.rows.iter().map(|row| row.id).collect::<Vec<i64>>());
+            let row_ids = self.row_ids.clone();
             let count = self.rows.len();
             div()
                 .flex_1()
@@ -1771,6 +2496,7 @@ impl Shell {
                             })
                             .collect::<Vec<_>>()
                     })
+                    .track_scroll(&self.list_scroll)
                     .size_full(),
                 )
                 .into_any_element()
@@ -1799,7 +2525,7 @@ impl Shell {
     /// The grouped search results: a mailbox header, then its hits, all in one `uniform_list`
     /// because headers and hits share a height (E9.4).
     fn search_results(
-        palette: &snail_ui::theme::Theme,
+        _palette: &snail_ui::theme::Theme,
         search: &SearchResults,
         selection: Selection,
         weak: WeakEntity<Self>,
@@ -1959,7 +2685,8 @@ impl Shell {
             .on_mouse_down(MouseButton::Left, move |_event, window, cx| {
                 weak.update(cx, |this, cx| {
                     this.selection.select_in(&ids, id);
-                    this.load_reading(window, cx);
+                    let _ = window;
+                    this.load_reading(cx);
                     cx.notify();
                 })
                 .ok();
@@ -2061,7 +2788,8 @@ impl Shell {
                 at: Instant::now(),
             });
         }
-        self.reload(window, cx);
+        let _ = window;
+        self.reload(cx);
         cx.notify();
     }
 
@@ -2070,7 +2798,11 @@ impl Shell {
         let Some(id) = self.selection.cursor() else {
             return;
         };
-        let unread = self.mail.message(id).map(|row| row.unread).unwrap_or(false);
+        let unread = self
+            .reading
+            .as_ref()
+            .filter(|_| self.reading_id == Some(id))
+            .is_some_and(|reading| reading.unread);
         self.triage_selection(
             snail_core::triage::TriageAction::MarkRead(unread),
             if unread {
@@ -2088,13 +2820,12 @@ impl Shell {
         let Some(message_id) = self.selection.cursor() else {
             return;
         };
-        let Some(thread_id) = self.mail.thread_id_of(message_id) else {
-            return;
-        };
         let ids: Vec<i64> = self
-            .mail
-            .thread_messages(thread_id)
-            .iter()
+            .reading
+            .as_ref()
+            .filter(|_| self.reading_id == Some(message_id))
+            .into_iter()
+            .flat_map(|reading| reading.thread.iter())
             .map(|row| row.id)
             .collect();
         let ops: Vec<i64> = ids
@@ -2111,7 +2842,8 @@ impl Shell {
                 at: Instant::now(),
             });
         }
-        self.reload(window, cx);
+        let _ = window;
+        self.reload(cx);
         cx.notify();
     }
 
@@ -2260,7 +2992,8 @@ impl Shell {
                 self.mail.undo_triage(op);
             }
         }
-        self.reload(window, cx);
+        let _ = window;
+        self.reload(cx);
         cx.notify();
     }
 
@@ -2376,6 +3109,7 @@ impl Shell {
             );
             let snippet =
                 snail_ui::preview::single_line(message.preview.as_deref().unwrap_or_default());
+            let avatar_identity = message.from_addr.as_deref().unwrap_or(&sender).to_string();
             strip = strip.child(
                 div()
                     .flex()
@@ -2392,18 +3126,7 @@ impl Shell {
                             this.select_message(id, window, cx);
                         }),
                     )
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .rounded_full()
-                            .bg(style::color(palette.colors.accent_tint_deep))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(style::text(initials(&sender), TextRole::MailboxPill, cx)),
-                    )
+                    .child(avatar(&avatar_identity, &sender, 28.0, cx))
                     .child(
                         div()
                             .flex()
@@ -2486,6 +3209,100 @@ impl Shell {
         .detach();
     }
 
+    fn attachment_chip(
+        &self,
+        palette: &snail_ui::theme::Theme,
+        index: usize,
+        attachment: &snail_core::mime::Attachment,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let filename = attachment
+            .filename
+            .clone()
+            .unwrap_or_else(|| format!("attachment-{}", index + 1));
+        let open_name = filename.clone();
+        let save_name = filename.clone();
+        let kind = attachment
+            .content_type
+            .as_deref()
+            .and_then(|value| value.split('/').next())
+            .unwrap_or("file");
+        let attachment_icon = match kind {
+            "image" => Icon::Image,
+            "audio" => Icon::Audio,
+            "video" => Icon::Video,
+            "application"
+                if attachment.content_type.as_deref().is_some_and(|mime| {
+                    mime.contains("zip")
+                        || mime.contains("tar")
+                        || mime.contains("gzip")
+                        || mime.contains("compressed")
+                }) =>
+            {
+                Icon::Package
+            }
+            _ => Icon::Document,
+        };
+        div()
+            .id(("attachment", index))
+            .min_w(px(180.0))
+            .max_w(px(300.0))
+            .px(px(13.0))
+            .py(px(9.0))
+            .flex()
+            .items_center()
+            .gap_3()
+            .rounded(px(palette.radii.card))
+            .border_1()
+            .border_color(style::color(palette.colors.border_soft))
+            .bg(style::color(palette.colors.card))
+            .cursor_pointer()
+            .hover(|this| this.bg(style::color(palette.colors.sunken)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _window, cx| {
+                    this.open_attachment(index, open_name.clone(), cx)
+                }),
+            )
+            .child(icon(attachment_icon).text_color(style::color(palette.colors.accent)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .truncate()
+                            .child(filename),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(style::color(palette.colors.muted))
+                            .child(format!("{} · {}", kind, human_bytes(attachment.size))),
+                    ),
+            )
+            .child(
+                div()
+                    .id(("save-attachment", index))
+                    .p_1()
+                    .rounded(px(palette.radii.button))
+                    .hover(|this| this.bg(style::color(palette.colors.accent_tint)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _window, cx| {
+                            cx.stop_propagation();
+                            this.save_attachment(index, save_name.clone(), cx);
+                        }),
+                    )
+                    .child(icon(Icon::Download).text_color(style::color(palette.colors.secondary))),
+            )
+            .into_any_element()
+    }
+
     fn reading_pane(&self, palette: &snail_ui::theme::Theme, cx: &mut Context<Self>) -> AnyElement {
         let Some(reading) = &self.reading else {
             return Self::empty_state(palette, cx, EmptyState::EmptyMailbox);
@@ -2550,24 +3367,14 @@ impl Shell {
         };
         // The conversation, if this message has siblings (E8.2). Computed before the body so the
         // strip is the first child and the open message is the expanded one below it.
-        let thread = self
-            .selection
-            .cursor()
-            .and_then(|id| self.mail.thread_id_of(id))
-            .map(|thread_id| self.mail.thread_messages(thread_id))
-            .unwrap_or_default();
-        let strip = (thread.len() > 1).then(|| {
-            self.thread_strip(
-                palette,
-                &thread,
-                self.mailboxes
-                    .get(self.selected_mailbox)
-                    .map(|mailbox| mailbox.name.clone()),
-                cx,
-            )
-        });
+        let thread = &reading.thread;
+        let strip = (thread.len() > 1)
+            .then(|| self.thread_strip(palette, thread, reading.mailbox.clone(), cx));
         let reading_focus = self.reading_focus.clone();
+        let avatar_identity = reading.sender_addr.as_deref().unwrap_or(&reading.from);
+        let remote_status = self.remote_status(palette);
         div()
+            .relative()
             .flex_1()
             .min_w_0()
             .h_full()
@@ -2600,22 +3407,7 @@ impl Shell {
                             .w_full()
                             .items_center()
                             .gap_3()
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .w(px(32.0))
-                                    .h(px(32.0))
-                                    .rounded_full()
-                                    .bg(style::color(palette.colors.accent_tint_deep))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(style::text(
-                                        initials(&reading.from),
-                                        TextRole::MailboxPill,
-                                        cx,
-                                    )),
-                            )
+                            .child(avatar(avatar_identity, &reading.from, 32.0, cx))
                             .child(
                                 div()
                                     .flex()
@@ -2651,7 +3443,8 @@ impl Shell {
                                 MouseButton::Left,
                                 cx.listener(|this, _, window, cx| {
                                     settings::toggle_body_preference(cx);
-                                    this.load_reading(window, cx);
+                                    let _ = window;
+                                    this.load_reading(cx);
                                     cx.notify();
                                 }),
                             ))
@@ -2680,7 +3473,8 @@ impl Shell {
                                     MouseButton::Left,
                                     cx.listener(|this, _, window, cx| {
                                         this.forced_message = this.selection.cursor();
-                                        this.load_reading(window, cx);
+                                        let _ = window;
+                                        this.load_reading(cx);
                                         cx.notify();
                                     }),
                                 ))
@@ -2821,6 +3615,7 @@ impl Shell {
                                     .scrollable(false)
                                     .font_family("Newsreader")
                                     .text_size(px(15.0))
+                                    .line_height(px(25.5))
                                     .into_any_element()
                                 }
                             })
@@ -2831,6 +3626,37 @@ impl Shell {
                                         this.expand_quotes(window, cx);
                                     }),
                                 ))
+                            })
+                            .when(!reading.attachments.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .mt_3()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .child(style::text(
+                                            format!(
+                                                "{} attachment{}",
+                                                reading.attachments.len(),
+                                                if reading.attachments.len() == 1 {
+                                                    ""
+                                                } else {
+                                                    "s"
+                                                }
+                                            ),
+                                            TextRole::ReadingMeta,
+                                            cx,
+                                        ))
+                                        .child(div().flex().flex_wrap().gap_2().children(
+                                            reading.attachments.iter().enumerate().map(
+                                                |(index, attachment)| {
+                                                    self.attachment_chip(
+                                                        palette, index, attachment, cx,
+                                                    )
+                                                },
+                                            ),
+                                        )),
+                                )
                             }),
                     ),
             )
@@ -2902,7 +3728,72 @@ impl Shell {
                     .into_any_element()
                 }
             })
+            .when_some(remote_status, |this, status| this.child(status))
             .into_any_element()
+    }
+
+    /// A small pill at the bottom of the reading pane while the open message's images download,
+    /// and briefly afterwards if some of them could not be loaded.
+    fn remote_status(&self, palette: &snail_ui::theme::Theme) -> Option<AnyElement> {
+        const BAR_WIDTH: f32 = 140.0;
+        let progress = self
+            .remote_progress
+            .as_ref()
+            .filter(|progress| progress.generation == self.generation && progress.total > 0)?;
+        let plural = |count: usize| if count == 1 { "image" } else { "images" };
+        let label = if progress.finished {
+            format!(
+                "{} of {} {} couldn't be loaded",
+                progress.failed,
+                progress.total,
+                plural(progress.total)
+            )
+        } else {
+            format!(
+                "Loading {} · {} of {}",
+                plural(progress.total),
+                progress.done,
+                progress.total
+            )
+        };
+        let fraction = progress.done as f32 / progress.total as f32;
+        // Clear of the undo toast, which sits centred at the bottom of the window.
+        let bottom = if self.undo.is_some() { 60.0 } else { 16.0 };
+        Some(
+            div()
+                .id("remote-status")
+                .absolute()
+                .left(px(16.0))
+                .bottom(px(bottom))
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .px_3()
+                .py(px(7.0))
+                .rounded(px(palette.radii.card))
+                .bg(style::color(palette.colors.ink))
+                .text_color(style::color(palette.colors.canvas))
+                .text_size(px(11.0))
+                .opacity(0.92)
+                .child(label)
+                .when(!progress.finished, |this| {
+                    this.child(
+                        div()
+                            .w(px(BAR_WIDTH))
+                            .h(px(2.0))
+                            .rounded(px(1.0))
+                            .bg(style::color(palette.colors.secondary))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(px(BAR_WIDTH * fraction))
+                                    .rounded(px(1.0))
+                                    .bg(style::color(palette.colors.accent)),
+                            ),
+                    )
+                })
+                .into_any_element(),
+        )
     }
 
     fn inline_reply_draft(&self, cx: &App) -> Option<snail_core::compose::Draft> {
@@ -2993,6 +3884,43 @@ fn current_epoch() -> i64 {
         .unwrap_or(0)
 }
 
+fn relative_sync_time(timestamp: i64) -> String {
+    let elapsed = current_epoch().saturating_sub(timestamp);
+    if elapsed < 60 {
+        "just now".into()
+    } else if elapsed < 3_600 {
+        format!("{} min ago", elapsed / 60)
+    } else if elapsed < 86_400 {
+        format!("{} hr ago", elapsed / 3_600)
+    } else {
+        format!("{} days ago", elapsed / 86_400)
+    }
+}
+
+fn sync_status_label(status: &SyncStatus) -> &'static str {
+    match status {
+        SyncStatus::Starting => "waiting",
+        SyncStatus::Syncing { .. } => "syncing",
+        SyncStatus::UpToDate { .. } => "up to date",
+        SyncStatus::Offline(_) => "offline",
+        SyncStatus::Retrying(_) => "retrying",
+        SyncStatus::Attention(_) => "needs attention",
+        SyncStatus::NeedsSignIn { .. } => "sign in required",
+        SyncStatus::NoClient => "setup required",
+    }
+}
+
+fn sync_dot_color(status: &SyncStatus) -> Hsla {
+    match status {
+        SyncStatus::UpToDate { .. } => rgb(0x0f766e).into(),
+        SyncStatus::Syncing { .. } | SyncStatus::Retrying(_) => rgb(0xa16207).into(),
+        SyncStatus::Offline(_) | SyncStatus::Starting => rgb(0x8a837b).into(),
+        SyncStatus::Attention(_) | SyncStatus::NeedsSignIn { .. } | SyncStatus::NoClient => {
+            rgb(0xc2410c).into()
+        }
+    }
+}
+
 fn short_date(epoch: Option<i64>) -> String {
     let Some(epoch) = epoch else {
         return String::new();
@@ -3029,6 +3957,65 @@ fn row_timestamp(epoch: i64) -> String {
     snail_ui::dates::row_timestamp(epoch, offset(epoch), now, offset(now))
 }
 
+fn reading_timestamp(epoch: i64) -> String {
+    use chrono::{Local, TimeZone};
+    Local
+        .timestamp_opt(epoch, 0)
+        .single()
+        .map(|value| value.format("%a, %b %-d · %-I:%M %p").to_string())
+        .unwrap_or_else(|| "unknown date".into())
+}
+
+fn human_bytes(bytes: usize) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    let bytes = bytes as f64;
+    if bytes >= MIB {
+        format!("{:.1} MB", bytes / MIB)
+    } else if bytes >= KIB {
+        format!("{:.0} KB", bytes / KIB)
+    } else {
+        format!("{} B", bytes as usize)
+    }
+}
+
+fn safe_attachment_name(name: &str) -> String {
+    let basename = std::path::Path::new(name)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("attachment");
+    let safe: String = basename
+        .chars()
+        .map(|character| {
+            if character.is_control() || matches!(character, '/' | '\\' | ':') {
+                '_'
+            } else {
+                character
+            }
+        })
+        .collect();
+    if safe.trim().is_empty() {
+        "attachment".into()
+    } else {
+        safe
+    }
+}
+
+fn avatar(identity: &str, name: &str, size: f32, cx: &App) -> AnyElement {
+    let colors = snail_ui::avatar::palette(identity);
+    div()
+        .flex_none()
+        .size(px(size))
+        .rounded_full()
+        .bg(rgb(colors.background))
+        .text_color(rgb(colors.foreground))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(style::text(initials(name), TextRole::MailboxPill, cx))
+        .into_any_element()
+}
+
 fn initials(name: &str) -> String {
     name.split_whitespace()
         .filter_map(|word| word.chars().next())
@@ -3039,13 +4026,15 @@ fn initials(name: &str) -> String {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Apply any remote images that arrived since the last frame, then re-lay out (E6.8).
+        let draw_started = Instant::now();
+        // Turn background reading data into GPUI elements, apply remote images, then re-lay out.
+        self.apply_pending_reading(window, cx);
         self.apply_pending_images(window, cx);
         self.apply_pending_relayout(window, cx);
         // A background search can move the cursor without a key or mouse handler; make the reading
         // follow it (E9.3).
         if self.selection.cursor().is_some() && self.reading_id != self.selection.cursor() {
-            self.load_reading(window, cx);
+            self.load_reading(cx);
         }
         // The undo bar auto-expires (E8.5): keep ticking while it is up, then clear it.
         if let Some(bar) = &self.undo {
@@ -3065,6 +4054,9 @@ impl Render for Shell {
             }
         }
         let palette = style::palette(cx);
+        let window_width: f32 = window.bounds().size.width.into();
+        let compact_mail = window_width < 900.0 || self.list_collapsed;
+        self.tick_mail_scroll_benchmark();
 
         // No account yet, or a reconnect in progress: the connect flow replaces the mailbox.
         let onboarding =
@@ -3087,6 +4079,19 @@ impl Render for Shell {
                 this.overlay.tick();
                 cx.notify();
             });
+            let mut lines = self.overlay.lines(&crate::startup::summary());
+            if self.mail_scroll_bench {
+                lines.push(format!(
+                    "E5.12  {} rows · 4000 px/s · draw p50 {:.2} ms{}",
+                    self.rows.len(),
+                    self.mail_draws.percentile_ms(50.0).unwrap_or(f64::NAN),
+                    if self.mail_scroll_bench_reported {
+                        " · complete"
+                    } else {
+                        ""
+                    }
+                ));
+            }
             Some(
                 div()
                     .absolute()
@@ -3097,12 +4102,7 @@ impl Render for Shell {
                     .bg(rgba(0x191919e6))
                     .text_color(rgb(0xededed))
                     .text_size(px(11.0))
-                    .children(
-                        self.overlay
-                            .lines(&crate::startup::summary())
-                            .into_iter()
-                            .map(|line| div().child(line)),
-                    ),
+                    .children(lines.into_iter().map(|line| div().child(line))),
             )
         } else {
             None
@@ -3168,7 +4168,7 @@ impl Render for Shell {
             WorkspaceMode::Calendar => "Global Calendar",
             WorkspaceMode::Settings => "Global",
         };
-        div()
+        let root = div()
             .relative()
             .size_full()
             .flex()
@@ -3225,6 +4225,17 @@ impl Render for Shell {
                     .child(self.settings_workspace.clone()),
                 WorkspaceMode::Mail => match onboarding {
                     Some(onboarding) => div().flex().flex_1().min_h_0().child(onboarding),
+                    None if compact_mail && self.reading.is_some() => div()
+                        .flex()
+                        .flex_1()
+                        .min_h_0()
+                        .child(self.reading_pane(palette, cx)),
+                    None if compact_mail => div()
+                        .flex()
+                        .flex_1()
+                        .min_h_0()
+                        .child(self.sidebar(palette, cx))
+                        .child(self.list(palette, cx)),
                     None => div()
                         .flex()
                         .flex_1()
@@ -3274,6 +4285,30 @@ impl Render for Shell {
                 )
             })
             .when_some(move_picker, |this, picker| this.child(picker))
-            .when_some(command_palette, |this, palette| this.child(palette))
+            .when_some(command_palette, |this, palette| this.child(palette));
+        self.mail_draws.push(draw_started.elapsed());
+        root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{human_bytes, safe_attachment_name};
+
+    #[test]
+    fn attachment_sizes_use_readable_binary_units() {
+        assert_eq!(human_bytes(8), "8 B");
+        assert_eq!(human_bytes(2 * 1024), "2 KB");
+        assert_eq!(human_bytes(3 * 1024 * 1024 / 2), "1.5 MB");
+    }
+
+    #[test]
+    fn attachment_names_cannot_escape_the_destination() {
+        assert_eq!(safe_attachment_name("../../report.pdf"), "report.pdf");
+        assert_eq!(
+            safe_attachment_name("invoice:final.pdf"),
+            "invoice_final.pdf"
+        );
+        assert_eq!(safe_attachment_name(""), "attachment");
     }
 }

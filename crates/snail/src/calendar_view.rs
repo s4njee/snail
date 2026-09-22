@@ -209,6 +209,29 @@ impl CalendarWorkspace {
         cx.notify();
     }
 
+    pub fn go_to_epoch(&mut self, epoch: i64, cx: &mut Context<Self>) {
+        let zone: Tz = self.local_timezone.parse().unwrap_or(chrono_tz::UTC);
+        let date = Utc
+            .timestamp_opt(epoch, 0)
+            .single()
+            .unwrap_or_else(Utc::now)
+            .with_timezone(&zone);
+        if let Some(date) = CivilDate::new(date.year(), date.month(), date.day()) {
+            self.go_to_date(date, cx);
+        }
+    }
+
+    pub fn open_event(
+        &mut self,
+        event_id: i64,
+        occurrence_start: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.go_to_epoch(occurrence_start, cx);
+        self.open_existing_editor(event_id, occurrence_start, window, cx);
+    }
+
     pub fn show_calendar(&mut self, id: i64, cx: &mut Context<Self>) {
         if self
             .load

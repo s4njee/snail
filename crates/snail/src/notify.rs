@@ -8,6 +8,24 @@ use gpui_kit::{SharedString, SystemNotification};
 
 use crate::mail_model::MessageRow;
 
+/// One app-facing notification backend. GPUI selects the native macOS/Windows/Linux delivery
+/// path; the OS remains responsible for Do Not Disturb / Focus policy.
+pub trait NotificationBackend {
+    fn post_notification(&mut self, note: Note);
+}
+
+impl NotificationBackend for gpui_kit::App {
+    fn post_notification(&mut self, note: Note) {
+        self.show_system_notification(note.into());
+    }
+}
+
+impl<T: 'static> NotificationBackend for gpui_kit::Context<'_, T> {
+    fn post_notification(&mut self, note: Note) {
+        self.show_system_notification(note.into());
+    }
+}
+
 /// Ask for permission to notify **and badge the app icon**, once, at launch. GPUI requests only
 /// alerts and sounds when it posts its first notification; macOS then treats badges as off for
 /// Snail and the Dock silently hides the unread label. Asking first, with all three, gets the one
@@ -90,6 +108,13 @@ pub fn message_from_tag(tag: &str) -> Option<i64> {
     tag.strip_prefix("message:")?.parse().ok()
 }
 
+pub fn reminder_from_tag(tag: &str) -> Option<(i64, i64)> {
+    let mut parts = tag.strip_prefix("calendar-reminder:")?.split(':');
+    let event_id = parts.next()?.parse().ok()?;
+    let occurrence_start = parts.next()?.parse().ok()?;
+    (parts.next().is_none()).then_some((event_id, occurrence_start))
+}
+
 /// The tag of the "N new messages" summary. Reusing it replaces an older summary.
 pub const SUMMARY_TAG: &str = "new-mail";
 
@@ -98,6 +123,17 @@ pub struct Note {
     pub tag: String,
     pub title: String,
     pub body: String,
+}
+
+impl From<Note> for SystemNotification {
+    fn from(note: Note) -> Self {
+        Self {
+            tag: SharedString::from(note.tag),
+            title: SharedString::from(note.title),
+            body: SharedString::from(note.body),
+            actions: Vec::new(),
+        }
+    }
 }
 
 fn sender(row: &MessageRow) -> String {
@@ -155,16 +191,8 @@ pub fn notes(fresh: &[MessageRow]) -> Vec<Note> {
         .collect()
 }
 
-pub fn new_mail(fresh: &[MessageRow]) -> Vec<SystemNotification> {
+pub fn new_mail(fresh: &[MessageRow]) -> Vec<Note> {
     notes(fresh)
-        .into_iter()
-        .map(|note| SystemNotification {
-            tag: SharedString::from(note.tag),
-            title: SharedString::from(note.title),
-            body: SharedString::from(note.body),
-            actions: Vec::new(),
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -216,5 +244,14 @@ mod tests {
         let mut anonymous = row(1, "", "Hi");
         anonymous.from_name = None;
         assert_eq!(notes(&[anonymous])[0].title, "x@example.com");
+    }
+
+    #[test]
+    fn reminder_tags_round_trip_for_click_navigation() {
+        assert_eq!(
+            reminder_from_tag("calendar-reminder:12:1770000000"),
+            Some((12, 1_770_000_000))
+        );
+        assert_eq!(reminder_from_tag("calendar-reminder:bad:1"), None);
     }
 }

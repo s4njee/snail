@@ -40,6 +40,7 @@ reqwest = { version = "0.12", default-features = false, features = [
     "gzip",
 ] }
 rfd = "0.17"
+dirs = "6"
 rand = "0.8"
 # Only for the local UTC offset at an instant (the row timestamp); the date rules are snail-ui's.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

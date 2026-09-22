@@ -3,6 +3,7 @@
 //! Theme/palette maths, text roles, the command + shortcut table, list selection and keyboard-nav
 //! rules, calendar grid geometry, date/timezone formatting, and HTML layout (plan.md §2).
 
+pub mod avatar;
 pub mod calendar;
 pub mod commands;
 pub mod dates;

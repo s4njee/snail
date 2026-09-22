@@ -17,13 +17,14 @@ use gpui_kit::*;
 
 use snail_core::store::{AccountRow, Store};
 use snail_services::auth::{AccountStore, AuthError, GoogleOAuth};
+use snail_services::scheduler::{FailureClass, ScheduleKey, SyncScheduler};
 use snail_services::secrets::KeyringStore;
 use snail_services::sync::{
     self as mail_sync, GmailAccount, GoogleTokens, SyncError, SyncOptions, SyncReport,
 };
 
-/// After a pass that failed for a transient reason, wait this long before the next.
-const RETRY: Duration = Duration::from_secs(30);
+use crate::notify::NotificationBackend as _;
+
 /// How often the running pass's progress is copied to the UI, and so how often mail streaming in
 /// during a first sync appears in the list.
 const PROGRESS_TICK: Duration = Duration::from_millis(750);
@@ -44,6 +45,10 @@ pub enum SyncStatus {
     },
     /// Could not reach Gmail. Offline is normal; the loop retries on its own.
     Offline(String),
+    /// The provider is reachable but asked us to slow down, or returned a transient server error.
+    Retrying(String),
+    /// A terminal provider policy/error that is not fixed by retrying.
+    Attention(String),
     /// Only the user can fix this: sign in again.
     NeedsSignIn {
         address: String,
@@ -55,6 +60,25 @@ pub enum SyncStatus {
 
 /// Emitted whenever the store may have changed or the status did.
 pub struct SyncChanged;
+
+#[derive(Clone, Debug)]
+pub struct AccountSyncSummary {
+    pub id: i64,
+    pub address: String,
+    pub status: SyncStatus,
+    pub last_sync: Option<i64>,
+    pub pending: i64,
+    pub dead: i64,
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SyncOverview {
+    pub accounts: usize,
+    pub last_sync: Option<i64>,
+    pub pending: i64,
+    pub dead: i64,
+}
 
 pub struct SyncHub {
     store: Arc<Store>,
@@ -69,9 +93,14 @@ pub struct SyncHub {
     /// A freshly authenticated account remains here until the user confirms collection choices.
     pending_setup: Option<i64>,
     running: bool,
-    /// Per-account next pull, plus explicit one-shot requests (manual and user-triggered sync).
-    account_due: HashMap<i64, Instant>,
+    scheduler: SyncScheduler,
     forced_accounts: HashSet<i64>,
+    auth_prompted: HashSet<i64>,
+    probing_network: bool,
+    network_probe_due: Instant,
+    refreshing_tokens: bool,
+    token_refresh_due: Instant,
+    power_probe_due: Instant,
     /// New-mail notifications cover messages stored after this id. Starts at the newest message
     /// at launch, so opening the app never replays the mailbox.
     notified_through: i64,
@@ -80,8 +109,13 @@ pub struct SyncHub {
 
 /// A notification was clicked: show this message.
 pub struct OpenMessage(pub i64);
+pub struct OpenCalendarAt {
+    pub event_id: i64,
+    pub occurrence_start: i64,
+}
 
 impl EventEmitter<OpenMessage> for SyncHub {}
+impl EventEmitter<OpenCalendarAt> for SyncHub {}
 
 impl EventEmitter<SyncChanged> for SyncHub {}
 
@@ -207,10 +241,6 @@ impl SyncHub {
             .into_iter()
             .filter(|account| account.kind != "local")
             .collect::<Vec<_>>();
-        let account_due = remote_accounts
-            .iter()
-            .map(|account| (account.id, Instant::now()))
-            .collect();
         let account_status = remote_accounts
             .into_iter()
             .map(|account| (account.id, SyncStatus::Starting))
@@ -225,8 +255,14 @@ impl SyncHub {
             live: HashMap::new(),
             pending_setup: None,
             running: false,
-            account_due,
+            scheduler: SyncScheduler::default(),
             forced_accounts: HashSet::new(),
+            auth_prompted: HashSet::new(),
+            probing_network: false,
+            network_probe_due: Instant::now(),
+            refreshing_tokens: false,
+            token_refresh_due: Instant::now() + Duration::from_secs(5 * 60),
+            power_probe_due: Instant::now(),
             notified_through,
             _loop: run,
         }
@@ -238,6 +274,44 @@ impl SyncHub {
 
     pub fn account_status(&self, account_id: i64) -> Option<&SyncStatus> {
         self.account_status.get(&account_id)
+    }
+
+    pub fn account_summaries(&self) -> Vec<AccountSyncSummary> {
+        self.remote_accounts()
+            .into_iter()
+            .map(|account| {
+                let counts = self
+                    .store
+                    .op_counts_for_account(account.id)
+                    .unwrap_or_default();
+                AccountSyncSummary {
+                    id: account.id,
+                    address: account.address,
+                    status: self
+                        .account_status
+                        .get(&account.id)
+                        .cloned()
+                        .unwrap_or(SyncStatus::Starting),
+                    last_sync: self.store.account_last_sync(account.id).unwrap_or(None),
+                    pending: counts.outstanding(),
+                    dead: counts.dead,
+                    last_error: self.store.latest_dead_op_error(account.id).unwrap_or(None),
+                }
+            })
+            .collect()
+    }
+
+    pub fn overview(&self) -> SyncOverview {
+        let accounts = self.account_summaries();
+        SyncOverview {
+            accounts: accounts.len(),
+            last_sync: accounts
+                .iter()
+                .filter_map(|account| account.last_sync)
+                .max(),
+            pending: accounts.iter().map(|account| account.pending).sum(),
+            dead: accounts.iter().map(|account| account.dead).sum(),
+        }
     }
 
     /// Accounts that sync with a provider (the `local` one holds `.eml` imports).
@@ -282,8 +356,11 @@ impl SyncHub {
 
     /// Run a pass now rather than at the next poll.
     pub fn sync_now(&mut self, cx: &mut Context<Self>) {
-        self.forced_accounts
-            .extend(self.remote_accounts().into_iter().map(|account| account.id));
+        let now = Instant::now();
+        for account in self.remote_accounts() {
+            self.scheduler.force_account(account.id, now);
+            self.forced_accounts.insert(account.id);
+        }
         cx.notify();
     }
 
@@ -292,6 +369,8 @@ impl SyncHub {
             self.pending_setup = None;
             self.reconnecting = false;
         }
+        self.auth_prompted.remove(&account_id);
+        self.scheduler.force_account(account_id, Instant::now());
         self.forced_accounts.insert(account_id);
         self.account_status
             .entry(account_id)
@@ -302,7 +381,7 @@ impl SyncHub {
     pub fn stage_account_setup(&mut self, account_id: i64, cx: &mut Context<Self>) {
         self.pending_setup = Some(account_id);
         self.reconnecting = false;
-        self.account_due.remove(&account_id);
+        self.scheduler.suspend_account(account_id);
         self.forced_accounts.remove(&account_id);
         self.account_status.insert(account_id, SyncStatus::Starting);
         cx.notify();
@@ -310,8 +389,9 @@ impl SyncHub {
 
     pub fn forget_account(&mut self, account_id: i64, cx: &mut Context<Self>) {
         self.live.remove(&account_id);
-        self.account_due.remove(&account_id);
+        self.scheduler.remove_account(account_id);
         self.forced_accounts.remove(&account_id);
+        self.auth_prompted.remove(&account_id);
         self.account_status.remove(&account_id);
         if self.pending_setup == Some(account_id) {
             self.pending_setup = None;
@@ -321,16 +401,22 @@ impl SyncHub {
     }
 
     pub fn set_account_cadence(&mut self, account_id: i64, minutes: u32, cx: &mut Context<Self>) {
-        self.account_due.insert(
-            account_id,
-            Instant::now()
-                + if minutes == 0 {
-                    Duration::from_secs(365 * 24 * 60 * 60)
-                } else {
-                    Duration::from_secs(u64::from(minutes) * 60)
-                },
+        let now = Instant::now();
+        self.scheduler.register(
+            ScheduleKey::new(account_id, "mail"),
+            Duration::from_secs(u64::from(minutes) * 60),
+            now,
         );
+        self.scheduler.mark_success(account_id, now);
         cx.notify();
+    }
+
+    /// Window activation is a one-shot nudge, not a tighter permanent timer (E16.1).
+    pub fn set_foreground(&mut self, foreground: bool, cx: &mut Context<Self>) {
+        self.scheduler.set_foreground(foreground, Instant::now());
+        if foreground {
+            cx.notify();
+        }
     }
 
     pub fn setup_collections(&self) -> Vec<SetupCollection> {
@@ -389,7 +475,7 @@ impl SyncHub {
     /// Confirm discovery choices and permit the first full pull.
     pub fn finish_setup(&mut self, cx: &mut Context<Self>) {
         if let Some(account_id) = self.pending_setup.take() {
-            self.account_due.insert(account_id, Instant::now());
+            self.scheduler.force_account(account_id, Instant::now());
             self.forced_accounts.insert(account_id);
         }
         self.reconnecting = false;
@@ -468,8 +554,50 @@ impl SyncHub {
         })
     }
 
+    pub fn connect_icloud(
+        &mut self,
+        address: String,
+        password: String,
+        username: String,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<String, String>> {
+        let accounts = self.accounts.clone();
+        let connect = cx.background_executor().spawn(async move {
+            snail_services::icloud_account::connect(
+                &accounts,
+                &address,
+                &password,
+                Some(&username),
+                current_epoch(),
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let result = connect.await;
+            this.update(cx, |hub, cx| match result {
+                Ok(connected) => {
+                    hub.pending_setup = Some(connected.account_id);
+                    hub.reconnecting = true;
+                    hub.status = SyncStatus::Starting;
+                    hub.account_status
+                        .insert(connected.account_id, SyncStatus::Starting);
+                    cx.emit(SyncChanged);
+                    cx.notify();
+                    Ok(connected.address)
+                }
+                Err(error) => Err(match error.downcast_ref::<AuthError>() {
+                    Some(auth) => auth.message(),
+                    None => format!("{error:#}"),
+                }),
+            })
+            .unwrap_or_else(|_| Err("Snail is shutting down".into()))
+        })
+    }
+
     /// The next pass's inputs, when one is due and none is running.
     fn take_job(&mut self, cx: &mut Context<Self>) -> Option<Job> {
+        self.refresh_schedule(cx);
+        self.maybe_probe_network(cx);
+        self.maybe_refresh_tokens(cx);
         if !self.enabled || self.running {
             return None;
         }
@@ -480,22 +608,16 @@ impl SyncHub {
             .ok()
             .flatten()
             .is_some_and(|created| created <= current_epoch() - SyncOptions::default().settle_secs);
-        // A failing op must not turn into a pass every second: honour the retry delay.
-        let retrying = matches!(self.status, SyncStatus::Offline(_));
         let pending_setup = self.pending_setup;
+        let scheduled = self.scheduler.due_accounts(now);
         let due = |hub: &Self, account: &AccountRow| {
             if pending_setup == Some(account.id) {
                 return false;
             }
-            if hub.forced_accounts.contains(&account.id) || (op_due && !retrying) {
+            if hub.forced_accounts.contains(&account.id) || (op_due && hub.scheduler.is_online()) {
                 return true;
             }
-            let cadence = crate::settings::account_sync_minutes(&account.address, cx);
-            cadence > 0
-                && hub
-                    .account_due
-                    .get(&account.id)
-                    .is_none_or(|deadline| *deadline <= now)
+            scheduled.contains(&account.id)
         };
         let accounts: Vec<AccountRow> = self
             .remote_accounts()
@@ -542,6 +664,107 @@ impl SyncHub {
         })
     }
 
+    fn refresh_schedule(&mut self, cx: &App) {
+        let now = Instant::now();
+        let accounts = self.remote_accounts();
+        let mut keys = HashSet::new();
+        for account in &accounts {
+            let minutes = crate::settings::account_sync_minutes(&account.address, cx);
+            let cadence = Duration::from_secs(u64::from(minutes) * 60);
+            let mail = ScheduleKey::new(account.id, "mail");
+            keys.insert(mail.clone());
+            self.scheduler.register(mail, cadence, now);
+            if let Ok(calendars) = self.store.calendars_for_account(account.id) {
+                for calendar in calendars.into_iter().filter(|calendar| calendar.visible) {
+                    let key = ScheduleKey::new(account.id, format!("calendar:{}", calendar.id));
+                    keys.insert(key.clone());
+                    self.scheduler.register(key, cadence, now);
+                }
+            }
+        }
+        self.scheduler.retain(&keys);
+        if self.power_probe_due <= now {
+            self.scheduler
+                .set_on_battery(snail_services::calendar_sync::system_on_battery());
+            self.power_probe_due = now + Duration::from_secs(60);
+        }
+    }
+
+    fn maybe_probe_network(&mut self, cx: &mut Context<Self>) {
+        if self.scheduler.is_online()
+            || self.probing_network
+            || self.network_probe_due > Instant::now()
+        {
+            return;
+        }
+        self.probing_network = true;
+        self.network_probe_due = Instant::now() + Duration::from_secs(5);
+        let probe = cx
+            .background_executor()
+            .spawn(async { snail_services::network::is_online() });
+        cx.spawn(async move |this, cx| {
+            let online = probe.await;
+            this.update(cx, |hub, cx| {
+                hub.probing_network = false;
+                if online {
+                    hub.scheduler.set_online(true, Instant::now());
+                    if matches!(hub.status, SyncStatus::Offline(_)) {
+                        hub.status = SyncStatus::Starting;
+                    }
+                    cx.emit(SyncChanged);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn maybe_refresh_tokens(&mut self, cx: &mut Context<Self>) {
+        if self.refreshing_tokens || self.token_refresh_due > Instant::now() || self.live.is_empty()
+        {
+            return;
+        }
+        self.refreshing_tokens = true;
+        self.token_refresh_due = Instant::now() + Duration::from_secs(5 * 60);
+        let accounts = self
+            .live
+            .iter()
+            .map(|(id, account)| (*id, account.address.clone(), account.clone()))
+            .collect::<Vec<_>>();
+        let refresh = cx.background_executor().spawn(async move {
+            accounts
+                .into_iter()
+                .map(|(id, address, account)| (id, address, account.refresh_tokens()))
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let results = refresh.await;
+            this.update(cx, |hub, cx| {
+                hub.refreshing_tokens = false;
+                for (id, address, result) in results {
+                    if let Err(SyncError::Auth(error)) = result {
+                        hub.scheduler
+                            .mark_failure(id, FailureClass::Terminal, Instant::now());
+                        hub.live.remove(&id);
+                        let status = SyncStatus::NeedsSignIn {
+                            address,
+                            message: error.message(),
+                        };
+                        hub.account_status.insert(id, status.clone());
+                        if hub.auth_prompted.insert(id) {
+                            hub.status = status;
+                            cx.emit(SyncChanged);
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn finish(&mut self, result: PassResult, cx: &mut Context<Self>) {
         self.running = false;
         self.live = result.live;
@@ -549,14 +772,6 @@ impl SyncHub {
         self.status = SyncStatus::UpToDate { at: now };
         for account in &result.attempted {
             self.forced_accounts.remove(&account.id);
-            let minutes = crate::settings::account_sync_minutes(&account.address, cx);
-            // Manual accounts retain a distant deadline and run only through `forced_accounts`.
-            let delay = if minutes == 0 {
-                Duration::from_secs(365 * 24 * 60 * 60)
-            } else {
-                Duration::from_secs(u64::from(minutes) * 60)
-            };
-            self.account_due.insert(account.id, now + delay);
         }
         if result.no_client {
             self.status = SyncStatus::NoClient;
@@ -569,6 +784,12 @@ impl SyncHub {
         for (account, outcome) in result.outcomes {
             match outcome {
                 Ok(report) => {
+                    self.scheduler.mark_success(account.id, now);
+                    if report.backfill_more {
+                        self.scheduler.force_account(account.id, now);
+                        self.forced_accounts.insert(account.id);
+                    }
+                    self.auth_prompted.remove(&account.id);
                     self.account_status
                         .insert(account.id, SyncStatus::UpToDate { at: now });
                     if report.changed() {
@@ -579,25 +800,35 @@ impl SyncHub {
                     log::warn!("sync {}: needs sign-in: {error}", account.address);
                     // A new client or token will be built on the next pass.
                     self.live.remove(&account.id);
-                    self.account_status.insert(
-                        account.id,
-                        SyncStatus::NeedsSignIn {
-                            address: account.address.clone(),
-                            message: error.message(),
-                        },
-                    );
-                    self.status = SyncStatus::NeedsSignIn {
+                    self.scheduler
+                        .mark_failure(account.id, FailureClass::Terminal, now);
+                    let status = SyncStatus::NeedsSignIn {
                         address: account.address,
                         message: error.message(),
                     };
+                    self.account_status.insert(account.id, status.clone());
+                    if self.auth_prompted.insert(account.id) {
+                        self.status = status;
+                    }
                 }
                 Err(SyncError::Other(error)) => {
                     log::warn!("sync {}: {error:#}", account.address);
-                    self.account_status
-                        .insert(account.id, SyncStatus::Offline(format!("{error:#}")));
+                    let message = format!("{error:#}");
+                    let class = classify_failure(&error);
+                    self.scheduler.mark_failure(account.id, class, now);
+                    let status = match class {
+                        FailureClass::Offline => SyncStatus::Offline(message),
+                        FailureClass::Terminal => SyncStatus::Attention(message),
+                        FailureClass::Retryable | FailureClass::ConcurrencyLimited => {
+                            SyncStatus::Retrying(message)
+                        }
+                    };
+                    self.account_status.insert(account.id, status.clone());
                     if !matches!(self.status, SyncStatus::NeedsSignIn { .. }) {
-                        self.status = SyncStatus::Offline(format!("{error:#}"));
-                        self.account_due.insert(account.id, now + RETRY);
+                        self.status = status;
+                    }
+                    if class == FailureClass::Offline {
+                        self.network_probe_due = Instant::now();
                     }
                 }
             }
@@ -629,13 +860,25 @@ impl SyncHub {
             .unwrap_or_default();
         self.notified_through = newest;
         for notification in crate::notify::new_mail(&fresh) {
-            cx.show_system_notification(notification);
+            cx.post_notification(notification);
         }
     }
 
     /// Ask the shell to open a message (a notification was clicked).
     pub fn open_message(&mut self, id: i64, cx: &mut Context<Self>) {
         cx.emit(OpenMessage(id));
+    }
+
+    pub fn open_calendar_event(
+        &mut self,
+        event_id: i64,
+        occurrence_start: i64,
+        cx: &mut Context<Self>,
+    ) {
+        cx.emit(OpenCalendarAt {
+            event_id,
+            occurrence_start,
+        });
     }
 }
 
@@ -786,4 +1029,68 @@ fn current_epoch() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
         .unwrap_or(0)
+}
+
+fn classify_failure(error: &anyhow::Error) -> FailureClass {
+    use snail_core::providers::gmail::{ApiError, GmailError};
+
+    if let Some(gmail) = error.downcast_ref::<GmailError>() {
+        return match gmail.kind {
+            ApiError::Network => FailureClass::Offline,
+            ApiError::Retryable if gmail.status == 429 => FailureClass::ConcurrencyLimited,
+            ApiError::Retryable | ApiError::HistoryExpired => FailureClass::Retryable,
+            ApiError::Auth | ApiError::WorkspaceBlocked => FailureClass::Terminal,
+            ApiError::Other => FailureClass::Retryable,
+        };
+    }
+    if let Some(caldav) = error.downcast_ref::<snail_core::providers::caldav::CalDavError>() {
+        use snail_core::providers::caldav::CalDavErrorKind;
+        return match caldav.kind {
+            CalDavErrorKind::CredentialRevoked => FailureClass::Terminal,
+            CalDavErrorKind::Transient => {
+                if caldav.status == 429 {
+                    FailureClass::ConcurrencyLimited
+                } else {
+                    FailureClass::Retryable
+                }
+            }
+            CalDavErrorKind::Rediscover | CalDavErrorKind::Other => FailureClass::Retryable,
+        };
+    }
+    if let Some(calendar) =
+        error.downcast_ref::<snail_core::providers::google_calendar::GoogleCalendarError>()
+    {
+        if calendar.auth || calendar.reason == "domainPolicy" {
+            return FailureClass::Terminal;
+        }
+        return if calendar.status == 429 {
+            FailureClass::ConcurrencyLimited
+        } else {
+            FailureClass::Retryable
+        };
+    }
+    if error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
+        .any(|error| error.is_connect() || error.is_timeout())
+    {
+        return FailureClass::Offline;
+    }
+    if error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|error| {
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::NotConnected
+                    | std::io::ErrorKind::NetworkDown
+                    | std::io::ErrorKind::NetworkUnreachable
+                    | std::io::ErrorKind::HostUnreachable
+                    | std::io::ErrorKind::TimedOut
+            )
+        })
+    {
+        return FailureClass::Offline;
+    }
+    FailureClass::Retryable
 }

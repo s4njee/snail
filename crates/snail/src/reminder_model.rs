@@ -11,6 +11,8 @@ use gpui_kit::*;
 use snail_core::store::Store;
 use snail_services::reminders;
 
+use crate::notify::{Note, NotificationBackend as _};
+
 pub struct ReminderHub {
     _loop: Task<()>,
 }
@@ -42,19 +44,17 @@ impl ReminderHub {
                         let posted = due.clone();
                         cx.update(|cx| {
                             for reminder in &posted {
-                                cx.show_system_notification(SystemNotification {
+                                cx.post_notification(Note {
                                     tag: format!(
                                         "calendar-reminder:{}:{}",
-                                        reminder.reminder_id, reminder.occurrence_start
-                                    )
-                                    .into(),
-                                    title: reminder.title.clone().into(),
+                                        reminder.event_id, reminder.occurrence_start
+                                    ),
+                                    title: reminder.title.clone(),
                                     body: if reminder.due_utc < now {
                                         "Calendar reminder · delivered after wake".into()
                                     } else {
                                         "Calendar reminder".into()
                                     },
-                                    actions: Vec::new(),
                                 });
                             }
                         });

@@ -150,7 +150,8 @@ pub fn connect_google(
 pub struct SyncOptions {
     /// The backfill window (plan.md §8 open question 3: the last 30 days).
     pub backfill_days: u32,
-    /// A ceiling on the first sync, so a busy account still finishes it in a couple of minutes.
+    /// Message bodies fetched in one resumable first-sync slice. Further slices are scheduled
+    /// immediately, keeping interaction responsive without truncating a large mailbox.
     pub backfill_limit: usize,
     /// How long a local change waits before it is pushed, so the undo bar can still cancel it
     /// locally (E8.5). Longer than the bar's six seconds.
@@ -161,7 +162,7 @@ impl Default for SyncOptions {
     fn default() -> Self {
         Self {
             backfill_days: 30,
-            backfill_limit: 2000,
+            backfill_limit: 32,
             settle_secs: 8,
         }
     }
@@ -171,6 +172,8 @@ impl Default for SyncOptions {
 pub struct SyncReport {
     /// This pass was a first sync (or a full resync after the history window expired).
     pub backfilled: bool,
+    /// More persisted first-sync pages remain and should be scheduled promptly.
+    pub backfill_more: bool,
     pub inserted: usize,
     pub deleted: usize,
     pub relabelled: usize,
@@ -237,6 +240,21 @@ impl GmailAccount {
             client: GmailClient::new(tokens.clone())?,
             calendar: GoogleCalendarClient::new(tokens.clone())?,
             tokens,
+        })
+    }
+
+    /// Refresh ahead of expiry even when no collection is otherwise due. [`Tokens::is_fresh`]
+    /// keeps a one-minute safety window, and typed hard failures flow to the account state once.
+    pub fn refresh_tokens(&self) -> Result<(), SyncError> {
+        self.tokens.access_token().map(|_| ()).map_err(|error| {
+            match self
+                .tokens
+                .failure()
+                .or_else(|| error.downcast_ref::<AuthError>().cloned())
+            {
+                Some(auth) => SyncError::Auth(auth),
+                None => SyncError::Other(error),
+            }
         })
     }
 
@@ -337,7 +355,7 @@ impl GmailAccount {
                 }
                 _ => {
                     let query = selected_mail_query(options.backfill_days, &enabled_mailboxes);
-                    let backfill = self.client.backfill_query_with_progress(
+                    let backfill = self.client.backfill_step(
                         store,
                         self.account_id,
                         None,
@@ -346,27 +364,24 @@ impl GmailAccount {
                         progress,
                     )?;
                     report.backfilled = true;
+                    report.backfill_more = !backfill.complete;
                     report.inserted = backfill.inserted;
                 }
             }
         }
         // Calendar shares the OAuth account but has independent per-collection cursors and quota.
         // A transient calendar failure does not roll back mail already committed in this pass.
-        match crate::calendar_sync::sync_account(
+        let calendar = crate::calendar_sync::sync_account(
             store,
             self.account_id,
             "google",
             &self.calendar,
             now,
-        ) {
-            Ok(calendar) => {
-                report.calendar_upserted = calendar.upserted;
-                report.calendar_deleted = calendar.deleted;
-                report.calendar_conflicts = calendar.conflicts;
-                report.calendar_full_resyncs = calendar.full_resyncs;
-            }
-            Err(error) => log::warn!("calendar sync {}: {error:#}", self.address),
-        }
+        )?;
+        report.calendar_upserted = calendar.upserted;
+        report.calendar_deleted = calendar.deleted;
+        report.calendar_conflicts = calendar.conflicts;
+        report.calendar_full_resyncs = calendar.full_resyncs;
         Ok(report)
     }
 

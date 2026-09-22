@@ -10,6 +10,8 @@ use snail_core::calendar::{
 };
 use snail_core::store::Store;
 
+use crate::outbox::MAX_ATTEMPTS;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CalendarSyncReport {
     pub calendars: usize,
@@ -43,7 +45,7 @@ pub fn sync_account(
     )
 }
 
-fn system_on_battery() -> bool {
+pub fn system_on_battery() -> bool {
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("/usr/bin/pmset")
@@ -215,8 +217,20 @@ fn push_local_writes(
                 }
             }
             Err(error) => {
-                store.set_op_state(op.id, "failed", Some(&format!("{error:#}")), now)?;
-                return Err(error);
+                let terminal = op.attempts + 1 >= MAX_ATTEMPTS;
+                store.set_op_state(
+                    op.id,
+                    if terminal { "dead" } else { "failed" },
+                    Some(&format!("{error:#}")),
+                    now,
+                )?;
+                if !terminal {
+                    return Err(error);
+                }
+                log::warn!(
+                    "calendar operation {} moved to dead letter: {error:#}",
+                    op.id
+                );
             }
         }
     }
