@@ -16,6 +16,7 @@ border-color: #123456;
 width: 75%;
 max-width: 640px;
 height: 50%;
+min-height: 48px;
 display: inline-block;
 vertical-align: middle;
 list-style: decimal;

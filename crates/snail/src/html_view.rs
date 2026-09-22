@@ -4,7 +4,7 @@
 //! Untrusted parsing and sanitization live in `snail-core`; this adapter computes the restricted
 //! style subset, asks `snail-ui` for framework-free layout, then paints GPUI elements.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -26,10 +26,15 @@ struct Placed {
     render: Arc<RenderImage>,
 }
 
-/// The images a document may reference, keyed by content id.
+/// The images a document may reference, keyed by content id, and the web fonts it has loaded.
 #[derive(Default)]
 pub struct Images {
     map: HashMap<String, Placed>,
+    /// Remote tokens of `@font-face` sources that have been fetched and registered.
+    font_tokens: HashSet<String>,
+    /// The stylesheet's family name, lowercased, to the private family it was registered under
+    /// (see `snail_core::webfont`). Only this message's text is set in its fonts.
+    font_aliases: HashMap<String, String>,
 }
 
 impl Images {
@@ -42,7 +47,10 @@ impl Images {
                 map.insert(inline.content_id, placed);
             }
         }
-        Self { map }
+        Self {
+            map,
+            ..Self::default()
+        }
     }
 
     fn resolve(&self, src: &str) -> Option<&Placed> {
@@ -72,8 +80,42 @@ impl Images {
         );
     }
 
+    /// Record a web font registered for this document: `tokens` are all of the face's sources,
+    /// so none of them is fetched again.
+    pub fn insert_font(&mut self, tokens: &[String], family: &str, alias: &str) {
+        self.font_tokens.extend(tokens.iter().cloned());
+        self.font_aliases
+            .insert(family.to_lowercase(), alias.to_string());
+    }
+
     pub fn contains(&self, url: &str) -> bool {
-        self.map.contains_key(url)
+        self.map.contains_key(url) || self.font_tokens.contains(url)
+    }
+}
+
+/// Register a web font already renamed by `snail_core::webfont::prepare`. Registration is
+/// process-wide and cannot be undone, so each distinct face is added once; reopening a message
+/// reuses it. Returns whether the face is available.
+pub fn register_web_font(bytes: Vec<u8>, cx: &App) -> bool {
+    static REGISTERED: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Mutex::default);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    let key = hasher.finish();
+    let mut registered = REGISTERED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if registered.contains(&key) {
+        return true;
+    }
+    match cx.text_system().add_fonts(vec![std::borrow::Cow::Owned(bytes)]) {
+        Ok(()) => {
+            registered.insert(key);
+            true
+        }
+        Err(error) => {
+            log::warn!("html: web font rejected by the text system: {error}");
+            false
+        }
     }
 }
 
@@ -171,7 +213,7 @@ pub fn layout_document(
     cx: &mut App,
 ) -> Result<HtmlView, layout::LayoutError> {
     let mut dom = parse_to_dom_at(document, images, show_quotes, width);
-    resolve_font_families(&mut dom, window.text_system());
+    resolve_font_families(&mut dom, &images.font_aliases, window.text_system());
     let measure = GpuiMeasure {
         text_system: window.text_system(),
     };
@@ -196,13 +238,33 @@ pub fn layout_document(
 /// GPUI only uses a `Font`'s `fallbacks` for missing *glyphs*: a missing *family* drops straight
 /// to GPUI's own fallback stack, which starts with a monospace face. A stack with nothing
 /// installed becomes `None`, which both sides treat as [`DEFAULT_FONT_FAMILY`].
-fn resolve_font_families(nodes: &mut [Node], text_system: &WindowTextSystem) {
+///
+/// A family the message loaded as a web font is swapped for its private alias first, so it is
+/// found only by this message (`snail_core::webfont`).
+fn resolve_font_families(
+    nodes: &mut [Node],
+    aliases: &HashMap<String, String>,
+    text_system: &WindowTextSystem,
+) {
     for node in nodes {
         if let Node::Element(element) = node {
             if let Some(stack) = element.style.font_family.take() {
+                let stack = if aliases.is_empty() {
+                    stack
+                } else {
+                    font_stack(&stack)
+                        .map(|family| {
+                            aliases
+                                .get(&family.to_lowercase())
+                                .map(String::as_str)
+                                .unwrap_or(family)
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
                 element.style.font_family = first_installed(&stack, text_system);
             }
-            resolve_font_families(&mut element.children, text_system);
+            resolve_font_families(&mut element.children, aliases, text_system);
         }
     }
 }
@@ -346,9 +408,10 @@ fn paint_fragment(
             text,
             font,
             color,
-            underline,
             strike,
             href,
+            space_after,
+            ..
         } => {
             // Paint each word in a box exactly its CSS line height tall, so GPUI centres the
             // glyphs where layout put the line. Without it GPUI used its own default line height
@@ -358,7 +421,13 @@ fn paint_fragment(
             let selectable = gpui_kit::base::SelectableText::with_handle(
                 format!("html-word-{index}"),
                 selection.clone(),
-                format!("{text} "),
+                // The trailing space is only for copying; layout draws underlines, so it is never
+                // decorated.
+                if *space_after {
+                    format!("{text} ")
+                } else {
+                    text.clone()
+                },
             )
             .document_order(index as u64);
             let weight = if font.bold {
@@ -383,7 +452,6 @@ fn paint_fragment(
                     .text_color(rgba(to_u32(*color)))
                     .font_weight(weight)
                     .line_height(px(line))
-                    .when(*underline, |this| this.underline())
                     .when(*strike, |this| this.line_through())
                     .when(font.italic, |this| this.italic())
                     .href(target.clone())
@@ -403,7 +471,6 @@ fn paint_fragment(
                     .text_color(rgba(to_u32(*color)))
                     .font_weight(weight)
                     .line_height(px(line))
-                    .when(*underline, |this| this.underline())
                     .when(*strike, |this| this.line_through())
                     .when(font.italic, |this| this.italic())
                     .child(selectable)
@@ -607,11 +674,14 @@ fn build_children(
 ) -> bool {
     for child in source {
         match child {
-            CoreNode::Text(text) => {
-                if !text.trim().is_empty() {
-                    out.push(Node::Text(text.clone()));
+            // White space between elements separates the words on either side of it
+            // (`<span>0</span> <span>item(s)</span>`), so it is kept, collapsed to one space.
+            CoreNode::Text(text) if text.trim().is_empty() => {
+                if !text.is_empty() {
+                    out.push(Node::Text(" ".to_string()));
                 }
             }
+            CoreNode::Text(text) => out.push(Node::Text(text.clone())),
             CoreNode::Element(element) => {
                 let tag = element.tag.clone();
                 if !show_quotes && tag.eq_ignore_ascii_case("blockquote") {
@@ -711,11 +781,7 @@ fn split_important(declarations: &str) -> (String, String) {
         if declaration.is_empty() {
             continue;
         }
-        let target = if declaration
-            .to_ascii_lowercase()
-            .trim_end()
-            .ends_with("!important")
-        {
+        let target = if snail_ui::html::strip_important(declaration).is_some() {
             &mut important
         } else {
             &mut normal
@@ -1022,6 +1088,28 @@ fn apply_sheet(
 
 struct GpuiMeasure<'a> {
     text_system: &'a WindowTextSystem,
+}
+
+fn gpui_font(font: &FontSpec) -> Font {
+    Font {
+        family: font
+            .family
+            .as_deref()
+            .unwrap_or(DEFAULT_FONT_FAMILY)
+            .to_string()
+            .into(),
+        weight: if font.bold {
+            FontWeight::BOLD
+        } else {
+            FontWeight::NORMAL
+        },
+        style: if font.italic {
+            FontStyle::Italic
+        } else {
+            FontStyle::Normal
+        },
+        ..Default::default()
+    }
 }
 
 #[cfg(test)]
@@ -1373,29 +1461,174 @@ mod tests {
             serde_json::to_string_pretty(&actual).unwrap()
         );
     }
+    // Regression (Washington Post): `font: 300 18px/130% …` read the weight as a 300px size,
+    // and the byline's `font-size: 16px !important` — rewritten `! important` by the sanitizer —
+    // was dropped, so "By Jamie Ross" filled the pane.
+    #[test]
+    fn washington_post_byline_keeps_its_important_size() {
+        let html = include_str!("../tests/fixtures/e6-regressions/washington-post-byline.html");
+        let document = prepare_document(html);
+        let nodes = parse_to_dom(&document, &Images::default(), true);
+        let out = layout::layout(&nodes, 640.0, &FakeMeasure);
+        let size = |wanted: &str| {
+            out.words()
+                .find(|(word, ..)| *word == wanted)
+                .map(|(.., size)| size)
+                .unwrap_or_else(|| panic!("no {wanted:?}"))
+        };
+        assert_eq!(size("By"), 16.0);
+        assert_eq!(size("Jamie"), 16.0);
+        assert_eq!(size("light"), 18.0);
+        assert!(out.words().all(|(.., size)| size <= 18.0));
+    }
+
+    // Regression (Klaviyo / lululemon): every section is `display:table` straight around
+    // `display:table-cell` with no row, so the email drew only its footer; a `height: 100%`
+    // spacer opened a 280px gap under each product; and an `@import` counted as a failed image.
+    #[test]
+    fn klaviyo_sections_render_with_their_images() {
+        let html = include_str!("../tests/fixtures/e6-regressions/klaviyo-product-grid.html");
+        let document = prepare_document(html);
+        assert_eq!(document.remote_resources.len(), 3, "three images, no stylesheet");
+        let nodes = parse_to_dom(&document, &Images::default(), true);
+        let out = layout::layout(&nodes, 640.0, &FakeMeasure);
+        let images: Vec<layout::Rect> = out
+            .fragments
+            .iter()
+            .filter_map(|fragment| match fragment {
+                Fragment::Image { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(images.len(), 3);
+        let product = images[1];
+        assert_eq!(images[2].y, product.y, "the two products sit side by side");
+        let (_, _, shop_y, _) = out
+            .words()
+            .find(|(word, ..)| *word == "shop")
+            .expect("the product button");
+        let gap = shop_y - (product.y + product.h);
+        assert!((0.0..60.0).contains(&gap), "button {gap}px below its image");
+    }
+
+    // Regression (LinkedIn job alert, against Apple Mail): `<table align="center">` centred all of
+    // its text, `<strong>` broke the heading onto two lines, and the badge — an inline-block cell
+    // around a table — drew an empty 8px bar with a squashed icon.
+    #[test]
+    fn linkedin_job_alert_is_left_aligned_with_whole_badges() {
+        let html = include_str!("../tests/fixtures/e6-regressions/linkedin-job-alert.html");
+        let document = prepare_document(html);
+        let nodes = parse_to_dom(&document, &Images::default(), true);
+        let out = layout::layout(&nodes, 640.0, &FakeMeasure);
+        let word = |wanted: &str| {
+            out.words()
+                .find(|(text, ..)| *text == wanted)
+                .map(|(_, x, y, _)| (x, y))
+                .unwrap_or_else(|| panic!("no {wanted:?}"))
+        };
+        let (your_x, your_y) = word("Your");
+        let (_, devops_y) = word("devops");
+        assert_eq!(devops_y, your_y, "the <strong> stays on the heading's line");
+        // The 512px table is centred in 640px; its text starts at its 24px padding, not centred.
+        assert_eq!(your_x, 64.0 + 24.0);
+        let (software_x, _) = word("Software");
+        assert_eq!(software_x, 64.0 + 24.0 + 48.0 + 8.0);
+
+        let (alumni_x, alumni_y) = word("alumni");
+        // Remote URLs are tokens by now; the badge icon is the document's last image.
+        let icon = out
+            .fragments
+            .iter()
+            .filter_map(|fragment| match fragment {
+                Fragment::Image { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .last()
+            .expect("badge icon");
+        assert_eq!((icon.w, icon.h), (16.0, 16.0));
+        let pill = out
+            .fragments
+            .iter()
+            .find_map(|fragment| match fragment {
+                Fragment::Rect { rect, color, .. } if *color == [0xf5, 0xf7, 0xf9, 0xff] => {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .expect("badge background");
+        assert!(pill.h >= 16.0 + 8.0, "the pill holds its icon: {pill:?}");
+        assert!(alumni_y >= pill.y && alumni_y < pill.y + pill.h);
+        assert!(alumni_x < pill.x + pill.w);
+    }
+
+    // Regression (Spotify, against Apple Mail): no footer band, no rules, a 15px button, missing
+    // `|` separators, "contact us ." and the body's font lost with `<body>`.
+    #[test]
+    fn spotify_footer_button_and_spacing_match_apple_mail() {
+        let html = include_str!("../tests/fixtures/e6-regressions/spotify.html");
+        let document = prepare_document(html);
+        let nodes = parse_to_dom(&document, &Images::default(), true);
+        let out = layout::layout(&nodes, 640.0, &FakeMeasure);
+        let rect = |wanted: [u8; 4]| {
+            out.fragments.iter().find_map(|fragment| match fragment {
+                Fragment::Rect { rect, color, .. } if *color == wanted => Some(*rect),
+                _ => None,
+            })
+        };
+        assert!(rect([0xf7, 0xf7, 0xf7, 0xff]).is_some(), "footer band");
+        assert_eq!(rect([0xd1, 0xd5, 0xd9, 0xff]).map(|rule| rule.h), Some(1.0));
+        let button = rect([0x1d, 0xb9, 0x54, 0xff]).expect("button");
+        assert_eq!((button.w, button.h), (240.0, 48.0));
+        assert!(rect([0xc3, 0xc3, 0xc3, 0xff]).is_some(), "separator");
+
+        let word = |wanted: &str| {
+            out.fragments.iter().find_map(|fragment| match fragment {
+                Fragment::Word {
+                    x,
+                    y,
+                    text,
+                    font,
+                    space_after,
+                    ..
+                } if text == wanted => Some((*x, *y, font.clone(), *space_after)),
+                _ => None,
+            })
+        };
+        let (us_x, us_y, us_font, us_space) = word("us").expect("us");
+        let (dot_x, dot_y, _, _) = word(".").expect(".");
+        assert!(!us_space);
+        assert_eq!(dot_y, us_y);
+        assert!((dot_x - (us_x + FakeMeasure.width("us", &us_font))).abs() < 0.01);
+        let (_, label_y, label_font, _) = word("CONFIRM").expect("label");
+        let label_middle = label_y + layout::line_height(&label_font) / 2.0;
+        assert!((label_middle - (button.y + 24.0)).abs() < 0.5, "label centred");
+        let (_, _, body_font, _) = word("If").expect("body text");
+        assert!(
+            body_font
+                .family
+                .as_deref()
+                .is_some_and(|family| family.starts_with("BrandUI")),
+            "the body's font stack reaches its text: {body_font:?}"
+        );
+    }
 }
 
 impl TextMeasure for GpuiMeasure<'_> {
+    /// Where GPUI would draw the underline: the glyphs are centred in the line box, and GPUI puts
+    /// the rule 0.618 of the descent below the baseline.
+    fn underline_offset(&self, font: &FontSpec, line_height: f32) -> f32 {
+        let id = self.text_system.resolve_font(&gpui_font(font));
+        let size = px(font.size);
+        let descent: f32 = self.text_system.descent(id, size).into();
+        let baseline: f32 = self
+            .text_system
+            .baseline_offset(id, size, px(line_height))
+            .into();
+        baseline + descent.abs() * 0.618
+    }
+
     fn width(&self, text: &str, font: &FontSpec) -> f32 {
-        let gpu_font = Font {
-            family: font
-                .family
-                .as_deref()
-                .unwrap_or(DEFAULT_FONT_FAMILY)
-                .to_string()
-                .into(),
-            weight: if font.bold {
-                FontWeight::BOLD
-            } else {
-                FontWeight::NORMAL
-            },
-            style: if font.italic {
-                FontStyle::Italic
-            } else {
-                FontStyle::Normal
-            },
-            ..Default::default()
-        };
+        let gpu_font = gpui_font(font);
         let run = TextRun {
             len: text.len(),
             font: gpu_font,

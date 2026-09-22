@@ -61,8 +61,16 @@ pub struct Style {
     /// `text-decoration: line-through`, and `<s>` / `<strike>` / `<del>`.
     pub strike: bool,
     pub align: Align,
+    /// Where a `<table align="…">` sits in its container. Unlike `align` on a cell or a `<div>`,
+    /// the attribute on a table positions the table only: its contents keep the inherited
+    /// `text-align`. Not inherited.
+    pub table_align: Option<Align>,
     pub margin_top: f32,
     pub margin_bottom: f32,
+    /// Horizontal margins. Only inline boxes use them (the `margin: 0 7px` that spaces out a
+    /// footer's link separators); block layout still centres with `margin_auto_horizontal`.
+    pub margin_left: f32,
+    pub margin_right: f32,
     pub margin_auto_horizontal: bool,
     pub padding_top: f32,
     pub padding_right: f32,
@@ -89,6 +97,8 @@ pub struct Style {
     pub max_width_percent: Option<f32>,
     pub height: Option<f32>,
     pub height_percent: Option<f32>,
+    /// `min-height`, in px: how a bulletproof button's inner table makes the button 48px tall.
+    pub min_height: Option<f32>,
     pub line_height: Option<f32>,
     pub vertical_align: VerticalAlign,
     pub list_style: ListStyle,
@@ -128,8 +138,11 @@ impl Default for Style {
             underline: false,
             strike: false,
             align: Align::Left,
+            table_align: None,
             margin_top: 0.0,
             margin_bottom: 0.0,
+            margin_left: 0.0,
+            margin_right: 0.0,
             margin_auto_horizontal: false,
             padding_top: 0.0,
             padding_right: 0.0,
@@ -149,6 +162,7 @@ impl Default for Style {
             max_width_percent: None,
             height: None,
             height_percent: None,
+            min_height: None,
             line_height: None,
             vertical_align: VerticalAlign::Baseline,
             list_style: ListStyle::None,
@@ -228,10 +242,27 @@ pub fn resolve_style(tag: &str, attrs: &HashMap<String, String>, parent: &Style)
             style.font_size = parent.font_size * factor;
             style.bold = true;
         }
-        "b" | "strong" => style.bold = true,
-        "i" | "em" => style.italic = true,
-        "u" => style.underline = true,
-        "s" | "strike" | "del" => style.strike = true,
+        // Phrasing elements are inline (the user-agent stylesheet gives them no `display`, so
+        // they keep `inline`). Leaving them as blocks put every `<strong>` on a line of its own.
+        "b" | "strong" => {
+            style.display = Display::Inline;
+            style.bold = true;
+        }
+        "i" | "em" | "cite" | "var" | "dfn" => {
+            style.display = Display::Inline;
+            style.italic = true;
+        }
+        "u" | "ins" => {
+            style.display = Display::Inline;
+            style.underline = true;
+        }
+        "s" | "strike" | "del" => {
+            style.display = Display::Inline;
+            style.strike = true;
+        }
+        "abbr" | "q" | "mark" | "time" | "bdi" | "bdo" | "nobr" | "wbr" => {
+            style.display = Display::Inline;
+        }
         "a" => {
             style.display = Display::Inline;
             style.color = [0x2c, 0x5f, 0xb8, 0xff];
@@ -253,12 +284,31 @@ pub fn resolve_style(tag: &str, attrs: &HashMap<String, String>, parent: &Style)
         "ul" => style.list_style = ListStyle::Disc,
         "ol" => style.list_style = ListStyle::Decimal,
         "li" => style.display = Display::Block,
-        "br" | "hr" | "img" => style.display = Display::Inline,
+        "br" | "img" => style.display = Display::Inline,
+        // WebKit's `hr { display: block; margin: 0.5em auto; border: 1px inset gray }`: a 2px
+        // rule, dark above and light below. Mail restyles it (`height: 1px; background: #d1d5d9;
+        // border: none`), so it is an ordinary block box rather than a hard-coded line.
+        "hr" => {
+            style.display = Display::Block;
+            style.margin_top = parent.font_size * 0.5;
+            style.margin_bottom = parent.font_size * 0.5;
+            set_border(&mut style, 1.0);
+            let dark = [0x9a, 0x9a, 0x9a, 0xff];
+            let light = [0xee, 0xee, 0xee, 0xff];
+            style.border_color = Some(dark);
+            style.border_colors = [Some(dark), Some(light), Some(light), Some(dark)];
+        }
         "table" => style.display = Display::Table,
         "thead" | "tbody" | "tfoot" => style.display = Display::TableRowGroup,
         "tr" => style.display = Display::TableRow,
         "td" | "th" => {
             style.display = Display::TableCell;
+            // `vertical-align: middle` comes from the row group in the user-agent stylesheet and
+            // is inherited; a row's `valign` passes down the same way.
+            style.vertical_align = match parent.vertical_align {
+                VerticalAlign::Baseline => VerticalAlign::Middle,
+                inherited => inherited,
+            };
             if tag == "th" {
                 style.bold = true;
             }
@@ -271,6 +321,9 @@ pub fn resolve_style(tag: &str, attrs: &HashMap<String, String>, parent: &Style)
         }
         // `font-family: monospace`, which WebKit sets at its 13px default fixed size.
         "pre" | "code" | "kbd" | "samp" | "tt" => {
+            if tag != "pre" {
+                style.display = Display::Inline;
+            }
             style.font_family = parse_font_stack("monospace");
             style.font_size = 13.0;
         }
@@ -285,11 +338,16 @@ pub fn resolve_style(tag: &str, attrs: &HashMap<String, String>, parent: &Style)
         style.color = value;
     }
     if let Some(value) = attrs.get("align") {
-        style.align = match value.to_ascii_lowercase().as_str() {
+        let align = match value.to_ascii_lowercase().as_str() {
             "center" => Align::Center,
             "right" => Align::Right,
             _ => Align::Left,
         };
+        if tag == "table" {
+            style.table_align = Some(align);
+        } else {
+            style.align = align;
+        }
     }
     if let Some(value) = attrs.get("width") {
         set_width(&mut style, value);
@@ -346,6 +404,23 @@ pub fn resolve_style(tag: &str, attrs: &HashMap<String, String>, parent: &Style)
     style
 }
 
+/// `value` without a trailing `!important`, or `None` when it has none. The sanitizer writes it
+/// back as `! important`, and CSS allows the space, so both spellings count; missing the spaced
+/// one dropped `font-size: 16px !important` and let a stylesheet rule win.
+pub fn strip_important(value: &str) -> Option<&str> {
+    let trimmed = value.trim_end();
+    let keyword = trimmed.len().checked_sub("important".len())?;
+    if !trimmed.is_char_boundary(keyword)
+        || !trimmed[keyword..].eq_ignore_ascii_case("important")
+    {
+        return None;
+    }
+    trimmed[..keyword]
+        .trim_end()
+        .strip_suffix('!')
+        .map(str::trim_end)
+}
+
 /// The `style=""` subset. Unknown properties are dropped, never approximated (E6.4).
 ///
 /// Font size is applied first whatever order the declarations are written in, because every
@@ -359,12 +434,7 @@ pub fn apply_inline_style(style: &mut Style, css: &str) {
             let value = value.trim();
             // Email generators append `!important` liberally; class/inline precedence has
             // already been decided before this function is called.
-            let lower = value.to_ascii_lowercase();
-            let value = lower
-                .strip_suffix("!important")
-                .map(|prefix| &value[..prefix.len()])
-                .unwrap_or(value)
-                .trim();
+            let value = strip_important(value).unwrap_or(value).trim();
             Some((name.trim().to_ascii_lowercase(), value))
         })
         .collect();
@@ -446,9 +516,11 @@ fn apply_declaration(style: &mut Style, name: &str, value: &str) {
                 })
                 .collect::<Vec<_>>()
                 .join(" ");
-            if let Some([top, _, bottom, _]) = parse_box_lengths(&numeric, em) {
+            if let Some([top, right, bottom, left]) = parse_box_lengths(&numeric, em) {
                 style.margin_top = top;
+                style.margin_right = right;
                 style.margin_bottom = bottom;
+                style.margin_left = left;
             }
         }
         "margin-top" => style.margin_top = parse_length_in(value, em).unwrap_or(0.0),
@@ -456,6 +528,8 @@ fn apply_declaration(style: &mut Style, name: &str, value: &str) {
         "margin-left" | "margin-right" if lower == "auto" => {
             style.margin_auto_horizontal = true;
         }
+        "margin-left" => style.margin_left = parse_length_in(value, em).unwrap_or(0.0),
+        "margin-right" => style.margin_right = parse_length_in(value, em).unwrap_or(0.0),
         "padding" => {
             if let Some(values) = parse_box_lengths(value, em) {
                 set_padding(style, values);
@@ -556,6 +630,7 @@ fn apply_declaration(style: &mut Style, name: &str, value: &str) {
         "width" => set_width(style, value),
         "max-width" => set_max_width(style, value),
         "height" => set_height(style, value),
+        "min-height" => style.min_height = parse_length_in(value, em).filter(|px| *px > 0.0),
         "display" => {
             let supported = match lower.as_str() {
                 "block" => Some(Display::Block),
@@ -595,8 +670,8 @@ fn apply_declaration(style: &mut Style, name: &str, value: &str) {
                 style.list_style = list_style;
             }
         }
-        // Deliberately unsupported: float, position, flex, grid, transform,
-        // media queries, pseudo-elements, web fonts (E6.4).
+        // Deliberately unsupported: float, position, flex, grid, transform and pseudo-elements
+        // (E6.4). `@font-face` is not a declaration; see `snail_core::webfont`.
         _ => {}
     }
 }
@@ -840,28 +915,44 @@ fn parse_line_height(value: &str, font_size: f32) -> Option<f32> {
         })
 }
 
+/// The `font` shorthand: `[style || variant || weight || stretch]? size[/line-height] family`.
+/// A bare number before the size is a weight — `font: 300 18px/130% 'fl'` is light 18px, not
+/// 300px. Anything the shorthand leaves out resets to its initial value, as in CSS, so an earlier
+/// `bold` does not survive `font: 16px Arial`. A value with no size is invalid and ignored.
 fn apply_font_shorthand(style: &mut Style, value: &str) {
     let parts: Vec<&str> = value.split_whitespace().collect();
+    let mut bold = false;
+    let mut italic = false;
     for (index, part) in parts.iter().enumerate() {
         let lower = part.to_ascii_lowercase();
-        if matches!(lower.as_str(), "bold" | "600" | "700" | "800" | "900") {
-            style.bold = true;
-            continue;
-        } else if lower == "italic" {
-            style.italic = true;
-            continue;
-        } else if matches!(lower.as_str(), "normal" | "400" | "500") {
+        match lower.as_str() {
+            "bold" | "bolder" => {
+                bold = true;
+                continue;
+            }
+            "italic" | "oblique" => {
+                italic = true;
+                continue;
+            }
+            "normal" | "lighter" | "small-caps" | "ultra-condensed" | "extra-condensed"
+            | "condensed" | "semi-condensed" | "semi-expanded" | "expanded"
+            | "extra-expanded" | "ultra-expanded" => continue,
+            _ => {}
+        }
+        if let Ok(weight) = lower.parse::<f32>() {
+            bold = weight >= 600.0;
             continue;
         }
         let size_and_height = part.split_once('/');
         let size = size_and_height.map(|(size, _)| size).unwrap_or(part);
         if let Some(px) = parse_font_size(size, style.parent_font_size) {
             style.font_size = px;
-            if let Some((_, height)) = size_and_height {
-                style.line_height = parse_line_height(height, px);
-            }
+            style.bold = bold;
+            style.italic = italic;
+            style.line_height =
+                size_and_height.and_then(|(_, height)| parse_line_height(height, px));
             style.font_family = parse_font_stack(&parts[index + 1..].join(" "));
-            break;
+            return;
         }
     }
 }
@@ -1243,6 +1334,69 @@ mod tests {
         assert_eq!(rule.font_size, 16.0);
     }
 
+    // Regression (Washington Post): `h6 { font: 300 18px/130% 'fl' }` set a 300px font — the
+    // weight was read as the size — and the family became "18px/130% 'fl".
+    #[test]
+    fn font_shorthand_reads_a_leading_number_as_the_weight() {
+        let mut light = Style::default();
+        apply_inline_style(&mut light, "font: 300 18px/130% 'fl', sans-serif");
+        assert_eq!(light.font_size, 18.0);
+        assert!(!light.bold);
+        assert_eq!(light.line_height, Some(18.0 * 1.3));
+        assert_eq!(primary_family(light.font_family.as_deref()), "fl");
+
+        let mut heavy = Style::default();
+        apply_inline_style(&mut heavy, "font: italic 600 14px Georgia");
+        assert!(heavy.bold && heavy.italic);
+        assert_eq!(heavy.font_size, 14.0);
+
+        // What the shorthand omits resets; a value with no size is ignored.
+        let mut reset = resolve_style("h1", &HashMap::new(), &Style::default());
+        apply_inline_style(&mut reset, "font: 12px Arial");
+        assert!(!reset.bold);
+        let before = reset.clone();
+        apply_inline_style(&mut reset, "font: bold");
+        assert_eq!(reset, before);
+    }
+
+    // Regression (Washington Post): the sanitizer writes `!important` back as `! important`,
+    // which was not recognised, so `font-size: 16px !important` was dropped entirely.
+    #[test]
+    fn important_is_recognised_with_or_without_a_space() {
+        assert_eq!(strip_important("16px !important"), Some("16px"));
+        assert_eq!(strip_important("16px ! important"), Some("16px"));
+        assert_eq!(strip_important("16px!IMPORTANT "), Some("16px"));
+        assert_eq!(strip_important("important"), None);
+        assert_eq!(strip_important("16px"), None);
+        let mut style = Style::default();
+        apply_inline_style(&mut style, "font-size:16px ! important");
+        assert_eq!(style.font_size, 16.0);
+    }
+
+    // Regression (LinkedIn): phrasing elements were blocks, so `for <strong>devops</strong>`
+    // broke onto two lines.
+    #[test]
+    fn phrasing_elements_are_inline() {
+        for tag in ["b", "strong", "i", "em", "u", "s", "del", "code", "abbr", "mark"] {
+            let style = resolve_style(tag, &HashMap::new(), &Style::default());
+            assert_eq!(style.display, Display::Inline, "<{tag}>");
+        }
+        let pre = resolve_style("pre", &HashMap::new(), &Style::default());
+        assert_eq!(pre.display, Display::Block);
+    }
+
+    // Regression (LinkedIn): `<table align="center">` centres the table, not the text inside it.
+    #[test]
+    fn a_tables_align_attribute_positions_only_the_table() {
+        let table = resolve_style("table", &attrs(&[("align", "center")]), &Style::default());
+        assert_eq!(table.table_align, Some(Align::Center));
+        assert_eq!(table.align, Align::Left);
+        let cell = resolve_style("td", &HashMap::new(), &table);
+        assert_eq!((cell.align, cell.table_align), (Align::Left, None));
+        let div = resolve_style("div", &attrs(&[("align", "center")]), &Style::default());
+        assert_eq!(div.align, Align::Center);
+    }
+
     #[test]
     fn headings_are_bold_and_sized_relative_to_their_parent() {
         let h1 = resolve_style("h1", &HashMap::new(), &Style::default());
@@ -1325,6 +1479,7 @@ mod tests {
         assert_eq!(style.border_top, Some(2.0));
         assert_eq!(style.border_right, Some(3.0));
         assert_eq!(style.width_percent, Some(0.75));
+        assert_eq!(style.min_height, Some(48.0));
         assert_eq!(style.max_width, Some(640.0));
         assert_eq!(style.height_percent, Some(0.5));
         assert_eq!(style.display, Display::InlineBlock);

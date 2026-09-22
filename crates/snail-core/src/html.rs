@@ -49,7 +49,7 @@ pub struct SanitizedDocument {
 /// image URL; callers must explicitly fetch `remote_resources` and associate decoded bytes with
 /// the corresponding inert token.
 pub fn sanitize_document(source: &str) -> SanitizedDocument {
-    let without_head = strip_document_head(source);
+    let without_head = carry_body_style(&strip_document_head(source));
     let resources = Arc::new(Mutex::new(Vec::<RemoteResource>::new()));
     let filter_resources = resources.clone();
     let properties = supported_style_properties();
@@ -234,6 +234,7 @@ fn supported_style_properties() -> HashSet<&'static str> {
         "border-left-color",
         "width",
         "height",
+        "min-height",
         "max-width",
         "display",
         "visibility",
@@ -298,7 +299,13 @@ fn rewrite_css_remote_urls(input: &str, resources: &Arc<Mutex<Vec<RemoteResource
             .and_then(|quote| raw.strip_prefix(quote)?.strip_suffix(quote))
             .unwrap_or(raw)
             .trim();
-        if is_remote_url(value) {
+        // `@import` is not supported (the renderer drops the rule), so its stylesheet must not
+        // become a remote resource: fetching it would only tell the sender the message was
+        // opened, and it is not an image, so it counted as one that "couldn't be loaded".
+        let imported = lower[..start].trim_end().ends_with("@import");
+        if imported {
+            output.push_str("url('')");
+        } else if is_remote_url(value) {
             let token = register_remote(resources, value);
             output.push_str("url('");
             output.push_str(&token);
@@ -312,6 +319,118 @@ fn rewrite_css_remote_urls(input: &str, resources: &Arc<Mutex<Vec<RemoteResource
     }
     output.push_str(&input[cursor..]);
     output
+}
+
+/// `<body>` is not an allowed tag, so its attributes would be lost with it — and senders put the
+/// message's base font and colour there (`<body style="font-family: SpotifyMixUI, Helvetica">`).
+/// Re-home the first body's `style`, and a legacy `bgcolor`, on a `<div>` that wraps the body's
+/// content. The div goes through the same style filter as every other element.
+fn carry_body_style(html: &str) -> String {
+    let lowercase = html.to_ascii_lowercase();
+    let mut cursor = 0;
+    let (start, end) = loop {
+        let Some(relative) = lowercase[cursor..].find("<body") else {
+            return html.to_string();
+        };
+        let candidate = cursor + relative;
+        let terminator = lowercase.as_bytes().get(candidate + 5).copied();
+        if terminator.is_some_and(|byte| byte == b'>' || byte.is_ascii_whitespace()) {
+            let Some(close) = tag_end(html, candidate) else {
+                return html.to_string();
+            };
+            break (candidate, close);
+        }
+        cursor = candidate + 5;
+    };
+    let attributes = parse_attributes(&html[start + 5..end]);
+    let mut style = String::new();
+    if let Some((_, color)) = attributes.iter().find(|(name, _)| name == "bgcolor") {
+        style.push_str(&format!("background-color: {color};"));
+    }
+    if let Some((_, inline)) = attributes.iter().find(|(name, _)| name == "style") {
+        style.push_str(inline);
+    }
+    if style.trim().is_empty() {
+        return html.to_string();
+    }
+    let escaped = style.replace('&', "&amp;").replace('"', "&quot;");
+    let mut output = String::with_capacity(html.len() + escaped.len() + 32);
+    output.push_str(&html[..=end]);
+    output.push_str(&format!("<div style=\"{escaped}\">"));
+    output.push_str(&html[end + 1..]);
+    output
+}
+
+/// The index of the `>` closing the tag that starts at `start`, skipping quoted values.
+fn tag_end(html: &str, start: usize) -> Option<usize> {
+    let mut quote = None;
+    for (offset, byte) in html.as_bytes()[start..].iter().enumerate() {
+        match (quote, *byte) {
+            (Some(open), byte) if byte == open => quote = None,
+            (Some(_), _) => {}
+            (None, b'"' | b'\'') => quote = Some(*byte),
+            (None, b'>') => return Some(start + offset),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `name="value"`, `name='value'`, `name=value` and bare `name` pairs, names lowercased and
+/// values with the common entities decoded.
+fn parse_attributes(input: &str) -> Vec<(String, String)> {
+    let bytes = input.as_bytes();
+    let mut attributes = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        while index < bytes.len() && (bytes[index].is_ascii_whitespace() || bytes[index] == b'/') {
+            index += 1;
+        }
+        let name_start = index;
+        while index < bytes.len()
+            && !bytes[index].is_ascii_whitespace()
+            && !matches!(bytes[index], b'=' | b'>' | b'/')
+        {
+            index += 1;
+        }
+        if index == name_start {
+            break;
+        }
+        let name = input[name_start..index].to_ascii_lowercase();
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        let mut value = String::new();
+        if bytes.get(index) == Some(&b'=') {
+            index += 1;
+            while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+                index += 1;
+            }
+            let (value_start, value_end) = match bytes.get(index) {
+                Some(&quote @ (b'"' | b'\'')) => {
+                    let start = index + 1;
+                    let end = input[start..]
+                        .find(quote as char)
+                        .map_or(bytes.len(), |offset| start + offset);
+                    index = (end + 1).min(bytes.len());
+                    (start, end)
+                }
+                _ => {
+                    let start = index;
+                    while index < bytes.len() && !bytes[index].is_ascii_whitespace() {
+                        index += 1;
+                    }
+                    (start, index)
+                }
+            };
+            value = input[value_start..value_end]
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'")
+                .replace("&amp;", "&");
+        }
+        attributes.push((name, value));
+    }
+    attributes
 }
 
 fn strip_document_head(html: &str) -> String {
@@ -527,6 +646,47 @@ mod tests {
         );
         assert!(!document.html.contains("https://tracker.test"));
         assert!(document.html.matches(REMOTE_TOKEN_PREFIX).count() >= 2);
+    }
+
+    // Regression (Klaviyo): `@import url(…custom_fonts.css)` was queued as a remote image and
+    // reported as one that couldn't be loaded.
+    #[test]
+    fn imported_stylesheets_are_not_remote_resources() {
+        let document = sanitize_document(
+            "<html><head><style>@import url(https://fonts.test/custom.css);\n\
+             .hero { background-image: url('https://img.test/hero.png') }</style></head>\
+             <body><div class=\"hero\">x</div><img src=\"https://img.test/a.png\"></body></html>",
+        );
+        let mut urls: Vec<&str> = document
+            .remote_resources
+            .iter()
+            .map(|resource| resource.url.as_str())
+            .collect();
+        urls.sort_unstable();
+        assert_eq!(urls, ["https://img.test/a.png", "https://img.test/hero.png"]);
+        assert!(!document.stylesheet.contains("fonts.test"));
+    }
+
+    #[test]
+    fn body_style_is_carried_onto_a_wrapper() {
+        let document = sanitize_document(
+            "<html><body topmargin=\"0\" bgcolor=\"#fafafa\" \
+             style=\"margin:0;font-family:SpotifyMixUI,&quot;Helvetica&quot;, sans-serif;\
+             behavior:url(x.htc)\" onload=\"x()\"><p>Hi</p></body></html>",
+        );
+        fn first_div(nodes: &[HtmlNode]) -> Option<&HtmlElement> {
+            nodes.iter().find_map(|node| match node {
+                HtmlNode::Element(element) if element.tag == "div" => Some(element),
+                HtmlNode::Element(element) => first_div(&element.children),
+                HtmlNode::Text(_) => None,
+            })
+        }
+        let wrapper = first_div(&document.roots).expect("the body wrapper");
+        let style = wrapper.attrs.get("style").expect("style kept");
+        assert!(style.contains("font-family:SpotifyMixUI"), "{style}");
+        assert!(style.contains("background-color:#fafafa"), "{style}");
+        assert!(!style.contains("behavior"), "{style}");
+        assert!(!document.html.contains("onload"));
     }
 
     // Regression (Samsung): a template pasted a whole second document into the body, and its

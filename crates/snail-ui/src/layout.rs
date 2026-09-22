@@ -45,6 +45,9 @@ pub enum Fragment {
         underline: bool,
         strike: bool,
         href: Option<String>,
+        /// Collapsible white space followed this word in the source. It is painted as a trailing
+        /// space so a selection copies `contact us.` and `contact us .` differently, as written.
+        space_after: bool,
     },
     /// A reserved image box, and the link it opens when it sits inside `<a href>`.
     Image {
@@ -79,6 +82,14 @@ impl Layout {
 /// Measures the natural advance width of a string in a font, with no wrapping.
 pub trait TextMeasure {
     fn width(&self, text: &str, font: &FontSpec) -> f32;
+
+    /// How far below the top of a `line_height`-tall line box an underline is drawn. Layout
+    /// draws underlines itself, as one rule per run of underlined words, so the rule crosses the
+    /// spaces inside a link and stops at its last glyph. This default approximates a Latin face;
+    /// the app asks the real font.
+    fn underline_offset(&self, font: &FontSpec, line_height: f32) -> f32 {
+        line_height / 2.0 + font.size * 0.4
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -180,13 +191,49 @@ enum Token {
         vertical_align: VerticalAlign,
         href: Option<String>,
     },
+    /// Collapsible white space, in the font it was written in: the only place a line of words
+    /// may break, and one space wide unless it starts a line. Text runs with none between them
+    /// are glued (`<a>contact us</a>.`).
+    Space(FontSpec),
+    /// The edges of an inline element that draws something or takes room: a background, a
+    /// border, or horizontal padding or margin (a footer's `|` separators are empty spans).
+    BoxStart(Box<InlineBox>),
+    BoxEnd,
     Break,
+}
+
+#[derive(Clone, Debug)]
+struct InlineBox {
+    style: Style,
+    font: FontSpec,
+}
+
+impl InlineBox {
+    /// Room taken before the first child: margin, border and padding on the left.
+    fn leading(&self) -> (f32, f32) {
+        let border = border_widths(&self.style)[3];
+        (
+            self.style.margin_left,
+            border + self.style.padding_left,
+        )
+    }
+
+    /// Room taken after the last child: padding and border, then margin, on the right.
+    fn trailing(&self) -> (f32, f32) {
+        let border = border_widths(&self.style)[1];
+        (
+            self.style.padding_right + border,
+            self.style.margin_right,
+        )
+    }
 }
 
 #[derive(Clone, Debug)]
 enum LineItem {
     Word {
         x: f32,
+        width: f32,
+        space_after: bool,
         text: String,
         font: FontSpec,
         color: Color,
@@ -203,13 +250,27 @@ enum LineItem {
         vertical_align: VerticalAlign,
         href: Option<String>,
     },
+    /// Where inline box `id`'s border edge starts (after its left margin) on this line.
+    BoxStart { x: f32, id: usize },
+    /// Where its border edge ends (before its right margin).
+    BoxEnd { x: f32, id: usize },
+}
+
+impl LineItem {
+    fn shift(&mut self, dx: f32) {
+        match self {
+            LineItem::Word { x, .. }
+            | LineItem::Image { x, .. }
+            | LineItem::BoxStart { x, .. }
+            | LineItem::BoxEnd { x, .. } => *x += dx,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
 struct Line {
     items: Vec<LineItem>,
     width: f32,
-    height: f32,
 }
 
 /// Lay a list of top-level nodes into a display list of the given width.
@@ -356,21 +417,6 @@ fn layout_children(
                         let start = out.len();
                         cursor += layout_table(element, x, cursor, width, out, measure);
                         link_fragments(&mut out[start..], link);
-                    }
-                    _ if element.tag == "hr" => {
-                        cursor += flush(&mut tokens, x, cursor, width, parent, out, measure);
-                        out.push(Fragment::Border {
-                            rect: Rect {
-                                x,
-                                y: cursor,
-                                w: width,
-                                h: 1.0,
-                            },
-                            color: [0xd5, 0xd5, 0xd5, 0xff],
-                            width: 0.0,
-                            radius: 0.0,
-                        });
-                        cursor += 12.0;
                     }
                     _ => {
                         cursor += flush(&mut tokens, x, cursor, width, parent, out, measure);
@@ -558,24 +604,42 @@ fn layout_inline_box(
         Align::Center => x + ((available - width) / 2.0).max(0.0),
         Align::Right => x + (available - width).max(0.0),
     };
-    let mut tokens = Vec::new();
-    collect_inline(
-        &element.children,
-        &element.style,
-        element.attrs.get("href").map(String::as_str),
-        (width - horizontal_inset).max(1.0),
-        &mut tokens,
-    );
+    let y = y + element.style.margin_top;
+    let content_x = box_x + border_left + element.style.padding_left;
+    let content_y = y + border_top + element.style.padding_top;
+    let content_width = (width - horizontal_inset).max(1.0);
     let mut inner = Vec::new();
-    let content_height = flush(
-        &mut tokens,
-        box_x + border_left + element.style.padding_left,
-        y + border_top + element.style.padding_top,
-        (width - horizontal_inset).max(1.0),
-        &element.style,
-        &mut inner,
-        measure,
-    );
+    // An inline-block may hold blocks: LinkedIn's badge is a `display: inline-block` cell around
+    // a table of icon and label. Collecting only its inline content dropped the table.
+    let content_height = if has_block_content(element) {
+        layout_children(
+            &element.children,
+            content_x,
+            content_y,
+            content_width,
+            &element.style,
+            &mut inner,
+            measure,
+        )
+    } else {
+        let mut tokens = Vec::new();
+        collect_inline(
+            &element.children,
+            &element.style,
+            element.attrs.get("href").map(String::as_str),
+            content_width,
+            &mut tokens,
+        );
+        flush(
+            &mut tokens,
+            content_x,
+            content_y,
+            content_width,
+            &element.style,
+            &mut inner,
+            measure,
+        )
+    };
     let height = element
         .style
         .height
@@ -586,6 +650,7 @@ fn layout_inline_box(
                 + element.style.padding_top
                 + element.style.padding_bottom,
         )
+        .max(element.style.min_height.unwrap_or(0.0))
         .max(1.0);
     let rect = Rect {
         x: box_x,
@@ -645,6 +710,7 @@ fn layout_list_item(
             underline: false,
             strike: false,
             href: None,
+            space_after: true,
         });
     }
     let height = layout_children(
@@ -829,11 +895,13 @@ fn layout_block(
         &mut inner,
         measure,
     );
-    let requested_height = style
-        .height
-        .or_else(|| style.height_percent.map(|percent| available * percent))
-        .unwrap_or(0.0);
-    let total_h = (inner_h + vertical_inset).max(requested_height);
+    // A percentage height is `auto`: email containers never have a definite height for it to
+    // resolve against (CSS 2.1 §10.5). It used to resolve against the *width*, which turned a
+    // `height: 100%` spacer into a 280px gap.
+    let requested_height = style.height.unwrap_or(0.0);
+    let total_h = (inner_h + vertical_inset)
+        .max(requested_height)
+        .max(style.min_height.unwrap_or(0.0));
 
     if let Some(background) = style.background {
         let rect = Rect {
@@ -981,20 +1049,11 @@ fn layout_table(
     out: &mut Vec<Fragment>,
     measure: &dyn TextMeasure,
 ) -> f32 {
-    let rows: Vec<&Element> = collect_rows(table);
+    let rows = collect_rows(table);
     if rows.is_empty() {
         return 0.0;
     }
-    let row_cells: Vec<Vec<&Element>> = rows
-        .iter()
-        .map(|row| {
-            row.children
-                .iter()
-                .filter_map(as_element)
-                .filter(|cell| cell.style.display == Display::TableCell)
-                .collect()
-        })
-        .collect();
+    let row_cells: Vec<Vec<&Element>> = rows.iter().map(|row| row.cells.clone()).collect();
     let (grid, columns) = build_table_grid(&row_cells);
     let spacing = table.style.cell_spacing.max(0.0);
     let horizontal_spacing = spacing * (columns as f32 + 1.0);
@@ -1025,7 +1084,9 @@ fn layout_table(
                     .width_percent
                     .map(|percent| provisional_target * percent)
             })
-            .map(|width| width + inset);
+            // A cell's width is a minimum, as in every browser: content that cannot wrap
+            // widens it (LinkedIn's 16px badge icon in an 8px-wide cell).
+            .map(|width| (width + inset).max(min_content_width(&cell.children, measure) + inset));
         let desired = preferred.unwrap_or(natural);
         let end = (placement.column + placement.colspan).min(columns);
         let current: f32 = widths[placement.column..end].iter().sum();
@@ -1085,7 +1146,7 @@ fn layout_table(
     let table_x = match if table.style.margin_auto_horizontal {
         Align::Center
     } else {
-        table.style.align
+        table.style.table_align.unwrap_or(table.style.align)
     } {
         Align::Left => x,
         Align::Center => x + ((available - table_width) / 2.0).max(0.0),
@@ -1129,11 +1190,8 @@ fn layout_table(
             &mut inner,
             measure,
         );
-        let requested = cell
-            .style
-            .height
-            .or_else(|| cell.style.height_percent.map(|percent| available * percent))
-            .unwrap_or(0.0);
+        // Percentage heights are `auto`, as for blocks (see `layout_block`).
+        let requested = cell.style.height.unwrap_or(0.0);
         let natural_height = (inner_h + vertical_inset).max(requested);
         if placement.rowspan == 1 {
             row_heights[placement.row] = row_heights[placement.row].max(natural_height);
@@ -1159,12 +1217,33 @@ fn layout_table(
     for height in &mut row_heights {
         *height = height.max(1.0);
     }
+    // A table's `height` and `min-height` are both minimums (CSS 2.1 §17.5.3). The extra goes
+    // to the rows evenly, and middle-aligned cells stay centred in it: a bulletproof button is a
+    // 48px `min-height` table around one line of text.
+    let minimum = table
+        .style
+        .min_height
+        .unwrap_or(0.0)
+        .max(table.style.height.unwrap_or(0.0));
+    let natural = table_border_top
+        + table_border_bottom
+        + table.style.padding_top
+        + table.style.padding_bottom
+        + row_heights.iter().sum::<f32>()
+        + spacing * (row_heights.len() as f32 + 1.0);
+    if minimum > natural && !row_heights.is_empty() {
+        let extra = (minimum - natural) / row_heights.len() as f32;
+        for height in &mut row_heights {
+            *height += extra;
+        }
+    }
     let mut row_offsets = Vec::with_capacity(row_heights.len() + 1);
     row_offsets.push(spacing);
     for height in &row_heights {
         row_offsets.push(row_offsets.last().copied().unwrap_or(0.0) + height + spacing);
     }
 
+    let backgrounds = out.len();
     for mut cell in laid {
         let placement = cell.placement;
         let element = placement.element;
@@ -1209,6 +1288,43 @@ fn layout_table(
         + content_height
         + table.style.padding_bottom
         + table_border_bottom;
+
+    // The table's own background and each row's sit under the cells, in that order (CSS 2.1
+    // §17.5.1's table layers). Only cells used to paint, so a `background-color` or `bgcolor` on
+    // a `<table>` or `<tr>` (a newsletter's grey footer band) was lost.
+    let mut layers = Vec::new();
+    let table_rect = Rect {
+        x: table_x,
+        y: top,
+        w: table_width,
+        h: table_height,
+    };
+    if let Some(color) = table.style.background {
+        layers.push(Fragment::Rect {
+            rect: table_rect,
+            color,
+            radius: resolve_radius(&table.style, table_rect),
+        });
+    }
+    for (index, row) in rows.iter().enumerate() {
+        if let Some(color) = row.element.and_then(|row| row.style.background) {
+            layers.push(Fragment::Rect {
+                rect: Rect {
+                    x: content_left,
+                    y: content_top + row_offsets[index],
+                    w: table_width
+                        - table_border_left
+                        - table_border_right
+                        - table.style.padding_left
+                        - table.style.padding_right,
+                    h: row_heights[index],
+                },
+                color,
+                radius: 0.0,
+            });
+        }
+    }
+    out.splice(backgrounds..backgrounds, layers);
     emit_border(
         out,
         Rect {
@@ -1289,17 +1405,55 @@ fn translate_fragments(fragments: &mut [Fragment], dx: f32, dy: f32) {
     }
 }
 
-fn collect_rows(table: &Element) -> Vec<&Element> {
+/// A row of a table: a `<tr>` (or `display: table-row`), or the anonymous row CSS wraps around
+/// cells that sit directly in a table or row group.
+struct TableRow<'a> {
+    element: Option<&'a Element>,
+    cells: Vec<&'a Element>,
+}
+
+fn collect_rows(table: &Element) -> Vec<TableRow<'_>> {
+    fn close_loose<'a>(loose: &mut Vec<&'a Element>, rows: &mut Vec<TableRow<'a>>) {
+        if !loose.is_empty() {
+            rows.push(TableRow {
+                element: None,
+                cells: std::mem::take(loose),
+            });
+        }
+    }
     let mut rows = Vec::new();
+    // Consecutive cells with no row of their own: `<div style="display:table">` straight around
+    // `<div style="display:table-cell">`, as Klaviyo builds its sections. Without the anonymous
+    // row the table had no rows at all and its whole content was dropped.
+    let mut loose: Vec<&Element> = Vec::new();
     for child in table.children.iter().filter_map(as_element) {
         match child.style.display {
-            Display::TableRow => rows.push(child),
+            Display::TableCell => loose.push(child),
+            Display::TableRow => {
+                close_loose(&mut loose, &mut rows);
+                // Anything else in a row is wrapped in an anonymous cell, so it is laid out as
+                // one: GitHub restyles its cells `display: block !important`, and keeping only
+                // true cells dropped the whole card once that `!important` was honoured.
+                rows.push(TableRow {
+                    element: Some(child),
+                    cells: child
+                        .children
+                        .iter()
+                        .filter_map(as_element)
+                        .filter(|cell| cell.style.display != Display::None)
+                        .collect(),
+                });
+            }
             // Row groups may sit between a table and its rows. Never recurse through cells: doing
             // so flattens rows from a nested table into the parent table and lays them out twice.
-            Display::TableRowGroup => rows.extend(collect_rows(child)),
+            Display::TableRowGroup => {
+                close_loose(&mut loose, &mut rows);
+                rows.extend(collect_rows(child));
+            }
             _ => {}
         }
     }
+    close_loose(&mut loose, &mut rows);
     rows
 }
 
@@ -1322,6 +1476,17 @@ fn has_block_content(element: &Element) -> bool {
 
 /// Longest word width, capped by a single-line width so short cells do not become a whole column.
 fn natural_width(nodes: &[Node], measure: &dyn TextMeasure) -> f32 {
+    let (longest, total) = content_widths(nodes, measure);
+    longest.max(total.min(220.0))
+}
+
+/// The min-content width: the widest thing that cannot wrap (a word, a fixed-size image).
+fn min_content_width(nodes: &[Node], measure: &dyn TextMeasure) -> f32 {
+    content_widths(nodes, measure).0
+}
+
+/// (longest unbreakable item, single-line width) of `nodes`.
+fn content_widths(nodes: &[Node], measure: &dyn TextMeasure) -> (f32, f32) {
     fn visit(nodes: &[Node], style: &Style, measure: &dyn TextMeasure) -> (f32, f32) {
         let mut longest = 0f32;
         let mut total = 0f32;
@@ -1375,8 +1540,7 @@ fn natural_width(nodes: &[Node], measure: &dyn TextMeasure) -> f32 {
         }
         (longest, total)
     }
-    let (longest, total) = visit(nodes, &Style::default(), measure);
-    longest.max(total.min(220.0))
+    visit(nodes, &Style::default(), measure)
 }
 
 fn collect_inline(
@@ -1406,16 +1570,27 @@ fn collect_inline(
                 }
                 Display::Inline | Display::InlineBlock => {
                     let child_href = element.attrs.get("href").map(String::as_str).or(href);
+                    let decorated = element.style.display == Display::Inline
+                        && has_inline_decoration(&element.style);
+                    if decorated {
+                        out.push(Token::BoxStart(Box::new(InlineBox {
+                            style: element.style.clone(),
+                            font: font_of(&element.style),
+                        })));
+                    }
                     collect_inline(
                         &element.children,
                         &element.style,
                         child_href,
                         available,
                         out,
-                    )
+                    );
+                    if decorated {
+                        out.push(Token::BoxEnd);
+                    }
                 }
                 Display::Block => {
-                    if !out.is_empty() {
+                    if out.iter().any(|token| !matches!(token, Token::Space(_))) {
                         out.push(Token::Break);
                     }
                     collect_inline(&element.children, &element.style, href, available, out);
@@ -1427,15 +1602,35 @@ fn collect_inline(
     }
 }
 
-fn push_words(text: &str, style: &Style, href: Option<&str>, out: &mut Vec<Token>) {
-    let font = FontSpec {
+fn font_of(style: &Style) -> FontSpec {
+    FontSpec {
         family: style.font_family.clone(),
         size: style.font_size,
         bold: style.bold,
         italic: style.italic,
         line_height: style.line_height,
-    };
-    for word in text.split_whitespace() {
+    }
+}
+
+/// Whether an inline element draws a box or takes horizontal room of its own.
+fn has_inline_decoration(style: &Style) -> bool {
+    style.background.is_some()
+        || border_widths(style).iter().any(|width| *width > 0.0)
+        || style.margin_left > 0.0
+        || style.margin_right > 0.0
+        || style.padding_left > 0.0
+        || style.padding_right > 0.0
+}
+
+fn push_words(text: &str, style: &Style, href: Option<&str>, out: &mut Vec<Token>) {
+    let font = font_of(style);
+    if text.starts_with(char::is_whitespace) {
+        out.push(Token::Space(font.clone()));
+    }
+    for (index, word) in text.split_whitespace().enumerate() {
+        if index > 0 {
+            out.push(Token::Space(font.clone()));
+        }
         out.push(Token::Word {
             text: word.to_string(),
             font: font.clone(),
@@ -1445,6 +1640,94 @@ fn push_words(text: &str, style: &Style, href: Option<&str>, out: &mut Vec<Token
             href: href.map(str::to_string),
             vertical_align: style.vertical_align,
         });
+    }
+    if text.ends_with(char::is_whitespace) {
+        out.push(Token::Space(font));
+    }
+}
+
+/// Greedy line breaking that only breaks where the source allows it: at white space, and
+/// around images. Everything between two break opportunities is one unbreakable run.
+struct LineBuilder {
+    width: f32,
+    lines: Vec<Line>,
+    line: Line,
+    /// White space seen since the last item, and how wide it is.
+    pending_space: Option<f32>,
+    /// Where the unbreakable run being built starts: an index into `line.items`, the x its first
+    /// item starts at, and where the line ended before the break opportunity in front of it.
+    /// `run_start == 0` means the run started the line, so it cannot move down.
+    run_start: usize,
+    run_x: f32,
+    run_line_end: f32,
+}
+
+impl LineBuilder {
+    fn new(width: f32) -> Self {
+        Self {
+            width,
+            lines: Vec::new(),
+            line: Line::default(),
+            pending_space: None,
+            run_start: 0,
+            run_x: 0.0,
+            run_line_end: 0.0,
+        }
+    }
+
+    /// Reserve `advance` px for the next item and return the x it starts at. A pending space
+    /// is a break opportunity; otherwise the item is glued to the run before it, and a run that
+    /// overflows moves to the next line whole.
+    fn place(&mut self, advance: f32, breakable_before: bool) -> f32 {
+        let space = match self.pending_space.take() {
+            Some(space) if !self.line.items.is_empty() => Some(space),
+            _ => None,
+        };
+        if space.is_some() || breakable_before {
+            self.run_start = self.line.items.len();
+            self.run_line_end = self.line.width;
+            self.run_x = self.line.width + space.unwrap_or(0.0);
+        }
+        let x = self.line.width + space.unwrap_or(0.0);
+        if !self.line.items.is_empty() && x + advance > self.width {
+            if self.run_start == self.line.items.len() {
+                // Breaking right here: the space before this item is dropped.
+                self.end_line();
+                self.line.width = advance;
+                return 0.0;
+            }
+            if self.run_start > 0 {
+                // Carry the glued run (`contact us` + `.`) down with this item.
+                let mut moved = self.line.items.split_off(self.run_start);
+                let shift = self.run_x;
+                for item in &mut moved {
+                    item.shift(-shift);
+                }
+                let carried = self.line.width - shift;
+                self.line.width = self.run_line_end;
+                self.end_line();
+                self.line.items = moved;
+                self.line.width = carried + advance;
+                return carried;
+            }
+        }
+        self.line.width = x + advance;
+        x
+    }
+
+    /// Allow a break after the item just placed (after an image).
+    fn break_after(&mut self) {
+        self.run_start = self.line.items.len();
+        self.run_line_end = self.line.width;
+        self.run_x = self.line.width;
+    }
+
+    fn end_line(&mut self) {
+        self.lines.push(std::mem::take(&mut self.line));
+        self.pending_space = None;
+        self.run_start = 0;
+        self.run_x = 0.0;
+        self.run_line_end = 0.0;
     }
 }
 
@@ -1462,20 +1745,19 @@ fn flush(
         return 0.0;
     }
     let tokens = std::mem::take(tokens);
-    let mut lines: Vec<Line> = Vec::new();
-    let mut line = Line::default();
+    let mut boxes: Vec<InlineBox> = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    let mut builder = LineBuilder::new(width);
     for token in tokens {
         match token {
-            Token::Break => {
-                line.height = line.height.max(line_height(&FontSpec {
-                    family: style.font_family.clone(),
-                    size: style.font_size,
-                    bold: style.bold,
-                    italic: style.italic,
-                    line_height: style.line_height,
-                }));
-                lines.push(line);
-                line = Line::default();
+            Token::Break => builder.end_line(),
+            Token::Space(font) => {
+                if let Some(LineItem::Word { space_after, .. }) = builder.line.items.last_mut() {
+                    *space_after = true;
+                }
+                if builder.pending_space.is_none() {
+                    builder.pending_space = Some(measure.width(" ", &font));
+                }
             }
             Token::Word {
                 text,
@@ -1487,25 +1769,11 @@ fn flush(
                 vertical_align,
             } => {
                 let word_width = measure.width(&text, &font);
-                let space = if line.items.is_empty() {
-                    0.0
-                } else {
-                    measure.width(" ", &font)
-                };
-                if !line.items.is_empty() && line.width + space + word_width > width {
-                    lines.push(line);
-                    line = Line::default();
-                }
-                let space = if line.items.is_empty() {
-                    0.0
-                } else {
-                    measure.width(" ", &font)
-                };
-                let item_x = line.width + space;
-                line.width = item_x + word_width;
-                line.height = line.height.max(line_height(&font));
-                line.items.push(LineItem::Word {
+                let item_x = builder.place(word_width, false);
+                builder.line.items.push(LineItem::Word {
                     x: item_x,
+                    width: word_width,
+                    space_after: false,
                     text,
                     font,
                     color,
@@ -1527,14 +1795,8 @@ fn flush(
                     image_width = width;
                     image_height *= scale;
                 }
-                if !line.items.is_empty() && line.width + image_width > width {
-                    lines.push(line);
-                    line = Line::default();
-                }
-                let item_x = line.width;
-                line.width += image_width;
-                line.height = line.height.max(image_height);
-                line.items.push(LineItem::Image {
+                let item_x = builder.place(image_width, true);
+                builder.line.items.push(LineItem::Image {
                     x: item_x,
                     src,
                     width: image_width,
@@ -1542,24 +1804,118 @@ fn flush(
                     vertical_align,
                     href,
                 });
+                builder.break_after();
+            }
+            Token::BoxStart(inline) => {
+                let (margin, inset) = inline.leading();
+                let id = boxes.len();
+                boxes.push(*inline);
+                open.push(id);
+                let item_x = builder.place(margin + inset, false);
+                builder.line.items.push(LineItem::BoxStart {
+                    x: item_x + margin,
+                    id,
+                });
+            }
+            Token::BoxEnd => {
+                let Some(id) = open.pop() else { continue };
+                let (inset, margin) = boxes[id].trailing();
+                let item_x = builder.place(inset + margin, false);
+                builder.line.items.push(LineItem::BoxEnd {
+                    x: item_x + inset,
+                    id,
+                });
             }
         }
     }
-    if !line.items.is_empty() {
-        lines.push(line);
+    // A trailing `<br>` ends the paragraph without adding an empty line after it.
+    if !builder.line.items.is_empty() {
+        builder.end_line();
     }
 
+    let base_height = line_height(&font_of(style));
     let mut cursor = y;
-    for line in lines {
+    let mut carried: Vec<usize> = Vec::new();
+    for line in builder.lines {
+        let height = line
+            .items
+            .iter()
+            .map(|item| match item {
+                LineItem::Word { font, .. } => line_height(font),
+                LineItem::Image { height, .. } => *height,
+                LineItem::BoxStart { .. } | LineItem::BoxEnd { .. } => 0.0,
+            })
+            .fold(base_height, f32::max);
         let offset = match style.align {
             Align::Left => 0.0,
             Align::Center => ((width - line.width) / 2.0).max(0.0),
             Align::Right => (width - line.width).max(0.0),
         };
-        for item in line.items {
+
+        // Inline box decoration first, so text paints over it. A box broken across lines draws
+        // one piece per line, open on the side where it continues.
+        let mut starts: Vec<(usize, f32, bool)> =
+            carried.iter().map(|id| (*id, 0.0, true)).collect();
+        let mut pieces: Vec<(usize, f32, f32, bool, bool)> = Vec::new();
+        for item in &line.items {
+            match item {
+                LineItem::BoxStart { x, id } => starts.push((*id, *x, false)),
+                LineItem::BoxEnd { x, id } => {
+                    if let Some(position) = starts.iter().position(|start| start.0 == *id) {
+                        let (id, start, continued) = starts.remove(position);
+                        pieces.push((id, start, *x, continued, false));
+                    }
+                }
+                _ => {}
+            }
+        }
+        carried.clear();
+        for (id, start, continued) in starts {
+            pieces.push((id, start, line.width, continued, true));
+            carried.push(id);
+        }
+        for (id, start, end, continued, continues) in pieces {
+            let inline = &boxes[id];
+            let mut decoration = inline.style.clone();
+            if continued {
+                decoration.border_left = Some(0.0);
+            }
+            if continues {
+                decoration.border_right = Some(0.0);
+            }
+            let [border_top, _, border_bottom, _] = border_widths(&decoration);
+            let box_line = line_height(&inline.font);
+            let content = inline.font.size * normal_line_factor(inline.font.family.as_deref());
+            let middle = cursor + vertical_offset(VerticalAlign::Baseline, height, box_line)
+                + box_line / 2.0;
+            let top = middle - content / 2.0 - decoration.padding_top - border_top;
+            let rect = Rect {
+                x: x + offset + start,
+                y: top,
+                w: (end - start).max(0.0),
+                h: content
+                    + decoration.padding_top
+                    + decoration.padding_bottom
+                    + border_top
+                    + border_bottom,
+            };
+            if let Some(color) = decoration.background {
+                out.push(Fragment::Rect {
+                    rect,
+                    color,
+                    radius: resolve_radius(&decoration, rect),
+                });
+            }
+            emit_border(out, rect, &decoration);
+        }
+
+        let items = &line.items;
+        for (index, item) in items.iter().enumerate() {
             match item {
                 LineItem::Word {
                     x: item_x,
+                    width: word_width,
+                    space_after,
                     text,
                     font,
                     color,
@@ -1567,43 +1923,69 @@ fn flush(
                     strike,
                     href,
                     vertical_align,
-                } => out.push(Fragment::Word {
-                    x: x + offset + item_x,
-                    y: cursor + vertical_offset(vertical_align, line.height, line_height(&font)),
-                    text,
-                    font,
-                    color,
-                    underline,
-                    strike,
-                    href,
-                }),
+                } => {
+                    let word_line = line_height(font);
+                    let word_y = cursor + vertical_offset(*vertical_align, height, word_line);
+                    out.push(Fragment::Word {
+                        x: x + offset + item_x,
+                        y: word_y,
+                        text: text.clone(),
+                        font: font.clone(),
+                        color: *color,
+                        underline: *underline,
+                        strike: *strike,
+                        href: href.clone(),
+                        space_after: *space_after,
+                    });
+                    if *underline {
+                        // Continue across the space to the next word when it is underlined in
+                        // the same colour: one rule under a whole link, none after its end.
+                        let next = items[index + 1..].iter().find_map(|next| match next {
+                            LineItem::Word {
+                                x,
+                                underline: true,
+                                color: next_color,
+                                ..
+                            } if next_color == color => Some(Some(*x)),
+                            LineItem::BoxStart { .. } | LineItem::BoxEnd { .. } => None,
+                            _ => Some(None),
+                        });
+                        let end = next.flatten().unwrap_or(item_x + word_width);
+                        let thickness = (font.size / 16.0).clamp(1.0, 2.0);
+                        out.push(Fragment::Rect {
+                            rect: Rect {
+                                x: x + offset + item_x,
+                                y: word_y + measure.underline_offset(font, word_line),
+                                w: (end - item_x).max(0.0),
+                                h: thickness,
+                            },
+                            color: *color,
+                            radius: 0.0,
+                        });
+                    }
+                }
                 LineItem::Image {
                     x: item_x,
                     src,
                     width,
-                    height,
+                    height: image_height,
                     vertical_align,
                     href,
                 } => out.push(Fragment::Image {
-                    href,
+                    href: href.clone(),
                     background: false,
                     rect: Rect {
                         x: x + offset + item_x,
-                        y: cursor + vertical_offset(vertical_align, line.height, height),
-                        w: width,
-                        h: height,
+                        y: cursor + vertical_offset(*vertical_align, height, *image_height),
+                        w: *width,
+                        h: *image_height,
                     },
-                    src,
+                    src: src.clone(),
                 }),
+                LineItem::BoxStart { .. } | LineItem::BoxEnd { .. } => {}
             }
         }
-        cursor += line.height.max(line_height(&FontSpec {
-            family: style.font_family.clone(),
-            size: style.font_size,
-            bold: style.bold,
-            italic: style.italic,
-            line_height: style.line_height,
-        }));
+        cursor += height;
     }
     cursor - y
 }
@@ -1639,6 +2021,298 @@ mod tests {
             style,
             children,
         }
+    }
+
+    fn styled(tag: &str, css: &str, children: Vec<Node>) -> Element {
+        let attrs = HashMap::from([("style".to_string(), css.to_string())]);
+        let style = resolve_style(tag, &attrs, &Style::default());
+        Element {
+            tag: tag.to_string(),
+            attrs,
+            style,
+            children,
+        }
+    }
+
+    fn text(value: &str) -> Node {
+        Node::Text(value.to_string())
+    }
+
+    fn word_x(layout: &Layout, wanted: &str) -> (f32, f32) {
+        layout
+            .words()
+            .find(|(text, ..)| *text == wanted)
+            .map(|(_, x, y, _)| (x, y))
+            .unwrap_or_else(|| panic!("no word {wanted:?}"))
+    }
+
+    fn rects(layout: &Layout) -> Vec<(Rect, Color)> {
+        layout
+            .fragments
+            .iter()
+            .filter_map(|fragment| match fragment {
+                Fragment::Rect { rect, color, .. } => Some((*rect, *color)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // Regression (Spotify): `<a>contact us</a>.` drew as "contact us ." — every text run was
+    // separated by a space whether or not the source had one.
+    #[test]
+    fn text_runs_without_white_space_between_them_are_glued() {
+        let link = styled("a", "text-decoration: none", vec![text("contact us")]);
+        let p = element("p", vec![text("please "), Node::Element(link), text(".")]);
+        let layout = layout(&[Node::Element(p)], 500.0, &Fake);
+        let (us, _) = word_x(&layout, "us");
+        let (dot, _) = word_x(&layout, ".");
+        assert_eq!(dot, us + 20.0);
+        let (contact, _) = word_x(&layout, "contact");
+        let (please, _) = word_x(&layout, "please");
+        assert_eq!(contact, please + 60.0 + 10.0, "source spaces still separate words");
+    }
+
+    #[test]
+    fn a_glued_run_wraps_as_a_whole() {
+        // "aaaa bb" + "." glued: at 75px the "." does not fit after "bb", so "bb." moves down.
+        let span = styled("span", "", vec![text("bb")]);
+        let p = element("p", vec![text("aaaa "), Node::Element(span), text(".")]);
+        let layout = layout(&[Node::Element(p)], 75.0, &Fake);
+        let (bb_x, bb_y) = word_x(&layout, "bb");
+        let (dot_x, dot_y) = word_x(&layout, ".");
+        let (_, aaaa_y) = word_x(&layout, "aaaa");
+        assert!(bb_y > aaaa_y, "bb should move to the second line");
+        assert_eq!((bb_x, dot_y), (0.0, bb_y));
+        assert_eq!(dot_x, 20.0);
+    }
+
+    #[test]
+    fn copying_keeps_only_the_spaces_the_source_had() {
+        let p = element("p", vec![text("a "), text("b"), text("c")]);
+        let layout = layout(&[Node::Element(p)], 500.0, &Fake);
+        let spaces: Vec<(String, bool)> = layout
+            .fragments
+            .iter()
+            .filter_map(|fragment| match fragment {
+                Fragment::Word {
+                    text, space_after, ..
+                } => Some((text.clone(), *space_after)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            spaces,
+            vec![("a".into(), true), ("b".into(), false), ("c".into(), false)]
+        );
+    }
+
+    // Regression (Spotify): the footer's `<table style="background-color:#f7f7f7">` was white;
+    // only cells painted their backgrounds.
+    #[test]
+    fn table_and_row_backgrounds_paint_under_the_cells() {
+        let cell = styled("td", "padding: 10px", vec![text("x")]);
+        let row = styled("tr", "background-color: #00ff00", vec![Node::Element(cell)]);
+        let table = styled(
+            "table",
+            "background-color: #f7f7f7; width: 200px",
+            vec![Node::Element(row)],
+        );
+        let layout = layout(&[Node::Element(table)], 400.0, &Fake);
+        let rects = rects(&layout);
+        assert_eq!(rects[0].1, [0xf7, 0xf7, 0xf7, 0xff]);
+        assert_eq!((rects[0].0.w, rects[0].0.h), (200.0, layout.height));
+        assert_eq!(rects[1].1, [0x00, 0xff, 0x00, 0xff]);
+        let first_word = layout
+            .fragments
+            .iter()
+            .position(|fragment| matches!(fragment, Fragment::Word { .. }))
+            .unwrap();
+        assert!(first_word > 1, "backgrounds come before the text");
+    }
+
+    // Regression (Spotify): `<hr>` never drew — it resolved to inline and nothing handled it.
+    #[test]
+    fn a_styled_rule_draws_its_own_height_and_colour() {
+        let hr = styled(
+            "hr",
+            "height: 1px; background-color: #d1d5d9; border: none; margin: 0",
+            vec![],
+        );
+        let layout = layout(&[Node::Element(hr)], 300.0, &Fake);
+        assert_eq!(
+            rects(&layout),
+            vec![(
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 300.0,
+                    h: 1.0
+                },
+                [0xd1, 0xd5, 0xd9, 0xff]
+            )]
+        );
+        assert_eq!(layout.height, 1.0);
+    }
+
+    #[test]
+    fn an_unstyled_rule_is_webkits_two_pixel_inset_line() {
+        let hr = element("hr", vec![]);
+        let layout = layout(&[Node::Element(hr)], 300.0, &Fake);
+        // 8px margins (0.5em) around a 1px top and 1px bottom border.
+        assert_eq!(layout.height, 18.0);
+        assert!(!rects(&layout).is_empty());
+    }
+
+    // Regression (Spotify): the CONFIRM EMAIL button is a `min-height: 48px` table; it was one
+    // text line tall, and its label must stay centred in the taller row.
+    #[test]
+    fn min_height_grows_a_table_and_cells_centre_their_content() {
+        let cell = styled("td", "", vec![text("go")]);
+        let row = element("tr", vec![Node::Element(cell)]);
+        let table = styled("table", "min-height: 48px", vec![Node::Element(row)]);
+        let layout = layout(&[Node::Element(table)], 300.0, &Fake);
+        assert_eq!(layout.height, 48.0);
+        let (_, y) = word_x(&layout, "go");
+        let line = line_height(&FontSpec {
+            family: None,
+            size: 16.0,
+            bold: false,
+            italic: false,
+            line_height: None,
+        });
+        assert!((y - (48.0 - line) / 2.0).abs() < 0.01, "label at {y}");
+    }
+
+    #[test]
+    fn a_rows_valign_still_reaches_its_cells() {
+        let cell = styled("td", "", vec![text("go")]);
+        let mut row = element("tr", vec![]);
+        row.style.vertical_align = VerticalAlign::Top;
+        let cell = Element {
+            style: resolve_style("td", &HashMap::new(), &row.style),
+            ..cell
+        };
+        row.children.push(Node::Element(cell));
+        let table = styled("table", "min-height: 48px", vec![Node::Element(row)]);
+        let layout = layout(&[Node::Element(table)], 300.0, &Fake);
+        assert_eq!(word_x(&layout, "go").1, 0.0);
+    }
+
+    // Regression (Spotify): `iPhone | iPad` separators are empty spans with a left border and
+    // `margin: 0 7px`; they drew nothing and took no room.
+    #[test]
+    fn an_empty_inline_span_draws_its_border_and_takes_its_margins() {
+        let separator = styled(
+            "span",
+            "border-left: solid 1px #c3c3c3; border-right: solid 1px transparent; \
+             margin: 0 7px; padding: 4px 0",
+            vec![],
+        );
+        let a = styled("a", "", vec![text("ab")]);
+        let b = styled("a", "", vec![text("cd")]);
+        let p = element(
+            "p",
+            vec![Node::Element(a), Node::Element(separator), Node::Element(b)],
+        );
+        let layout = layout(&[Node::Element(p)], 500.0, &Fake);
+        // 20px word, 7px margin, 1px + 1px borders, 7px margin.
+        assert_eq!(word_x(&layout, "cd").0, 20.0 + 7.0 + 2.0 + 7.0);
+        let border = rects(&layout)
+            .into_iter()
+            .find(|(_, color)| *color == [0xc3, 0xc3, 0xc3, 0xff])
+            .expect("the separator line");
+        assert_eq!((border.0.x, border.0.w), (27.0, 1.0));
+        assert!(border.0.h > 16.0, "padding makes it taller than the text: {}", border.0.h);
+    }
+
+    // Regression (GitHub): a `<td style="display: block">` is still laid out in its row, inside
+    // an anonymous cell, instead of vanishing with its content.
+    #[test]
+    fn a_block_inside_a_row_is_laid_out_as_a_cell() {
+        let cell = styled("td", "display: block; padding: 4px", vec![text("kept")]);
+        let hidden = styled("td", "display: none", vec![text("hidden")]);
+        let row = element("tr", vec![Node::Element(cell), Node::Element(hidden)]);
+        let table = styled("table", "width: 200px", vec![Node::Element(row)]);
+        let layout = layout(&[Node::Element(table)], 200.0, &Fake);
+        assert_eq!(word_x(&layout, "kept"), (4.0, 4.0));
+        assert!(layout.words().all(|(word, ..)| word != "hidden"));
+    }
+
+    // Regression (Klaviyo): cells directly inside a `display: table` get an anonymous row;
+    // without one the table had no rows and drew nothing.
+    #[test]
+    fn cells_without_a_row_get_an_anonymous_one() {
+        let left = styled("div", "display: table-cell; width: 50%", vec![text("left")]);
+        let right = styled("div", "display: table-cell; width: 50%", vec![text("right")]);
+        let table = styled(
+            "div",
+            "display: table; width: 100%; background-color: #eeeeee",
+            vec![Node::Element(left), Node::Element(right)],
+        );
+        let layout = layout(&[Node::Element(table)], 200.0, &Fake);
+        assert_eq!(word_x(&layout, "left"), (0.0, 0.0));
+        assert_eq!(word_x(&layout, "right"), (100.0, 0.0));
+        assert!(layout.height > 0.0);
+    }
+
+    // Regression (Klaviyo): `height: 100%` resolved against the *width*, so a spacer cell in a
+    // 280px-wide column was 280px tall. With no definite container height it is `auto`.
+    #[test]
+    fn percentage_heights_are_auto() {
+        let spacer = styled("td", "height: 100%", vec![]);
+        let row = element("tr", vec![Node::Element(spacer)]);
+        let table = styled("table", "width: 280px", vec![Node::Element(row)]);
+        let block = styled("div", "height: 50%", vec![text("x")]);
+        let layout = layout(&[Node::Element(table), Node::Element(block)], 300.0, &Fake);
+        let (_, y) = word_x(&layout, "x");
+        assert!(y <= 1.0, "the spacer row collapses: x at {y}");
+        assert!(layout.height < 30.0, "height {}", layout.height);
+    }
+
+    // Regression (LinkedIn, MJML): an inline-block holding a table dropped the table, so badges
+    // were empty bars and MJML columns (`display: inline-block; width: 100%`) lost their content.
+    #[test]
+    fn an_inline_block_lays_out_the_blocks_inside_it() {
+        let cell = styled("td", "", vec![text("inside")]);
+        let row = element("tr", vec![Node::Element(cell)]);
+        let table = styled("table", "", vec![Node::Element(row)]);
+        let badge = styled(
+            "div",
+            "display: inline-block; background-color: #f5f7f9; padding: 4px; margin-top: 4px",
+            vec![Node::Element(table)],
+        );
+        let layout = layout(&[Node::Element(badge)], 300.0, &Fake);
+        let (x, y) = word_x(&layout, "inside");
+        assert_eq!((x, y), (4.0, 8.0));
+        let (background, _) = rects(&layout)[0];
+        assert_eq!(background.y, 4.0, "the top margin moves the box down");
+        assert!(background.h > 16.0);
+    }
+
+    // Regression (LinkedIn): a 16px icon in a `width: 8px` cell was squeezed to 8px. A cell's
+    // width is a minimum; content that cannot wrap widens it.
+    #[test]
+    fn a_cell_is_never_narrower_than_what_cannot_wrap() {
+        let narrow = styled("td", "width: 8px", vec![text("wide")]);
+        let rest = styled("td", "", vec![text("x")]);
+        let row = element("tr", vec![Node::Element(narrow), Node::Element(rest)]);
+        let table = styled("table", "width: 300px", vec![Node::Element(row)]);
+        let layout = layout(&[Node::Element(table)], 300.0, &Fake);
+        let (x, _) = word_x(&layout, "x");
+        assert!(x >= 40.0, "the first column holds \"wide\" (40px): x = {x}");
+    }
+
+    // Regression (Spotify): the link underline had gaps between words and ran past the last one.
+    #[test]
+    fn a_link_underline_is_continuous_and_stops_at_its_last_word() {
+        let link = element("a", vec![text("click this")]);
+        let p = element("p", vec![Node::Element(link), text(" after")]);
+        let layout = layout(&[Node::Element(p)], 500.0, &Fake);
+        let underlines: Vec<Rect> = rects(&layout).into_iter().map(|(rect, _)| rect).collect();
+        assert_eq!(underlines.len(), 2);
+        // "click" runs to where "this" starts; "this" stops at its own end.
+        assert_eq!((underlines[0].x, underlines[0].w), (0.0, 60.0));
+        assert_eq!((underlines[1].x, underlines[1].w), (60.0, 40.0));
     }
 
     #[test]
