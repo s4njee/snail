@@ -530,9 +530,18 @@ impl MailModel {
         if let Ok(Some(cached)) = self.store.cache().get_alias(url) {
             return Some(cached);
         }
+        // Akamai-fronted senders (the Washington Post) reset any request with no
+        // `Accept-Language`, so every one of their images failed. Send the language only — no
+        // region — and accept only formats `decode_to_bgra` can read, so a CDN that negotiates
+        // never answers with one it cannot (AVIF).
         let response = CLIENT
             .as_ref()?
             .get(url)
+            .header(
+                reqwest::header::ACCEPT,
+                "image/webp,image/png,image/jpeg,image/gif,image/*;q=0.8,*/*;q=0.5",
+            )
+            .header(reqwest::header::ACCEPT_LANGUAGE, accept_language())
             .header(reqwest::header::ACCEPT_ENCODING, "gzip")
             .header(reqwest::header::USER_AGENT, "snail/0.1 (gzip)")
             .send()
@@ -556,6 +565,36 @@ impl MailModel {
     }
 }
 
+/// The `Accept-Language` sent with remote content: the user's language from the POSIX locale
+/// variables (`fr_CA.UTF-8` → `fr`), else `en`. Only the language, to reveal as little as a
+/// server needs.
+fn accept_language() -> String {
+    language_of(
+        ["LC_ALL", "LC_MESSAGES", "LANG"]
+            .iter()
+            .filter_map(|key| std::env::var(key).ok())
+            .find(|value| !value.is_empty())
+            .as_deref(),
+    )
+}
+
+fn language_of(locale: Option<&str>) -> String {
+    locale
+        .map(|locale| {
+            locale
+                .split(['_', '-', '.', '@'])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+        })
+        .filter(|language| {
+            (2..=3).contains(&language.len())
+                && language.chars().all(|c| c.is_ascii_alphabetic())
+                && language != "c"
+        })
+        .unwrap_or_else(|| "en".to_string())
+}
+
 fn now_epoch() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -567,6 +606,16 @@ fn now_epoch() -> i64 {
 mod tests {
     use super::*;
     use snail_core::store::NewIdentity;
+
+    #[test]
+    fn accept_language_is_only_the_language() {
+        assert_eq!(language_of(Some("fr_CA.UTF-8")), "fr");
+        assert_eq!(language_of(Some("de-DE")), "de");
+        assert_eq!(language_of(Some("C")), "en");
+        assert_eq!(language_of(Some("POSIX")), "en");
+        assert_eq!(language_of(Some("")), "en");
+        assert_eq!(language_of(None), "en");
+    }
 
     #[test]
     fn signatures_are_resolved_per_identity_case_insensitively() {
