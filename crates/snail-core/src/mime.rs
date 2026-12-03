@@ -441,6 +441,73 @@ pub fn normalize_id(input: &str) -> String {
     trimmed.to_string()
 }
 
+/// Who an SMTP transaction is from and to (E4.17). SMTP does not read the headers: the envelope
+/// is the delivery list, so a Bcc recipient is only ever named here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SmtpEnvelope {
+    pub from: String,
+    /// To, Cc and Bcc addresses, deduplicated case-insensitively, in header order.
+    pub recipients: Vec<String>,
+}
+
+/// The envelope for a raw outgoing message: the `From` address and every To/Cc/Bcc recipient.
+pub fn smtp_envelope(raw: &[u8]) -> Result<SmtpEnvelope> {
+    let message = MessageParser::default()
+        .parse(raw)
+        .context("mail-parser rejected the outgoing message")?;
+    let from = message
+        .from()
+        .and_then(|address| address.first())
+        .and_then(|address| address.address())
+        .map(str::to_string)
+        .context("the outgoing message has no From address")?;
+    let mut recipients: Vec<String> = Vec::new();
+    for list in [message.to(), message.cc(), message.bcc()]
+        .into_iter()
+        .flatten()
+    {
+        for address in list.iter().filter_map(|address| address.address()) {
+            if !recipients
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(address))
+            {
+                recipients.push(address.to_string());
+            }
+        }
+    }
+    Ok(SmtpEnvelope { from, recipients })
+}
+
+/// The message as it goes on the wire: identical bytes, minus any `Bcc:` header (and its folded
+/// continuation lines). Gmail's REST send strips Bcc itself; over SMTP the client must, or every
+/// recipient learns who was blind-copied.
+pub fn without_bcc(raw: &[u8]) -> Vec<u8> {
+    let header_end = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|at| at + 2)
+        .or_else(|| {
+            raw.windows(2)
+                .position(|window| window == b"\n\n")
+                .map(|at| at + 1)
+        })
+        .unwrap_or(raw.len());
+    let (head, body) = raw.split_at(header_end);
+    let mut out = Vec::with_capacity(raw.len());
+    let mut skipping = false;
+    for line in head.split_inclusive(|byte| *byte == b'\n') {
+        let continuation = matches!(line.first(), Some(b' ' | b'\t'));
+        if !continuation {
+            skipping = line.len() >= 4 && line[..4].eq_ignore_ascii_case(b"bcc:");
+        }
+        if !skipping {
+            out.extend_from_slice(line);
+        }
+    }
+    out.extend_from_slice(body);
+    out
+}
+
 /// Normalize a `References:` header into space-separated bare ids.
 pub fn normalize_references(input: &str) -> String {
     input
@@ -636,5 +703,36 @@ Content-Disposition: attachment; filename=\"report.pdf\"\r\n\r\nPDFBYTES\r\n--BB
             "{preview}"
         );
         assert!(!preview.contains('{'), "{preview}");
+    }
+    #[test]
+    fn the_envelope_names_bcc_but_the_wire_copy_does_not() {
+        let raw = concat!(
+            "From: Me <me@icloud.com>\r\n",
+            "To: A <a@example.com>, b@example.com\r\n",
+            "Cc: A <A@example.com>, c@example.com\r\n",
+            "Bcc: secret@example.com,\r\n",
+            " other-secret@example.com\r\n",
+            "Subject: Plans\r\n",
+            "\r\n",
+            "Bcc: this line is body text and stays.\r\n",
+        )
+        .as_bytes();
+        let envelope = smtp_envelope(raw).unwrap();
+        assert_eq!(envelope.from, "me@icloud.com");
+        assert_eq!(
+            envelope.recipients,
+            vec![
+                "a@example.com",
+                "b@example.com",
+                "c@example.com",
+                "secret@example.com",
+                "other-secret@example.com"
+            ]
+        );
+        let wire = String::from_utf8(without_bcc(raw)).unwrap();
+        assert!(!wire.contains("secret@example.com,"));
+        assert!(!wire.contains("other-secret"));
+        assert!(wire.contains("Subject: Plans\r\n\r\n"));
+        assert!(wire.ends_with("Bcc: this line is body text and stays.\r\n"));
     }
 }

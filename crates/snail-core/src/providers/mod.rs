@@ -72,6 +72,20 @@ pub struct OpOutcome {
     pub error: Option<String>,
 }
 
+/// A send the provider refused for good: over a size, recipient or daily limit, or a recipient it
+/// rejects. The outbox dead-letters it at once instead of retrying (E4.20: retrying a quota
+/// rejection in a loop is exactly the load Apple's terms suspend accounts for).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalSendError(pub String);
+
+impl std::fmt::Display for TerminalSendError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TerminalSendError {}
+
 pub trait MailProvider: Send + Sync {
     /// Changes since the cursor, in provider terms.
     fn list_changes(&self, cursor: &SyncState) -> Result<Changes>;

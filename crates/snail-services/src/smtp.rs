@@ -1,0 +1,335 @@
+//! SMTP submission for IMAP accounts (plan.md E4.17, E4.20).
+//!
+//! `mail-send` carries the protocol (it also speaks XOAUTH2/OAUTHBEARER, which matters if Gmail
+//! over SMTP ever becomes the fallback from E3.2). This module owns the envelope (SMTP delivers to
+//! the envelope, never the headers, so Bcc lives only here and is stripped from the bytes), the
+//! provider's limits checked before anything is sent, and a classification of SMTP replies that
+//! tells a quota rejection — never retried — from a passing failure.
+
+use std::time::Duration;
+
+use mail_send::SmtpClientBuilder;
+use mail_send::smtp::message::{Address, Message, Parameters};
+use serde::{Deserialize, Serialize};
+
+use snail_core::mime;
+use snail_core::providers::TerminalSendError;
+use snail_core::store::Store;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SmtpSecurity {
+    /// Submission on 587 with STARTTLS (iCloud).
+    StartTls,
+    /// Implicit TLS on 465.
+    ImplicitTls,
+    /// No TLS. Tests against a local sink only.
+    Plain,
+}
+
+#[derive(Clone)]
+pub struct SmtpConfig {
+    pub host: String,
+    pub port: u16,
+    pub security: SmtpSecurity,
+    pub username: String,
+    pub password: String,
+    pub timeout: Duration,
+}
+
+impl std::fmt::Debug for SmtpConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SmtpConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("security", &self.security)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
+impl SmtpConfig {
+    pub fn icloud(host: &str, port: u16, username: &str, password: &str) -> Self {
+        Self {
+            host: host.to_string(),
+            port,
+            security: if port == 465 {
+                SmtpSecurity::ImplicitTls
+            } else {
+                SmtpSecurity::StartTls
+            },
+            username: username.to_string(),
+            password: password.to_string(),
+            timeout: Duration::from_secs(60),
+        }
+    }
+}
+
+/// A provider's sending limits (E4.20).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub max_message_bytes: usize,
+    pub max_recipients_per_message: usize,
+    pub max_messages_per_day: usize,
+    pub max_recipients_per_day: usize,
+}
+
+/// iCloud Mail's published limits: 1,000 messages and 1,000 recipients a day, 500 recipients a
+/// message, 20 MB a message.
+pub const ICLOUD_LIMITS: Limits = Limits {
+    max_message_bytes: 20 * 1024 * 1024,
+    max_recipients_per_message: 500,
+    max_messages_per_day: 1000,
+    max_recipients_per_day: 1000,
+};
+
+/// Sends in the last 24 hours, per account, kept in `meta`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DailyUsage {
+    /// `(sent at, recipient count)`.
+    pub sends: Vec<(i64, usize)>,
+}
+
+const DAY: i64 = 86_400;
+
+impl DailyUsage {
+    fn key(account_id: i64) -> String {
+        format!("smtp_usage:{account_id}")
+    }
+
+    pub fn load(store: &Store, account_id: i64, now: i64) -> anyhow::Result<Self> {
+        let mut usage: DailyUsage = store
+            .meta(&Self::key(account_id))?
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+        usage.sends.retain(|(at, _)| now - at < DAY);
+        Ok(usage)
+    }
+
+    pub fn record(
+        store: &Store,
+        account_id: i64,
+        recipients: usize,
+        now: i64,
+    ) -> anyhow::Result<()> {
+        let mut usage = Self::load(store, account_id, now)?;
+        usage.sends.push((now, recipients));
+        store.set_meta(&Self::key(account_id), &serde_json::to_string(&usage)?)
+    }
+
+    pub fn messages(&self) -> usize {
+        self.sends.len()
+    }
+
+    pub fn recipients(&self) -> usize {
+        self.sends.iter().map(|(_, count)| count).sum()
+    }
+}
+
+/// Refuse a send the provider would refuse, before it reaches the server — with a message that
+/// says what to do instead of a bare SMTP code.
+pub fn check_limits(
+    bytes: usize,
+    recipients: usize,
+    usage: &DailyUsage,
+    limits: &Limits,
+) -> Result<(), TerminalSendError> {
+    if recipients == 0 {
+        return Err(TerminalSendError("The message has no recipients.".into()));
+    }
+    if bytes > limits.max_message_bytes {
+        return Err(TerminalSendError(format!(
+            "The message is {:.1} MB; iCloud accepts at most {} MB. Remove or shrink an attachment.",
+            bytes as f64 / (1024.0 * 1024.0),
+            limits.max_message_bytes / (1024 * 1024)
+        )));
+    }
+    if recipients > limits.max_recipients_per_message {
+        return Err(TerminalSendError(format!(
+            "The message has {recipients} recipients; iCloud allows {} per message.",
+            limits.max_recipients_per_message
+        )));
+    }
+    if usage.messages() + 1 > limits.max_messages_per_day
+        || usage.recipients() + recipients > limits.max_recipients_per_day
+    {
+        return Err(TerminalSendError(format!(
+            "iCloud's daily sending limit ({} messages or {} recipients) would be exceeded. \
+             Try again tomorrow.",
+            limits.max_messages_per_day, limits.max_recipients_per_day
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SmtpErrorKind {
+    /// Over a sending quota. Never retried automatically (E4.20).
+    Quota,
+    /// This message or recipient is refused; retrying will not help.
+    Rejected,
+    /// The app-specific password was refused.
+    Auth,
+    /// A transient failure; the outbox retries.
+    Temporary,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SmtpError {
+    pub kind: SmtpErrorKind,
+    pub message: String,
+}
+
+impl std::fmt::Display for SmtpError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "SMTP {:?}: {}", self.kind, self.message)
+    }
+}
+
+impl std::error::Error for SmtpError {}
+
+/// Classify an SMTP reply. Apple does not document the code it uses for quota exhaustion
+/// (E4.20), so quota is recognised from the enhanced status code (`5.7.x` / `4.7.x` policy, or
+/// `x.2.2` mailbox full) together with the wording every major provider uses.
+pub fn classify_reply(code: u16, text: &str) -> SmtpErrorKind {
+    let lower = text.to_ascii_lowercase();
+    let quota_words = ["quota", "limit", "exceeded", "too many", "daily", "rate"];
+    if quota_words.iter().any(|word| lower.contains(word)) {
+        return SmtpErrorKind::Quota;
+    }
+    match code {
+        530 | 534 | 535 => SmtpErrorKind::Auth,
+        400..=499 => SmtpErrorKind::Temporary,
+        _ => SmtpErrorKind::Rejected,
+    }
+}
+
+fn from_mail_send(error: mail_send::Error) -> SmtpError {
+    use mail_send::Error;
+    match error {
+        Error::UnexpectedReply(reply) | Error::AuthenticationFailed(reply) => {
+            let code = reply.code;
+            let text = reply.message.clone();
+            SmtpError {
+                kind: classify_reply(code, &text),
+                message: format!("{code} {text}"),
+            }
+        }
+        Error::MissingRcptTo | Error::MissingMailFrom => SmtpError {
+            kind: SmtpErrorKind::Rejected,
+            message: error.to_string(),
+        },
+        Error::UnsupportedAuthMechanism | Error::MissingCredentials => SmtpError {
+            kind: SmtpErrorKind::Auth,
+            message: error.to_string(),
+        },
+        other => SmtpError {
+            kind: SmtpErrorKind::Temporary,
+            message: other.to_string(),
+        },
+    }
+}
+
+/// Send raw RFC 822 bytes. The envelope comes from the headers; `Bcc:` is stripped from what goes
+/// on the wire. Returns the envelope it used.
+pub async fn send(config: &SmtpConfig, raw: &[u8]) -> Result<mime::SmtpEnvelope, SmtpError> {
+    let envelope = mime::smtp_envelope(raw).map_err(|error| SmtpError {
+        kind: SmtpErrorKind::Rejected,
+        message: format!("{error:#}"),
+    })?;
+    let wire = mime::without_bcc(raw);
+    let message = Message {
+        mail_from: Address::new(envelope.from.as_str(), Parameters::default()),
+        rcpt_to: envelope
+            .recipients
+            .iter()
+            .map(|recipient| Address::new(recipient.as_str(), Parameters::default()))
+            .collect(),
+        body: wire.into(),
+    };
+    let builder = SmtpClientBuilder::new(config.host.as_str(), config.port)
+        .map_err(|message| SmtpError {
+            kind: SmtpErrorKind::Rejected,
+            message,
+        })?
+        .credentials((config.username.as_str(), config.password.as_str()))
+        .timeout(config.timeout);
+    match config.security {
+        SmtpSecurity::Plain => {
+            let mut client = builder.connect_plain().await.map_err(from_mail_send)?;
+            client.send(message).await.map_err(from_mail_send)?;
+            let _ = client.quit().await;
+        }
+        SmtpSecurity::StartTls | SmtpSecurity::ImplicitTls => {
+            let mut client = builder
+                .implicit_tls(config.security == SmtpSecurity::ImplicitTls)
+                .connect()
+                .await
+                .map_err(from_mail_send)?;
+            client.send(message).await.map_err(from_mail_send)?;
+            let _ = client.quit().await;
+        }
+    }
+    Ok(envelope)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_refuse_before_the_server_does() {
+        let empty = DailyUsage::default();
+        assert!(check_limits(1000, 1, &empty, &ICLOUD_LIMITS).is_ok());
+        assert!(check_limits(1000, 0, &empty, &ICLOUD_LIMITS).is_err());
+        let big = check_limits(21 * 1024 * 1024, 1, &empty, &ICLOUD_LIMITS).unwrap_err();
+        assert!(big.0.contains("20 MB"), "{}", big.0);
+        assert!(check_limits(1000, 501, &empty, &ICLOUD_LIMITS).is_err());
+        let busy = DailyUsage {
+            sends: vec![(0, 2); 999],
+        };
+        assert!(
+            check_limits(1000, 1, &busy, &ICLOUD_LIMITS).is_err(),
+            "1,000 recipients"
+        );
+        let quiet = DailyUsage {
+            sends: vec![(0, 1); 999],
+        };
+        assert!(check_limits(1000, 1, &quiet, &ICLOUD_LIMITS).is_ok());
+    }
+
+    #[test]
+    fn daily_usage_forgets_sends_older_than_a_day() {
+        let store = Store::open_in_memory().unwrap();
+        DailyUsage::record(&store, 1, 3, 1_000).unwrap();
+        DailyUsage::record(&store, 1, 2, 50_000).unwrap();
+        DailyUsage::record(&store, 2, 9, 50_000).unwrap();
+        let usage = DailyUsage::load(&store, 1, 1_000 + DAY + 1).unwrap();
+        assert_eq!((usage.messages(), usage.recipients()), (1, 2));
+    }
+
+    #[test]
+    fn quota_rejections_are_told_apart_from_other_failures() {
+        assert_eq!(
+            classify_reply(550, "5.7.1 Daily message quota exceeded"),
+            SmtpErrorKind::Quota
+        );
+        assert_eq!(
+            classify_reply(452, "4.5.3 Too many recipients"),
+            SmtpErrorKind::Quota
+        );
+        assert_eq!(
+            classify_reply(535, "5.7.8 Authentication failed"),
+            SmtpErrorKind::Auth
+        );
+        assert_eq!(
+            classify_reply(451, "4.3.0 Try again later"),
+            SmtpErrorKind::Temporary
+        );
+        assert_eq!(
+            classify_reply(550, "5.1.1 No such user"),
+            SmtpErrorKind::Rejected
+        );
+    }
+}

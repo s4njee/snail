@@ -1,0 +1,351 @@
+//! Folder sync: one IMAP mailbox brought in line with the server (plan.md E4.13, E4.14, E4.23).
+//!
+//! **CONDSTORE + UID diff** (owner, 2026-12-03): flag changes come from `FETCH … (CHANGEDSINCE)`,
+//! new mail from `UID SEARCH UID <uidnext>:*`, and deletions from comparing the server's UID set
+//! with ours. QRESYNC would save the comparison, but no Rust crate issues it and the 30-day window
+//! keeps the UID set small enough that the round trip costs nothing that matters.
+//!
+//! Crash safety (E4.23) comes from ordering, not transactions: imports are idempotent (keyed by
+//! mailbox + UIDVALIDITY + UID), and the folder's cursor — UIDVALIDITY, HIGHESTMODSEQ, UIDNEXT — is
+//! written only after everything it vouches for is in the store. A pass killed at any point
+//! re-runs from the last committed cursor and converges.
+
+use std::collections::{HashMap, HashSet};
+
+use futures::TryStreamExt;
+use serde::{Deserialize, Serialize};
+
+use snail_core::mime;
+use snail_core::store::{NewMessage, ProviderRef, Store, SyncState};
+
+use super::session::{Connection, ImapResult, classify, imap_date, uid_set, with_timeout};
+
+/// `sync_state.kind` for IMAP folder cursors; `collection` is the mailbox name.
+pub const STATE_KIND: &str = "imap";
+
+/// Bodies fetched per `UID FETCH`. iCloud has no COMPRESS=DEFLATE (E4.19), so a batch is the raw
+/// size on the wire; twenty keeps one round trip well under the per-command timeout.
+const FETCH_BATCH: usize = 20;
+
+/// The part of the folder cursor `sync_state` has no column for.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Cursor {
+    uidnext: Option<u32>,
+}
+
+/// One stored mailbox to sync.
+#[derive(Clone, Debug)]
+pub struct Folder {
+    pub id: i64,
+    pub account_id: i64,
+    pub name: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FolderReport {
+    pub inserted: usize,
+    pub deleted: usize,
+    pub reflagged: usize,
+    /// UIDVALIDITY changed: every cached UID was discarded and the folder pulled again (E4.14).
+    pub uidvalidity_reset: bool,
+    /// More new mail is waiting than this pass's budget allowed.
+    pub more: bool,
+    /// This was the folder's first pull (or a full resync).
+    pub first: bool,
+}
+
+/// Sync one folder. `budget` caps how many bodies are fetched (shared across a pass's folders) and
+/// is decremented; `since` is the backfill window's start, as epoch seconds.
+pub async fn sync_folder(
+    conn: &mut Connection,
+    store: &Store,
+    folder: &Folder,
+    since: i64,
+    budget: &mut usize,
+    progress: &mut dyn FnMut(usize, usize),
+) -> anyhow::Result<FolderReport> {
+    let mut report = FolderReport::default();
+    let state = store.get_sync_state(folder.account_id, STATE_KIND, &folder.name)?;
+    let selected = conn.select(&folder.name).await?;
+    let uidvalidity = selected.uid_validity.unwrap_or_default();
+
+    let stale_epoch = state
+        .as_ref()
+        .and_then(|state| state.uidvalidity)
+        .is_some_and(|known| known != i64::from(uidvalidity));
+    let fresh = state
+        .as_ref()
+        .is_none_or(|state| state.full_resync_needed || stale_epoch);
+    let cursor: Cursor = state
+        .as_ref()
+        .filter(|_| !fresh)
+        .and_then(|state| state.cursor_json.as_deref())
+        .and_then(|json| serde_json::from_str(json).ok())
+        .unwrap_or_default();
+    let known_modseq = state
+        .as_ref()
+        .filter(|_| !fresh)
+        .and_then(|state| state.highest_modseq)
+        .map(|modseq| modseq as u64);
+    report.first = fresh;
+
+    // E4.14: a new UIDVALIDITY means every UID we hold for this folder names nothing. Rows still
+    // carrying an older epoch (from before a reset that was interrupted) go the same way. Rows
+    // with a local change in flight are spared; the change resolves them.
+    let rows = store.imap_rows(folder.id)?;
+    let stale: Vec<i64> = rows
+        .iter()
+        .filter(|row| row.uidvalidity != uidvalidity && !row.outstanding)
+        .map(|row| row.message_id)
+        .collect();
+    if !stale.is_empty() {
+        report.uidvalidity_reset = stale_epoch;
+        report.deleted += store.delete_imap_rows(&stale)?;
+    }
+    let local: HashMap<u32, snail_core::store::ImapRow> = rows
+        .into_iter()
+        .filter(|row| row.uidvalidity == uidvalidity)
+        .map(|row| (row.uid, row))
+        .collect();
+
+    // Deletions: whatever we hold that the server no longer lists. `n:*` always returns at least
+    // the highest UID in the folder, so the range is asked from our lowest one.
+    if let Some(lowest) = local.keys().min().copied() {
+        let on_server = conn.uid_search(&format!("UID {lowest}:*")).await?;
+        let gone: Vec<i64> = local
+            .values()
+            .filter(|row| !row.outstanding && !on_server.contains(&row.uid))
+            .map(|row| row.message_id)
+            .collect();
+        if !gone.is_empty() {
+            report.deleted += store.delete_imap_rows(&gone)?;
+        }
+    }
+
+    // Flags: only what changed since the last pass when CONDSTORE allows, otherwise everything we
+    // hold (cheap inside the 30-day window).
+    if let Some(lowest) = local.keys().min().copied() {
+        let query = match (conn.caps.condstore, known_modseq) {
+            (true, Some(modseq)) => format!("(UID FLAGS) (CHANGEDSINCE {modseq})"),
+            _ => "(UID FLAGS)".to_string(),
+        };
+        let changes: Vec<(u32, bool, bool)> = conn
+            .uid_fetch(&format!("{lowest}:*"), &query)
+            .await?
+            .into_iter()
+            .map(|fetched| (fetched.uid, !fetched.seen, fetched.flagged))
+            .collect();
+        for (uid, unread, starred) in changes {
+            let Some(row) = local.get(&uid) else { continue };
+            // A local change still on its way up wins over the server's stale view (E8.4).
+            if row.outstanding || (row.unread == unread && row.starred == starred) {
+                continue;
+            }
+            store.set_message_flags(row.message_id, unread, starred)?;
+            report.reflagged += 1;
+        }
+    }
+
+    // New mail: everything past the last UIDNEXT, or the backfill window on a first pull.
+    let candidates: HashSet<u32> = match (fresh, cursor.uidnext) {
+        (false, Some(uidnext)) => conn
+            .uid_search(&format!("UID {uidnext}:*"))
+            .await?
+            .into_iter()
+            .filter(|uid| *uid >= uidnext)
+            .collect(),
+        _ => {
+            conn.uid_search(&format!("SINCE {}", imap_date(since)))
+                .await?
+        }
+    };
+    let mut wanted: Vec<u32> = candidates
+        .into_iter()
+        .filter(|uid| !local.contains_key(uid))
+        .collect();
+    // Newest first, so a slow first pull shows today's mail before last month's.
+    wanted.sort_unstable_by(|left, right| right.cmp(left));
+    let total = wanted.len();
+    if wanted.len() > *budget {
+        wanted.truncate(*budget);
+        report.more = true;
+    }
+    *budget -= wanted.len();
+
+    let mut done = 0;
+    for chunk in wanted.chunks(FETCH_BATCH) {
+        let fetched = conn
+            .uid_fetch(&uid_set(chunk), "(UID FLAGS INTERNALDATE BODY.PEEK[])")
+            .await?;
+        for message in fetched {
+            let Some(raw) = message.body.as_deref() else {
+                continue;
+            };
+            if import(
+                store,
+                folder,
+                uidvalidity,
+                message.uid,
+                raw,
+                !message.seen,
+                message.flagged,
+                message.internal_date,
+            )? {
+                report.inserted += 1;
+            }
+        }
+        done += chunk.len();
+        store.recount_mailbox(folder.id)?;
+        progress(done, total);
+    }
+
+    // The cursor goes last (E4.23). UIDNEXT only advances once every new message below it is
+    // stored; HIGHESTMODSEQ and UIDVALIDITY are safe to record as soon as the flags are applied.
+    let complete = !report.more;
+    let uidnext = if complete {
+        selected.uid_next.or(cursor.uidnext)
+    } else {
+        cursor.uidnext
+    };
+    store.set_sync_state(&SyncState {
+        account_id: folder.account_id,
+        kind: STATE_KIND.into(),
+        collection: folder.name.clone(),
+        cursor_json: Some(serde_json::to_string(&Cursor { uidnext })?),
+        uidvalidity: Some(i64::from(uidvalidity)),
+        highest_modseq: if fresh && !complete {
+            // A first pull cut short has not seen every flag in the folder yet.
+            None
+        } else {
+            selected.highest_modseq.map(|modseq| modseq as i64)
+        },
+        // A first pull is only finished when its whole window is in.
+        full_resync_needed: fresh && !complete,
+        last_sync: Some(now()),
+        ..Default::default()
+    })?;
+    store.recount_mailbox(folder.id)?;
+    Ok(report)
+}
+
+/// Store one fetched message. Returns whether it was new.
+#[allow(clippy::too_many_arguments)]
+pub fn import(
+    store: &Store,
+    folder: &Folder,
+    uidvalidity: u32,
+    uid: u32,
+    raw: &[u8],
+    unread: bool,
+    starred: bool,
+    internal_date: Option<i64>,
+) -> anyhow::Result<bool> {
+    if store.imap_message_exists(folder.id, uid, uidvalidity)? {
+        return Ok(false);
+    }
+    let parsed = match mime::parse_raw(raw) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            // One unparseable message must not wedge the folder: keep it, with what we know.
+            log::warn!("{} UID {uid}: {error:#}", folder.name);
+            mime::ParsedMessage::default()
+        }
+    };
+    if let Some(message_id) = parsed.message_id.as_deref() {
+        // Our own sent message's local stand-in, now that the real copy has arrived (E7.11).
+        store.delete_sent_placeholder(folder.account_id, message_id)?;
+    }
+    let ancestors: Vec<String> = parsed
+        .references
+        .iter()
+        .flat_map(|references| references.split_whitespace())
+        .chain(parsed.in_reply_to.as_deref())
+        .map(mime::normalize_id)
+        .filter(|id| !id.is_empty())
+        .collect();
+    let thread_id = match store.thread_for_references(folder.account_id, &ancestors)? {
+        Some(thread) => thread,
+        None => store.ensure_thread(folder.account_id, None, parsed.subject.as_deref())?,
+    };
+    let raw_hash = store.cache().put(raw)?;
+    store.insert_message_if_new(&NewMessage {
+        account_id: folder.account_id,
+        mailbox_id: Some(folder.id),
+        thread_id: Some(thread_id),
+        provider: Some(ProviderRef::Imap {
+            uid,
+            uidvalidity,
+            modseq: None,
+        }),
+        message_id: parsed.message_id,
+        in_reply_to: parsed.in_reply_to,
+        references: parsed.references,
+        subject: parsed.subject,
+        from_name: parsed.from_name,
+        from_addr: parsed.from_addr,
+        to_json: Some(serde_json::to_string(&parsed.to)?),
+        date: parsed.date.or(internal_date),
+        preview: parsed.preview,
+        unread,
+        starred,
+        has_attachments: !parsed.attachments.is_empty(),
+        body_text: parsed.plain.map(|plain| mime::search_text(&plain)),
+        raw_hash: Some(raw_hash),
+        ..Default::default()
+    })
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Every selectable mailbox on the server, with its kind (E4.18: special-use first, then name).
+pub async fn list_folders(conn: &mut Connection) -> ImapResult<Vec<(String, String)>> {
+    let timeout = conn.config.timeout;
+    let names = with_timeout(
+        timeout,
+        async {
+            let stream = conn
+                .session
+                .list(None, Some("*"))
+                .await
+                .map_err(|error| classify(error, "LIST"))?;
+            stream
+                .try_collect::<Vec<_>>()
+                .await
+                .map_err(|error| classify(error, "LIST"))
+        },
+        "LIST",
+    )
+    .await??;
+    let mut folders = Vec::new();
+    for name in names {
+        use async_imap::types::NameAttribute;
+        if name
+            .attributes()
+            .iter()
+            .any(|attribute| matches!(attribute, NameAttribute::NoSelect))
+        {
+            continue;
+        }
+        let attributes: Vec<String> = name
+            .attributes()
+            .iter()
+            .map(|attribute| match attribute {
+                NameAttribute::Sent => "\\Sent".to_string(),
+                NameAttribute::Trash => "\\Trash".to_string(),
+                NameAttribute::Drafts => "\\Drafts".to_string(),
+                NameAttribute::Archive => "\\Archive".to_string(),
+                NameAttribute::Junk => "\\Junk".to_string(),
+                NameAttribute::All => "\\All".to_string(),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        let kind = snail_core::providers::imap::resolve_kind(name.name(), &attributes);
+        folders.push((name.name().to_string(), kind.as_str().to_string()));
+    }
+    Ok(folders)
+}

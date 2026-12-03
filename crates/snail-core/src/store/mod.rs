@@ -46,12 +46,35 @@ pub struct NewMessage {
     pub date: Option<i64>,
     pub preview: Option<String>,
     pub unread: bool,
+    /// Gmail `STARRED` / IMAP `\Flagged`.
+    pub starred: bool,
     pub has_attachments: bool,
     pub body_hash: Option<String>,
     pub raw_hash: Option<String>,
     pub labels_json: Option<String>,
     /// The plain-text body, for the FTS index (E9.1). Derived from the cached raw message.
     pub body_text: Option<String>,
+}
+
+/// Where an IMAP message lives (see [`Store::imap_location`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImapLocation {
+    pub server_folder: String,
+    pub uid: u32,
+    pub uidvalidity: u32,
+    pub local_folder: String,
+}
+
+/// One stored IMAP message, as the folder sync compares it with the server (E4.13).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImapRow {
+    pub message_id: i64,
+    pub uid: u32,
+    pub uidvalidity: u32,
+    pub unread: bool,
+    pub starred: bool,
+    /// A local change is still queued for this row.
+    pub outstanding: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -391,10 +414,12 @@ impl Store {
                     imap_uid, imap_uidvalidity, imap_modseq,
                     message_id, in_reply_to, references_header,
                     subject, from_name, from_addr, to_json, date,
-                    preview, unread, has_attachments, body_hash, raw_hash, labels_json, body_text
+                    preview, unread, has_attachments, body_hash, raw_hash, labels_json, body_text,
+                    starred
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-                    ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25
+                    ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25,
+                    ?26
                  )",
                 params![
                     message.account_id,
@@ -422,9 +447,20 @@ impl Store {
                     message.raw_hash,
                     message.labels_json,
                     message.body_text,
+                    message.starred as i64,
                 ],
             )?;
-            Ok(conn.last_insert_rowid())
+            let id = conn.last_insert_rowid();
+            if provider == "imap" {
+                // The folder this UID belongs to on the server is the one it was fetched from.
+                conn.execute(
+                    "UPDATE message SET imap_mailbox =
+                        (SELECT name FROM mailbox WHERE mailbox.id = message.mailbox_id)
+                     WHERE id = ?1",
+                    [id],
+                )?;
+            }
+            Ok(id)
         })
     }
 
@@ -632,15 +668,7 @@ impl Store {
                 _ => None,
             };
             if let Some(name) = &target {
-                tx.execute(
-                    "INSERT OR IGNORE INTO mailbox (account_id, name, kind) VALUES (?1, ?2, ?3)",
-                    params![account_id, name, kind_for_name(name)],
-                )?;
-                let mailbox_id: i64 = tx.query_row(
-                    "SELECT id FROM mailbox WHERE account_id = ?1 AND name = ?2",
-                    params![account_id, name],
-                    |row| row.get(0),
-                )?;
+                let mailbox_id = resolve_target_mailbox(tx, account_id, name)?;
                 tx.execute(
                     "UPDATE message SET mailbox_id = ?2 WHERE id = ?1",
                     params![message_id, mailbox_id],
@@ -1166,7 +1194,11 @@ impl Store {
             }
             Some(ProviderRef::Imap {
                 uid, uidvalidity, ..
-            }) if self.imap_message_exists(message.account_id, *uid, *uidvalidity)? => {
+            }) if message.mailbox_id.is_some_and(|mailbox| {
+                self.imap_message_exists(mailbox, *uid, *uidvalidity)
+                    .unwrap_or(false)
+            }) =>
+            {
                 return Ok(false);
             }
             _ => {}
@@ -1186,15 +1218,187 @@ impl Store {
         })
     }
 
-    pub fn imap_message_exists(&self, account_id: i64, uid: u32, uidvalidity: u32) -> Result<bool> {
+    /// Whether this mailbox already holds the message a server UID names (E4.13). A UID is only
+    /// meaningful inside its mailbox and UIDVALIDITY epoch, so all three form the key (schema v10).
+    pub fn imap_message_exists(&self, mailbox_id: i64, uid: u32, uidvalidity: u32) -> Result<bool> {
         self.with_db(|conn| {
             let count: i64 = conn.query_row(
                 "SELECT count(*) FROM message
-                 WHERE account_id = ?1 AND provider = 'imap' AND imap_uid = ?2 AND imap_uidvalidity = ?3",
-                params![account_id, uid as i64, uidvalidity as i64],
+                 WHERE mailbox_id = ?1 AND provider = 'imap' AND imap_uid = ?2
+                   AND imap_uidvalidity = ?3",
+                params![mailbox_id, uid as i64, uidvalidity as i64],
                 |row| row.get(0),
             )?;
             Ok(count > 0)
+        })
+    }
+
+    /// A small value kept in `meta` (bookkeeping that needs no table of its own).
+    pub fn meta(&self, key: &str) -> Result<Option<String>> {
+        use rusqlite::OptionalExtension as _;
+        self.with_db(|conn| {
+            Ok(conn
+                .query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| {
+                    row.get(0)
+                })
+                .optional()?)
+        })
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.with_db(|conn| {
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Every IMAP row whose UID belongs to this server folder. Rows a local triage just moved
+    /// in still name their source folder and are not listed; rows with a change still queued are
+    /// marked, so the sync leaves them alone until it reaches the server (E8.4).
+    pub fn imap_rows(&self, mailbox_id: i64) -> Result<Vec<ImapRow>> {
+        self.with_db(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT m.id, m.imap_uid, m.imap_uidvalidity, m.unread, m.starred,
+                        EXISTS (SELECT 1 FROM pending_op p
+                                WHERE p.target_kind = 'message' AND p.target_id = m.id
+                                  AND p.state IN ('pending', 'failed'))
+                 FROM message m JOIN mailbox b ON b.id = ?1
+                 WHERE m.account_id = b.account_id AND m.provider = 'imap'
+                   AND m.imap_uid IS NOT NULL
+                   AND (m.imap_mailbox = b.name
+                        OR (m.imap_mailbox IS NULL AND m.mailbox_id = b.id))",
+            )?;
+            let rows = statement.query_map([mailbox_id], |row| {
+                Ok(ImapRow {
+                    message_id: row.get(0)?,
+                    uid: row.get::<_, i64>(1)? as u32,
+                    uidvalidity: row.get::<_, Option<i64>>(2)?.unwrap_or(0) as u32,
+                    unread: row.get::<_, i64>(3)? != 0,
+                    starred: row.get::<_, i64>(4)? != 0,
+                    outstanding: row.get::<_, i64>(5)? != 0,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
+    /// Where an IMAP message is, both sides: the server folder its UID belongs to, the UID and
+    /// UIDVALIDITY, and the folder the row is filed in locally. The two folders differ while a
+    /// local move is on its way up.
+    pub fn imap_location(&self, message_id: i64) -> Result<Option<ImapLocation>> {
+        use rusqlite::OptionalExtension as _;
+        self.with_db(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT COALESCE(m.imap_mailbox, b.name), m.imap_uid, m.imap_uidvalidity,
+                            b.name
+                     FROM message m LEFT JOIN mailbox b ON b.id = m.mailbox_id
+                     WHERE m.id = ?1 AND m.provider = 'imap' AND m.imap_uid IS NOT NULL",
+                    [message_id],
+                    |row| {
+                        Ok(ImapLocation {
+                            server_folder: row.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                            uid: row.get::<_, i64>(1)? as u32,
+                            uidvalidity: row.get::<_, Option<i64>>(2)?.unwrap_or(0) as u32,
+                            local_folder: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                        })
+                    },
+                )
+                .optional()?)
+        })
+    }
+
+    /// Where a message is on the server after a move (UIDPLUS `COPYUID`, E4.19).
+    pub fn set_imap_location(
+        &self,
+        message_id: i64,
+        folder: &str,
+        uid: u32,
+        uidvalidity: u32,
+    ) -> Result<()> {
+        self.with_db(|conn| {
+            conn.execute(
+                "UPDATE message SET imap_mailbox = ?2, imap_uid = ?3, imap_uidvalidity = ?4
+                 WHERE id = ?1",
+                params![message_id, folder, uid as i64, uidvalidity as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Server flag state for a row (E4.13). Callers skip rows with outstanding local changes.
+    pub fn set_message_flags(&self, message_id: i64, unread: bool, starred: bool) -> Result<()> {
+        self.with_db(|conn| {
+            conn.execute(
+                "UPDATE message SET unread = ?2, starred = ?3 WHERE id = ?1",
+                params![message_id, unread as i64, starred as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Delete IMAP rows by message id, never one with a local change still on its way up.
+    pub fn delete_imap_rows(&self, message_ids: &[i64]) -> Result<usize> {
+        self.transaction(|tx| {
+            let mut deleted = 0;
+            for id in message_ids {
+                deleted += tx.execute(
+                    "DELETE FROM message WHERE id = ?1 AND provider = 'imap'
+                       AND NOT EXISTS (SELECT 1 FROM pending_op p
+                                       WHERE p.target_kind = 'message' AND p.target_id = ?1
+                                         AND p.state IN ('pending', 'failed'))",
+                    [id],
+                )?;
+            }
+            Ok(deleted)
+        })
+    }
+
+    /// The thread an incoming message joins: the thread of the nearest ancestor we hold, by the
+    /// `In-Reply-To` and `References` ids (E8.1). IMAP has no server thread id, so without this
+    /// every iCloud reply would sit in a thread of its own.
+    pub fn thread_for_references(
+        &self,
+        account_id: i64,
+        ancestors: &[String],
+    ) -> Result<Option<i64>> {
+        use rusqlite::OptionalExtension as _;
+        self.with_db(|conn| {
+            for id in ancestors.iter().rev() {
+                let thread: Option<Option<i64>> = conn
+                    .query_row(
+                        "SELECT thread_id FROM message
+                         WHERE account_id = ?1 AND message_id = ?2 AND thread_id IS NOT NULL
+                         LIMIT 1",
+                        params![account_id, id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(Some(thread)) = thread {
+                    return Ok(Some(thread));
+                }
+            }
+            Ok(None)
+        })
+    }
+
+    /// The account's mailbox of a kind (`inbox`, `sent`, `trash`, …), if it has one. iCloud's are
+    /// `Sent Messages` and `Deleted Messages`, so the fixed names are not enough to find them.
+    pub fn mailbox_by_kind(&self, account_id: i64, kind: &str) -> Result<Option<(i64, String)>> {
+        use rusqlite::OptionalExtension as _;
+        self.with_db(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT id, name FROM mailbox WHERE account_id = ?1 AND kind = ?2
+                     ORDER BY id LIMIT 1",
+                    params![account_id, kind],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?)
         })
     }
 
@@ -2857,6 +3061,35 @@ fn like_pattern(value: &str) -> String {
     pattern
 }
 
+/// The mailbox a triage target names. The five fixed names (`Archive`, `Trash`, …) mean "the
+/// account's mailbox of that kind", which for iCloud is `Deleted Messages` rather than a new local
+/// folder called `Trash` that the server has never heard of. Anything else is a folder by name.
+fn resolve_target_mailbox(tx: &rusqlite::Transaction, account_id: i64, name: &str) -> Result<i64> {
+    use rusqlite::OptionalExtension as _;
+    const FIXED: [&str; 5] = ["Inbox", "Sent", "Drafts", "Archive", "Trash"];
+    if let Some(&fixed) = FIXED.iter().find(|fixed| fixed.eq_ignore_ascii_case(name)) {
+        let by_kind: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM mailbox WHERE account_id = ?1 AND kind = ?2 ORDER BY id LIMIT 1",
+                params![account_id, kind_for_name(fixed)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(id) = by_kind {
+            return Ok(id);
+        }
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO mailbox (account_id, name, kind) VALUES (?1, ?2, ?3)",
+        params![account_id, name, kind_for_name(name)],
+    )?;
+    Ok(tx.query_row(
+        "SELECT id FROM mailbox WHERE account_id = ?1 AND name = ?2",
+        params![account_id, name],
+        |row| row.get(0),
+    )?)
+}
+
 fn kind_for_name(name: &str) -> &'static str {
     match name.to_ascii_lowercase().as_str() {
         "inbox" => "inbox",
@@ -4074,6 +4307,120 @@ mod tests {
         assert!(
             offenders.is_empty(),
             "view modules must not reach the store directly (use a model): {offenders:?}"
+        );
+    }
+    fn icloud_with_inbox() -> (Store, i64, i64) {
+        let store = Store::open_in_memory().unwrap();
+        let account = store
+            .insert_account("icloud", "me@icloud.com", None, 0)
+            .unwrap();
+        let inbox = store.ensure_mailbox(account, "INBOX", "inbox").unwrap();
+        store
+            .ensure_mailbox(account, "Deleted Messages", "trash")
+            .unwrap();
+        store.ensure_mailbox(account, "Archive", "archive").unwrap();
+        (store, account, inbox)
+    }
+
+    fn imap_message(account: i64, mailbox: i64, uid: u32, message_id: &str) -> NewMessage {
+        NewMessage {
+            account_id: account,
+            mailbox_id: Some(mailbox),
+            provider: Some(ProviderRef::Imap {
+                uid,
+                uidvalidity: 7,
+                modseq: None,
+            }),
+            message_id: Some(message_id.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn trashing_an_icloud_message_files_it_in_deleted_messages() {
+        let (store, account, inbox) = icloud_with_inbox();
+        let message = store
+            .insert_message(&imap_message(account, inbox, 1, "<a@x>"))
+            .unwrap();
+        store
+            .apply_triage(message, &crate::triage::TriageAction::Trash, "k1", 10)
+            .unwrap();
+        let (trash, _) = store.mailbox_by_kind(account, "trash").unwrap().unwrap();
+        assert_eq!(store.message_mailbox(message).unwrap(), Some(trash));
+        assert!(
+            store.mailbox_id(account, "Trash").unwrap().is_none(),
+            "no local-only Trash folder is invented"
+        );
+    }
+
+    #[test]
+    fn imap_rows_mark_outstanding_changes_and_deletion_spares_them() {
+        let (store, account, inbox) = icloud_with_inbox();
+        let kept = store
+            .insert_message(&imap_message(account, inbox, 1, "<a@x>"))
+            .unwrap();
+        let gone = store
+            .insert_message(&imap_message(account, inbox, 2, "<b@x>"))
+            .unwrap();
+        store
+            .apply_triage(kept, &crate::triage::TriageAction::MarkRead(true), "k", 10)
+            .unwrap();
+        let rows = store.imap_rows(inbox).unwrap();
+        assert!(
+            rows.iter()
+                .any(|row| row.message_id == kept && row.outstanding)
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.message_id == gone && !row.outstanding)
+        );
+        assert_eq!(store.delete_imap_rows(&[kept, gone]).unwrap(), 1);
+        assert!(store.message(kept).unwrap().is_some());
+        assert!(store.message(gone).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_reply_joins_its_parents_thread_by_headers() {
+        let (store, account, inbox) = icloud_with_inbox();
+        let thread = store.ensure_thread(account, None, Some("Plans")).unwrap();
+        store
+            .insert_message(&NewMessage {
+                thread_id: Some(thread),
+                ..imap_message(account, inbox, 1, "<root@x>")
+            })
+            .unwrap();
+        assert_eq!(
+            store
+                .thread_for_references(account, &["<root@x>".into(), "<unknown@x>".into()])
+                .unwrap(),
+            Some(thread)
+        );
+        assert_eq!(
+            store
+                .thread_for_references(account, &["<unknown@x>".into()])
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn the_same_uid_in_two_folders_is_two_messages() {
+        let (store, account, inbox) = icloud_with_inbox();
+        let (archive, _) = store.mailbox_by_kind(account, "archive").unwrap().unwrap();
+        assert!(
+            store
+                .insert_message_if_new(&imap_message(account, inbox, 5, "<a@x>"))
+                .unwrap()
+        );
+        assert!(
+            store
+                .insert_message_if_new(&imap_message(account, archive, 5, "<b@x>"))
+                .unwrap()
+        );
+        assert!(
+            !store
+                .insert_message_if_new(&imap_message(account, inbox, 5, "<a@x>"))
+                .unwrap()
         );
     }
 }

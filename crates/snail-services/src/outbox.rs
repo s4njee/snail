@@ -73,7 +73,10 @@ pub fn drain_sends_for(
             }
             Err(error) => {
                 let message = format!("{error:#}");
-                if op.attempts + 1 >= MAX_ATTEMPTS {
+                let terminal = error
+                    .downcast_ref::<snail_core::providers::TerminalSendError>()
+                    .is_some();
+                if terminal || op.attempts + 1 >= MAX_ATTEMPTS {
                     store.set_op_state(op.id, "dead", Some(&message), now)?;
                     report.dead += 1;
                 } else {
@@ -90,7 +93,11 @@ pub fn drain_sends_for(
 /// must not turn a delivered send into a retry.
 fn record_sent_copy(store: &Store, account_id: i64, raw: &[u8], now: i64) -> Result<()> {
     let parsed = snail_core::mime::parse_raw(raw).ok();
-    let mailbox = store.ensure_mailbox(account_id, "Sent", "sent")?;
+    // The account's own Sent folder (iCloud's is `Sent Messages`), not a second local one.
+    let mailbox = match store.mailbox_by_kind(account_id, "sent")? {
+        Some((id, _)) => id,
+        None => store.ensure_mailbox(account_id, "Sent", "sent")?,
+    };
     let hash = store.cache().put(raw)?;
     let message = NewMessage {
         account_id,
@@ -100,6 +107,13 @@ fn record_sent_copy(store: &Store, account_id: i64, raw: &[u8], now: i64) -> Res
             thread_id: None,
             history_id: None,
         }),
+        // The Message-ID is how the real copy finds and replaces this stand-in when the
+        // provider's Sent folder syncs (`Store::delete_sent_placeholder`).
+        message_id: parsed.as_ref().and_then(|parsed| parsed.message_id.clone()),
+        in_reply_to: parsed
+            .as_ref()
+            .and_then(|parsed| parsed.in_reply_to.clone()),
+        references: parsed.as_ref().and_then(|parsed| parsed.references.clone()),
         subject: parsed.as_ref().and_then(|parsed| parsed.subject.clone()),
         from_name: parsed.as_ref().and_then(|parsed| parsed.from_name.clone()),
         from_addr: parsed.as_ref().and_then(|parsed| parsed.from_addr.clone()),

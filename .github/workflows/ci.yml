@@ -71,6 +71,33 @@ jobs:
       - name: cargo test --workspace
         run: cargo test --workspace --locked
 
+  # E4: iCloud-shaped IMAP sync against a real server (Dovecot in Docker with iCloud's folder
+  # names), including the kill-mid-sync convergence test E4.23 asks for. Linux only: it needs
+  # Docker, and the protocol code is the same on every platform.
+  imap:
+    name: IMAP sync (Dovecot)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.97.1"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: System dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libssl-dev libdbus-1-dev pkg-config
+
+      - name: Start the IMAP test server
+        run: scripts/imap-test/run.sh
+
+      - name: cargo test --test imap_dovecot
+        run: cargo test -p snail-services --test imap_dovecot --locked -- --ignored --test-threads 4
+
   # The spikes are separate workspaces with their own lockfiles, so they get their own build. They
   # only need to compile here; the interactive verdicts are recorded in spikes/RESULTS.md.
   spikes:

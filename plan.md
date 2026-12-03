@@ -757,8 +757,13 @@ boundary sits above this epic.*
 end on 2026-09-21: a 669,883-message account, 150 messages of the last 30 days **filed into
 Inbox/Sent by their Gmail labels** with threads and mailbox counters, raw MIME cached, head taken
 before enumerating (4.2), and retry-with-backoff surviving a **real per-user quota 403** (4.8/E16.4).
-Remaining: applying history records incrementally to the store (4.7), the IMAP client
-(4.10–4.17, 4.19–4.21), SMTP send, and the kill-safety tests (4.23/4.24).*
+**iCloud over IMAP and SMTP landed 2026-12-03** (`snail-services::imap`, `icloud_mail`, `smtp`):
+folder sync on CONDSTORE + a UID diff, UIDVALIDITY resets, triage pushed with COPY + STORE +
+UID EXPUNGE, SMTP send with client-side limits and a checked sent copy, IDLE on the Inbox, and a
+kill-mid-sync convergence test. Everything is exercised against Dovecot configured with iCloud's
+folder names (`scripts/imap-test`, `tests/imap_dovecot.rs`, the CI `imap` job). **Not yet checked
+against a live iCloud account**: the sent-copy behaviour and the quota reply code are handled
+without assuming either (see 4.17, 4.20), but a live send is still the confirmation E0.4 owes.*
 
 **Gmail (REST):**
 - [x] 4.1 — `MailProvider` trait: `list_changes(cursor) -> Changes`, `fetch_messages(ids) -> Vec<Raw>`,
@@ -797,10 +802,12 @@ Remaining: applying history records incrementally to the store (4.7), the IMAP c
       A 404 can also arrive mid-pagination as the window slides. Both abandon the chain without
       committing and schedule a full resync. Match on the body's `error.errors[].reason` too, since
       404 is otherwise indistinguishable from an ordinary not-found.
-- [ ] 4.7 — Apply history record types correctly: `messagesAdded`, `messagesDeleted` (permanent
+- [x] 4.7 — Apply history record types correctly: `messagesAdded`, `messagesDeleted` (permanent
       expunge only — **not** trash), `labelsAdded`, `labelsRemoved`. Trash and untrash arrive as
       label changes of `TRASH`. Label-change records carry `labelIds` inline, so they need no
-      follow-up fetch at all.
+      follow-up fetch at all. *(Done: `GmailClient::apply_changes`, covered by
+      `history_parses_every_record_type` and
+      `history_records_refile_delete_and_respect_pending_local_changes`.)*
 - [x] 4.8 — Rate-limit handling against the **current** (post-2026-05-01) quota model: 6,000
       units/min/user, 1.2M/min/project, and an 80M/day project ceiling that cannot be raised.
       Retryable is 403 with `domain == "usageLimits"`, 429, and 5xx; 403 `domainPolicy` is terminal
@@ -812,18 +819,24 @@ Remaining: applying history records incrementally to the store (4.7), the IMAP c
       second half, which is easy to miss and expensive on a raw-MIME backfill.
 
 **iCloud (IMAP):**
-- [ ] 4.10 — IMAP client on `async-imap` (tokio feature; the default is async-std). Chosen over the
+- [x] 4.10 — IMAP client on `async-imap` (tokio feature; the default is async-std). Chosen over the
       `imap` crate, which is on a 19-month-old alpha and whose README asks for maintainers.
-- [ ] 4.11 — **XOAUTH2/OAUTHBEARER is not needed here** (iCloud uses app passwords), but note for
+      *(Done: `imap::session`. **Caveat found in testing:** `async-imap`'s SEARCH, FETCH and SELECT
+      parsers return `Ok` with whatever they had read when the connection drops or the server
+      answers `NO` — an empty UID set that a deletion check would act on. Everything the sync
+      acts on goes through strict `Connection::{select, uid_search, uid_fetch}`, which require
+      the tagged OK.)*
+- [x] 4.11 — **XOAUTH2/OAUTHBEARER is not needed here** (iCloud uses app passwords), but note for
       the record that no IMAP crate ships either mechanism — they expose a generic `Authenticator`
       trait. Irrelevant for iCloud; relevant if Gmail-over-IMAP ever becomes the fallback from 3.2.
-- [ ] 4.12 — **Re-issue `CAPABILITY` after authentication.** iCloud advertises only
+      *(Noted; nothing to build. SMTP's `mail-send` does ship both, see 4.17.)*
+- [x] 4.12 — **Re-issue `CAPABILITY` after authentication.** iCloud advertises only
       `XAPPLEPUSHSERVICE IMAP4 IMAP4rev1 SASL-IR AUTH=ATOKEN AUTH=PLAIN` in the pre-auth greeting,
       and only reveals `IDLE`, `CONDSTORE`, `QRESYNC`, `UIDPLUS`, `NAMESPACE` and the rest *after*
       login. A client that caches the greeting concludes iCloud has no IDLE and silently falls back
       to polling — this is exactly the bug Thunderbird shipped until version 80. Build it in from
-      the first connection.
-- [ ] 4.13 — Incremental sync via CONDSTORE/QRESYNC, with two independent problems to solve:
+      the first connection. *(Done: `Connection::open` reads capabilities only after LOGIN.)*
+- [x] 4.13 — Incremental sync via CONDSTORE/QRESYNC, with two independent problems to solve:
       **(a) the server side** — verified 2026-09-21 (E0.4): `ENABLE CONDSTORE` **and**
       `SELECT INBOX (CONDSTORE)` both return OK, so the parameter form is available and the old
       `BAD Unexpected extra arguments` claim is stale; **(b) the client side** — no maintained async
@@ -831,21 +844,34 @@ Remaining: applying history records incrementally to the store (4.7), the IMAP c
       crate parses the responses but cannot issue the commands). `async-imap` does expose a raw
       escape hatch (`Session::run_command` + `read_response`), confirmed in E0.4. Either issue raw
       commands for QRESYNC, or accept CONDSTORE-only and detect deletions by periodic UID
-      resynchronization. **Decision still needed** — the escape hatch exists, so QRESYNC is on the
-      table.
-- [ ] 4.14 — `UIDVALIDITY` change = the mailbox identity changed = discard every cached UID for it
-      and resync. Rare, catastrophic if mishandled, trivial if handled.
-- [ ] 4.15 — IMAP IDLE for push on the selected mailbox, with a periodic re-issue (servers drop
+      resynchronization. **Decided (owner, 2026-12-03): CONDSTORE + UID diff.** Flags come from
+      `FETCH (CHANGEDSINCE)`, new mail from `UID SEARCH UID <uidnext>:*`, deletions from comparing
+      the server's UID set with ours; the 30-day window keeps that set small. *(Done:
+      `imap::folder::sync_folder`; IMAP rows are keyed by mailbox + UIDVALIDITY + UID from schema
+      v10, since a UID is only unique within its folder, and carry the server folder their UID
+      belongs to so a flag change during a pending move reaches the right place.)*
+- [x] 4.14 — `UIDVALIDITY` change = the mailbox identity changed = discard every cached UID for it
+      and resync. Rare, catastrophic if mishandled, trivial if handled. *(Done: rows of the old
+      epoch are dropped — except ones with a local change in flight — and the folder is pulled
+      again; pushes refuse to act on a UID from an older epoch.)*
+- [x] 4.15 — IMAP IDLE for push on the selected mailbox, with a periodic re-issue (servers drop
       idle connections) and a polling fallback. Idle only covers one mailbox per connection, so
-      Inbox gets IDLE and everything else gets polled.
-- [ ] 4.16 — Connection pooling with a low ceiling and a reconnect/backoff policy; servers count
-      connections and get unhappy.
-- [ ] 4.17 — SMTP send via `mail-send` (Apache-2.0/MIT, and it supports XOAUTH2 **and**
+      Inbox gets IDLE and everything else gets polled. *(Done: `imap::IdleWatcher`, renewed every
+      10 minutes, on EXAMINE so it never clears `\Recent`; `SyncHub` turns its signal into an
+      immediate sync of that account.)*
+- [x] 4.16 — Connection pooling with a low ceiling and a reconnect/backoff policy; servers count
+      connections and get unhappy. *(Done: `ConnectionBudget` (3 per account: sync, IDLE, spare),
+      the sync connection kept between passes and NOOP-checked before reuse, `Backoff` from 5 s
+      doubling to 5 min, and one fresh connection per folder before a pass gives up.)*
+- [x] 4.17 — SMTP send via `mail-send` (Apache-2.0/MIT, and it supports XOAUTH2 **and**
       OAUTHBEARER, which `lettre` does not) over implicit TLS on 465 or STARTTLS on 587. Note that
       IMAP does not normally file the sent copy for you, so append to `Sent Messages` explicitly —
       **but verify first whether iCloud already files it server-side** (E0.4), because doing both
       gives the user duplicate sent mail. Gmail's REST `messages.send` files it automatically. This
-      is a real behavioural difference the trait must hide.
+      is a real behavioural difference the trait must hide. *(Done: `smtp::send` (envelope from
+      To/Cc/Bcc, `Bcc:` stripped from the wire copy) behind `MailProvider::send`. Rather than
+      guess iCloud's filing, Snail looks for the Message-ID in `Sent Messages` for a few seconds
+      and appends only if it is not there.)*
 - [x] 4.18 — Folder mapping **by name, not by flag**: verified 2026-09-21 (E0.4), iCloud **does**
       advertise SPECIAL-USE on two of the five — `Sent Messages [\Sent]` and `Deleted Messages
       [\Trash]` — so flag discovery covers those, but `Archive`, `Junk`, `Notes` and `Drafts` carry
@@ -853,28 +879,40 @@ Remaining: applying history records incrementally to the store (4.7), the IMAP c
       `Deleted Messages`, not `Sent` and `Trash`; INBOX is `[\NoInferiors]`. Query `NAMESPACE` at
       runtime for the delimiter and prefix rather than guessing, map onto the handoff's five fixed
       mailboxes, and expose a user-editable override.
-- [ ] 4.19 — iCloud also lacks **MOVE** (RFC 6851), so a move is `COPY` + `STORE \Deleted` +
+- [x] 4.19 — iCloud also lacks **MOVE** (RFC 6851), so a move is `COPY` + `STORE \Deleted` +
       `UID EXPUNGE`, which UIDPLUS makes safe. And it lacks **COMPRESS=DEFLATE**, so a backfill is
-      uncompressed on the wire — budget accordingly.
-- [ ] 4.20 — iCloud limits, enforced client-side so the user gets a useful message instead of a
+      uncompressed on the wire — budget accordingly. *(Done: `imap::ops`; `UID MOVE` where
+      advertised, and `COPYUID` re-points the row so the destination's sync does not import it
+      twice. Bodies are fetched 20 at a time.)*
+- [x] 4.20 — iCloud limits, enforced client-side so the user gets a useful message instead of a
       server rejection: **1,000 messages/day, 1,000 recipients/day, 500 recipients/message, 20 MB
       per message**. Apple does not document the SMTP status code for quota exceedance — capture it
       empirically (E0.4) so "over quota, retry tomorrow" is distinguishable from a permanent
       failure. **Never retry a quota rejection in a loop**; Apple's terms allow suspension for load
-      caused *unintentionally*.
-- [ ] 4.21 — Conservative connection pool (default 2–4). Apple documents no IMAP connection limit;
+      caused *unintentionally*. *(Done: `smtp::check_limits` with a rolling 24-hour tally, and any
+      quota-worded rejection is a `TerminalSendError` the outbox dead-letters on the first
+      attempt. The exact iCloud reply is still unrecorded — recognised by wording and enhanced
+      status, not a code.)*
+- [x] 4.21 — Conservative connection pool (default 2–4). Apple documents no IMAP connection limit;
       the widely-cited ~5 figure has no primary source. Treat connection refusal at the greeting as
-      a distinct, backoff-triggering error.
+      a distinct, backoff-triggering error. *(Done: 3, and `ImapErrorKind::Refused` backs off from
+      a minute to half an hour.)*
 
 **Both:**
 - [x] 4.22 — MIME parsing with `mail-parser` (Apache-2.0/MIT, actively maintained, zero-copy, and
       it implements RFC 8621 §4.1.4 body-part selection — exactly the "give me the display body"
       logic this app needs). Charset decoding through `encoding_rs`/`charset` for the legacy
       encodings real mail still carries.
-- [ ] 4.23 — Sync is **idempotent and crash-safe**: killing the app mid-sync re-runs from the last
-      committed cursor and converges. Tested by actually killing it, repeatedly, in CI.
-- [ ] 4.24 — Full-resync path that preserves local-only state (pending ops, read state not yet
-      pushed, PGP verification results) rather than wiping the account.
+- [x] 4.23 — Sync is **idempotent and crash-safe**: killing the app mid-sync re-runs from the last
+      committed cursor and converges. Tested by actually killing it, repeatedly, in CI. *(Done for
+      IMAP: `killed_mid_sync_converges_without_duplicates` kills a syncing child process eight
+      times against 150 messages, then checks every message is stored once with the right flags.
+      Runs in the CI `imap` job.)*
+- [x] 4.24 — Full-resync path that preserves local-only state (pending ops, read state not yet
+      pushed, PGP verification results) rather than wiping the account. *(Done: neither provider
+      wipes on resync — Gmail re-runs the backfill and iCloud re-pulls each folder, both skipping
+      rows they already hold, and rows with queued changes keep the local state;
+      `a_full_resync_keeps_local_state`.)*
 
 ### E5 — Mail: sidebar, list and reading pane
 *Screen 1a. Three panes: `sidebar 232 | list 336 | reading flex`.*

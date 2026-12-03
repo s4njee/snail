@@ -31,10 +31,11 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 chrono-tz = "0.10"
 async-imap = { version = "0.11.3", default-features = false, features = ["runtime-tokio"] }
 async-native-tls = { version = "0.6", default-features = false, features = ["runtime-tokio"] }
-tokio = { version = "1", features = ["net", "rt", "time"] }
+tokio = { version = "1", features = ["net", "rt", "time", "macros", "sync"] }
 hickory-resolver = { version = "0.24", features = ["tokio-runtime"] }
 argon2 = "0.5"
 chacha20poly1305 = { version = "0.10", features = ["std"] }
+mail-send = { version = "0.7", default-features = false, features = ["ring", "tls12"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.61", features = [
@@ -46,3 +47,6 @@ windows-sys = { version = "0.61", features = [
 
 [build-dependencies]
 serde_json = { workspace = true }
+
+[dev-dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }

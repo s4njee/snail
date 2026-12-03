@@ -17,6 +17,8 @@ use gpui_kit::*;
 
 use snail_core::store::{AccountRow, Store};
 use snail_services::auth::{AccountStore, AuthError, GoogleOAuth};
+use snail_services::icloud_mail::ICloudMail;
+use snail_services::imap::{IdleEvent, IdleWatcher};
 use snail_services::scheduler::{FailureClass, ScheduleKey, SyncScheduler};
 use snail_services::secrets::KeyringStore;
 use snail_services::sync::{
@@ -90,6 +92,15 @@ pub struct SyncHub {
     reconnecting: bool,
     /// Accounts with warm access tokens, reused across passes.
     live: HashMap<i64, Arc<GmailAccount>>,
+    /// iCloud accounts with their IMAP connection kept open between passes (E4.16).
+    icloud_live: HashMap<i64, Arc<ICloudMail>>,
+    /// One IDLE watcher per iCloud account, on its Inbox (E4.15).
+    idle: HashMap<i64, IdleWatcher>,
+    /// Accounts whose server has no IDLE: they rely on the ordinary poll and are not re-watched.
+    /// Shared with the watchers, which find out on their own threads.
+    idle_unsupported: Arc<Mutex<HashSet<i64>>>,
+    /// Accounts an IDLE watcher has flagged since the last tick, set from the watchers' threads.
+    idle_signals: Arc<Mutex<HashSet<i64>>>,
     /// A freshly authenticated account remains here until the user confirms collection choices.
     pending_setup: Option<i64>,
     running: bool,
@@ -129,6 +140,7 @@ struct Job {
     rows: Vec<AccountRow>,
     icloud_rows: Vec<AccountRow>,
     live: HashMap<i64, Arc<GmailAccount>>,
+    icloud_live: HashMap<i64, Arc<ICloudMail>>,
 }
 
 #[derive(Default)]
@@ -142,6 +154,7 @@ struct Progress {
 
 struct PassResult {
     live: HashMap<i64, Arc<GmailAccount>>,
+    icloud_live: HashMap<i64, Arc<ICloudMail>>,
     no_client: bool,
     /// Some account was on its first sync (or a resync): its mail is history, not news.
     backfilling: bool,
@@ -253,6 +266,10 @@ impl SyncHub {
             account_status,
             reconnecting: false,
             live: HashMap::new(),
+            icloud_live: HashMap::new(),
+            idle: HashMap::new(),
+            idle_unsupported: Arc::new(Mutex::new(HashSet::new())),
+            idle_signals: Arc::new(Mutex::new(HashSet::new())),
             pending_setup: None,
             running: false,
             scheduler: SyncScheduler::default(),
@@ -602,6 +619,9 @@ impl SyncHub {
             return None;
         }
         let now = Instant::now();
+        // New mail pushed over IDLE: sync that account now rather than at its next poll.
+        let pushed: Vec<i64> = self.idle_signals.lock().unwrap().drain().collect();
+        self.forced_accounts.extend(pushed);
         let op_due = self
             .store
             .oldest_outstanding_op_at()
@@ -661,6 +681,7 @@ impl SyncHub {
             rows,
             icloud_rows,
             live: std::mem::take(&mut self.live),
+            icloud_live: std::mem::take(&mut self.icloud_live),
         })
     }
 
@@ -768,6 +789,7 @@ impl SyncHub {
     fn finish(&mut self, result: PassResult, cx: &mut Context<Self>) {
         self.running = false;
         self.live = result.live;
+        self.icloud_live = result.icloud_live;
         let now = Instant::now();
         self.status = SyncStatus::UpToDate { at: now };
         for account in &result.attempted {
@@ -800,6 +822,8 @@ impl SyncHub {
                     log::warn!("sync {}: needs sign-in: {error}", account.address);
                     // A new client or token will be built on the next pass.
                     self.live.remove(&account.id);
+                    self.icloud_live.remove(&account.id);
+                    self.idle.remove(&account.id);
                     self.scheduler
                         .mark_failure(account.id, FailureClass::Terminal, now);
                     let status = SyncStatus::NeedsSignIn {
@@ -833,10 +857,42 @@ impl SyncHub {
                 }
             }
         }
+        self.refresh_idle_watchers();
         let failed = self.status != SyncStatus::UpToDate { at: now };
         self.notify_new_mail(result.backfilling, failed, cx);
         cx.emit(SyncChanged);
         cx.notify();
+    }
+
+    /// Keep exactly one IDLE watcher per connected iCloud account (E4.15). Watchers start once
+    /// the account has synced (so its Inbox is known) and stop when it is removed or needs the
+    /// user. A watcher only signals; the next tick turns the signal into a sync.
+    fn refresh_idle_watchers(&mut self) {
+        let unsupported = self.idle_unsupported.lock().unwrap().clone();
+        // A watcher that stopped (no IDLE, refused password) or whose account went away is
+        // dropped; one that stopped for want of IDLE is not started again.
+        self.idle
+            .retain(|id, watcher| watcher.is_running() && self.icloud_live.contains_key(id));
+        for (id, account) in &self.icloud_live {
+            if self.idle.contains_key(id) || unsupported.contains(id) {
+                continue;
+            }
+            let signals = self.idle_signals.clone();
+            let no_idle = self.idle_unsupported.clone();
+            let account_id = *id;
+            let watcher = account.watch_inbox(Arc::new(move |event| match event {
+                IdleEvent::Changed => {
+                    signals.lock().unwrap().insert(account_id);
+                }
+                IdleEvent::Unsupported => {
+                    no_idle.lock().unwrap().insert(account_id);
+                    log::info!("account {account_id}: no IMAP IDLE; polling only");
+                }
+                // The sync pass surfaces the credential problem to the user.
+                IdleEvent::AuthFailed => {}
+            }));
+            self.idle.insert(*id, watcher);
+        }
     }
 
     /// Post a notification for mail that arrived in this pass (E16.8). A first sync is history,
@@ -893,6 +949,7 @@ fn run_pass(job: Job, progress: &Mutex<Progress>) -> PassResult {
         rows,
         icloud_rows,
         mut live,
+        mut icloud_live,
     } = job;
     let attempted = rows
         .iter()
@@ -902,46 +959,70 @@ fn run_pass(job: Job, progress: &Mutex<Progress>) -> PassResult {
     let mut outcomes = Vec::new();
     let mut backfilling = false;
 
-    // iCloud Calendar is independent of the not-yet-calendar-aware IMAP path. Its app-specific
-    // password comes only from the keychain and a 401 is surfaced as credential revocation.
+    // iCloud: mail over IMAP, then calendar over CalDAV, with the one app-specific password from
+    // the keychain. A refused password is a sign-in problem, never a retry.
+    let options = SyncOptions::default();
     for row in icloud_rows {
-        let outcome = match accounts.icloud_app_password(&row.address) {
-            Ok(Some(password)) => {
-                match snail_core::providers::caldav::CalDavClient::new(&row.address, &password) {
-                    Ok(client) => snail_services::calendar_sync::sync_account(
-                        &store,
-                        row.id,
-                        "caldav",
-                        &client,
-                        current_epoch(),
-                    )
-                    .map(|calendar| SyncReport {
-                        calendar_upserted: calendar.upserted,
-                        calendar_deleted: calendar.deleted,
-                        calendar_conflicts: calendar.conflicts,
-                        calendar_full_resyncs: calendar.full_resyncs,
-                        ..Default::default()
-                    })
-                    .map_err(|error| {
-                        if error
-                            .downcast_ref::<snail_core::providers::caldav::CalDavError>()
-                            .is_some_and(|error| {
-                                error.kind
-                                    == snail_core::providers::caldav::CalDavErrorKind::CredentialRevoked
-                            })
-                        {
-                            SyncError::Auth(AuthError::AppPasswordRevoked)
-                        } else {
-                            SyncError::Other(error)
-                        }
-                    }),
-                    Err(error) => Err(SyncError::Other(error)),
-                }
+        let password = match accounts.icloud_app_password(&row.address) {
+            Ok(Some(password)) => password,
+            Ok(None) => {
+                outcomes.push((row, Err(SyncError::Auth(AuthError::AppPasswordRevoked))));
+                continue;
             }
-            Ok(None) => Err(SyncError::Auth(AuthError::AppPasswordRevoked)),
-            Err(error) => Err(SyncError::Auth(AuthError::KeychainUnavailable(format!(
-                "{error:#}"
-            )))),
+            Err(error) => {
+                let error = AuthError::KeychainUnavailable(format!("{error:#}"));
+                outcomes.push((row, Err(SyncError::Auth(error))));
+                continue;
+            }
+        };
+        let mail = match icloud_live.get(&row.id) {
+            Some(mail) => mail.clone(),
+            None => match connect_icloud_mail(&store, &accounts, &row, &password) {
+                Ok(mail) => {
+                    let mail = Arc::new(mail);
+                    icloud_live.insert(row.id, mail.clone());
+                    mail
+                }
+                Err(error) => {
+                    outcomes.push((row, Err(SyncError::Other(error))));
+                    continue;
+                }
+            },
+        };
+        let first = store
+            .mailbox_by_kind(row.id, "inbox")
+            .ok()
+            .flatten()
+            .and_then(|(_, inbox)| {
+                store
+                    .get_sync_state(row.id, snail_services::imap::folder::STATE_KIND, &inbox)
+                    .ok()
+                    .flatten()
+            })
+            .is_none_or(|state| state.full_resync_needed);
+        progress.lock().unwrap().first = first;
+        backfilling |= first;
+        let mail_outcome = mail.sync(&options, &mut |done, total| {
+            let mut progress = progress.lock().unwrap();
+            progress.done = done;
+            progress.total = total;
+            progress.batches += 1;
+        });
+        if matches!(mail_outcome, Err(SyncError::Auth(_))) {
+            icloud_live.remove(&row.id);
+        }
+        // A mail failure does not hold the calendar hostage, or the other way round; the pass
+        // reports the first failure.
+        let calendar_outcome = sync_icloud_calendar(&store, &row, &password);
+        let outcome = match (mail_outcome, calendar_outcome) {
+            (Ok(mail), Ok(calendar)) => Ok(SyncReport {
+                calendar_upserted: calendar.calendar_upserted,
+                calendar_deleted: calendar.calendar_deleted,
+                calendar_conflicts: calendar.calendar_conflicts,
+                calendar_full_resyncs: calendar.calendar_full_resyncs,
+                ..mail
+            }),
+            (Err(error), _) | (Ok(_), Err(error)) => Err(error),
         };
         outcomes.push((row, outcome));
     }
@@ -951,6 +1032,7 @@ fn run_pass(job: Job, progress: &Mutex<Progress>) -> PassResult {
         Ok(None) if rows.is_empty() => {
             return PassResult {
                 live,
+                icloud_live,
                 no_client: false,
                 backfilling,
                 attempted,
@@ -960,6 +1042,7 @@ fn run_pass(job: Job, progress: &Mutex<Progress>) -> PassResult {
         Ok(None) => {
             return PassResult {
                 live,
+                icloud_live,
                 no_client: true,
                 backfilling,
                 attempted,
@@ -974,6 +1057,7 @@ fn run_pass(job: Job, progress: &Mutex<Progress>) -> PassResult {
             );
             return PassResult {
                 live,
+                icloud_live,
                 no_client: false,
                 backfilling,
                 attempted,
@@ -981,7 +1065,6 @@ fn run_pass(job: Job, progress: &Mutex<Progress>) -> PassResult {
             };
         }
     };
-    let options = SyncOptions::default();
     for row in rows {
         let account = match live.get(&row.id) {
             Some(account) => account.clone(),
@@ -1017,11 +1100,62 @@ fn run_pass(job: Job, progress: &Mutex<Progress>) -> PassResult {
     }
     PassResult {
         live,
+        icloud_live,
         no_client: false,
         backfilling,
         attempted,
         outcomes,
     }
+}
+
+/// Build the IMAP/SMTP side of an iCloud account: endpoints by SRV discovery (E3.5) and the
+/// username variant that worked at setup (E3.4b).
+fn connect_icloud_mail(
+    store: &Arc<Store>,
+    accounts: &AccountStore,
+    row: &AccountRow,
+    password: &str,
+) -> anyhow::Result<ICloudMail> {
+    let endpoints = snail_services::icloud_imap::discover_endpoints(&row.address)?;
+    let username = accounts
+        .icloud_imap_username(&row.address)?
+        .unwrap_or_else(|| row.address.clone());
+    ICloudMail::new(
+        store.clone(),
+        row.id,
+        &row.address,
+        &endpoints,
+        &username,
+        password,
+    )
+}
+
+/// iCloud Calendar over CalDAV (E11). A 401 is the app password being revoked.
+fn sync_icloud_calendar(
+    store: &Store,
+    row: &AccountRow,
+    password: &str,
+) -> Result<SyncReport, SyncError> {
+    use snail_core::providers::caldav::{CalDavClient, CalDavError, CalDavErrorKind};
+    let client = CalDavClient::new(&row.address, password).map_err(SyncError::Other)?;
+    snail_services::calendar_sync::sync_account(store, row.id, "caldav", &client, current_epoch())
+        .map(|calendar| SyncReport {
+            calendar_upserted: calendar.upserted,
+            calendar_deleted: calendar.deleted,
+            calendar_conflicts: calendar.conflicts,
+            calendar_full_resyncs: calendar.full_resyncs,
+            ..Default::default()
+        })
+        .map_err(|error| {
+            if error
+                .downcast_ref::<CalDavError>()
+                .is_some_and(|error| error.kind == CalDavErrorKind::CredentialRevoked)
+            {
+                SyncError::Auth(AuthError::AppPasswordRevoked)
+            } else {
+                SyncError::Other(error)
+            }
+        })
 }
 
 fn current_epoch() -> i64 {
@@ -1041,6 +1175,24 @@ fn classify_failure(error: &anyhow::Error) -> FailureClass {
             ApiError::Retryable | ApiError::HistoryExpired => FailureClass::Retryable,
             ApiError::Auth | ApiError::WorkspaceBlocked => FailureClass::Terminal,
             ApiError::Other => FailureClass::Retryable,
+        };
+    }
+    if let Some(imap) = error.downcast_ref::<snail_services::imap::ImapError>() {
+        use snail_services::imap::ImapErrorKind;
+        return match imap.kind {
+            ImapErrorKind::Network => FailureClass::Offline,
+            // Too many connections or throttled: slow down rather than hammer (E4.21).
+            ImapErrorKind::Refused | ImapErrorKind::Busy => FailureClass::ConcurrencyLimited,
+            ImapErrorKind::Backoff | ImapErrorKind::Rejected => FailureClass::Retryable,
+            ImapErrorKind::Auth => FailureClass::Terminal,
+        };
+    }
+    if let Some(smtp) = error.downcast_ref::<snail_services::smtp::SmtpError>() {
+        use snail_services::smtp::SmtpErrorKind;
+        return match smtp.kind {
+            SmtpErrorKind::Temporary => FailureClass::Retryable,
+            SmtpErrorKind::Auth => FailureClass::Terminal,
+            SmtpErrorKind::Quota | SmtpErrorKind::Rejected => FailureClass::Retryable,
         };
     }
     if let Some(caldav) = error.downcast_ref::<snail_core::providers::caldav::CalDavError>() {

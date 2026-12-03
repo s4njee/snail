@@ -19,7 +19,15 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("v7", V7),
     ("v8", V8),
     ("v9", V9),
+    ("v10", V10),
 ];
+
+/// Migrations that rebuild a table other tables reference. SQLite cannot change a table
+/// constraint in place, and dropping `message` with foreign keys on would cascade-delete every
+/// attachment, part and label row, so these run with enforcement off and are checked afterwards
+/// (SQLite's documented twelve-step table rebuild). `PRAGMA foreign_keys` is a no-op inside a
+/// transaction, which is why this cannot simply live in the migration's SQL.
+const FOREIGN_KEYS_OFF: &[&str] = &["v10"];
 
 /// The version a fresh store ends at.
 pub fn latest_version() -> u32 {
@@ -378,6 +386,96 @@ const V9: &str = r#"
 ALTER TABLE mailbox ADD COLUMN sync_enabled INTEGER NOT NULL DEFAULT 1;
 "#;
 
+/// v10 keys an IMAP row by **(mailbox, UIDVALIDITY, UID)** instead of (account, UIDVALIDITY, UID)
+/// (E4.13/E4.14). A UID is only unique within one mailbox, and iCloud creates its default folders
+/// together, so two of them can share a UIDVALIDITY: the account-wide key would reject the second
+/// folder's messages as duplicates. Rebuilt rather than altered, keeping every row id, so the
+/// FTS index (external content keyed by rowid) and every child row stay valid.
+///
+/// It also adds `imap_mailbox`: the server folder the row's UID belongs to. After a local move the
+/// row shows the destination while the server still holds the message at the source until the
+/// move is pushed, so `mailbox_id` alone cannot say where to send a flag change (E4.19).
+const V10: &str = r#"
+CREATE TABLE message_v10 (
+    id                 INTEGER PRIMARY KEY,
+    account_id         INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+    mailbox_id         INTEGER REFERENCES mailbox(id) ON DELETE SET NULL,
+    thread_id          INTEGER REFERENCES thread(id) ON DELETE SET NULL,
+    provider           TEXT    NOT NULL,
+    gmail_id           TEXT,
+    gmail_thread_id    TEXT,
+    gmail_history_id   INTEGER,
+    imap_uid           INTEGER,
+    imap_uidvalidity   INTEGER,
+    imap_modseq        INTEGER,
+    imap_mailbox       TEXT,
+    message_id         TEXT,
+    in_reply_to        TEXT,
+    references_header  TEXT,
+    subject            TEXT,
+    from_name          TEXT,
+    from_addr          TEXT,
+    to_json            TEXT,
+    cc_json            TEXT,
+    bcc_json           TEXT,
+    date               INTEGER,
+    internal_date      INTEGER,
+    size               INTEGER,
+    has_attachments    INTEGER NOT NULL DEFAULT 0,
+    unread             INTEGER NOT NULL DEFAULT 1,
+    starred            INTEGER NOT NULL DEFAULT 0,
+    flagged            INTEGER NOT NULL DEFAULT 0,
+    preview            TEXT,
+    body_hash          TEXT,
+    raw_hash           TEXT,
+    labels_json        TEXT,
+    body_text          TEXT,
+    UNIQUE (account_id, provider, gmail_id),
+    UNIQUE (mailbox_id, provider, imap_uidvalidity, imap_uid)
+);
+
+INSERT INTO message_v10 (
+    id, account_id, mailbox_id, thread_id, provider, gmail_id, gmail_thread_id, gmail_history_id,
+    imap_uid, imap_uidvalidity, imap_modseq, message_id, in_reply_to, references_header, subject,
+    from_name, from_addr, to_json, cc_json, bcc_json, date, internal_date, size, has_attachments,
+    unread, starred, flagged, preview, body_hash, raw_hash, labels_json, body_text
+)
+SELECT
+    id, account_id, mailbox_id, thread_id, provider, gmail_id, gmail_thread_id, gmail_history_id,
+    imap_uid, imap_uidvalidity, imap_modseq, message_id, in_reply_to, references_header, subject,
+    from_name, from_addr, to_json, cc_json, bcc_json, date, internal_date, size, has_attachments,
+    unread, starred, flagged, preview, body_hash, raw_hash, labels_json, body_text
+FROM message;
+
+UPDATE message_v10 SET imap_mailbox = (SELECT name FROM mailbox WHERE mailbox.id = message_v10.mailbox_id)
+WHERE provider = 'imap';
+
+DROP TABLE message;
+ALTER TABLE message_v10 RENAME TO message;
+
+CREATE INDEX IF NOT EXISTS message_by_mailbox ON message (mailbox_id, date DESC);
+CREATE INDEX IF NOT EXISTS message_by_thread ON message (thread_id, date);
+CREATE INDEX IF NOT EXISTS message_by_message_id ON message (message_id);
+CREATE INDEX IF NOT EXISTS message_by_from ON message (from_addr, date DESC);
+
+CREATE TRIGGER IF NOT EXISTS message_fts_ai AFTER INSERT ON message BEGIN
+    INSERT INTO message_fts (rowid, subject, from_name, from_addr, to_json, cc_json, body_text)
+    VALUES (new.id, new.subject, new.from_name, new.from_addr, new.to_json, new.cc_json, new.body_text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS message_fts_ad AFTER DELETE ON message BEGIN
+    INSERT INTO message_fts (message_fts, rowid, subject, from_name, from_addr, to_json, cc_json, body_text)
+    VALUES ('delete', old.id, old.subject, old.from_name, old.from_addr, old.to_json, old.cc_json, old.body_text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS message_fts_au AFTER UPDATE OF subject, from_name, from_addr, to_json, cc_json, body_text ON message BEGIN
+    INSERT INTO message_fts (message_fts, rowid, subject, from_name, from_addr, to_json, cc_json, body_text)
+    VALUES ('delete', old.id, old.subject, old.from_name, old.from_addr, old.to_json, old.cc_json, old.body_text);
+    INSERT INTO message_fts (rowid, subject, from_name, from_addr, to_json, cc_json, body_text)
+    VALUES (new.id, new.subject, new.from_name, new.from_addr, new.to_json, new.cc_json, new.body_text);
+END;
+"#;
+
 /// The schema version currently recorded, or 0 for an empty store.
 pub fn version(conn: &Connection) -> Result<u32> {
     use rusqlite::OptionalExtension as _;
@@ -408,15 +506,38 @@ pub fn migrate(conn: &mut Connection, target: Option<u32>) -> Result<u32> {
     let mut current = version(conn)?;
     while current < target {
         let (name, sql) = MIGRATIONS[current as usize];
-        let tx = conn.transaction()?;
-        tx.execute_batch(sql)
-            .with_context(|| format!("migration {name}"))?;
-        tx.execute(
-            "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [format!("{}", current + 1)],
-        )?;
-        tx.commit()?;
+        let rebuild = FOREIGN_KEYS_OFF.contains(&name);
+        let enforced: i64 = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+        if rebuild {
+            conn.pragma_update(None, "foreign_keys", "OFF")?;
+        }
+        let result = (|| -> Result<()> {
+            let tx = conn.transaction()?;
+            tx.execute_batch(sql)
+                .with_context(|| format!("migration {name}"))?;
+            if rebuild {
+                // Every reference must still resolve before the rebuild is allowed to commit.
+                let dangling: i64 =
+                    tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
+                        row.get(0)
+                    })?;
+                anyhow::ensure!(
+                    dangling == 0,
+                    "migration {name} left {dangling} dangling references"
+                );
+            }
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [format!("{}", current + 1)],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })();
+        if rebuild && enforced != 0 {
+            conn.pragma_update(None, "foreign_keys", "ON")?;
+        }
+        result?;
         current += 1;
     }
     Ok(current)
@@ -595,5 +716,74 @@ mod tests {
             })
             .unwrap();
         assert_eq!(enabled, 1);
+    }
+    #[test]
+    fn v10_keys_imap_rows_by_mailbox_and_keeps_everything_else() {
+        let mut conn = memory();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        migrate(&mut conn, Some(9)).unwrap();
+        conn.execute_batch(
+            "INSERT INTO account (id, kind, address, created_at) VALUES (1, 'icloud', 'a@me.com', 0);
+             INSERT INTO mailbox (id, account_id, name) VALUES (1, 1, 'INBOX'), (2, 1, 'Archive');
+             INSERT INTO message (id, account_id, mailbox_id, provider, imap_uid, imap_uidvalidity,
+                                  subject, body_text)
+                 VALUES (7, 1, 1, 'imap', 42, 1000, 'Quarterly numbers', 'the forecast');
+             INSERT INTO attachment (message_id, filename) VALUES (7, 'q3.pdf');",
+        )
+        .unwrap();
+
+        migrate(&mut conn, Some(10)).unwrap();
+
+        let attachments: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM attachment WHERE message_id = 7",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            attachments, 1,
+            "the rebuild must not cascade into child rows"
+        );
+        let fk: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(fk, 1, "enforcement is restored afterwards");
+        let hit: i64 = conn
+            .query_row(
+                "SELECT rowid FROM message_fts WHERE message_fts MATCH 'forecast'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(hit, 7, "search still finds the row under its old id");
+
+        // The same UIDVALIDITY and UID in another mailbox is a different message now...
+        conn.execute(
+            "INSERT INTO message (account_id, mailbox_id, provider, imap_uid, imap_uidvalidity)
+             VALUES (1, 2, 'imap', 42, 1000)",
+            [],
+        )
+        .unwrap();
+        // ...but within one mailbox it is still the same one.
+        assert!(
+            conn.execute(
+                "INSERT INTO message (account_id, mailbox_id, provider, imap_uid, imap_uidvalidity)
+                 VALUES (1, 1, 'imap', 42, 1000)",
+                [],
+            )
+            .is_err()
+        );
+        // The triggers came back with the table.
+        conn.execute("DELETE FROM message WHERE id = 7", [])
+            .unwrap();
+        let left: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM message_fts WHERE message_fts MATCH 'forecast'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0);
     }
 }
