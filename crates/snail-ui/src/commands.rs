@@ -459,7 +459,7 @@ pub const COMMANDS: &[Command] = &[
         "Previous month",
         "[",
         None,
-        List,
+        Global,
         Block,
         Experimental
     ),
@@ -469,7 +469,7 @@ pub const COMMANDS: &[Command] = &[
         "Next month",
         "]",
         None,
-        List,
+        Global,
         Block,
         Experimental
     ),

@@ -392,8 +392,15 @@ Advanced, off by default). Notes against the plan:*
 - *21.9 (`crates/snail-core/tests/e21_bench.rs`), 500k messages over ~9.5 years: every month query
   under 10 ms, worst load 15 ms; picker counts are cached per year and mailbox. With the generator's
   default dating (all 500k in one month), counts and grouping take 0.2–0.9 s off the UI thread.*
-- *Not yet checked by hand: the calendar entry points and event narrowing (no fixture events have
-  attendees). `SNAIL_OPEN_MONTH=2023-11` opens a scope at launch for checking without input.*
+- *Checked by hand in the app (2026-12-03, test mailbox, guarded clicks and keys): the picker, choosing a
+  month (12,500 Inbox messages for November 2023), a day in the mini-month (the 15th: 5,400) and
+  clicking it again to widen, › stepping a day, `[` / `]` stepping months, Esc clearing the
+  scope; event narrowing with a real attendee ("Around Event 0": exactly the 1,626 Inbox messages
+  from that attendee) and clearing it; the calendar's **Mail** button (opened Mail scoped to
+  December 2026) and the per-day envelope appearing on hover. The envelope's own click was not
+  completed (the pointer was in use); it sends the same event as the Mail button with the day set.
+  `[` / `]` were first bound to the message list only and did nothing once a message had focus;
+  they are global (not while typing) now. `SNAIL_OPEN_MONTH=2023-11` opens a scope at launch.*
 
 ### Acceptance criteria
 
