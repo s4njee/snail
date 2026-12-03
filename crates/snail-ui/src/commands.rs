@@ -31,6 +31,10 @@ pub enum CommandId {
     ShowCalendar,
     ShowSettings,
     Quit,
+    /// E21 (experimental): open the month picker; `[` / `]` step the month in scope.
+    GoToMonth,
+    PreviousMonth,
+    NextMonth,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -84,6 +88,8 @@ pub enum EnableGuard {
     HasReading,
     ComposeOpen,
     EventEditorOpen,
+    /// Only while an experimental feature is switched on (E21: browse mail by month).
+    Experimental,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -436,6 +442,36 @@ pub const COMMANDS: &[Command] = &[
         Global,
         Allow,
         Always
+    ),
+    command!(
+        GoToMonth,
+        "mail.go_to_month",
+        "Go to month…",
+        "cmd-shift-m",
+        None,
+        Global,
+        Block,
+        Experimental
+    ),
+    command!(
+        PreviousMonth,
+        "mail.previous_month",
+        "Previous month",
+        "[",
+        None,
+        List,
+        Block,
+        Experimental
+    ),
+    command!(
+        NextMonth,
+        "mail.next_month",
+        "Next month",
+        "]",
+        None,
+        List,
+        Block,
+        Experimental
     ),
 ];
 

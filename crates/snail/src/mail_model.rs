@@ -12,14 +12,14 @@ use std::time::SystemTime;
 use snail_core::mime::{BodyPreference, ParsedMessage};
 use snail_core::pgp::{KeyRing, KeySummary, VerificationState};
 use snail_core::pgp_mime::CryptoEnvelope;
-use snail_core::months::{self, Coverage};
-use snail_core::store::{CountScope, Store};
+use snail_core::months::{self, Coverage, YearMonth};
+use snail_core::store::Store;
 use snail_services::pgp::PassphraseManager;
 use snail_services::pgp::{DiscoveryResult, WkdClient};
 use snail_services::secrets::KeyringStore;
 
 // The shell sees these through the model, so it never names the store.
-pub use snail_core::store::{MailboxRow, MessageRow, SearchHit};
+pub use snail_core::store::{Correspondent, CountScope, MailboxRow, MessageRow, SearchHit};
 
 #[derive(Clone)]
 pub struct MailModel {
@@ -448,6 +448,61 @@ impl MailModel {
         }
     }
 
+    /// Everything the month rail shows (E21.5): mail per day, the top correspondents, and the
+    /// month's calendar events with who was at them. Runs on the background executor.
+    pub fn month_detail(&self, month: YearMonth, scope: CountScope, tz: chrono_tz::Tz) -> MonthDetail {
+        let days = self
+            .store
+            .mail_counts(&months::day_boundaries(month, tz), &scope)
+            .unwrap_or_default();
+        let (start, end) = months::month_range(month, tz);
+        let people = self
+            .store
+            .top_correspondents(start, end, &scope, 8)
+            .unwrap_or_default();
+        let events = self.month_events(month, start, end, tz);
+        MonthDetail {
+            month,
+            days,
+            people,
+            events,
+        }
+    }
+
+    /// The month's event occurrences, expanded the same way the calendar expands them.
+    fn month_events(&self, month: YearMonth, start: i64, end: i64, tz: chrono_tz::Tz) -> Vec<MonthEvent> {
+        let Some(first) = snail_ui::calendar::CivilDate::new(month.year, month.month, 1) else {
+            return Vec::new();
+        };
+        let plan = snail_ui::calendar::range_plan(snail_ui::calendar::CalendarView::Month, first);
+        let calendar = crate::calendar_model::CalendarModel::new(self.store.clone());
+        let Ok(load) = calendar.load(plan, tz.name()) else {
+            return Vec::new();
+        };
+        let mut events: Vec<MonthEvent> = load
+            .occurrences
+            .into_iter()
+            .filter(|event| event.occurrence_start_utc >= start && event.occurrence_start_utc < end)
+            .map(|event| {
+                let attendees = self
+                    .store
+                    .attendees_for_event(event.event_id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|attendee| !attendee.is_self)
+                    .map(|attendee| attendee.email)
+                    .collect();
+                MonthEvent {
+                    title: event.title,
+                    start: event.occurrence_start_utc,
+                    attendees,
+                }
+            })
+            .collect();
+        events.sort_by_key(|event| event.start);
+        events
+    }
+
     /// Whether local mail for `[start, end)` is complete, partial or not downloaded (E21.4).
     pub fn coverage_for(&self, start: i64, end: i64, account_id: Option<i64>) -> Coverage {
         match self
@@ -491,6 +546,7 @@ impl MailModel {
             after: query.after,
             before: query.before,
             mailbox_id: None,
+            participants: Vec::new(),
         }
     }
 
@@ -728,4 +784,22 @@ pub struct YearStats {
     pub coverage: Vec<Coverage>,
     /// The first and last years with local mail, if any.
     pub years: Option<(i32, i32)>,
+}
+
+/// The month rail's contents (E21.5).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MonthDetail {
+    pub month: YearMonth,
+    /// Messages on each day of the month, the 1st first.
+    pub days: Vec<i64>,
+    pub people: Vec<Correspondent>,
+    pub events: Vec<MonthEvent>,
+}
+
+/// One calendar occurrence in the month, and the other people at it (E21.6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MonthEvent {
+    pub title: String,
+    pub start: i64,
+    pub attendees: Vec<String>,
 }

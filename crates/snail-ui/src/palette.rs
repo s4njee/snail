@@ -17,6 +17,8 @@ pub enum PaletteTarget {
     Mailbox(i64),
     Calendar(i64),
     Date(CivilDate),
+    /// A month of mail (E21.8): year and 1-based month.
+    Month(i32, u32),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,6 +114,79 @@ fn match_score(query: &str, title: &str, alternate: &str) -> Option<u8> {
         Some(4)
     } else {
         None
+    }
+}
+
+/// "Mail from March 2021" when the query names a month (E21.8, experimental). The shell adds it
+/// only while browsing by month is switched on.
+pub fn month_candidate(query: &str, today: CivilDate) -> Option<PaletteCandidate> {
+    let (year, month) = parse_month(query, today)?;
+    Some(PaletteCandidate {
+        target: PaletteTarget::Month(year, month),
+        title: format!("Mail from {} {year}", month_name(month)),
+        detail: "Month",
+        score: 0,
+    })
+}
+
+/// A month from what people type (E21.8): "mar 2021", "March 2021", "2021-03", "2021/03",
+/// "03/2021", "this month", "last month", or "last march" (the most recent March before this
+/// month). A bare month name means its most recent occurrence, this one included.
+pub fn parse_month(input: &str, today: CivilDate) -> Option<(i32, u32)> {
+    let input = input.trim().to_ascii_lowercase();
+    let input = input
+        .strip_prefix("go to ")
+        .or_else(|| input.strip_prefix("mail from "))
+        .unwrap_or(&input)
+        .trim();
+    let back = |months: i32| {
+        let index = today.year * 12 + today.month as i32 - 1 - months;
+        (index.div_euclid(12), index.rem_euclid(12) as u32 + 1)
+    };
+    match input {
+        "this month" => return Some((today.year, today.month)),
+        "last month" => return Some(back(1)),
+        _ => {}
+    }
+    for separator in ['-', '/'] {
+        if let Some((left, right)) = input.split_once(separator) {
+            let (left, right) = (left.trim(), right.trim());
+            if let (Ok(a), Ok(b)) = (left.parse::<i32>(), right.parse::<i32>()) {
+                // 2021-03 or 03/2021.
+                let (year, month) = if left.len() == 4 { (a, b) } else { (b, a) };
+                if (1..=12).contains(&month) && (1000..=9999).contains(&year) {
+                    return Some((year, month as u32));
+                }
+            }
+        }
+    }
+    let words: Vec<&str> = input.split_whitespace().collect();
+    match words.as_slice() {
+        ["last", name] => {
+            let month = month(name)?;
+            // The most recent such month strictly before this one.
+            let year = if month < today.month {
+                today.year
+            } else {
+                today.year - 1
+            };
+            Some((year, month))
+        }
+        [name, year] => {
+            let month = month(name)?;
+            let year: i32 = year.parse().ok()?;
+            (1000..=9999).contains(&year).then_some((year, month))
+        }
+        [name] => {
+            let month = month(name)?;
+            let year = if month <= today.month {
+                today.year
+            } else {
+                today.year - 1
+            };
+            Some((year, month))
+        }
+        _ => None,
     }
 }
 
@@ -281,5 +356,30 @@ mod tests {
                 .iter()
                 .any(|item| matches!(item.target, PaletteTarget::Date(_)))
         );
+    }
+
+    #[test]
+    fn months_parse_from_what_people_type() {
+        let today = CivilDate::new(2026, 12, 3).unwrap();
+        assert_eq!(parse_month("mar 2021", today), Some((2021, 3)));
+        assert_eq!(parse_month("March 2021", today), Some((2021, 3)));
+        assert_eq!(parse_month("2021-03", today), Some((2021, 3)));
+        assert_eq!(parse_month("2021/3", today), Some((2021, 3)));
+        assert_eq!(parse_month("03/2021", today), Some((2021, 3)));
+        assert_eq!(parse_month("last march", today), Some((2026, 3)));
+        assert_eq!(parse_month("last december", today), Some((2025, 12)));
+        assert_eq!(parse_month("this month", today), Some((2026, 12)));
+        assert_eq!(parse_month("last month", today), Some((2026, 11)));
+        assert_eq!(parse_month("go to sep 2019", today), Some((2019, 9)));
+        assert_eq!(parse_month("february", today), Some((2026, 2)));
+        let january = CivilDate::new(2027, 1, 10).unwrap();
+        assert_eq!(parse_month("last month", january), Some((2026, 12)));
+        assert_eq!(parse_month("march", january), Some((2026, 3)));
+        assert_eq!(parse_month("2021-13", today), None);
+        assert_eq!(parse_month("tomorrow", today), None);
+        assert_eq!(parse_month("mar 21", today), None);
+        let candidate = month_candidate("mar 2021", today).unwrap();
+        assert_eq!(candidate.title, "Mail from March 2021");
+        assert_eq!(candidate.target, PaletteTarget::Month(2021, 3));
     }
 }

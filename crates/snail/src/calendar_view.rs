@@ -24,11 +24,23 @@ use snail_ui::text::{Family, TextRole};
 use crate::calendar_model::{
     CalendarLoad, CalendarModel, CalendarOccurrence, CalendarTask, EventDetails, EventDraft,
 };
+use crate::icons::{Icon, icon};
 use crate::style;
 
 const SIDEBAR_WIDTH: f32 = 232.0;
 const AGENDA_DATE_WIDTH: f32 = 132.0;
 const AGENDA_ROW_HEIGHT: f32 = 62.0;
+
+/// Show the mail from a month, or one day of it (backlog E21.7, experimental). The shell switches
+/// to Mail with that scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShowMailFor {
+    pub year: i32,
+    pub month: u32,
+    pub day: Option<u32>,
+}
+
+impl EventEmitter<ShowMailFor> for CalendarWorkspace {}
 
 pub struct CalendarWorkspace {
     focus: FocusHandle,
@@ -1107,6 +1119,10 @@ impl CalendarWorkspace {
                                 cx,
                             )),
                     )
+                    .when(
+                        crate::settings::mail_by_month(cx) && self.view() == CalendarView::Month,
+                        |this| this.child(self.month_mail_button(cx)),
+                    )
                     .child(self.step_button("calendar-prev", "‹", -1, cx))
                     .child(self.today_button(cx))
                     .child(self.step_button("calendar-next", "›", 1, cx)),
@@ -1135,6 +1151,35 @@ impl CalendarWorkspace {
             .hover(|this| this.bg(style::color(palette.colors.sunken)))
             .on_click(cx.listener(move |this, _, _, cx| this.step(direction, cx)))
             .child(label)
+            .into_any_element()
+    }
+
+    /// E21.7: open Mail on the month on show.
+    fn month_mail_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let palette = style::palette(cx);
+        let focused = self.focused;
+        div()
+            .id("calendar-month-mail")
+            .h(px(30.0))
+            .px_3()
+            .mr_2()
+            .flex()
+            .items_center()
+            .gap_1()
+            .rounded(px(palette.radii.button))
+            .border_1()
+            .border_color(style::color(palette.colors.border_soft))
+            .cursor_pointer()
+            .hover(|this| this.bg(style::color(palette.colors.sunken)))
+            .on_click(cx.listener(move |_this, _, _, cx| {
+                cx.emit(ShowMailFor {
+                    year: focused.year,
+                    month: focused.month,
+                    day: None,
+                })
+            }))
+            .child(icon(Icon::Envelope).text_color(style::color(palette.colors.secondary)))
+            .child(style::text("Mail", TextRole::ButtonLabel, cx))
             .into_any_element()
     }
 
@@ -1182,6 +1227,38 @@ impl CalendarWorkspace {
                         this.bg(style::color(palette.colors.accent_tint))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| this.select_date(date, cx)))
+                    .group("month-cell")
+                    .relative()
+                    // E21.7: this day's mail, from a small envelope that appears on hover.
+                    .when(crate::settings::mail_by_month(cx), |this| {
+                        this.child(
+                            div()
+                                .id(("month-cell-mail", date_key(date)))
+                                .absolute()
+                                .top(px(6.0))
+                                .right(px(6.0))
+                                .size(px(22.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(palette.radii.button))
+                                .invisible()
+                                .group_hover("month-cell", |this| this.visible())
+                                .hover(|this| this.bg(style::color(palette.colors.sunken)))
+                                .on_click(cx.listener(move |_this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.emit(ShowMailFor {
+                                        year: date.year,
+                                        month: date.month,
+                                        day: Some(date.day),
+                                    })
+                                }))
+                                .child(
+                                    icon(Icon::Envelope)
+                                        .text_color(style::color(palette.colors.soft)),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .size(px(25.0))

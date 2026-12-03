@@ -292,6 +292,17 @@ pub struct SearchQuery {
     /// One mailbox by id (E21.3: a month scope inside the open mailbox). `mailbox` matches by
     /// name, which spans accounts.
     pub mailbox_id: Option<i64>,
+    /// Mail from or to any of these addresses (E21.6: the people at an event). Empty means no
+    /// restriction; unlike `from`/`to`, the addresses are alternatives, not all required.
+    pub participants: Vec<String>,
+}
+
+/// Someone the user exchanged mail with, and how often, in a range (E21.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Correspondent {
+    pub name: Option<String>,
+    pub address: String,
+    pub count: i64,
 }
 
 /// What a mail count is restricted to (E21.2). `None` everywhere is All Mail.
@@ -875,6 +886,22 @@ impl Store {
                 sql.push_str(" AND m.mailbox_id = ?");
                 values.push(Value::Integer(mailbox_id));
             }
+            if !query.participants.is_empty() {
+                let mut alternatives = Vec::new();
+                for address in &query.participants {
+                    alternatives.push(
+                        "lower(COALESCE(m.from_addr, '')) = ?
+                         OR lower(COALESCE(m.to_json, '')) LIKE ? ESCAPE '\\'
+                         OR lower(COALESCE(m.cc_json, '')) LIKE ? ESCAPE '\\'",
+                    );
+                    let address = address.to_lowercase();
+                    let pattern = like_pattern(&address);
+                    values.push(Value::Text(address));
+                    values.push(Value::Text(pattern.clone()));
+                    values.push(Value::Text(pattern));
+                }
+                sql.push_str(&format!(" AND ({})", alternatives.join(" OR ")));
+            }
             match query.unread {
                 Some(true) => sql.push_str(" AND m.unread = 1"),
                 Some(false) => sql.push_str(" AND m.unread = 0"),
@@ -1281,6 +1308,50 @@ impl Store {
         })
     }
 
+    /// The people who sent the most mail in `[start, end)` (E21.5), most first. The user's own
+    /// account addresses are left out, so a Sent-heavy scope still shows other people.
+    pub fn top_correspondents(
+        &self,
+        start: i64,
+        end: i64,
+        scope: &CountScope,
+        limit: u32,
+    ) -> Result<Vec<Correspondent>> {
+        self.with_db(|conn| {
+            let (filter, id) = match (scope.mailbox_id, scope.account_id) {
+                (Some(id), _) => (" AND mailbox_id = ?3", Some(id)),
+                (None, Some(id)) => (" AND account_id = ?3", Some(id)),
+                (None, None) => ("", None),
+            };
+            let sql = format!(
+                "SELECT lower(from_addr), max(from_name), count(*) AS sent
+                 FROM message
+                 WHERE date >= ?1 AND date < ?2 AND from_addr IS NOT NULL AND from_addr != ''
+                   AND lower(from_addr) NOT IN (SELECT lower(address) FROM account){filter}
+                 GROUP BY lower(from_addr)
+                 ORDER BY sent DESC, lower(from_addr)
+                 LIMIT {limit}"
+            );
+            let mut statement = conn.prepare(&sql)?;
+            let map = |row: &rusqlite::Row| {
+                Ok(Correspondent {
+                    address: row.get(0)?,
+                    name: row.get(1)?,
+                    count: row.get(2)?,
+                })
+            };
+            let rows = match id {
+                Some(id) => statement
+                    .query_map(params![start, end, id], map)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?,
+                None => statement
+                    .query_map(params![start, end], map)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?,
+            };
+            Ok(rows)
+        })
+    }
+
     /// From when local mail can be trusted to be complete (E21.4): an account fetches the last
     /// `window_secs` when it connects and keeps up incrementally from then on. Across several
     /// accounts the latest start wins, since that is where *all* mail is present. `None` when no
@@ -1308,24 +1379,21 @@ impl Store {
     }
 
     /// The oldest and newest message dates in scope, for bounding the month picker (E21.3).
+    /// `min` and `max` are separate subqueries so each is one probe of a date index; asked
+    /// together in one SELECT, SQLite scans the whole index instead.
     pub fn mail_date_bounds(&self, scope: &CountScope) -> Result<Option<(i64, i64)>> {
         self.with_db(|conn| {
-            let (sql, filter) = match (scope.mailbox_id, scope.account_id) {
-                (Some(id), _) => (
-                    "SELECT min(date), max(date) FROM message WHERE mailbox_id = ?1 AND date IS NOT NULL",
-                    Some(id),
-                ),
-                (None, Some(id)) => (
-                    "SELECT min(date), max(date) FROM message WHERE account_id = ?1 AND date IS NOT NULL",
-                    Some(id),
-                ),
-                (None, None) => (
-                    "SELECT min(date), max(date) FROM message WHERE date IS NOT NULL",
-                    None,
-                ),
+            let (filter, id) = match (scope.mailbox_id, scope.account_id) {
+                (Some(id), _) => ("mailbox_id = ?1 AND ", Some(id)),
+                (None, Some(id)) => ("account_id = ?1 AND ", Some(id)),
+                (None, None) => ("", None),
             };
-            let mut statement = conn.prepare_cached(sql)?;
-            let bounds: (Option<i64>, Option<i64>) = match filter {
+            let sql = format!(
+                "SELECT (SELECT min(date) FROM message WHERE {filter}date IS NOT NULL),
+                        (SELECT max(date) FROM message WHERE {filter}date IS NOT NULL)"
+            );
+            let mut statement = conn.prepare_cached(&sql)?;
+            let bounds: (Option<i64>, Option<i64>) = match id {
                 Some(id) => statement.query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))?,
                 None => statement.query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?,
             };
@@ -4612,5 +4680,69 @@ mod tests {
         assert_eq!(store.complete_since(None, 30).unwrap(), Some(4_970));
         assert_eq!(store.complete_since(Some(a), 30).unwrap(), Some(970));
         assert_eq!(store.complete_since(Some(b), 30).unwrap(), Some(4_970));
+    }
+
+    #[test]
+    fn top_correspondents_rank_senders_but_not_the_user() {
+        let store = Store::open_in_memory().unwrap();
+        let me = store.insert_account("gmail", "me@x.com", None, 0).unwrap();
+        let inbox = store.ensure_mailbox(me, "Inbox", "inbox").unwrap();
+        let mut n = 0;
+        for (from, name, date) in [
+            ("landlord@x.com", "Landlord", 150),
+            ("LANDLORD@x.com", "Landlord", 160),
+            ("movers@x.com", "Movers", 170),
+            ("me@x.com", "Me", 180),
+            ("old@x.com", "Old", 50),
+        ] {
+            n += 1;
+            store
+                .insert_message(&NewMessage {
+                    from_addr: Some(from.into()),
+                    from_name: Some(name.into()),
+                    ..dated(me, inbox, date, &n.to_string())
+                })
+                .unwrap();
+        }
+        let people = store
+            .top_correspondents(100, 200, &CountScope::default(), 10)
+            .unwrap();
+        let ranked: Vec<(&str, i64)> = people
+            .iter()
+            .map(|person| (person.address.as_str(), person.count))
+            .collect();
+        assert_eq!(ranked, vec![("landlord@x.com", 2), ("movers@x.com", 1)]);
+    }
+
+    #[test]
+    fn participants_match_any_address_as_sender_or_recipient() {
+        let store = Store::open_in_memory().unwrap();
+        let me = store.insert_account("gmail", "me@x.com", None, 0).unwrap();
+        let inbox = store.ensure_mailbox(me, "Inbox", "inbox").unwrap();
+        let mut n = 0;
+        for (from, to) in [
+            ("ana@x.com", "[]"),
+            ("me@x.com", r#"[{"address":"bo@x.com"}]"#),
+            ("cy@x.com", "[]"),
+        ] {
+            n += 1;
+            store
+                .insert_message(&NewMessage {
+                    from_addr: Some(from.into()),
+                    to_json: Some(to.into()),
+                    ..dated(me, inbox, 100, &n.to_string())
+                })
+                .unwrap();
+        }
+        let hits = store
+            .search(
+                &SearchQuery {
+                    participants: vec!["Ana@x.com".into(), "bo@x.com".into()],
+                    ..Default::default()
+                },
+                50,
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 2);
     }
 }

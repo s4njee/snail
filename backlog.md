@@ -348,30 +348,52 @@ very large local mailboxes common.
 
 ### Stories
 
-- [ ] **21.1 — Month range helper.** Add `month_range(year, month, tz) -> (i64, i64)` in core,
+- [x] **21.1 — Month range helper.** Add `month_range(year, month, tz) -> (i64, i64)` in core,
       shared with the calendar. Test month-end, leap years, and DST transitions in several zones.
-- [ ] **21.2 — Monthly and daily mail histograms.** Add store queries that return message counts
+- [x] **21.2 — Monthly and daily mail histograms.** Add store queries that return message counts
       grouped by local month for a year and by local day for a month. Filter by account and
       mailbox. Add an index on `message (date)`, or an `(account, date)` index, so these queries
       do not scan the table. Include coverage (the oldest locally complete date) in the result.
-- [ ] **21.3 — Time-scope chip and picker (option A).** Add the chip, the year stepper, the
+- [x] **21.3 — Time-scope chip and picker (option A).** Add the chip, the year stepper, the
       month heatmap grid, prev/next stepping, and the clear action. Wire it into
       `SearchQuery::after/before` and keep it combined with the mailbox and text search.
-- [ ] **21.4 — Coverage-aware empty and partial states.** Add a not-downloaded state, a partial
+- [x] **21.4 — Coverage-aware empty and partial states.** Add a not-downloaded state, a partial
       marker, a one-off remote Gmail search for the range, and a link to the E20 setting.
-- [ ] **21.5 — Month view layout (option D).** Add a mini-month with day density, day
+- [x] **21.5 — Month view layout (option D).** Add a mini-month with day density, day
       narrowing, an events list from the calendar store, a top-correspondents list, and
       month-stepping in the header.
-- [ ] **21.6 — Event → related mail.** Clicking an event scopes the list to mail from its
+- [x] **21.6 — Event → related mail.** Clicking an event scopes the list to mail from its
       attendees or organizer within ±3 days. Show the active narrowing as a removable chip.
-- [ ] **21.7 — Calendar entry point (option B, minimal).** Add "Show mail from this day/month"
+- [x] **21.7 — Calendar entry point (option B, minimal).** Add "Show mail from this day/month"
       to the calendar Month view day cells and header, opening Mail with the matching scope. The
       optional per-day density overlay stays behind a toggle.
-- [ ] **21.8 — Command palette and keyboard.** Add *Go to month…* with natural-language parsing
+- [x] **21.8 — Command palette and keyboard.** Add *Go to month…* with natural-language parsing
       that reuses `parse_date`, `[` / `]` stepping, and `Esc` to clear.
-- [ ] **21.9 — Performance.** The picker and the mini-month must render from cached histograms
+- [x] **21.9 — Performance.** The picker and the mini-month must render from cached histograms
       within the existing list interaction budget, using a store with at least 500k messages. Do
       histogram queries off the UI thread.
+
+*Built 2026-12-03 on `experimental/mail-by-month`, behind `experimental.mail_by_month` (Settings →
+Advanced, off by default). Notes against the plan:*
+
+- *21.1 lives in `snail_core::months`; the calendar keeps its own `CivilDate` helpers for now.*
+- *21.4: "Search Gmail for this month" lists up to 50 headers for the exact local-time range
+  (epoch-second `after:`/`before:`) and opens each in Gmail; nothing is stored. "Keep all mail
+  offline…" waits for E20, which does not exist yet, and iCloud has no remote listing yet.
+  Coverage is "connected minus the 30-day backfill"; a long offline gap that forced a Gmail full
+  resync is not tracked.*
+- *21.5: the month view replaces the mailbox sidebar while a month is in scope; clicking a person
+  puts `from:` them in the search box, which ANDs with the month.*
+- *21.6: attendees come from the event's attendee list (no organizer field is stored); an event
+  with none narrows by time only.*
+- *21.7: the calendar's Month view gets a **Mail** button and a hover envelope on each day.*
+- *21.8: "Go to month…" (⌘⇧M / Ctrl+Shift+M) opens the picker; typing a month in the palette
+  ("mar 2021", "2021-03", "last march") offers "Mail from March 2021".*
+- *21.9 (`crates/snail-core/tests/e21_bench.rs`), 500k messages over ~9.5 years: every month query
+  under 10 ms, worst load 15 ms; picker counts are cached per year and mailbox. With the generator's
+  default dating (all 500k in one month), counts and grouping take 0.2–0.9 s off the UI thread.*
+- *Not yet checked by hand: the calendar entry points and event narrowing (no fixture events have
+  attendees). `SNAIL_OPEN_MONTH=2023-11` opens a scope at launch for checking without input.*
 
 ### Acceptance criteria
 
