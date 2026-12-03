@@ -252,6 +252,8 @@ pub struct Shell {
     palette_open: bool,
     _palette_sub: Subscription,
     app_menu_open: bool,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    app_menu_scroll: ScrollHandle,
     /// The message whose reading is loaded, so render can reload it when the cursor moves without a
     /// handler (a search result arriving on the background executor sets the cursor).
     reading_id: Option<i64>,
@@ -291,6 +293,29 @@ const READ_DWELL: Duration = Duration::from_millis(1000);
 /// How long the reading pane's width must hold still before HTML is laid out again. Long enough
 /// to span the frames of a window-edge drag, short enough to feel like a response to letting go.
 const HTML_RELAYOUT_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(120);
+
+
+/// Below this content width Mail switches to its single-pane layout.
+const COMPACT_BELOW: f32 = 900.0;
+
+/// The width the shell actually lays out in. With client-side decorations (Linux) the window's
+/// bounds include the invisible shadow inset on each untiled side, so comparing the raw bounds
+/// against `COMPACT_BELOW` left the full layout on in a window 40px too narrow for it.
+fn content_width(window: &Window) -> f32 {
+    let mut width: f32 = window.bounds().size.width.into();
+    if let (Some(inset), Decorations::Client { tiling }) =
+        (window.client_inset(), window.window_decorations())
+    {
+        let inset: f32 = inset.into();
+        if !tiling.left {
+            width -= inset;
+        }
+        if !tiling.right {
+            width -= inset;
+        }
+    }
+    width
+}
 
 impl Shell {
     pub fn new(
@@ -446,6 +471,7 @@ impl Shell {
             palette_open: false,
             _palette_sub: palette_sub,
             app_menu_open: false,
+            app_menu_scroll: ScrollHandle::new(),
             reading_id: None,
             forced_message: None,
             html_width: None,
@@ -1663,6 +1689,9 @@ impl Shell {
             .hover(|this| this.bg(style::color(palette.colors.sunken)))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.app_menu_open = !this.app_menu_open;
+                if this.app_menu_open {
+                    this.app_menu_scroll.set_offset(point(px(0.0), px(0.0)));
+                }
                 cx.notify();
             }))
             .child(style::text("Menu", TextRole::ButtonLabel, cx))
@@ -1680,30 +1709,39 @@ impl Shell {
             return None;
         }
         let palette = style::palette(cx);
-        let mut card = div()
-            .absolute()
-            .top(px(44.0))
-            .right(px(12.0))
-            .w(px(300.0))
-            .max_h(px(620.0))
-            .overflow_y_scrollbar()
-            .p_2()
-            .rounded(px(palette.radii.card))
-            .border_1()
-            .border_color(style::color(palette.colors.border_strong))
-            .bg(style::color(palette.colors.card))
-            .shadow_lg();
-        for (menu_index, item) in snail_ui::commands::commands()
+        // The scrollbar wrapper only carries size and flex styles over from the element it
+        // wraps, never `absolute`/insets, so the position has to live on separate elements
+        // around the scrolled list. Putting it on the scrolled element itself drops the menu
+        // into the root's flex flow, below the bottom of the window.
+        //
+        // The column runs from under the titlebar to just above the window's bottom edge. The
+        // card fills it, capped at the items' natural height, and the list fills the card and
+        // scrolls. The card needs that definite height: a content-sized card around a scroll
+        // area collapses to its padding.
+        const ITEM_H: f32 = 34.0;
+        // p_2 on both sides plus the 1px border.
+        const CARD_CHROME: f32 = 2.0 * 8.0 + 2.0;
+        let items: Vec<_> = snail_ui::commands::commands()
             .iter()
             .filter(|command| command.menu.is_some())
-            .enumerate()
-        {
+            .collect();
+        let natural_h = items.len() as f32 * ITEM_H + CARD_CHROME;
+        let mut list = div()
+            .id("fallback-menu-list")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.app_menu_scroll);
+        for (menu_index, item) in items.into_iter().enumerate() {
             let id = item.id;
             let enabled = self.command_enabled(id, cx);
-            card = card.child(
+            list = list.child(
                 div()
                     .id(("fallback-menu-item", menu_index))
-                    .h(px(34.0))
+                    .h(px(ITEM_H))
+                    .flex_none()
                     .px_2()
                     .flex()
                     .items_center()
@@ -1725,7 +1763,35 @@ impl Shell {
                     )),
             );
         }
-        Some(card.into_any_element())
+        Some(
+            div()
+                .absolute()
+                .top(px(44.0))
+                .bottom(px(12.0))
+                .right(px(12.0))
+                .w(px(300.0))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("fallback-menu")
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .max_h(px(natural_h))
+                        .p_2()
+                        .rounded(px(palette.radii.card))
+                        .border_1()
+                        .border_color(style::color(palette.colors.border_strong))
+                        .bg(style::color(palette.colors.card))
+                        .shadow_lg()
+                        .relative()
+                        .child(list)
+                        .vertical_scrollbar(&self.app_menu_scroll),
+                )
+                .into_any_element(),
+        )
     }
 
     fn titlebar(
@@ -1735,9 +1801,8 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let calendar_view = self.calendar.read(cx).view();
-        let window_width: f32 = window.bounds().size.width.into();
-        let compact =
-            self.workspace == WorkspaceMode::Mail && (window_width < 900.0 || self.list_collapsed);
+        let compact = self.workspace == WorkspaceMode::Mail
+            && (content_width(window) < COMPACT_BELOW || self.list_collapsed);
         let has_selection = self.selection.cursor().is_some();
         div()
             .h(px(palette.metrics.titlebar_h))
@@ -1745,6 +1810,7 @@ impl Shell {
             .flex()
             .items_center()
             .justify_between()
+            .gap_3()
             .px_4()
             .bg(style::color(palette.colors.chrome))
             .border_b_1()
@@ -1754,6 +1820,7 @@ impl Shell {
                 this.child(
                     div()
                         .flex()
+                        .flex_none()
                         .items_center()
                         .gap_3()
                         .when(cfg!(target_os = "macos"), |this| this.pl(px(78.0)))
@@ -1809,6 +1876,8 @@ impl Shell {
                 this.child(
                     div()
                         .flex()
+                        .flex_1()
+                        .min_w_0()
                         .items_center()
                         .gap_2()
                         .when(cfg!(target_os = "macos"), |this| this.pl(px(78.0)))
@@ -1816,6 +1885,7 @@ impl Shell {
                             this.child(
                                 div()
                                     .id("return-to-list")
+                                    .flex_none()
                                     .size(px(30.0))
                                     .flex()
                                     .items_center()
@@ -1830,20 +1900,26 @@ impl Shell {
                                     ),
                             )
                         })
-                        .child(style::text(
-                            self.reading
-                                .as_ref()
-                                .map(|reading| reading.subject.clone())
-                                .unwrap_or_else(|| "Mail".into()),
-                            TextRole::ListHeaderTitle,
-                            cx,
-                        )),
+                        .child(
+                            style::text(
+                                self.reading
+                                    .as_ref()
+                                    .map(|reading| reading.subject.clone())
+                                    .unwrap_or_else(|| "Mail".into()),
+                                TextRole::ListHeaderTitle,
+                                cx,
+                            )
+                            .min_w_0()
+                            .truncate(),
+                        ),
                 )
             })
             .when(self.workspace == WorkspaceMode::Calendar, |this| {
                 this.child(
                     div()
                         .flex()
+                        .min_w_0()
+                        .overflow_hidden()
                         .items_center()
                         .gap_1()
                         .children(CalendarView::ALL.map(|view| {
@@ -1851,6 +1927,7 @@ impl Shell {
                             let calendar = self.calendar.clone();
                             div()
                                 .id(("calendar-view", view as usize))
+                                .flex_none()
                                 .h(px(30.0))
                                 .px_3()
                                 .flex()
@@ -1873,12 +1950,15 @@ impl Shell {
                 this.child(
                     div()
                         .flex()
+                        .min_w_0()
+                        .overflow_hidden()
                         .items_center()
                         .gap_1()
                         .when(!compact, |this| {
                             this.child(
                                 div()
                                     .id("compose-toolbar")
+                                    .flex_none()
                                     .h(px(30.0))
                                     .px_3()
                                     .flex()
@@ -1901,6 +1981,7 @@ impl Shell {
                             .child(
                                 div()
                                     .id("toggle-message-list")
+                                    .flex_none()
                                     .size(px(30.0))
                                     .flex()
                                     .items_center()
@@ -1921,6 +2002,7 @@ impl Shell {
                         .child(
                             div()
                                 .id("archive-toolbar")
+                                .flex_none()
                                 .size(px(30.0))
                                 .flex()
                                 .items_center()
@@ -1942,6 +2024,7 @@ impl Shell {
                         .child(
                             div()
                                 .id("trash-toolbar")
+                                .flex_none()
                                 .size(px(30.0))
                                 .flex()
                                 .items_center()
@@ -1963,6 +2046,7 @@ impl Shell {
                         .child(
                             div()
                                 .id("reply-toolbar")
+                                .flex_none()
                                 .size(px(30.0))
                                 .flex()
                                 .items_center()
@@ -1985,6 +2069,8 @@ impl Shell {
                             this.child(
                                 div()
                                     .w(px(220.0))
+                                    .min_w(px(72.0))
+                                    .flex_shrink(1.0)
                                     .key_context("Search")
                                     .child(Input::new(&self.search_input)),
                             )
@@ -1994,6 +2080,7 @@ impl Shell {
             .child(
                 div()
                     .flex()
+                    .flex_none()
                     .items_center()
                     .child(self.fallback_menu_button(cx))
                     .child(Self::window_controls(palette, cx)),
@@ -4054,8 +4141,7 @@ impl Render for Shell {
             }
         }
         let palette = style::palette(cx);
-        let window_width: f32 = window.bounds().size.width.into();
-        let compact_mail = window_width < 900.0 || self.list_collapsed;
+        let compact_mail = content_width(window) < COMPACT_BELOW || self.list_collapsed;
         self.tick_mail_scroll_benchmark();
 
         // No account yet, or a reconnect in progress: the connect flow replaces the mailbox.
