@@ -2600,7 +2600,7 @@ impl Shell {
             .h_full()
             .flex()
             .flex_col()
-            .bg(style::color(palette.colors.canvas))
+            .bg(style::color(palette.colors.list_ground))
             .border_r_1()
             .border_color(style::color(palette.colors.border_soft))
             .key_context("List")

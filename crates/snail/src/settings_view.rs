@@ -1252,7 +1252,7 @@ impl Render for SettingsWorkspace {
         div()
             .size_full()
             .flex()
-            .bg(style::color(palette.colors.card))
+            .bg(style::color(palette.colors.page_ground))
             .child(self.nav(cx))
             .child(
                 div()

@@ -24,6 +24,10 @@ pub struct Colors {
     pub sunken: Color,
     pub canvas: Color,
     pub card: Color,
+    /// The mail list's ground. `canvas` everywhere but Blackbird Light, which greys it.
+    pub list_ground: Color,
+    /// The Settings page's ground. `card` everywhere but Blackbird Light, which greys it.
+    pub page_ground: Color,
 
     // Text.
     pub ink: Color,
@@ -85,6 +89,8 @@ pub const LIGHT: Colors = Colors {
     sunken: [0xf3, 0xf3, 0xf3, 0xff],
     canvas: [0xf8, 0xf8, 0xf8, 0xff],
     card: [0xff, 0xff, 0xff, 0xff],
+    list_ground: [0xf8, 0xf8, 0xf8, 0xff],
+    page_ground: [0xff, 0xff, 0xff, 0xff],
 
     ink: [0x19, 0x19, 0x19, 0xff],
     body_ink: [0x20, 0x20, 0x20, 0xff],
@@ -136,6 +142,8 @@ pub const DARK: Colors = Colors {
     sunken: [0x1e, 0x1e, 0x1e, 0xff],
     canvas: [0x12, 0x12, 0x12, 0xff],
     card: [0x26, 0x26, 0x26, 0xff],
+    list_ground: [0x12, 0x12, 0x12, 0xff],
+    page_ground: [0x26, 0x26, 0x26, 0xff],
 
     ink: [0xf2, 0xf2, 0xf2, 0xff],
     body_ink: [0xe6, 0xe6, 0xe6, 0xff],
@@ -186,11 +194,13 @@ pub const DARK: Colors = Colors {
 /// greys; here they are a translucent blue-grey (`#787c8c`) whose alpha lands on the same grey over
 /// `canvas`, so they stay right on every surface like the other themes' borders.
 pub const BLACKBIRD: Colors = Colors {
-    desk: [0x0b, 0x0c, 0x0d, 0xff],   // bg/canvas
-    chrome: [0x13, 0x16, 0x19, 0xff], // bg/desktop-toolbar
-    sunken: [0x16, 0x19, 0x1c, 0xff], // bg/desktop-sidebar
-    canvas: [0x10, 0x12, 0x14, 0xff], // bg/app
-    card: [0x1a, 0x1e, 0x22, 0xff],   // bg/elevated
+    desk: [0x0b, 0x0c, 0x0d, 0xff],        // bg/canvas
+    chrome: [0x13, 0x16, 0x19, 0xff],      // bg/desktop-toolbar
+    sunken: [0x16, 0x19, 0x1c, 0xff],      // bg/desktop-sidebar
+    canvas: [0x10, 0x12, 0x14, 0xff],      // bg/app
+    card: [0x1a, 0x1e, 0x22, 0xff],        // bg/elevated
+    list_ground: [0x10, 0x12, 0x14, 0xff], // bg/app
+    page_ground: [0x1a, 0x1e, 0x22, 0xff], // bg/elevated
 
     ink: [0xe8, 0xea, 0xed, 0xff],       // text/primary
     body_ink: [0xd6, 0xd9, 0xdd, 0xff],  // text/body
@@ -246,6 +256,8 @@ pub const BLACKBIRD_LIGHT: Colors = Colors {
     sunken: [0xef, 0xf1, 0xf4, 0xff],
     canvas: [0xf6, 0xf7, 0xf9, 0xff],
     card: [0xff, 0xff, 0xff, 0xff],
+    list_ground: [0xee, 0xf0, 0xf3, 0xff], // a light grey under the list (owner, 2026-12-03)
+    page_ground: [0xf1, 0xf3, 0xf6, 0xff], // a step lighter than the Settings nav
 
     ink: [0x15, 0x18, 0x1c, 0xff],
     body_ink: [0x1f, 0x23, 0x28, 0xff],
@@ -608,6 +620,15 @@ mod tests {
             ("accent/canvas", colors.accent, colors.canvas, 4.5),
             ("ok/card", colors.ok, colors.card, 4.5),
             ("danger/card", colors.danger, colors.card, 4.5),
+            // The mail list's rows and the Settings page sit on their own grounds.
+            ("ink/list_ground", colors.ink, colors.list_ground, 4.5),
+            ("muted/list_ground", colors.muted, colors.list_ground, 4.5),
+            (
+                "secondary/page_ground",
+                colors.secondary,
+                colors.page_ground,
+                4.5,
+            ),
         ]
     }
 
@@ -698,6 +719,29 @@ mod tests {
             assert!(colors.border[3] < 255);
             assert!(colors.search_fill[3] < 255);
             assert!(colors.personal_tint[3] < 255);
+        }
+    }
+
+    #[test]
+    fn only_blackbird_light_greys_the_list_and_the_settings_page() {
+        // Light, Dark and Blackbird keep the grounds these surfaces always had.
+        for colors in [LIGHT, DARK, BLACKBIRD] {
+            assert_eq!(colors.list_ground, colors.canvas);
+            assert_eq!(colors.page_ground, colors.card);
+        }
+        let light = BLACKBIRD_LIGHT;
+        assert!(luminance(light.list_ground) < luminance(light.canvas));
+        assert!(luminance(light.page_ground) < luminance(light.card));
+        // The settings page stays a step lighter than its nav, so the two do not merge.
+        assert!(luminance(light.chrome) < luminance(light.page_ground));
+        // Timestamps (`soft`) and helper text sit on the greys; they keep AA there. (Light's own
+        // `soft` is a known 3.5:1 tone on its canvas, like `faint`.)
+        for (pair, bg) in [
+            ("soft/list_ground", light.list_ground),
+            ("soft/page_ground", light.page_ground),
+        ] {
+            let ratio = contrast(light.soft, bg);
+            assert!(ratio >= 4.5, "blackbird light {pair}: {ratio:.2}");
         }
     }
 
