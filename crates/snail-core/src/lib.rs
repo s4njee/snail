@@ -12,6 +12,7 @@ pub mod html;
 pub mod ical;
 pub mod labels;
 pub mod mime;
+pub mod months;
 pub mod paths;
 pub mod pgp;
 pub mod pgp_mime;
