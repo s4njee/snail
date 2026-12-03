@@ -1892,7 +1892,6 @@ impl Shell {
                         .items_center()
                         .gap_3()
                         .when(cfg!(target_os = "macos"), |this| this.pl(px(78.0)))
-                        .child(style::text("Snail", TextRole::ListHeaderTitle, cx))
                         .child(self.workspace_button(
                             "workspace-mail",
                             "Mail",
