@@ -324,6 +324,71 @@ pub fn message_meta_url(id: &str) -> String {
     format!("{BASE}/messages/{id}?format=minimal")
 }
 
+/// The headers of a message that is not stored locally, for a one-off remote listing (E21.4).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteHeader {
+    pub id: String,
+    pub subject: Option<String>,
+    pub from: Option<String>,
+    /// `internalDate`, as epoch seconds.
+    pub date: Option<i64>,
+    pub snippet: Option<String>,
+}
+
+/// A remote listing: the first headers, and Gmail's estimate of how many match in all.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteListing {
+    pub messages: Vec<RemoteHeader>,
+    pub estimate: Option<u64>,
+}
+
+/// `format=metadata` with only the headers a list row shows: the cheapest per-message read.
+pub fn message_headers_url(id: &str) -> String {
+    format!("{BASE}/messages/{id}?format=metadata&metadataHeaders=Subject&metadataHeaders=From")
+}
+
+pub fn parse_remote_header(json: &Value) -> RemoteHeader {
+    let header = |name: &str| {
+        json.pointer("/payload/headers")
+            .and_then(Value::as_array)
+            .and_then(|headers| {
+                headers.iter().find(|header| {
+                    header
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|value| value.eq_ignore_ascii_case(name))
+                })
+            })
+            .and_then(|header| header.get("value"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    RemoteHeader {
+        id: json
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        subject: header("Subject"),
+        from: header("From"),
+        date: json
+            .get("internalDate")
+            .and_then(Value::as_str)
+            .and_then(|millis| millis.parse::<i64>().ok())
+            .map(|millis| millis / 1000),
+        snippet: json
+            .get("snippet")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    }
+}
+
+/// A Gmail query for `[after, before)` in epoch seconds. Gmail reads bare dates in its own zone,
+/// but takes epoch seconds exactly, so local month boundaries survive the round trip.
+pub fn range_query(after: i64, before: i64) -> String {
+    format!("after:{after} before:{before}")
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MessageMeta {
     pub id: String,
@@ -710,6 +775,21 @@ impl GmailClient {
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow::anyhow!("message {id} had no raw field"))?;
         decode_raw(encoded)
+    }
+
+    /// The first `limit` messages matching `query`, headers only, never stored (E21.4: browsing
+    /// a month that is older than the local backfill).
+    pub fn remote_headers(&self, query: &str, limit: usize) -> Result<RemoteListing> {
+        let list = self.list_ids(query, None)?;
+        let mut messages = Vec::new();
+        for id in list.ids.iter().take(limit) {
+            let json = self.get_json(&message_headers_url(id))?;
+            messages.push(parse_remote_header(&json));
+        }
+        Ok(RemoteListing {
+            messages,
+            estimate: list.estimate,
+        })
     }
 
     pub fn message_meta(&self, id: &str) -> Result<MessageMeta> {
@@ -1734,5 +1814,29 @@ mod tests {
         assert_eq!(concurrency.current, 2);
         concurrency.clean_batch();
         assert_eq!(concurrency.current, 3);
+    }
+
+    #[test]
+    fn remote_headers_parse_and_ranges_use_epoch_seconds() {
+        let json: Value = serde_json::json!({
+            "id": "18c2",
+            "internalDate": "1615900000123",
+            "snippet": "Keys are with the concierge",
+            "payload": {"headers": [
+                {"name": "From", "value": "Landlord <l@example.com>"},
+                {"name": "subject", "value": "Keys handover"}
+            ]}
+        });
+        let header = parse_remote_header(&json);
+        assert_eq!(header.id, "18c2");
+        assert_eq!(header.subject.as_deref(), Some("Keys handover"));
+        assert_eq!(header.from.as_deref(), Some("Landlord <l@example.com>"));
+        assert_eq!(header.date, Some(1_615_900_000));
+        assert_eq!(
+            header.snippet.as_deref(),
+            Some("Keys are with the concierge")
+        );
+        assert_eq!(range_query(100, 200), "after:100 before:200");
+        assert!(message_headers_url("x").contains("format=metadata"));
     }
 }

@@ -285,6 +285,45 @@ impl SyncHub {
         }
     }
 
+    /// List `[after, before)` from a Gmail account's server without storing it (E21.4). Uses the
+    /// warm account when there is one; during a pass (which borrows them) it builds a client from
+    /// the keychain. `None` for an account that is not Gmail.
+    pub fn remote_range(
+        &self,
+        account_id: i64,
+        after: i64,
+        before: i64,
+        cx: &App,
+    ) -> Option<Task<Result<snail_core::providers::gmail::RemoteListing, String>>> {
+        let row = self
+            .remote_accounts()
+            .into_iter()
+            .find(|account| account.id == account_id && account.kind == "gmail")?;
+        let live = self.live.get(&account_id).cloned();
+        let accounts = self.accounts.clone();
+        Some(cx.background_executor().spawn(async move {
+            let account = match live {
+                Some(account) => account,
+                None => {
+                    let oauth = accounts
+                        .google_client()
+                        .map_err(|error| format!("{error:#}"))?
+                        .ok_or_else(|| "No Google client is configured.".to_string())?;
+                    Arc::new(
+                        GmailAccount::new(
+                            &row,
+                            GoogleTokens::new(oauth, accounts.clone(), &row.address),
+                        )
+                        .map_err(|error| format!("{error:#}"))?,
+                    )
+                }
+            };
+            account
+                .remote_range(after, before, REMOTE_RANGE_LIMIT)
+                .map_err(|error| error.to_string())
+        }))
+    }
+
     pub fn status(&self) -> &SyncStatus {
         &self.status
     }
@@ -937,6 +976,10 @@ impl SyncHub {
         });
     }
 }
+
+/// How many remote headers a one-off month listing fetches (E21.4). Each is a metadata read
+/// against the account's quota, so the listing is a preview, not a mirror.
+pub const REMOTE_RANGE_LIMIT: usize = 50;
 
 /// Mail older than this when it arrives is not announced.
 const NOTIFY_MAX_AGE_SECS: i64 = 2 * 86_400;

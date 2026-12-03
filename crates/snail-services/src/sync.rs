@@ -263,6 +263,31 @@ impl GmailAccount {
         })
     }
 
+    /// The first `limit` messages of `[after, before)` on the server, headers only and not stored
+    /// (E21.4): browsing a month older than the local backfill.
+    pub fn remote_range(
+        &self,
+        after: i64,
+        before: i64,
+        limit: usize,
+    ) -> Result<snail_core::providers::gmail::RemoteListing, SyncError> {
+        self.client
+            .remote_headers(
+                &snail_core::providers::gmail::range_query(after, before),
+                limit,
+            )
+            .map_err(|error| {
+                match self
+                    .tokens
+                    .failure()
+                    .or_else(|| error.downcast_ref::<AuthError>().cloned())
+                {
+                    Some(auth) => SyncError::Auth(auth),
+                    None => SyncError::Other(error),
+                }
+            })
+    }
+
     /// Discover the account's selectable collections without pulling message bodies or events.
     /// This is the boundary between successful OAuth and the user's first-sync choices.
     pub fn discover_collections(&self, store: &Store, now: i64) -> Result<()> {

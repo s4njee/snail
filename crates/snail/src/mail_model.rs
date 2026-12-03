@@ -448,6 +448,29 @@ impl MailModel {
         }
     }
 
+    /// Whether local mail for `[start, end)` is complete, partial or not downloaded (E21.4).
+    pub fn coverage_for(&self, start: i64, end: i64, account_id: Option<i64>) -> Coverage {
+        match self
+            .store
+            .complete_since(account_id, LOCAL_WINDOW_SECS)
+            .ok()
+            .flatten()
+        {
+            Some(since) => months::coverage(start, end, since),
+            None => Coverage::Complete,
+        }
+    }
+
+    /// `gmail`, `icloud` or `local`, for choosing what a remote action can offer.
+    pub fn account_kind(&self, account_id: i64) -> Option<String> {
+        self.store
+            .accounts()
+            .ok()?
+            .into_iter()
+            .find(|account| account.id == account_id)
+            .map(|account| account.kind)
+    }
+
     /// Full-text search, local only (E9.1/E9.5). Runs on the background executor in the shell.
     pub fn search(&self, query: &snail_core::store::SearchQuery, limit: u32) -> Vec<SearchHit> {
         self.store.search(query, limit).unwrap_or_default()

@@ -188,6 +188,19 @@ struct SearchResults {
     limit: u32,
     /// A month scope with no text query: these are the month's messages, not search results.
     browsing: bool,
+    /// The scope's local-time range and how much of it is stored (E21.4), once known.
+    range: Option<(i64, i64)>,
+    coverage: Option<Coverage>,
+    /// A one-off listing of the range from the server, never stored (E21.4).
+    remote: RemoteState,
+}
+
+/// The one-off server listing for a month older than local mail (E21.4).
+enum RemoteState {
+    Idle,
+    Loading,
+    Loaded(snail_core::providers::gmail::RemoteListing),
+    Failed(String),
 }
 
 /// The month — or one day of it — the list is narrowed to (backlog E21.3, experimental). It is a
@@ -2573,6 +2586,180 @@ impl Shell {
             .into_any_element()
     }
 
+    /// List the scope's range from the server, once, without storing it (E21.4).
+    fn search_remote_range(&mut self, cx: &mut Context<Self>) {
+        let account_id = self.count_scope().account_id;
+        let range = self.search.as_ref().and_then(|search| search.range);
+        let (Some((start, end)), Some(account_id)) = (range, account_id) else {
+            return;
+        };
+        let Some(task) = self.sync.read(cx).remote_range(account_id, start, end, cx) else {
+            return;
+        };
+        if let Some(search) = self.search.as_mut() {
+            search.remote = RemoteState::Loading;
+        }
+        let generation = self.search_generation;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                if this.search_generation != generation {
+                    return;
+                }
+                if let Some(search) = this.search.as_mut() {
+                    search.remote = match result {
+                        Ok(listing) => RemoteState::Loaded(listing),
+                        Err(error) => RemoteState::Failed(error),
+                    };
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// A month with no local mail (E21.4). If it is older than local coverage, say so — never a
+    /// bare "0 messages" — and offer to look on the server.
+    fn scope_empty_state(
+        &self,
+        palette: &snail_ui::theme::Theme,
+        search: &SearchResults,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let label = self
+            .time_scope
+            .map(TimeScope::label)
+            .unwrap_or_else(|| "this month".into());
+        let gmail = self
+            .count_scope()
+            .account_id
+            .and_then(|id| self.mail.account_kind(id))
+            .is_some_and(|kind| kind == "gmail");
+        let (title, body) = match search.coverage {
+            Some(Coverage::NotDownloaded) => (
+                format!("Mail from {label} isn't downloaded"),
+                "Snail keeps the last 30 days of mail on this computer. Older mail is still on the server.",
+            ),
+            Some(Coverage::Partial) => (
+                format!("No local mail from {label}"),
+                "This month is only partly downloaded: the rest of it is still on the server.",
+            ),
+            _ => (
+                format!("No mail from {label}"),
+                "Nothing in this mailbox is dated in this month.",
+            ),
+        };
+        let offer_remote = gmail && search.coverage.is_some_and(|coverage| coverage != Coverage::Complete);
+
+        let mut column = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .child(style::text(title, TextRole::SettingsRowTitle, cx))
+            .child(style::text(body, TextRole::SettingsRowHelper, cx));
+        match &search.remote {
+            RemoteState::Idle if offer_remote => {
+                column = column.child(
+                    div()
+                        .id("search-remote-range")
+                        .h(px(30.0))
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(palette.radii.button))
+                        .bg(style::color(palette.colors.accent_fill))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.search_remote_range(cx)))
+                        .child(style::text(
+                            "Search Gmail for this month",
+                            TextRole::ButtonLabelFilled,
+                            cx,
+                        )),
+                );
+            }
+            RemoteState::Idle => {}
+            RemoteState::Loading => {
+                column = column.child(style::text(
+                    "Asking Gmail…",
+                    TextRole::ListHeaderMeta,
+                    cx,
+                ));
+            }
+            RemoteState::Failed(error) => {
+                column = column.child(style::text(
+                    format!("Gmail did not answer: {error}"),
+                    TextRole::SettingsRowHelper,
+                    cx,
+                ));
+            }
+            RemoteState::Loaded(listing) => {
+                let shown = listing.messages.len();
+                let total = listing
+                    .estimate
+                    .map(|estimate| format!("about {estimate}"))
+                    .unwrap_or_else(|| shown.to_string());
+                column = column.child(style::text(
+                    format!("On Gmail · {total} messages · showing {shown}, not saved"),
+                    TextRole::SectionLabel,
+                    cx,
+                ));
+                let mut rows = div()
+                    .id("remote-range-rows")
+                    .flex()
+                    .flex_col()
+                    .overflow_y_scroll();
+                for (index, header) in listing.messages.iter().enumerate() {
+                    let url = format!("https://mail.google.com/mail/u/0/#all/{}", header.id);
+                    let date = header
+                        .date
+                        .map(|date| {
+                            snail_core::months::date_of(date, crate::mail_model::local_zone())
+                                .format("%b %-d")
+                                .to_string()
+                        })
+                        .unwrap_or_default();
+                    rows = rows.child(
+                        div()
+                            .id(("remote-row", index))
+                            .py_2()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .border_b_1()
+                            .border_color(style::color(palette.colors.border_hairline))
+                            .cursor_pointer()
+                            .on_click(move |_, _, cx| cx.open_url(&url))
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(style::text(
+                                        header.from.clone().unwrap_or_default(),
+                                        TextRole::RowSenderRead,
+                                        cx,
+                                    ))
+                                    .child(style::text(date, TextRole::RowTimestamp, cx)),
+                            )
+                            .child(style::text(
+                                header.subject.clone().unwrap_or_default(),
+                                TextRole::RowSubjectRead,
+                                cx,
+                            )),
+                    );
+                }
+                column = column.child(rows);
+            }
+        }
+        column.into_any_element()
+    }
+
     /// The month chip under the list title (E21.3): `Any time ▾`, or `‹ March 2021 › ✕`.
     fn time_scope_bar(
         &self,
@@ -2701,7 +2888,9 @@ impl Shell {
                 .map(|stats| stats.coverage[month as usize - 1])
                 .unwrap_or(Coverage::Complete);
             let is_selected = selected.is_some_and(|scope| scope.month == ym);
-            let missing = coverage == Coverage::NotDownloaded;
+            // Not downloaded *and* nothing local: a month with local mail shows its count, marked
+            // partial, since what is there is real but may not be all of it.
+            let missing = coverage == Coverage::NotDownloaded && count.unwrap_or(0) == 0;
             // Heatmap: the busiest month is the deepest tint.
             let mut heat = style::color(palette.colors.accent);
             heat.a = match count {
@@ -2711,10 +2900,10 @@ impl Shell {
                 _ => 0.0,
             };
             let detail = match (count, coverage) {
-                (_, Coverage::NotDownloaded) => "not local".to_string(),
-                (Some(count), Coverage::Partial) => format!("{count} · partial"),
-                (Some(count), _) => count.to_string(),
                 (None, _) => "…".to_string(),
+                (Some(0), Coverage::NotDownloaded) => "remote".to_string(),
+                (Some(count), Coverage::Complete) => count.to_string(),
+                (Some(count), _) => format!("{count} · part"),
             };
             grid = grid.child(
                 div()
@@ -2842,7 +3031,17 @@ impl Shell {
                     } else {
                         "results"
                     };
-                    format!("{}{more} {noun}", search.hits.len())
+                    match search.coverage {
+                        // An empty month before local mail is not "0 messages" (E21.4).
+                        Some(Coverage::NotDownloaded) if search.hits.is_empty() => {
+                            "not downloaded".to_string()
+                        }
+                        Some(Coverage::Partial | Coverage::NotDownloaded) => format!(
+                            "{}{more} {noun} · partly downloaded",
+                            search.hits.len()
+                        ),
+                        _ => format!("{}{more} {noun}", search.hits.len()),
+                    }
                 },
             ),
             None => {
@@ -2880,7 +3079,13 @@ impl Shell {
                 this.child(self.time_scope_bar(palette, cx))
             });
 
-        let body = if let Some(search) = &self.search {
+        let body = if let Some(search) = self
+            .search
+            .as_ref()
+            .filter(|search| search.browsing && !search.running && search.hits.is_empty())
+        {
+            self.scope_empty_state(palette, search, cx)
+        } else if let Some(search) = &self.search {
             Self::search_results(palette, search, selection, weak, cx)
         } else if self.rows.is_empty() {
             let state = if self.list_loading || self.sync.read(cx).is_first_sync() {
@@ -3402,10 +3607,12 @@ impl Shell {
         let parsed = snail_ui::search::parse(&self.search_query, current_epoch());
         let mut criteria = MailModel::search_criteria(&parsed);
         let mut describe = parsed.describe();
+        let mut range = None;
         if let Some(scope) = scope {
             // E21.3: the month narrows whatever else the query asks, inside the open mailbox
             // unless the query names one with `in:`.
             let (start, end) = scope.range(crate::mail_model::local_zone());
+            range = Some((start, end));
             criteria.after = Some(criteria.after.map_or(start, |after| after.max(start)));
             criteria.before = Some(criteria.before.map_or(end, |before| before.min(end)));
             if criteria.mailbox.is_none() {
@@ -3435,13 +3642,18 @@ impl Shell {
             grouped: criteria.mailbox_id.is_none(),
             limit,
             browsing: scope.is_some() && parsed.describe().is_empty(),
+            range,
+            coverage: None,
+            remote: RemoteState::Idle,
         });
         let mail = self.mail.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { mail.search(&criteria, limit) });
+        let account_id = self.count_scope().account_id;
+        let task = cx.background_executor().spawn(async move {
+            let coverage = range.map(|(start, end)| mail.coverage_for(start, end, account_id));
+            (mail.search(&criteria, limit), coverage)
+        });
         cx.spawn(async move |this, cx| {
-            let hits = task.await;
+            let (hits, coverage) = task.await;
             this.update(cx, |this, cx| {
                 if this.search_generation != generation {
                     return;
@@ -3451,6 +3663,7 @@ impl Shell {
                 };
                 search.hits = hits;
                 search.running = false;
+                search.coverage = coverage;
                 this.search = Some(search);
                 let ids: Vec<i64> = this
                     .search
