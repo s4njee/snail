@@ -12,7 +12,8 @@ use std::time::SystemTime;
 use snail_core::mime::{BodyPreference, ParsedMessage};
 use snail_core::pgp::{KeyRing, KeySummary, VerificationState};
 use snail_core::pgp_mime::CryptoEnvelope;
-use snail_core::store::Store;
+use snail_core::months::{self, Coverage};
+use snail_core::store::{CountScope, Store};
 use snail_services::pgp::PassphraseManager;
 use snail_services::pgp::{DiscoveryResult, WkdClient};
 use snail_services::secrets::KeyringStore;
@@ -408,6 +409,45 @@ impl MailModel {
             .unwrap_or_default()
     }
 
+    /// A year's twelve month counts, each month's local coverage, and the years the picker can
+    /// step through (E21.2/E21.3). Runs on the background executor.
+    pub fn year_stats(&self, year: i32, scope: CountScope, tz: chrono_tz::Tz) -> YearStats {
+        let boundaries = months::month_boundaries(year, tz);
+        let counts = self
+            .store
+            .mail_counts(&boundaries, &scope)
+            .unwrap_or_else(|_| vec![0; 12]);
+        let complete_since = self
+            .store
+            .complete_since(scope.account_id, LOCAL_WINDOW_SECS)
+            .ok()
+            .flatten();
+        let coverage = boundaries
+            .windows(2)
+            .map(|range| match complete_since {
+                Some(since) => months::coverage(range[0], range[1], since),
+                None => Coverage::Complete,
+            })
+            .collect();
+        let years = self
+            .store
+            .mail_date_bounds(&scope)
+            .ok()
+            .flatten()
+            .map(|(oldest, newest)| {
+                (
+                    months::month_of(oldest, tz).year,
+                    months::month_of(newest, tz).year,
+                )
+            });
+        YearStats {
+            year,
+            counts,
+            coverage,
+            years,
+        }
+    }
+
     /// Full-text search, local only (E9.1/E9.5). Runs on the background executor in the shell.
     pub fn search(&self, query: &snail_core::store::SearchQuery, limit: u32) -> Vec<SearchHit> {
         self.store.search(query, limit).unwrap_or_default()
@@ -427,6 +467,7 @@ impl MailModel {
             has_attachment: query.has_attachment,
             after: query.after,
             before: query.before,
+            mailbox_id: None,
         }
     }
 
@@ -639,4 +680,29 @@ mod tests {
         );
         assert_eq!(model.signature_for(Some("other@example.com")), None);
     }
+}
+
+/// How far back a freshly connected account fetches (plan.md §8 question 3): mail older than this
+/// is only local if something else put it there, so months before it are "not downloaded".
+pub const LOCAL_WINDOW_SECS: i64 =
+    snail_services::sync::SyncOptions::DEFAULT_BACKFILL_DAYS as i64 * 86_400;
+
+/// The user's time zone, for local month and day boundaries (E21.1). UTC if the system will not
+/// say.
+pub fn local_zone() -> chrono_tz::Tz {
+    iana_time_zone::get_timezone()
+        .ok()
+        .and_then(|name| name.parse().ok())
+        .unwrap_or(chrono_tz::Tz::UTC)
+}
+
+/// One year of the month picker (E21.3).
+#[derive(Clone, Debug, PartialEq)]
+pub struct YearStats {
+    pub year: i32,
+    /// Messages in each month, January first.
+    pub counts: Vec<i64>,
+    pub coverage: Vec<Coverage>,
+    /// The first and last years with local mail, if any.
+    pub years: Option<(i32, i32)>,
 }

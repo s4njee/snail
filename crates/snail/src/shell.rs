@@ -26,7 +26,11 @@ use crate::calendar_view::CalendarWorkspace;
 use crate::commands::RunCommand;
 use crate::dev_overlay::DevOverlay;
 use crate::icons::{Icon, icon};
-use crate::mail_model::{MailModel, MailReadingSource, MailboxRow, MessageRow, SearchHit};
+use crate::mail_model::{
+    MailModel, MailReadingSource, MailboxRow, MessageRow, SearchHit, YearStats,
+};
+use snail_core::months::{Coverage, YearMonth};
+use snail_core::store::CountScope;
 use crate::onboarding::Onboarding;
 use crate::settings;
 use crate::settings_model::SettingsModel;
@@ -177,6 +181,52 @@ struct SearchResults {
     running: bool,
     /// The parsed query, for the header line (e.g. `unread · from:alice`).
     describe: String,
+    /// Group the hits under mailbox headers. Off for a month scope inside one mailbox, where
+    /// every hit is from the same place (E21.3).
+    grouped: bool,
+    /// The row limit the query ran with, so a full page reads as "N+".
+    limit: u32,
+    /// A month scope with no text query: these are the month's messages, not search results.
+    browsing: bool,
+}
+
+/// The month — or one day of it — the list is narrowed to (backlog E21.3, experimental). It is a
+/// view state, not a saved search: it ANDs with the open mailbox and any text query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TimeScope {
+    month: YearMonth,
+    day: Option<u32>,
+}
+
+impl TimeScope {
+    fn month(month: YearMonth) -> Self {
+        Self { month, day: None }
+    }
+
+    /// `[start, end)` in local time, as UTC epochs.
+    fn range(self, tz: chrono_tz::Tz) -> (i64, i64) {
+        match self
+            .day
+            .and_then(|day| chrono::NaiveDate::from_ymd_opt(self.month.year, self.month.month, day))
+        {
+            Some(date) => snail_core::months::day_range(date, tz),
+            None => snail_core::months::month_range(self.month, tz),
+        }
+    }
+
+    /// "March 2021", or "Mar 14, 2021" for one day.
+    fn label(self) -> String {
+        match self.day {
+            Some(day) => format!("{} {day}, {}", self.month.short_name(), self.month.year),
+            None => self.month.label(),
+        }
+    }
+}
+
+/// The open month picker: the year on show and its counts once they have loaded.
+struct MonthPicker {
+    year: i32,
+    stats: Option<YearStats>,
 }
 
 /// One row of the grouped search list (E9.4): a mailbox header or a hit. Both render at the same
@@ -239,6 +289,10 @@ pub struct Shell {
     group_threads: bool,
     /// The open "move to mailbox" picker, if any (E8.4).
     move_picker: Option<MovePicker>,
+    /// E21 (experimental): the month the list is narrowed to, and the picker for choosing one.
+    time_scope: Option<TimeScope>,
+    month_picker: Option<MonthPicker>,
+    picker_generation: u64,
     /// The search box and its state (E9.3/E9.6). `search` is `Some` exactly when the box is
     /// non-empty, and the list then shows results regardless of the selected mailbox (E9.6).
     search_input: Entity<InputState>,
@@ -460,6 +514,9 @@ impl Shell {
             undo: None,
             group_threads: general.group_by_thread && !mail_scroll_bench,
             move_picker: None,
+            time_scope: None,
+            month_picker: None,
+            picker_generation: 0,
             search_input,
             search_query: String::new(),
             search: None,
@@ -608,6 +665,11 @@ impl Shell {
         self.list_scroll
             .scroll_to_item_strict(0, ScrollStrategy::Top);
         self.reload(cx);
+        // A month scope follows the user into the next mailbox (E21.3).
+        if self.time_scope.is_some() {
+            self.month_picker = None;
+            self.run_search(cx);
+        }
     }
 
     /// Select a message that may not be a row of the list — a collapsed row of the thread view
@@ -849,6 +911,14 @@ impl Shell {
                 if self.calendar.read(cx).has_editor() {
                     self.calendar
                         .update(cx, |calendar, cx| calendar.cancel_open_editor(cx));
+                } else if self.month_picker.is_some() {
+                    self.month_picker = None;
+                    cx.notify();
+                } else if !self.search_query.trim().is_empty() {
+                    self.clear_search(window, cx);
+                } else if self.time_scope.is_some() {
+                    // E21.8: Esc clears the month once the text query is gone.
+                    self.set_time_scope(None, cx);
                 } else if self.search.is_some() {
                     self.clear_search(window, cx);
                 } else {
@@ -1028,6 +1098,8 @@ impl Shell {
     /// Show one message, wherever it is filed: a clicked notification (E16.8). Leaves any search,
     /// switches to the message's mailbox, selects it, and brings the window forward.
     fn open_message(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.time_scope = None;
+        self.month_picker = None;
         if self.search.is_some() {
             self.clear_search(window, cx);
         }
@@ -2502,6 +2574,250 @@ impl Shell {
             .into_any_element()
     }
 
+    /// The month chip under the list title (E21.3): `Any time ▾`, or `‹ March 2021 › ✕`.
+    fn time_scope_bar(
+        &self,
+        palette: &snail_ui::theme::Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let scoped = self.time_scope.is_some();
+        let small_button = |id: &'static str, glyph: Icon| {
+            div()
+                .id(id)
+                .size(px(24.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(palette.radii.button))
+                .cursor_pointer()
+                .hover(|this| this.bg(style::color(palette.colors.sunken)))
+                .child(icon(glyph).text_color(style::color(palette.colors.secondary)))
+        };
+        let chip = div()
+            .id("time-scope-chip")
+            .h(px(26.0))
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_1()
+            .rounded(px(palette.radii.button))
+            .border_1()
+            .border_color(style::color(if scoped {
+                palette.colors.accent
+            } else {
+                palette.colors.border_soft
+            }))
+            .when(scoped, |this| this.bg(style::color(palette.colors.accent_tint)))
+            .cursor_pointer()
+            .hover(|this| this.bg(style::color(palette.colors.sunken)))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_month_picker(cx)))
+            .child(icon(Icon::Calendar).text_color(style::color(if scoped {
+                palette.colors.accent_text
+            } else {
+                palette.colors.secondary
+            })))
+            .child(style::text(
+                self.time_scope
+                    .map(TimeScope::label)
+                    .unwrap_or_else(|| "Any time".into()),
+                TextRole::ButtonLabel,
+                cx,
+            ))
+            .child(icon(Icon::ChevronDown).text_color(style::color(palette.colors.soft)));
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .when(scoped, |this| {
+                this.child(
+                    small_button("time-scope-previous", Icon::Back).on_click(cx.listener(
+                        |this, _, _, cx| this.step_time_scope(-1, cx),
+                    )),
+                )
+            })
+            .child(chip)
+            .when(scoped, |this| {
+                this.child(
+                    small_button("time-scope-next", Icon::ChevronRight).on_click(cx.listener(
+                        |this, _, _, cx| this.step_time_scope(1, cx),
+                    )),
+                )
+                .child(div().flex_1())
+                .child(
+                    small_button("time-scope-clear", Icon::Close)
+                        .on_click(cx.listener(|this, _, _, cx| this.set_time_scope(None, cx))),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The month picker (E21.3): a year stepper over a 4 × 3 grid of months, each shaded by how
+    /// much mail it holds. Months before local coverage say so rather than showing zero (E21.4).
+    fn month_picker_overlay(&self, compact: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let picker = self.month_picker.as_ref()?;
+        let palette = style::palette(cx);
+        let year = picker.year;
+        let stats = picker.stats.as_ref();
+        let (first_year, last_year) = stats
+            .and_then(|stats| stats.years)
+            .map(|(oldest, newest)| {
+                let this_year = snail_core::months::month_of(
+                    current_epoch(),
+                    crate::mail_model::local_zone(),
+                )
+                .year;
+                (oldest.min(year), newest.max(this_year))
+            })
+            .unwrap_or((year, year));
+        let peak = stats
+            .map(|stats| stats.counts.iter().copied().max().unwrap_or(0))
+            .unwrap_or(0)
+            .max(1);
+        let selected = self.time_scope.filter(|scope| scope.day.is_none());
+
+        let stepper = |id: &'static str, glyph: Icon, target: i32, enabled: bool| {
+            div()
+                .id(id)
+                .size(px(26.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(palette.radii.button))
+                .opacity(if enabled { 1.0 } else { 0.35 })
+                .when(enabled, |this| {
+                    this.cursor_pointer()
+                        .hover(|this| this.bg(style::color(palette.colors.sunken)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.load_picker_year(target, cx)
+                        }))
+                })
+                .child(icon(glyph).text_color(style::color(palette.colors.secondary)))
+        };
+
+        let mut grid = div().flex().flex_wrap().gap_1();
+        for month in 1..=12u32 {
+            let ym = YearMonth { year, month };
+            let count = stats.map(|stats| stats.counts[month as usize - 1]);
+            let coverage = stats
+                .map(|stats| stats.coverage[month as usize - 1])
+                .unwrap_or(Coverage::Complete);
+            let is_selected = selected.is_some_and(|scope| scope.month == ym);
+            let missing = coverage == Coverage::NotDownloaded;
+            // Heatmap: the busiest month is the deepest tint.
+            let mut heat = style::color(palette.colors.accent);
+            heat.a = match count {
+                Some(count) if count > 0 && !missing => {
+                    0.08 + 0.34 * (count as f32 / peak as f32)
+                }
+                _ => 0.0,
+            };
+            let detail = match (count, coverage) {
+                (_, Coverage::NotDownloaded) => "not local".to_string(),
+                (Some(count), Coverage::Partial) => format!("{count} · partial"),
+                (Some(count), _) => count.to_string(),
+                (None, _) => "…".to_string(),
+            };
+            grid = grid.child(
+                div()
+                    .id(("month-cell", month as usize))
+                    .w(px(64.0))
+                    .h(px(46.0))
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .px_2()
+                    .gap(px(2.0))
+                    .rounded(px(palette.radii.control))
+                    .bg(heat)
+                    .border_1()
+                    .when(missing, |this| this.border_dashed())
+                    .border_color(style::color(if is_selected {
+                        palette.colors.accent
+                    } else if missing {
+                        palette.colors.border_strong
+                    } else {
+                        palette.colors.border_hairline
+                    }))
+                    .cursor_pointer()
+                    .hover(|this| this.border_color(style::color(palette.colors.accent)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_time_scope(Some(TimeScope::month(ym)), cx)
+                    }))
+                    .child(style::text(
+                        ym.short_name(),
+                        if missing {
+                            TextRole::SidebarItem
+                        } else {
+                            TextRole::SidebarItemSelected
+                        },
+                        cx,
+                    ))
+                    .child(style::text(detail, TextRole::SidebarCount, cx)),
+            );
+        }
+
+        let card = div()
+            .id("month-picker")
+            .absolute()
+            .top(px(palette.metrics.titlebar_h + 84.0))
+            .left(px(if compact { 12.0 } else { palette.metrics.sidebar_w + 12.0 }))
+            .w(px(298.0))
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .rounded(px(palette.radii.card))
+            .border_1()
+            .border_color(style::color(palette.colors.border_strong))
+            .bg(style::color(palette.colors.card))
+            .shadow_lg()
+            // Clicks inside the card must not reach the click-away layer behind it.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(stepper("picker-year-back", Icon::Back, year - 1, year > first_year))
+                    .child(style::text(year.to_string(), TextRole::ListHeaderTitle, cx))
+                    .child(stepper(
+                        "picker-year-next",
+                        Icon::ChevronRight,
+                        year + 1,
+                        year < last_year,
+                    )),
+            )
+            .child(grid)
+            .child(
+                div()
+                    .id("picker-any-time")
+                    .h(px(28.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(palette.radii.button))
+                    .cursor_pointer()
+                    .hover(|this| this.bg(style::color(palette.colors.sunken)))
+                    .on_click(cx.listener(|this, _, _, cx| this.set_time_scope(None, cx)))
+                    .child(style::text("Any time", TextRole::ButtonLabel, cx)),
+            );
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                // Click away to close.
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.month_picker = None;
+                        cx.notify();
+                    }),
+                )
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
     fn list(&self, palette: &snail_ui::theme::Theme, cx: &mut Context<Self>) -> AnyElement {
         let weak = cx.entity().downgrade();
         let selection = self.selection.clone();
@@ -2517,7 +2833,17 @@ impl Shell {
                 if search.running {
                     "searching…".to_string()
                 } else {
-                    format!("{} results", search.hits.len())
+                    let more = if search.hits.len() as u32 >= search.limit {
+                        "+"
+                    } else {
+                        ""
+                    };
+                    let noun = if search.browsing {
+                        "messages"
+                    } else {
+                        "results"
+                    };
+                    format!("{}{more} {noun}", search.hits.len())
                 },
             ),
             None => {
@@ -2550,7 +2876,10 @@ impl Shell {
                     .justify_between()
                     .child(style::text(title, TextRole::ListHeaderTitle, cx))
                     .child(style::text(meta, TextRole::ListHeaderMeta, cx)),
-            );
+            )
+            .when(settings::mail_by_month(cx), |this| {
+                this.child(self.time_scope_bar(palette, cx))
+            });
 
         let body = if let Some(search) = &self.search {
             Self::search_results(palette, search, selection, weak, cx)
@@ -2654,10 +2983,12 @@ impl Shell {
             {
                 index += 1;
             }
-            list_rows.push(SearchListRow::Header {
-                name,
-                count: index - start,
-            });
+            if search.grouped {
+                list_rows.push(SearchListRow::Header {
+                    name,
+                    count: index - start,
+                });
+            }
             for hit in start..index {
                 list_rows.push(SearchListRow::Hit(hit));
             }
@@ -2940,6 +3271,8 @@ impl Shell {
 
     /// How many search results to ask for (E9.3): enough to feel complete, bounded for speed.
     const SEARCH_LIMIT: u32 = 300;
+    /// Rows for a month scope (E21.3): a busy month in a busy mailbox, still cheap to list.
+    const SCOPE_LIMIT: u32 = 25_000;
 
     /// ⌘F puts the caret in the search box (E9.6).
     fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2954,6 +3287,98 @@ impl Shell {
 
     /// Clear the box and restore the mailbox list (E9.6). `set_value` does not emit `Change`, so the
     /// rerun is explicit.
+    /// What month counts are restricted to: the open mailbox (E21.2).
+    fn count_scope(&self) -> CountScope {
+        let mailbox = self.mailboxes.get(self.selected_mailbox);
+        CountScope {
+            account_id: mailbox.map(|mailbox| mailbox.account_id),
+            mailbox_id: mailbox.map(|mailbox| mailbox.id),
+        }
+    }
+
+    /// Narrow the list to a month or day, or (`None`) back to the whole mailbox (E21.3).
+    fn set_time_scope(&mut self, scope: Option<TimeScope>, cx: &mut Context<Self>) {
+        self.time_scope = scope;
+        self.month_picker = None;
+        self.selection = Selection::new();
+        self.reading = None;
+        self.reading_id = None;
+        self.run_search(cx);
+        cx.notify();
+    }
+
+    /// `‹` / `›` and `[` / `]`: the previous or next month (or day, when one day is chosen).
+    fn step_time_scope(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let Some(scope) = self.time_scope else {
+            return;
+        };
+        let next = match scope.day {
+            None => TimeScope::month(scope.month.add(delta)),
+            Some(day) => {
+                let date = chrono::NaiveDate::from_ymd_opt(scope.month.year, scope.month.month, day)
+                    .and_then(|date| date.checked_add_signed(chrono::Duration::days(delta as i64)));
+                match date {
+                    Some(date) => TimeScope {
+                        month: YearMonth {
+                            year: chrono::Datelike::year(&date),
+                            month: chrono::Datelike::month(&date),
+                        },
+                        day: Some(chrono::Datelike::day(&date)),
+                    },
+                    None => scope,
+                }
+            }
+        };
+        self.set_time_scope(Some(next), cx);
+    }
+
+    /// Open the month picker (or close it), on the scope's year, else the open message's, else
+    /// this year (E21 product decisions).
+    fn toggle_month_picker(&mut self, cx: &mut Context<Self>) {
+        if self.month_picker.take().is_some() {
+            cx.notify();
+            return;
+        }
+        let tz = crate::mail_model::local_zone();
+        let year = self
+            .time_scope
+            .map(|scope| scope.month.year)
+            .or_else(|| {
+                let id = self.selection.cursor()?;
+                let date = self.mail.message(id)?.date?;
+                Some(snail_core::months::month_of(date, tz).year)
+            })
+            .unwrap_or_else(|| snail_core::months::month_of(current_epoch(), tz).year);
+        self.load_picker_year(year, cx);
+    }
+
+    /// Show `year` in the picker and count its months on the background executor.
+    fn load_picker_year(&mut self, year: i32, cx: &mut Context<Self>) {
+        self.picker_generation += 1;
+        let generation = self.picker_generation;
+        self.month_picker = Some(MonthPicker { year, stats: None });
+        cx.notify();
+        let mail = self.mail.clone();
+        let scope = self.count_scope();
+        let task = cx.background_executor().spawn(async move {
+            mail.year_stats(year, scope, crate::mail_model::local_zone())
+        });
+        cx.spawn(async move |this, cx| {
+            let stats = task.await;
+            this.update(cx, |this, cx| {
+                if this.picker_generation != generation {
+                    return;
+                }
+                if let Some(picker) = this.month_picker.as_mut() {
+                    picker.stats = Some(stats);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let input = self.search_input.clone();
         input.update(cx, |state, cx| state.set_value("", window, cx));
@@ -2966,7 +3391,8 @@ impl Shell {
     fn run_search(&mut self, cx: &mut Context<Self>) {
         self.search_generation += 1;
         let generation = self.search_generation;
-        if self.search_query.trim().is_empty() {
+        let scope = self.time_scope;
+        if self.search_query.trim().is_empty() && scope.is_none() {
             self.search = None;
             self.selection = Selection::new();
             self.reading = None;
@@ -2975,16 +3401,46 @@ impl Shell {
             return;
         }
         let parsed = snail_ui::search::parse(&self.search_query, current_epoch());
-        let criteria = MailModel::search_criteria(&parsed);
+        let mut criteria = MailModel::search_criteria(&parsed);
+        let mut describe = parsed.describe();
+        if let Some(scope) = scope {
+            // E21.3: the month narrows whatever else the query asks, inside the open mailbox
+            // unless the query names one with `in:`.
+            let (start, end) = scope.range(crate::mail_model::local_zone());
+            criteria.after = Some(criteria.after.map_or(start, |after| after.max(start)));
+            criteria.before = Some(criteria.before.map_or(end, |before| before.min(end)));
+            if criteria.mailbox.is_none() {
+                criteria.mailbox_id = self
+                    .mailboxes
+                    .get(self.selected_mailbox)
+                    .map(|mailbox| mailbox.id);
+            }
+            if describe.is_empty() {
+                describe = self
+                    .mailboxes
+                    .get(self.selected_mailbox)
+                    .map(|mailbox| mailbox.name.clone())
+                    .unwrap_or_else(|| "Mail".into());
+            }
+        }
+        // A month is browsed, not searched: it can hold far more than a page of hits.
+        let limit = if scope.is_some() {
+            Self::SCOPE_LIMIT
+        } else {
+            Self::SEARCH_LIMIT
+        };
         self.search = Some(SearchResults {
             hits: Vec::new(),
             running: true,
-            describe: parsed.describe(),
+            describe,
+            grouped: criteria.mailbox_id.is_none(),
+            limit,
+            browsing: scope.is_some() && parsed.describe().is_empty(),
         });
         let mail = self.mail.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { mail.search(&criteria, Self::SEARCH_LIMIT) });
+            .spawn(async move { mail.search(&criteria, limit) });
         cx.spawn(async move |this, cx| {
             let hits = task.await;
             this.update(cx, |this, cx| {
@@ -4250,6 +4706,11 @@ impl Render for Shell {
         });
         let command_palette = self.palette_overlay(cx);
         let fallback_menu = self.fallback_menu_overlay(cx);
+        let month_picker = if self.workspace == WorkspaceMode::Mail {
+            self.month_picker_overlay(compact_mail, cx)
+        } else {
+            None
+        };
         let root_context = match self.workspace {
             WorkspaceMode::Mail => "Global List Reading",
             WorkspaceMode::Calendar if self.calendar.read(cx).has_editor() => {
@@ -4336,6 +4797,7 @@ impl Render for Shell {
                 },
             })
             .when_some(overlay, |this, overlay| this.child(overlay))
+            .when_some(month_picker, |this, picker| this.child(picker))
             .when_some(fallback_menu, |this, menu| this.child(menu))
             .when_some(undo, |this, (label, has_ops)| {
                 this.child(

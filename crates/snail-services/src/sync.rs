@@ -158,10 +158,15 @@ pub struct SyncOptions {
     pub settle_secs: i64,
 }
 
+impl SyncOptions {
+    /// The backfill window (plan.md §8 open question 3): the last 30 days.
+    pub const DEFAULT_BACKFILL_DAYS: u32 = 30;
+}
+
 impl Default for SyncOptions {
     fn default() -> Self {
         Self {
-            backfill_days: 30,
+            backfill_days: Self::DEFAULT_BACKFILL_DAYS,
             backfill_limit: 32,
             settle_secs: 8,
         }

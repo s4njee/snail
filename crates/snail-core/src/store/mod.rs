@@ -289,6 +289,9 @@ pub struct SearchQuery {
     pub has_attachment: bool,
     pub after: Option<i64>,
     pub before: Option<i64>,
+    /// One mailbox by id (E21.3: a month scope inside the open mailbox). `mailbox` matches by
+    /// name, which spans accounts.
+    pub mailbox_id: Option<i64>,
 }
 
 /// What a mail count is restricted to (E21.2). `None` everywhere is All Mail.
@@ -867,6 +870,10 @@ impl Store {
             if let Some(mailbox) = &query.mailbox {
                 sql.push_str(" AND lower(COALESCE(b.name, '')) = lower(?)");
                 values.push(Value::Text(mailbox.clone()));
+            }
+            if let Some(mailbox_id) = query.mailbox_id {
+                sql.push_str(" AND m.mailbox_id = ?");
+                values.push(Value::Integer(mailbox_id));
             }
             match query.unread {
                 Some(true) => sql.push_str(" AND m.unread = 1"),

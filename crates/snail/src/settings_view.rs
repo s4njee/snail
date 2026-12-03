@@ -1177,6 +1177,41 @@ impl SettingsWorkspace {
                     ))
                 }),
         );
+        let mail_by_month = settings::mail_by_month(cx);
+        content = content.child(
+            div()
+                .id("experimental-mail-by-month")
+                .p_4()
+                .flex()
+                .items_center()
+                .gap_4()
+                .rounded(px(palette.radii.card))
+                .border_1()
+                .border_color(style::color(palette.colors.border_soft))
+                .cursor_pointer()
+                .on_click(cx.listener(move |_this, _, _, cx| {
+                    settings::set_mail_by_month(!mail_by_month, cx);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(style::text(
+                            "Browse mail by month (experimental)",
+                            TextRole::EventTitle,
+                            cx,
+                        ))
+                        .child(style::text(
+                            "Adds a month picker to the mail list, so you can see one month's mail at a time.",
+                            TextRole::ReadingMeta,
+                            cx,
+                        )),
+                )
+                .child(toggle(mail_by_month, palette)),
+        );
         content = content
             .child(advanced_action(
                 "Clear cache",

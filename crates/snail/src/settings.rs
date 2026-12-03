@@ -27,6 +27,18 @@ struct ReaderSection {
     always_load_images_from: BTreeSet<String>,
 }
 
+/// Experimental features, each off until switched on in Settings → Advanced (backlog E21).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct ExperimentalSection {
+    /// E21: a month picker on the mail list, and browsing mail by month.
+    #[serde(default)]
+    mail_by_month: bool,
+}
+
+/// The experimental switches, read once and kept live, since views ask on every render.
+struct ExperimentalState(ExperimentalSection);
+impl Global for ExperimentalState {}
+
 /// The live preference.
 pub struct ThemeState {
     pub pref: ThemePref,
@@ -38,6 +50,7 @@ pub fn load(paths: &Paths) -> ThemePref {
 }
 
 pub fn install(store: SettingsStore, pref: ThemePref, cx: &mut App) {
+    cx.set_global(ExperimentalState(store.load("experimental")));
     cx.set_global(ThemeSettings(store));
     cx.set_global(ThemeState { pref });
     style::apply(pref, cx);
@@ -55,6 +68,25 @@ pub fn set(pref: ThemePref, cx: &mut App) {
         log::warn!("could not save the theme preference: {error}");
     }
     style::apply(pref, cx);
+}
+
+/// Whether "browse mail by month" (E21, experimental) is switched on. Off by default.
+pub fn mail_by_month(cx: &App) -> bool {
+    cx.try_global::<ExperimentalState>()
+        .is_some_and(|state| state.0.mail_by_month)
+}
+
+pub fn set_mail_by_month(on: bool, cx: &mut App) {
+    let mut section = cx
+        .try_global::<ExperimentalState>()
+        .map(|state| state.0)
+        .unwrap_or_default();
+    section.mail_by_month = on;
+    cx.set_global(ExperimentalState(section));
+    let store = cx.global::<ThemeSettings>().0.clone();
+    if let Err(error) = store.save("experimental", &section) {
+        log::warn!("could not save the experimental settings: {error}");
+    }
 }
 
 pub fn body_preference(cx: &App) -> snail_core::mime::BodyPreference {
