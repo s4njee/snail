@@ -236,6 +236,61 @@ pub const BLACKBIRD: Colors = Colors {
     syncing: [0xc9, 0xa8, 0x6a, 0xff], // status/warn
 };
 
+/// Blackbird Light: Blackbird has no light palette, so this one is derived from its dark tokens.
+/// The grounds and text ladder keep Blackbird's cool blue-grey hue, the indigo accent is
+/// unchanged (`accent/alternate-indigo`, `text/on-accent-light`), and the status hues are
+/// Blackbird's darkened until they read on white. Like Blackbird, `faint` is raised to AA.
+pub const BLACKBIRD_LIGHT: Colors = Colors {
+    desk: [0xdd, 0xe1, 0xe6, 0xff],
+    chrome: [0xea, 0xed, 0xf1, 0xff],
+    sunken: [0xef, 0xf1, 0xf4, 0xff],
+    canvas: [0xf6, 0xf7, 0xf9, 0xff],
+    card: [0xff, 0xff, 0xff, 0xff],
+
+    ink: [0x15, 0x18, 0x1c, 0xff],
+    body_ink: [0x1f, 0x23, 0x28, 0xff],
+    secondary: [0x36, 0x3b, 0x42, 0xff],
+    muted: [0x55, 0x5b, 0x63, 0xff],
+    soft: [0x61, 0x67, 0x6f, 0xff],
+    faint: [0x6b, 0x71, 0x79, 0xff],
+
+    accent: [0x35, 0x41, 0x8f, 0xff], // accent/alternate-indigo
+    accent_hover: [0x2b, 0x35, 0x75, 0xff], // indigo, 18% darker
+    accent_tint: [0xe3, 0xe5, 0xee, 0xff], // indigo at 10% over canvas
+    accent_tint_deep: [0xd7, 0xda, 0xe8, 0xff], // indigo at 16% over canvas
+    accent_text: [0x2b, 0x35, 0x76, 0xff],
+    accent_fill: [0x35, 0x41, 0x8f, 0xff], // accent/alternate-indigo
+    accent_fill_hover: [0x2b, 0x35, 0x75, 0xff],
+    on_accent: [0xf4, 0xf2, 0xff, 0xff], // text/on-accent-light
+
+    // A dark blue-grey, translucent, mirroring the dark theme's blue-grey borders.
+    border_hairline: [0x1c, 0x23, 0x30, 14],
+    border_soft: [0x1c, 0x23, 0x30, 18],
+    border: [0x1c, 0x23, 0x30, 24],
+    border_strong: [0x1c, 0x23, 0x30, 34],
+    search_fill: [0x1c, 0x23, 0x30, 11],
+
+    toggle_off: [0xc9, 0xcd, 0xd3, 0xff],
+    caret: [0x9a, 0xa0, 0xa7, 0xff],                 // text/muted
+    account_dot_secondary: [0x0b, 0x7d, 0x91, 0xff], // rate/up, darkened
+
+    classes: [0xb8, 0x43, 0x2c, 0xff],   // status/error, darkened
+    personal: [0x17, 0x65, 0xc2, 0xff],  // accent/alternate-blue, darkened
+    work: [0x1e, 0x7b, 0x34, 0xff],      // progress/complete, darkened
+    birthdays: [0x6a, 0x4c, 0xc4, 0xff], // label/apps, darkened
+    home: [0x7f, 0x61, 0x1c, 0xff],      // status/warn, darkened
+    offline: [0x6b, 0x71, 0x79, 0xff],
+    classes_tint: [0xb8, 0x43, 0x2c, 26],
+    personal_tint: [0x17, 0x65, 0xc2, 26],
+    work_tint: [0x1e, 0x7b, 0x34, 26],
+    birthdays_tint: [0x6a, 0x4c, 0xc4, 26],
+    home_tint: [0x7f, 0x61, 0x1c, 26],
+
+    danger: [0xb8, 0x43, 0x2c, 0xff],
+    ok: [0x1e, 0x7b, 0x34, 0xff],
+    syncing: [0x7f, 0x61, 0x1c, 0xff],
+};
+
 /// Corner radii, mail's scale plus the calendar's surviving micro-radii.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Radii {
@@ -428,6 +483,32 @@ pub const BLACKBIRD_THEME: Theme = Theme {
     },
 };
 
+pub const BLACKBIRD_LIGHT_THEME: Theme = Theme {
+    mode: Mode::Light,
+    colors: BLACKBIRD_LIGHT,
+    fonts: BLACKBIRD_FONTS,
+    radii: BLACKBIRD_RADII,
+    metrics: METRICS,
+    // Light's soft two-layer shadow, cooled to Blackbird's blue-grey.
+    window_shadow: [
+        Shadow {
+            y: 24.0,
+            blur: 60.0,
+            color: [16, 22, 34, 46],
+        },
+        Shadow {
+            y: 2.0,
+            blur: 6.0,
+            color: [16, 22, 34, 26],
+        },
+    ],
+    modal_shadow: Shadow {
+        y: 24.0,
+        blur: 60.0,
+        color: [16, 22, 34, 87],
+    },
+};
+
 /// Which palette is showing. `Mode` is only light or dark (for the native chrome and gpui-kit);
 /// a theme is a whole palette, and more than one can be dark.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -435,10 +516,16 @@ pub enum ThemeId {
     Light,
     Dark,
     Blackbird,
+    BlackbirdLight,
 }
 
 impl ThemeId {
-    pub const ALL: [ThemeId; 3] = [ThemeId::Light, ThemeId::Dark, ThemeId::Blackbird];
+    pub const ALL: [ThemeId; 4] = [
+        ThemeId::Light,
+        ThemeId::Dark,
+        ThemeId::Blackbird,
+        ThemeId::BlackbirdLight,
+    ];
 }
 
 impl Theme {
@@ -454,6 +541,7 @@ impl Theme {
             ThemeId::Light => &LIGHT_THEME,
             ThemeId::Dark => &DARK_THEME,
             ThemeId::Blackbird => &BLACKBIRD_THEME,
+            ThemeId::BlackbirdLight => &BLACKBIRD_LIGHT_THEME,
         }
     }
 }
@@ -493,10 +581,11 @@ pub fn contrast(fg: Color, bg: Color) -> f32 {
 mod tests {
     use super::*;
 
-    const THEMES: [(&Theme, &str); 3] = [
+    const THEMES: [(&Theme, &str); 4] = [
         (&LIGHT_THEME, "light"),
         (&DARK_THEME, "dark"),
         (&BLACKBIRD_THEME, "blackbird"),
+        (&BLACKBIRD_LIGHT_THEME, "blackbird light"),
     ];
 
     /// Text pairs, all of which must clear AA. `faint` and the decorative hairlines are handled by
@@ -542,6 +631,7 @@ mod tests {
             (&LIGHT_THEME, "light", 4.5),
             (&DARK_THEME, "dark", 3.0),
             (&BLACKBIRD_THEME, "blackbird", 4.5),
+            (&BLACKBIRD_LIGHT_THEME, "blackbird light", 4.5),
         ] {
             let ratio = contrast(theme.colors.on_accent, theme.colors.accent_fill);
             assert!(ratio >= floor, "{name} on_accent/accent_fill: {ratio:.2}");
@@ -556,11 +646,13 @@ mod tests {
             let ratio = contrast(theme.colors.faint, theme.colors.canvas);
             assert!(ratio < 4.5, "{name} faint unexpectedly passes: {ratio:.2}");
         }
-        let blackbird = contrast(BLACKBIRD.faint, BLACKBIRD.canvas);
-        assert!(
-            blackbird >= 4.5,
-            "blackbird faint lost its AA raise: {blackbird:.2}"
-        );
+        for (colors, name) in [
+            (&BLACKBIRD, "blackbird"),
+            (&BLACKBIRD_LIGHT, "blackbird light"),
+        ] {
+            let ratio = contrast(colors.faint, colors.canvas);
+            assert!(ratio >= 4.5, "{name} faint lost its AA raise: {ratio:.2}");
+        }
     }
 
     #[test]
@@ -577,12 +669,13 @@ mod tests {
 
     #[test]
     fn surfaces_are_ordered_for_their_theme() {
-        // Light: the window ground sits between the chrome and the elevated card.
-        let light = &LIGHT_THEME.colors;
-        assert!(luminance(light.desk) < luminance(light.chrome));
-        assert!(luminance(light.chrome) < luminance(light.canvas));
-        assert!(luminance(light.sunken) < luminance(light.canvas));
-        assert!(luminance(light.canvas) < luminance(light.card));
+        // Light themes: the window ground sits between the chrome and the elevated card.
+        for (light, name) in [(&LIGHT, "light"), (&BLACKBIRD_LIGHT, "blackbird light")] {
+            assert!(luminance(light.desk) < luminance(light.chrome), "{name}");
+            assert!(luminance(light.chrome) < luminance(light.canvas), "{name}");
+            assert!(luminance(light.sunken) < luminance(light.canvas), "{name}");
+            assert!(luminance(light.canvas) < luminance(light.card), "{name}");
+        }
 
         // Dark themes: a near-black ground, with desk below it and chrome/sunken/card above
         // (owner, 2026-09-21; Blackbird keeps the same ranks).
@@ -614,6 +707,13 @@ mod tests {
             let _ = Theme::by_id(id);
         }
         assert_eq!(Theme::by_id(ThemeId::Blackbird).mode, Mode::Dark);
+        assert_eq!(Theme::by_id(ThemeId::BlackbirdLight).mode, Mode::Light);
+        // The light variant shares Blackbird's accent, faces and corners.
+        let (dark, light) = (&BLACKBIRD_THEME, &BLACKBIRD_LIGHT_THEME);
+        assert_eq!(dark.colors.accent_fill, light.colors.accent_fill);
+        assert_eq!(dark.colors.on_accent, light.colors.on_accent);
+        assert_eq!(dark.fonts, light.fonts);
+        assert_eq!(dark.radii, light.radii);
         assert_eq!(Theme::by_id(ThemeId::Light), Theme::by_mode(Mode::Light));
         assert_eq!(Theme::by_id(ThemeId::Dark), Theme::by_mode(Mode::Dark));
     }

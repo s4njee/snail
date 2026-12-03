@@ -18,15 +18,18 @@ pub enum ThemePref {
     Light,
     Dark,
     Blackbird,
+    #[serde(rename = "blackbird-light")]
+    BlackbirdLight,
 }
 
 impl ThemePref {
     /// The order Settings lists them in and Cycle appearance steps through them.
-    pub const ALL: [ThemePref; 4] = [
+    pub const ALL: [ThemePref; 5] = [
         ThemePref::System,
         ThemePref::Light,
         ThemePref::Dark,
         ThemePref::Blackbird,
+        ThemePref::BlackbirdLight,
     ];
 
     pub fn label(self) -> &'static str {
@@ -35,6 +38,7 @@ impl ThemePref {
             ThemePref::Light => "Light",
             ThemePref::Dark => "Dark",
             ThemePref::Blackbird => "Blackbird",
+            ThemePref::BlackbirdLight => "Blackbird Light",
         }
     }
 
@@ -57,6 +61,7 @@ pub fn apply(pref: ThemePref, cx: &mut App) {
         ThemePref::Light => ThemeId::Light,
         ThemePref::Dark => ThemeId::Dark,
         ThemePref::Blackbird => ThemeId::Blackbird,
+        ThemePref::BlackbirdLight => ThemeId::BlackbirdLight,
         ThemePref::System => {
             // Clear any override first so the OS answer is actually the OS answer.
             cx.set_window_appearance(None);
@@ -69,8 +74,8 @@ pub fn apply(pref: ThemePref, cx: &mut App) {
     install(id, cx);
     cx.set_window_appearance(match pref {
         ThemePref::System => None,
-        ThemePref::Light => Some(WindowAppearance::Light),
-        // Blackbird is dark-only: the native chrome follows it, not the OS.
+        // The Blackbird themes pick their own side: the native chrome follows them, not the OS.
+        ThemePref::Light | ThemePref::BlackbirdLight => Some(WindowAppearance::Light),
         ThemePref::Dark | ThemePref::Blackbird => Some(WindowAppearance::Dark),
     });
     cx.refresh_windows();
@@ -261,6 +266,10 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&ThemePref::Blackbird).unwrap(),
             "\"blackbird\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ThemePref::BlackbirdLight).unwrap(),
+            "\"blackbird-light\""
         );
         for pref in ThemePref::ALL {
             let json = serde_json::to_string(&pref).unwrap();

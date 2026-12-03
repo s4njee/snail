@@ -614,6 +614,8 @@ for 12 px text; `filled_button_labels_are_readable` pins it.*
 
 ### Out of scope
 
-- A light Blackbird variant (Blackbird has none).
+- ~~A light Blackbird variant (Blackbird has none).~~ Added on request as **Blackbird Light**
+  (owner, 2026-12-03): derived from the dark tokens, same indigo, Plex and corners; status hues
+  darkened to read on white, and `faint` raised to AA like Blackbird's.
 - Blackbird's amber web-console accent, until someone asks for it (22.1 makes it a small change).
 - Changing Snail's layout metrics or type scale to Blackbird's table density.
