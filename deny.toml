@@ -8,7 +8,18 @@ ignore = [
     # the upstream fix and treats key material as local, but this remains a consciously accepted
     # exception rather than a silent suppression.
     "RUSTSEC-2023-0071",
-    # rustls-pemfile is unmaintained through a transitive RustCrypto edge in pgp 0.20.0. It is not
-    # used by Snail's OpenPGP parsing path; remove this when rpgp updates the dependency family.
-    "RUSTSEC-2025-0144",
+    # crypto-bigint 0.5 timing variability, reached only through pgp 0.20.0 (cx448, elliptic-curve).
+    # The fix is 0.7, which pgp 0.20 cannot take; same standing as the rsa exception above.
+    # Reassess on every pgp upgrade (docs/PGP_SECURITY_WATCH.md). Accepted by the owner 2026-12-03.
+    "RUSTSEC-2026-0387",
+    # curve25519-dalek's AVX-512 scalar-multiplication bug. The AVX-512 backend is compiled only
+    # on a nightly toolchain (`cfg(nightly)`), and Snail builds on pinned stable; reached only
+    # through pgp 0.20.0. Remove with the pgp upgrade that brings dalek 5.
+    "RUSTSEC-2026-0620",
+    # Unmaintained, no maintained drop-in yet: chrono and chrono-tz (date maths, recurrence, and
+    # through async-imap and calcard), ttf-parser (web-font sniffing). Replacing chrono means a
+    # jiff migration across core and services; tracked as its own work. Accepted 2026-12-03.
+    "RUSTSEC-2026-0543",
+    "RUSTSEC-2026-0555",
+    "RUSTSEC-2026-0192",
 ]
