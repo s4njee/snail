@@ -6,7 +6,8 @@
 
 use anyhow::{Context, Result, anyhow};
 use futures::TryStreamExt;
-use hickory_resolver::TokioAsyncResolver;
+use hickory_resolver::TokioResolver;
+use hickory_resolver::proto::rr::RData;
 
 use crate::auth::{AuthError, imap_usernames_to_try};
 
@@ -165,7 +166,9 @@ async fn discover_endpoints_async(address: &str) -> ICloudEndpoints {
         .map(|(_, domain)| domain.trim().trim_end_matches('.'))
         .filter(|domain| !domain.is_empty())
         .unwrap_or("icloud.com");
-    let resolver = TokioAsyncResolver::tokio_from_system_conf().ok();
+    let resolver = TokioResolver::builder_tokio()
+        .ok()
+        .and_then(|builder| builder.build().ok());
     let imap = match &resolver {
         Some(resolver) => lookup_srv(resolver, &format!("_imaps._tcp.{domain}")).await,
         None => None,
@@ -179,12 +182,19 @@ async fn discover_endpoints_async(address: &str) -> ICloudEndpoints {
     ICloudEndpoints { imap, smtp }
 }
 
-async fn lookup_srv(resolver: &TokioAsyncResolver, name: &str) -> Option<MailEndpoint> {
+async fn lookup_srv(resolver: &TokioResolver, name: &str) -> Option<MailEndpoint> {
     let lookup = resolver.srv_lookup(name).await.ok()?;
-    let record = lookup.iter().min_by_key(|record| record.priority())?;
+    let record = lookup
+        .answers()
+        .iter()
+        .filter_map(|record| match &record.data {
+            RData::SRV(srv) => Some(srv),
+            _ => None,
+        })
+        .min_by_key(|srv| srv.priority)?;
     Some(MailEndpoint {
-        host: record.target().to_utf8().trim_end_matches('.').to_string(),
-        port: record.port(),
+        host: record.target.to_utf8().trim_end_matches('.').to_string(),
+        port: record.port,
         discovered: true,
     })
 }

@@ -149,7 +149,7 @@ pub fn generate(store: &Store, spec: &FixtureSpec) -> Result<FixtureReport> {
                     date,
                     "The quick brown fox jumps over the lazy dog, and keeps going.",
                     (index % 3 == 0) as i64,
-                    1024 + (index % 4096),
+                    (1024 + (index % 4096)) as i64,
                 ])?;
             }
         }
