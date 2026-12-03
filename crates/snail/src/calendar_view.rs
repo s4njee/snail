@@ -19,7 +19,7 @@ use snail_ui::calendar::{
     CalendarView, CivilDate, EventDrag, GridPitch, Interval, MINI_MONTH_CELL_PX, apply_drag,
     month_grid, now_line, pack_overlaps, range_plan, time_rect,
 };
-use snail_ui::text::TextRole;
+use snail_ui::text::{Family, TextRole};
 
 use crate::calendar_model::{
     CalendarLoad, CalendarModel, CalendarOccurrence, CalendarTask, EventDetails, EventDraft,
@@ -803,7 +803,9 @@ impl CalendarWorkspace {
                     .when(selected && !today, |this| {
                         this.bg(style::color(palette.colors.accent_tint))
                     })
-                    .when(today, |this| this.bg(style::color(palette.colors.accent)))
+                    .when(today, |this| {
+                        this.bg(style::color(palette.colors.accent_fill))
+                    })
                     .when(!cell.in_month && !today, |this| {
                         this.text_color(style::color(palette.colors.faint))
                     })
@@ -975,7 +977,7 @@ impl CalendarWorkspace {
                                 .flex()
                                 .items_center()
                                 .rounded(px(palette.radii.button))
-                                .bg(style::color(palette.colors.accent))
+                                .bg(style::color(palette.colors.accent_fill))
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| this.commit_task(cx)))
                                 .child(style::text("Add", TextRole::CalendarButtonLabelFilled, cx)),
@@ -1095,7 +1097,7 @@ impl CalendarWorkspace {
                             .items_center()
                             .rounded(px(palette.radii.button))
                             .cursor_pointer()
-                            .bg(style::color(palette.colors.accent))
+                            .bg(style::color(palette.colors.accent_fill))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_new_editor(this.focused, 9 * 60, window, cx)
                             }))
@@ -1188,7 +1190,7 @@ impl CalendarWorkspace {
                             .justify_center()
                             .rounded(px(13.0))
                             .when(cell.date == self.today, |this| {
-                                this.bg(style::color(palette.colors.accent))
+                                this.bg(style::color(palette.colors.accent_fill))
                             })
                             .when(!cell.in_month && cell.date != self.today, |this| {
                                 this.text_color(style::color(palette.colors.faint))
@@ -1548,7 +1550,7 @@ impl CalendarWorkspace {
                                     .items_center()
                                     .justify_center()
                                     .rounded(px(palette.radii.label))
-                                    .bg(style::color(palette.colors.accent))
+                                    .bg(style::color(palette.colors.accent_fill))
                                     .child(style::text(
                                         format!(
                                             "{:02}:{:02}",
@@ -2301,12 +2303,12 @@ impl CalendarWorkspace {
                                     .rounded(px(palette.radii.button))
                                     .border_1()
                                     .border_color(style::color(if selected {
-                                        palette.colors.accent
+                                        palette.colors.accent_fill
                                     } else {
                                         palette.colors.border_soft
                                     }))
                                     .when(selected, |this| {
-                                        this.bg(style::color(palette.colors.accent))
+                                        this.bg(style::color(palette.colors.accent_fill))
                                     })
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -2537,7 +2539,7 @@ impl CalendarWorkspace {
                 .child(
                     Textarea::new(&notes)
                         .size_full()
-                        .font_family("Newsreader")
+                        .font_family(style::family_name(Family::Serif, cx))
                         .text_size(px(15.0))
                         .font_weight(FontWeight::NORMAL)
                         .line_height(px(25.5)),
@@ -2601,7 +2603,7 @@ impl CalendarWorkspace {
                         .w(px(576.0))
                         .max_h(relative(0.94))
                         .overflow_y_scroll()
-                        .rounded(px(14.0))
+                        .rounded(px(palette.radii.modal))
                         .shadow_2xl()
                         .bg(style::color(palette.colors.card))
                         .child(
@@ -2628,7 +2630,7 @@ impl CalendarWorkspace {
                                         .border_color(style::color(palette.colors.accent))
                                         .child(
                                             Input::new(&title)
-                                                .font_family("Instrument Sans")
+                                                .font_family(style::family_name(Family::Ui, cx))
                                                 .text_size(px(26.0))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .line_height(px(31.0)),
@@ -2713,7 +2715,7 @@ impl CalendarWorkspace {
                                         .items_center()
                                         .gap_2()
                                         .rounded(px(palette.radii.button))
-                                        .bg(style::color(palette.colors.accent))
+                                        .bg(style::color(palette.colors.accent_fill))
                                         .cursor_pointer()
                                         .when(!saving, |this| {
                                             this.on_click(

@@ -8,7 +8,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use snail_ui::commands::{ShortcutPlatform, commands, display_binding};
-use snail_ui::text::TextRole;
+use snail_ui::text::{Family, TextRole};
 
 use crate::settings::{self, GeneralSettings, PassphrasePolicy, PgpSettings};
 use crate::settings_model::{
@@ -554,7 +554,7 @@ impl SettingsWorkspace {
             let card_account = account.clone();
             content = content.child(
                 div()
-                    .rounded(px(11.0))
+                    .rounded(px(palette.radii.panel))
                     .border_1()
                     .border_color(style::color(palette.colors.border_soft))
                     .overflow_hidden()
@@ -569,7 +569,7 @@ impl SettingsWorkspace {
                             .child(
                                 div()
                                     .size(px(34.0))
-                                    .rounded(px(9.0))
+                                    .rounded(px(palette.radii.card))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -673,7 +673,7 @@ impl SettingsWorkspace {
                 .items_center()
                 .justify_center()
                 .gap_2()
-                .rounded(px(11.0))
+                .rounded(px(palette.radii.panel))
                 .border_1()
                 .border_dashed()
                 .border_color(style::color(palette.colors.border_strong))
@@ -897,7 +897,7 @@ impl SettingsWorkspace {
                     .child(
                         Textarea::new(&self.signature)
                             .size_full()
-                            .font_family("Newsreader")
+                            .font_family(style::family_name(Family::Serif, cx))
                             .text_size(px(15.0))
                             .line_height(px(25.5)),
                     ),
@@ -1025,40 +1025,35 @@ impl SettingsWorkspace {
         let palette = style::palette(cx);
         div()
             .flex()
+            .flex_wrap()
             .gap_3()
-            .children(
-                [
-                    (ThemePref::System, "System"),
-                    (ThemePref::Light, "Light"),
-                    (ThemePref::Dark, "Dark"),
-                ]
-                .map(|(preference, label)| {
-                    let selected = settings::pref(cx) == preference;
-                    div()
-                        .id(("appearance", preference as usize))
-                        .w(px(150.0))
-                        .h(px(92.0))
-                        .p_4()
-                        .rounded(px(palette.radii.card))
-                        .border_1()
-                        .border_color(style::color(if selected {
-                            palette.colors.accent
-                        } else {
-                            palette.colors.border_soft
-                        }))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |_this, _, _, cx| {
-                            settings::set(preference, cx);
-                            cx.notify();
-                        }))
-                        .child(style::text(label, TextRole::EventTitle, cx))
-                        .child(style::text(
-                            if selected { "Selected" } else { "Choose" },
-                            TextRole::ReadingMeta,
-                            cx,
-                        ))
-                }),
-            )
+            .children(ThemePref::ALL.map(|preference| {
+                let label = preference.label();
+                let selected = settings::pref(cx) == preference;
+                div()
+                    .id(("appearance", preference as usize))
+                    .w(px(150.0))
+                    .h(px(92.0))
+                    .p_4()
+                    .rounded(px(palette.radii.card))
+                    .border_1()
+                    .border_color(style::color(if selected {
+                        palette.colors.accent
+                    } else {
+                        palette.colors.border_soft
+                    }))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |_this, _, _, cx| {
+                        settings::set(preference, cx);
+                        cx.notify();
+                    }))
+                    .child(style::text(label, TextRole::EventTitle, cx))
+                    .child(style::text(
+                        if selected { "Selected" } else { "Choose" },
+                        TextRole::ReadingMeta,
+                        cx,
+                    ))
+            }))
             .into_any_element()
     }
 
@@ -1090,7 +1085,7 @@ impl SettingsWorkspace {
                             .ml_4()
                             .px_2()
                             .py_1()
-                            .rounded(px(5.0))
+                            .rounded(px(palette.radii.label))
                             .bg(style::color(palette.colors.sunken))
                             .child(style::text(
                                 display_binding(
@@ -1329,7 +1324,7 @@ fn primary_button(
         .flex()
         .items_center()
         .rounded(px(palette.radii.button))
-        .bg(style::color(palette.colors.accent))
+        .bg(style::color(palette.colors.accent_fill))
         .cursor_pointer()
         .child(style::text(label, TextRole::ButtonLabelFilled, cx))
 }
@@ -1343,7 +1338,7 @@ fn toggle(on: bool, palette: &snail_ui::theme::Theme) -> Div {
         .when(on, |this| this.justify_end())
         .rounded(px(9.0))
         .bg(style::color(if on {
-            palette.colors.accent
+            palette.colors.accent_fill
         } else {
             palette.colors.border_strong
         }))

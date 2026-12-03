@@ -542,8 +542,8 @@ impl Render for Compose {
                         .px_3()
                         .py_1()
                         .rounded(px(palette.radii.button))
-                        .bg(style::color(palette.colors.accent))
-                        .text_color(rgb(0xffffff))
+                        .bg(style::color(palette.colors.accent_fill))
+                        .text_color(style::color(palette.colors.on_accent))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _w, cx| this.begin_send(cx)),

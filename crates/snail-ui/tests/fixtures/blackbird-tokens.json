@@ -1,0 +1,740 @@
+{
+  "colors": {
+    "bg/canvas": "#0b0c0d",
+    "bg/app": "#101214",
+    "bg/row-alt": "#121417",
+    "bg/panel": "#0e1012",
+    "bg/chrome": "#15181b",
+    "bg/elevated": "#1a1e22",
+    "bg/control": "#1b1f23",
+    "bg/control-active": "#1f2429",
+    "bg/track": "#1e2226",
+    "bg/track-dim": "#191c20",
+    "bg/disk-track": "#1f2328",
+    "bg/desktop-sidebar": "#16191c",
+    "bg/desktop-toolbar": "#131619",
+    "bg/desktop-inspector": "#121417",
+    "border/strong": "#33383e",
+    "border/default": "#26292e",
+    "border/control": "#2c3035",
+    "border/subtle": "#1c1f23",
+    "border/row": "#191c20",
+    "border/row-dim": "#17191c",
+    "border/checkbox": "#3a3f45",
+    "border/menu-divider": "#2a2e33",
+    "text/primary": "#e8eaed",
+    "text/body": "#d6d9dd",
+    "text/secondary": "#b6bbc1",
+    "text/muted": "#9aa0a7",
+    "text/dim": "#8b9199",
+    "text/faint": "#7c828a",
+    "text/fainter": "#8b9095",
+    "text/ghost": "#8b9094",
+    "text/on-accent": "#0b0c0d",
+    "text/on-accent-dark": "#0b0c0d",
+    "text/on-accent-light": "#f4f2ff",
+    "text/name": "#e0e3e6",
+    "text/name-header": "#c3c8ce",
+    "text/name-error": "#e9907d",
+    "text/tracker-remove": "#d97757",
+    "state/disabled": "#4b5158",
+    "accent": "#f59e0b",
+    "accent/text": "#f8c777",
+    "accent/alternate-red": "#e5484d",
+    "accent/alternate-blue": "#2f9dff",
+    "accent/alternate-green": "#3fb950",
+    "accent/alternate-indigo": "#35418f",
+    "accent/alternate-amber": "#f59e0b",
+    "accent/text-indigo": "#9097c1",
+    "accent/text-amber": "#f8c777",
+    "rate/up": "#22d3ee",
+    "rate/up-text": "#8ae4ef",
+    "progress/active": "#2f9dff",
+    "progress/complete": "#3fb950",
+    "progress/stopped": "#4b5158",
+    "status/error": "#e0705a",
+    "status/warn": "#c9a86a",
+    "status/checking": "#c4b5fd",
+    "status/stopped": "#5d6369",
+    "label/iso": "@accent",
+    "label/archive": "@status/warn",
+    "label/kernel": "@rate/up",
+    "label/apps": "#a78bfa",
+    "label/media": "@status/error",
+    "label/unlabeled": "@state/disabled",
+    "accent/tint": "color-mix(in srgb, var(--accent) 9%, transparent)",
+    "accent/tint-strong": "color-mix(in srgb, var(--accent) 12%, transparent)",
+    "accent/tint-hover": "color-mix(in srgb, var(--accent) 16%, transparent)",
+    "accent/desktop-selection": "color-mix(in srgb, var(--accent) 13%, transparent)",
+    "rate/up-tint": "rgba(34, 211, 238, 0.12)",
+    "label/archive-tint": "rgba(217, 175, 106, 0.12)",
+    "label/apps-tint": "rgba(167, 139, 250, 0.12)",
+    "label/media-tint": "rgba(224, 112, 90, 0.12)",
+    "bg/desktop-selection": "mix(accent, bg/app, 0.13)",
+    "bg/canvas/overlay": "rgba(11, 12, 13, 0.65)",
+    "indigo/selection": "mix(accent/alternate-indigo, bg/app, 0.22)",
+    "indigo/sidebar-active": "mix(accent/alternate-indigo, bg/panel, 0.3)",
+    "indigo/chip": "mix(accent/alternate-indigo, bg/panel, 0.28)"
+  },
+  "values": {
+    "space/1": "1px",
+    "space/2": "2px",
+    "space/3": "3px",
+    "space/4": "4px",
+    "space/5": "5px",
+    "space/6": "6px",
+    "space/7": "7px",
+    "space/8": "8px",
+    "space/9": "9px",
+    "space/10": "10px",
+    "space/12": "12px",
+    "space/14": "14px",
+    "space/16": "16px",
+    "space/18": "18px",
+    "space/20": "20px",
+    "space/24": "24px",
+    "space/28": "28px",
+    "type/page-title": "22px",
+    "type/stat-value": "22px",
+    "type/settings-title": "14px",
+    "type/app-title": "13px",
+    "type/table-text": "12.5px",
+    "type/control": "12px",
+    "type/detail": "11.5px",
+    "type/column": "11px",
+    "type/meta": "11px",
+    "type/chip": "10.5px",
+    "type/caption": "10px",
+    "type/progress": "9.5px",
+    "type/design-frame-title": "26px",
+    "type/design-frame-caption": "15px",
+    "weight/regular": "400",
+    "weight/medium": "500",
+    "weight/semibold": "600",
+    "leading/stat": "1.1",
+    "leading/textarea": "1.6",
+    "letter/app-title": "0.04em",
+    "letter/column": "0.05em",
+    "letter/caption": "0.14em",
+    "letter/stat-caption": "0.10em",
+    "letter/modal-caption": "0.08em",
+    "letter/progress": "0.02em",
+    "radius/chip": "2px",
+    "radius/control": "3px",
+    "radius/card": "4px",
+    "radius/window": "6px",
+    "radius/status-dot": "50%",
+    "radius/desktop-window": "11px",
+    "radius/desktop-toolbar-control": "7px",
+    "radius/desktop-label": "8px",
+    "height/top-bar": "44px",
+    "height/action-toolbar": "36px",
+    "height/table-header": "28px",
+    "height/table-row": "30px",
+    "height/detail-tabs": "32px",
+    "height/detail-header": "24px",
+    "height/file-row": "26px",
+    "height/peer-header": "26px",
+    "height/peer-card-header": "30px",
+    "height/peer-row": "27px",
+    "height/status-bar": "26px",
+    "height/sidebar-item": "26px",
+    "height/control": "28px",
+    "height/control-compact": "24px",
+    "height/control-icon": "26px",
+    "height/input": "26px",
+    "height/menu-item": "26px",
+    "height/search": "26px",
+    "height/sparkline": "26px",
+    "height/traffic-graph": "200px",
+    "height/progress": "12px",
+    "height/progress-detail": "10px",
+    "height/progress-peer": "9px",
+    "height/disk-track": "4px",
+    "height/volume-progress": "8px",
+    "height/label-space-progress": "6px",
+    "height/chip": "16px",
+    "height/add-modal-header": "38px",
+    "height/add-textarea": "78px",
+    "height/detail-panel": "288px",
+    "height/settings-panel": "552px",
+    "height/desktop-toolbar": "52px",
+    "height/desktop-toolbar-control": "30px",
+    "height/desktop-table-header": "24px",
+    "height/desktop-table-row": "26px",
+    "height/desktop-progress": "4px",
+    "width/frame": "1600px",
+    "width/sidebar": "196px",
+    "width/filter": "240px",
+    "width/sparkline": "170px",
+    "width/context-menu": "196px",
+    "width/detail-facts": "300px",
+    "width/detail-name": "420px",
+    "width/add-modal": "660px",
+    "width/settings-panel": "1000px",
+    "width/settings-nav": "180px",
+    "width/settings-label-cell": "230px",
+    "width/settings-number": "100px",
+    "width/settings-enum": "300px",
+    "width/stats-panel": "1240px",
+    "width/stats-label-name": "96px",
+    "width/stats-label-size": "76px",
+    "width/desktop-window": "1440px",
+    "height/desktop-window": "880px",
+    "width/desktop-sidebar": "228px",
+    "width/desktop-toolbar-control": "34px",
+    "width/desktop-inspector": "340px",
+    "width/desktop-connect": "600px",
+    "size/checkbox": "11px",
+    "size/add-checkbox": "12px",
+    "size/label-dot": "7px",
+    "size/status-dot": "6px",
+    "size/desktop-state-dot": "7px",
+    "size/desktop-file-icon": "40px",
+    "width/desktop-selection-marker": "3px",
+    "count/desktop-piece-map-columns": "48",
+    "count/desktop-piece-map-rows": "4",
+    "width/table-checkbox": "26px",
+    "width/table-size": "74px",
+    "width/table-done": "112px",
+    "width/table-status": "96px",
+    "width/table-seeds-peers": "66px",
+    "width/table-down": "78px",
+    "width/table-up": "78px",
+    "width/table-eta": "64px",
+    "width/table-ratio": "54px",
+    "width/table-label": "88px",
+    "width/table-added": "86px",
+    "width/table-tracker": "120px",
+    "width/files-size": "80px",
+    "width/files-progress": "110px",
+    "width/files-done": "70px",
+    "width/files-priority": "120px",
+    "width/peers-ip": "130px",
+    "width/peers-port": "66px",
+    "width/peers-have": "110px",
+    "width/peers-down": "78px",
+    "width/peers-up": "78px",
+    "width/peers-flags": "70px",
+    "width/trackers-status": "120px",
+    "width/trackers-swarm": "96px",
+    "width/trackers-next": "86px",
+    "width/desktop-table-size": "58px",
+    "width/desktop-table-done": "96px",
+    "width/desktop-table-down": "70px",
+    "width/desktop-table-up": "70px",
+    "width/desktop-table-eta": "58px",
+    "width/desktop-table-ratio": "44px",
+    "width/desktop-table-label": "60px",
+    "breakpoint/sidebar": "1100px",
+    "breakpoint/columns": "900px",
+    "font/sans": "\"IBM Plex Sans\", system-ui, sans-serif",
+    "font/desktop-sans": "system-ui, \"IBM Plex Sans\", sans-serif",
+    "font/desktop-mono": "\"IBM Plex Mono\", monospace",
+    "font/numerals": "tabular-nums",
+    "shadow/window": "0 24px 60px rgba(0, 0, 0, 0.5)",
+    "shadow/modal": "0 24px 60px rgba(0, 0, 0, 0.6)",
+    "shadow/menu": "0 18px 40px rgba(0, 0, 0, 0.6)"
+  },
+  "desktop_palette": {
+    "BACKGROUND": "bg/app",
+    "SURFACE": "bg/desktop-inspector",
+    "ZEBRA": "bg/row-alt",
+    "HOVER": "bg/elevated",
+    "CONTROL_HOVER": "bg/control-active",
+    "BORDER": "border/default",
+    "DIVIDER": "border/row",
+    "INPUT_BORDER": "border/control",
+    "TEXT": "text/primary",
+    "TEXT_MUTED": "text/muted",
+    "TEXT_DIM": "text/fainter",
+    "ACCENT": "indigo/selection",
+    "ACCENT_TEXT": "accent/text-indigo",
+    "ACCENT_BRIGHT": "accent/text-indigo",
+    "FOCUS": "accent/text-indigo",
+    "SUCCESS": "progress/complete",
+    "WARNING": "status/warn",
+    "DANGER": "status/error",
+    "TRACK": "bg/track",
+    "SEEDED": "progress/complete",
+    "TEXT_ON_ACCENT": "text/on-accent-light",
+    "ACCENT_FILL": "accent/alternate-indigo",
+    "PROGRESS": "progress/active",
+    "SIDEBAR": "bg/desktop-sidebar",
+    "TOOLBAR": "bg/desktop-toolbar",
+    "RATE_UP": "rate/up",
+    "LABEL_APPS": "label/apps"
+  },
+  "contrast": [
+    {
+      "name": "primary",
+      "text": "text/primary",
+      "on": [
+        "bg/app",
+        "bg/row-alt",
+        "bg/panel",
+        "bg/chrome",
+        "bg/desktop-sidebar",
+        "bg/desktop-toolbar",
+        "bg/desktop-inspector",
+        "bg/elevated",
+        "bg/control",
+        "bg/control-active",
+        "bg/app+accent/tint",
+        "bg/row-alt+accent/tint",
+        "bg/panel+accent/tint-hover",
+        "bg/desktop-selection"
+      ],
+      "size": "type/meta",
+      "weight": "weight/regular"
+    },
+    {
+      "name": "body",
+      "text": "text/body",
+      "on": [
+        "bg/app",
+        "bg/row-alt",
+        "bg/panel",
+        "bg/chrome",
+        "bg/desktop-sidebar",
+        "bg/desktop-toolbar",
+        "bg/desktop-inspector",
+        "bg/elevated",
+        "bg/control",
+        "bg/control-active",
+        "bg/app+accent/tint",
+        "bg/row-alt+accent/tint",
+        "bg/panel+accent/tint-hover",
+        "bg/desktop-selection"
+      ],
+      "size": "type/meta",
+      "weight": "weight/regular"
+    },
+    {
+      "name": "secondary",
+      "text": "text/secondary",
+      "on": [
+        "bg/app",
+        "bg/row-alt",
+        "bg/panel",
+        "bg/chrome",
+        "bg/desktop-sidebar",
+        "bg/desktop-toolbar",
+        "bg/desktop-inspector",
+        "bg/elevated",
+        "bg/control",
+        "bg/control-active",
+        "bg/app+accent/tint",
+        "bg/row-alt+accent/tint",
+        "bg/panel+accent/tint-hover",
+        "bg/desktop-selection"
+      ],
+      "size": "type/meta",
+      "weight": "weight/regular"
+    },
+    {
+      "name": "muted",
+      "text": "text/muted",
+      "on": [
+        "bg/app",
+        "bg/row-alt",
+        "bg/panel",
+        "bg/chrome",
+        "bg/desktop-sidebar",
+        "bg/desktop-toolbar",
+        "bg/desktop-inspector",
+        "bg/elevated",
+        "bg/control",
+        "bg/control-active",
+        "bg/app+accent/tint",
+        "bg/row-alt+accent/tint",
+        "bg/panel+accent/tint-hover",
+        "bg/desktop-selection"
+      ],
+      "size": "type/meta",
+      "weight": "weight/regular"
+    },
+    {
+      "name": "dim",
+      "text": "text/dim",
+      "on": [
+        "bg/app",
+        "bg/row-alt",
+        "bg/panel",
+        "bg/chrome",
+        "bg/desktop-sidebar",
+        "bg/desktop-toolbar",
+        "bg/desktop-inspector",
+        "bg/elevated",
+        "bg/control",
+        "bg/control-active",
+        "bg/app+accent/tint",
+        "bg/row-alt+accent/tint",
+        "bg/panel+accent/tint-hover",
+        "bg/desktop-selection"
+      ],
+      "size": "type/meta",
+      "weight": "weight/regular"
+    },
+    {
+      "name": "faint",
+      "text": "text/faint",
+      "on": [
+        "bg/app",
+        "bg/row-alt",
+        "bg/panel",
+        "bg/chrome",
+        "bg/desktop-sidebar",
+        "bg/desktop-toolbar",
+        "bg/desktop-inspector"
+      ],
+      "size": "type/meta",
+      "weight": "weight/regular"
+    },
+    {
+      "name": "hints and timestamps",
+      "text": "text/fainter",
+      "on": [
+        "bg/app",
+        "bg/row-alt",
+        "bg/panel",
+        "bg/chrome",
+        "bg/desktop-sidebar",
+        "bg/desktop-toolbar",
+        "bg/desktop-inspector",
+        "bg/elevated",
+        "bg/app+accent/tint",
+        "bg/row-alt+accent/tint",
+        "bg/panel+accent/tint-hover",
+        "bg/desktop-selection"
+      ],
+      "size": "type/meta",
+      "weight": "weight/regular"
+    },
+    {
+      "name": "captions and placeholders",
+      "text": "text/ghost",
+      "on": [
+        "bg/app",
+        "bg/row-alt",
+        "bg/panel",
+        "bg/chrome",
+        "bg/desktop-sidebar",
+        "bg/desktop-toolbar",
+        "bg/desktop-inspector",
+        "bg/elevated",
+        "bg/app+accent/tint",
+        "bg/row-alt+accent/tint",
+        "bg/panel+accent/tint-hover",
+        "bg/desktop-selection"
+      ],
+      "size": "type/caption",
+      "weight": "weight/regular"
+    },
+    {
+      "name": "main row name",
+      "text": "text/name",
+      "on": [
+        "bg/app",
+        "bg/row-alt",
+        "bg/app+accent/tint",
+        "bg/row-alt+accent/tint",
+        "bg/panel+accent/tint-hover",
+        "bg/desktop-selection"
+      ],
+      "size": "type/table-text",
+      "weight": "weight/regular"
+    },
+    {
+      "name": "name header",
+      "text": "text/name-header",
+      "on": [
+        "bg/chrome"
+      ],
+      "size": "type/column",
+      "weight": "weight/medium"
+    },
+    {
+      "name": "desktop error name",
+      "text": "text/name-error",
+      "on": [
+        "bg/app",
+        "bg/row-alt",
+        "bg/app+accent/tint",
+        "bg/row-alt+accent/tint",
+        "bg/panel+accent/tint-hover",
+        "bg/desktop-selection"
+      ],
+      "size": "type/table-text",
+      "weight": "weight/regular"
+    },
+    {
+      "name": "tracker remove action",
+      "text": "text/tracker-remove",
+      "on": [
+        "bg/panel",
+        "bg/control"
+      ],
+      "size": "type/control",
+      "weight": "weight/regular"
+    },
+    {
+      "name": "accent button",
+      "text": "text/on-accent",
+      "on": [
+        "accent",
+        "accent/alternate-red",
+        "accent/alternate-blue",
+        "accent/alternate-green"
+      ],
+      "size": "type/control",
+      "weight": "weight/semibold"
+    },
+    {
+      "name": "accent",
+      "text": "accent",
+      "on": [
+        "bg/app",
+        "bg/row-alt",
+        "bg/panel",
+        "bg/chrome",
+        "bg/desktop-sidebar",
+        "bg/desktop-toolbar",
+        "bg/desktop-inspector",
+        "bg/app+accent/tint",
+        "bg/row-alt+accent/tint",
+        "bg/panel+accent/tint-hover",
+        "bg/desktop-selection"
+      ],
+      "size": "type/meta",
+      "weight": "weight/regular"
+    },
+    {
+      "name": "rate/up",
+      "text": "rate/up",
+      "on": [
+        "bg/app",
+        "bg/row-alt",
+        "bg/panel",
+        "bg/chrome",
+        "bg/desktop-sidebar",
+        "bg/desktop-toolbar",
+        "bg/desktop-inspector",
+        "bg/app+accent/tint",
+        "bg/row-alt+accent/tint",
+        "bg/panel+accent/tint-hover",
+        "bg/desktop-selection"
+      ],
+      "size": "type/meta",
+      "weight": "weight/regular"
+    },
+    {
+      "name": "status/error",
+      "text": "status/error",
+      "on": [
+        "bg/app",
+        "bg/row-alt",
+        "bg/panel",
+        "bg/chrome",
+        "bg/desktop-sidebar",
+        "bg/desktop-toolbar",
+        "bg/desktop-inspector",
+        "bg/app+accent/tint",
+        "bg/row-alt+accent/tint",
+        "bg/panel+accent/tint-hover",
+        "bg/desktop-selection"
+      ],
+      "size": "type/meta",
+      "weight": "weight/regular"
+    },
+    {
+      "name": "status/warn",
+      "text": "status/warn",
+      "on": [
+        "bg/app",
+        "bg/row-alt",
+        "bg/panel",
+        "bg/chrome",
+        "bg/desktop-sidebar",
+        "bg/desktop-toolbar",
+        "bg/desktop-inspector",
+        "bg/app+accent/tint",
+        "bg/row-alt+accent/tint",
+        "bg/panel+accent/tint-hover",
+        "bg/desktop-selection"
+      ],
+      "size": "type/meta",
+      "weight": "weight/regular"
+    },
+    {
+      "name": "status/checking",
+      "text": "status/checking",
+      "on": [
+        "bg/app",
+        "bg/row-alt",
+        "bg/panel",
+        "bg/chrome",
+        "bg/desktop-sidebar",
+        "bg/desktop-toolbar",
+        "bg/desktop-inspector",
+        "bg/app+accent/tint",
+        "bg/row-alt+accent/tint",
+        "bg/panel+accent/tint-hover",
+        "bg/desktop-selection"
+      ],
+      "size": "type/meta",
+      "weight": "weight/regular"
+    },
+    {
+      "name": "tinted accent text",
+      "text": "accent/text",
+      "on": [
+        "bg/app+accent/tint-strong",
+        "bg/row-alt+accent/tint-strong"
+      ],
+      "size": "type/meta",
+      "weight": "weight/regular"
+    },
+    {
+      "name": "tinted upload text",
+      "text": "rate/up-text",
+      "on": [
+        "bg/app+rate/up-tint",
+        "bg/row-alt+rate/up-tint"
+      ],
+      "size": "type/meta",
+      "weight": "weight/regular"
+    },
+    {
+      "name": "archive label",
+      "text": "status/warn",
+      "on": [
+        "bg/app+label/archive-tint",
+        "bg/row-alt+label/archive-tint"
+      ],
+      "size": "type/chip",
+      "weight": "weight/regular"
+    },
+    {
+      "name": "apps label",
+      "text": "label/apps",
+      "on": [
+        "bg/app+label/apps-tint",
+        "bg/row-alt+label/apps-tint"
+      ],
+      "size": "type/chip",
+      "weight": "weight/regular"
+    },
+    {
+      "name": "media label",
+      "text": "label/media",
+      "on": [
+        "bg/app+label/media-tint",
+        "bg/row-alt+label/media-tint"
+      ],
+      "size": "type/chip",
+      "weight": "weight/regular"
+    },
+    {
+      "name": "progress overlay label",
+      "text": "text/primary",
+      "on": [
+        "bg/track",
+        "progress/active+bg/canvas/overlay",
+        "progress/complete+bg/canvas/overlay"
+      ],
+      "size": "type/progress",
+      "weight": "weight/regular"
+    },
+    {
+      "name": "stat value",
+      "text": "text/primary",
+      "on": [
+        "bg/chrome"
+      ],
+      "size": "type/stat-value",
+      "weight": "weight/semibold"
+    },
+    {
+      "name": "indigo button text",
+      "text": "text/on-accent-light",
+      "on": [
+        "accent/alternate-indigo"
+      ],
+      "size": "type/control",
+      "weight": "weight/semibold"
+    },
+    {
+      "name": "indigo accent text",
+      "text": "accent/text-indigo",
+      "on": [
+        "bg/app",
+        "bg/row-alt",
+        "bg/panel",
+        "bg/chrome",
+        "indigo/selection",
+        "indigo/sidebar-active",
+        "indigo/chip"
+      ],
+      "size": "type/meta",
+      "weight": "weight/regular"
+    },
+    {
+      "name": "row name on indigo selection",
+      "text": "text/name",
+      "on": [
+        "indigo/selection"
+      ],
+      "size": "type/table-text",
+      "weight": "weight/regular"
+    },
+    {
+      "name": "muted cells on indigo selection",
+      "text": "text/muted",
+      "on": [
+        "indigo/selection"
+      ],
+      "size": "type/meta",
+      "weight": "weight/regular"
+    },
+    {
+      "name": "active sidebar item",
+      "text": "text/primary",
+      "on": [
+        "indigo/sidebar-active"
+      ],
+      "size": "type/table-text",
+      "weight": "weight/regular"
+    },
+    {
+      "name": "sidebar counts on indigo",
+      "text": "text/fainter",
+      "on": [
+        "indigo/sidebar-active"
+      ],
+      "size": "type/meta",
+      "weight": "weight/regular"
+    }
+  ],
+  "deviations": {
+    "text/fainter": {
+      "original": "#6b7178",
+      "reason": "Raise hint and timestamp contrast on chrome and selected rows."
+    },
+    "text/ghost": {
+      "original": "#5d6369",
+      "reason": "Raise caption and placeholder contrast on elevated and selected surfaces."
+    },
+    "status/stopped": {
+      "original": "#5d6369",
+      "reason": "Use this shade for decorative state dots. Use text/faint for stopped status text."
+    },
+    "state/disabled": {
+      "original": "#4b5158",
+      "reason": "Use for disabled controls and non-text fills. Display missing or idle values in text/faint."
+    },
+    "bg/canvas/overlay": {
+      "reason": "Back the light percentage label when it overlaps a blue or green progress fill."
+    }
+  }
+}

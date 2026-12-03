@@ -23,7 +23,8 @@ pub enum TextColor {
     Faint,
     Accent,
     AccentText,
-    Inverted,
+    /// Text on an `accent_fill`.
+    OnAccent,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -256,7 +257,7 @@ pub fn spec(role: TextRole) -> TextSpec {
         TextRole::CollapsedDate => mono(11.5, 400, 0.0, Faint),
 
         TextRole::ButtonLabel => ui(12.0, 500, Secondary),
-        TextRole::ButtonLabelFilled => ui(12.0, 600, Inverted),
+        TextRole::ButtonLabelFilled => ui(12.0, 600, OnAccent),
 
         TextRole::ComposeSubject => ui(13.5, 500, Ink),
         TextRole::ComposeLabel => ui(12.0, 500, Faint),
@@ -273,7 +274,7 @@ pub fn spec(role: TextRole) -> TextSpec {
             tracking_em: -0.025,
             ..ui(34.0, 400, Ink)
         },
-        TextRole::CalendarButtonLabelFilled => ui(12.0, 500, Inverted),
+        TextRole::CalendarButtonLabelFilled => ui(12.0, 500, OnAccent),
         TextRole::MonthDayNumeral => TextSpec {
             tracking_em: -0.02,
             ..ui(14.0, 400, Secondary)
@@ -284,7 +285,7 @@ pub fn spec(role: TextRole) -> TextSpec {
         },
         TextRole::MonthDayToday => TextSpec {
             tracking_em: -0.02,
-            ..ui(14.0, 500, Inverted)
+            ..ui(14.0, 500, OnAccent)
         },
         TextRole::AgendaDate => TextSpec {
             tracking_em: -0.045,

@@ -572,27 +572,37 @@ amber fails), which is exactly what `on_accent` expresses.
 
 ### Stories
 
-- [ ] **22.1 — Split the accent.** Add `accent_fill` and `on_accent` to `Colors`, set them in
+- [x] **22.1 — Split the accent.** Add `accent_fill` and `on_accent` to `Colors`, set them in
   `LIGHT`/`DARK` so nothing changes visually, and move the 16 fills, the `canvas` labels and
   `TextColor::Inverted` onto them. Screenshot Light and Dark before and after.
-- [ ] **22.2 — The Blackbird palette.** Add `BLACKBIRD` and `BLACKBIRD_THEME` to `theme.rs` from the
+- [x] **22.2 — The Blackbird palette.** Add `BLACKBIRD` and `BLACKBIRD_THEME` to `theme.rs` from the
   mapping above, each value commented with its `tokens.json` name. Make the contrast, surface-order
   and translucency tests run over all three themes; turn "faint is below AA" into a per-theme fact
   (it is true for Light and Dark, false for Blackbird).
-- [ ] **22.3 — Radii per theme.** `Theme` already carries `Radii`; give Blackbird its own. Audit
+- [x] **22.3 — Radii per theme.** `Theme` already carries `Radii`; give Blackbird its own. Audit
   the few views that hard-code a radius instead of reading `palette.radii`.
-- [ ] **22.4 — Fonts per theme.** Make `style::family` resolve through the active theme, so
+- [x] **22.4 — Fonts per theme.** Make `style::family` resolve through the active theme, so
   Blackbird maps `Ui → IBM Plex Sans` and `Mono → IBM Plex Mono` and leaves `Serif` alone. Bundle
   the Plex files with their licence in `assets/fonts/LICENSES.md`. Check letter-spaced roles
   (E1.5) still measure correctly with Plex.
-- [ ] **22.5 — Choose it.** `ThemePref::Blackbird`: pin dark native chrome, map the gpui-kit
+- [x] **22.5 — Choose it.** `ThemePref::Blackbird`: pin dark native chrome, map the gpui-kit
   component theme from the Blackbird colours, add it to Settings → Appearance and the cycle
   command, and keep older settings files loading.
-- [ ] **22.6 — Keep it in sync.** A test that reads a vendored copy of Blackbird's `tokens.json`
+- [x] **22.6 — Keep it in sync.** A test that reads a vendored copy of Blackbird's `tokens.json`
   (or a checked-in subset) and fails if a mapped value drifts, with a note on how to refresh it.
-- [ ] **22.7 — Check every screen.** Mail (list, reading, compose, palette, fallback menu),
+- [x] **22.7 — Check every screen.** Mail (list, reading, compose, palette, fallback menu),
   calendar (all five views, editor), settings and onboarding, at 1× and 2×. Compare with
   Blackbird's `docs/design/desktop.dc.html` for ground, borders and selection.
+
+*Done 2026-12-03 on `blackbird-theme`. Differences from the plan above: Blackbird's borders are
+slightly blue, so its translucent borders use a blue-grey (`#787c8c`) rather than white to land on
+the same greys; Radii gained `panel` (Settings' account cards) and `modal` (palette and event
+editor), so those stop hard-coding corners; Blackbird now bundles Plex Sans Medium, so nothing was
+downloaded. Two things changed in Light and Dark on purpose: the New message label is drawn in the
+on-accent colour (it used the grey secondary text, about 2:1 on the blue), and its `+` icon now
+shows (an svg takes its own text colour, and it had none). The event editor's corner went from 14
+to 13 px to match the palette. Found, not fixed: Dark's white-on-blue buttons are 3.29:1, below AA
+for 12 px text; `filled_button_labels_are_readable` pins it.*
 
 ### Acceptance criteria
 

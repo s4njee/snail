@@ -19,7 +19,7 @@ use snail_ui::commands::{CommandId, EnableGuard, ShortcutPlatform, command, disp
 use snail_ui::empty::EmptyState;
 use snail_ui::palette::{NamedTarget, PaletteCandidate, PaletteTarget, candidates};
 use snail_ui::selection::Selection;
-use snail_ui::text::TextRole;
+use snail_ui::text::{Family, TextRole};
 
 use crate::calendar_model::{CalendarModel, RsvpDelivery};
 use crate::calendar_view::CalendarWorkspace;
@@ -856,11 +856,7 @@ impl Shell {
                 }
             }
             CommandId::CycleAppearance => {
-                let next = match settings::pref(cx) {
-                    ThemePref::System => ThemePref::Light,
-                    ThemePref::Light => ThemePref::Dark,
-                    ThemePref::Dark => ThemePref::System,
-                };
+                let next = settings::pref(cx).next();
                 settings::set(next, cx);
             }
             CommandId::ToggleDiagnostics => self.overlay.toggle(),
@@ -1658,7 +1654,7 @@ impl Shell {
                         .w(px(620.0))
                         .max_w(px(620.0))
                         .p_2()
-                        .rounded(px(13.0))
+                        .rounded(px(palette.radii.modal))
                         .border_1()
                         .border_color(style::color(palette.colors.border_strong))
                         .bg(style::color(palette.colors.card))
@@ -1965,8 +1961,8 @@ impl Shell {
                                     .items_center()
                                     .gap_1()
                                     .rounded(px(palette.radii.button))
-                                    .bg(style::color(palette.colors.accent))
-                                    .text_color(style::color(palette.colors.canvas))
+                                    .bg(style::color(palette.colors.accent_fill))
+                                    .text_color(style::color(palette.colors.on_accent))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         crate::compose::open(
@@ -1975,8 +1971,16 @@ impl Shell {
                                             cx,
                                         )
                                     }))
-                                    .child(icon(Icon::Plus))
-                                    .child(style::text("New message", TextRole::ButtonLabel, cx)),
+                                    // An svg is painted with its own text colour, not the parent's.
+                                    .child(
+                                        icon(Icon::Plus)
+                                            .text_color(style::color(palette.colors.on_accent)),
+                                    )
+                                    .child(style::text(
+                                        "New message",
+                                        TextRole::ButtonLabelFilled,
+                                        cx,
+                                    )),
                             )
                             .child(
                                 div()
@@ -3700,7 +3704,7 @@ impl Shell {
                                     )
                                     .selectable(true)
                                     .scrollable(false)
-                                    .font_family("Newsreader")
+                                    .font_family(style::family_name(Family::Serif, cx))
                                     .text_size(px(15.0))
                                     .line_height(px(25.5))
                                     .into_any_element()

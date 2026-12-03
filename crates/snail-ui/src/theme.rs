@@ -39,6 +39,12 @@ pub struct Colors {
     pub accent_tint: Color,
     pub accent_tint_deep: Color,
     pub accent_text: Color,
+    /// Filled controls (primary buttons, today, checked toggles). Equal to `accent` where the
+    /// accent is strong enough to be both; Blackbird's indigo is not (E22.1).
+    pub accent_fill: Color,
+    pub accent_fill_hover: Color,
+    /// Text and marks drawn on `accent_fill`.
+    pub on_accent: Color,
 
     // Borders (alpha ladder) and fills.
     pub border_hairline: Color,
@@ -92,6 +98,9 @@ pub const LIGHT: Colors = Colors {
     accent_tint: [0xe2, 0xea, 0xf7, 0xff],
     accent_tint_deep: [0xd7, 0xe2, 0xf4, 0xff],
     accent_text: [0x1d, 0x44, 0x89, 0xff],
+    accent_fill: [0x2c, 0x5f, 0xb8, 0xff],
+    accent_fill_hover: [0x23, 0x4e, 0x99, 0xff],
+    on_accent: [0xff, 0xff, 0xff, 0xff],
 
     border_hairline: [0x00, 0x00, 0x00, 14],
     border_soft: [0x00, 0x00, 0x00, 18],
@@ -140,6 +149,9 @@ pub const DARK: Colors = Colors {
     accent_tint: [0x1e, 0x2c, 0x42, 0xff],
     accent_tint_deep: [0x25, 0x34, 0x4d, 0xff],
     accent_text: [0x9c, 0xc0, 0xf2, 0xff],
+    accent_fill: [0x5b, 0x8e, 0xe0, 0xff],
+    accent_fill_hover: [0x7a, 0xa5, 0xe8, 0xff],
+    on_accent: [0xff, 0xff, 0xff, 0xff],
 
     border_hairline: [0xff, 0xff, 0xff, 14],
     border_soft: [0xff, 0xff, 0xff, 18],
@@ -168,6 +180,62 @@ pub const DARK: Colors = Colors {
     syncing: [0xd0, 0x9a, 0x35, 0xff],
 };
 
+/// Blackbird (E22): the palette of the Blackbird torrent client, from its
+/// `design/tokens.json`. Each value names the token it comes from; `blackbird_tokens` in the tests
+/// pins them, so a change on either side is noticed. Blackbird's borders are opaque, slightly blue
+/// greys; here they are a translucent blue-grey (`#787c8c`) whose alpha lands on the same grey over
+/// `canvas`, so they stay right on every surface like the other themes' borders.
+pub const BLACKBIRD: Colors = Colors {
+    desk: [0x0b, 0x0c, 0x0d, 0xff],   // bg/canvas
+    chrome: [0x13, 0x16, 0x19, 0xff], // bg/desktop-toolbar
+    sunken: [0x16, 0x19, 0x1c, 0xff], // bg/desktop-sidebar
+    canvas: [0x10, 0x12, 0x14, 0xff], // bg/app
+    card: [0x1a, 0x1e, 0x22, 0xff],   // bg/elevated
+
+    ink: [0xe8, 0xea, 0xed, 0xff],       // text/primary
+    body_ink: [0xd6, 0xd9, 0xdd, 0xff],  // text/body
+    secondary: [0xb6, 0xbb, 0xc1, 0xff], // text/secondary
+    muted: [0x9a, 0xa0, 0xa7, 0xff],     // text/muted
+    soft: [0x8b, 0x91, 0x99, 0xff],      // text/dim
+    faint: [0x7c, 0x82, 0x8a, 0xff],     // text/faint (raised to AA by Blackbird)
+
+    accent: [0x90, 0x97, 0xc1, 0xff],           // accent/text-indigo
+    accent_hover: [0xaa, 0xb0, 0xce, 0xff],     // accent/text-indigo, 30% towards text/primary
+    accent_tint: [0x18, 0x1c, 0x2f, 0xff],      // indigo/selection
+    accent_tint_deep: [0x1a, 0x1f, 0x38, 0xff], // indigo/sidebar-active
+    accent_text: [0x90, 0x97, 0xc1, 0xff],      // accent/text-indigo
+    accent_fill: [0x35, 0x41, 0x8f, 0xff],      // accent/alternate-indigo
+    accent_fill_hover: [0x47, 0x52, 0x9a, 0xff], // accent/alternate-indigo, 10% towards text/primary
+    on_accent: [0xf4, 0xf2, 0xff, 0xff],         // text/on-accent-light
+
+    border_hairline: [0x78, 0x7c, 0x8c, 23], // border/row
+    border_soft: [0x78, 0x7c, 0x8c, 29],     // border/subtle
+    border: [0x78, 0x7c, 0x8c, 55],          // border/default
+    border_strong: [0x78, 0x7c, 0x8c, 88],   // border/strong
+    search_fill: [0x78, 0x7c, 0x8c, 29],     // bg/control
+
+    toggle_off: [0x3a, 0x3f, 0x45, 0xff], // border/checkbox
+    caret: [0x7c, 0x82, 0x8a, 0xff],      // text/faint
+    account_dot_secondary: [0x22, 0xd3, 0xee, 0xff], // rate/up
+
+    classes: [0xe0, 0x70, 0x5a, 0xff],   // status/error
+    personal: [0x2f, 0x9d, 0xff, 0xff],  // accent/alternate-blue
+    work: [0x3f, 0xb9, 0x50, 0xff],      // progress/complete
+    birthdays: [0xa7, 0x8b, 0xfa, 0xff], // label/apps
+    home: [0xc9, 0xa8, 0x6a, 0xff],      // status/warn
+    offline: [0x5d, 0x63, 0x69, 0xff],   // status/stopped
+    // Blackbird's label tints are 12% of the label colour.
+    classes_tint: [0xe0, 0x70, 0x5a, 31],
+    personal_tint: [0x2f, 0x9d, 0xff, 31],
+    work_tint: [0x3f, 0xb9, 0x50, 31],
+    birthdays_tint: [0xa7, 0x8b, 0xfa, 31],
+    home_tint: [0xc9, 0xa8, 0x6a, 31],
+
+    danger: [0xe0, 0x70, 0x5a, 0xff],  // status/error
+    ok: [0x3f, 0xb9, 0x50, 0xff],      // progress/complete
+    syncing: [0xc9, 0xa8, 0x6a, 0xff], // status/warn
+};
+
 /// Corner radii, mail's scale plus the calendar's surviving micro-radii.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Radii {
@@ -180,6 +248,10 @@ pub struct Radii {
     pub toggle: f32,
     pub window: f32,
     pub token: f32,
+    /// Bordered groups inside a page (Settings' account cards).
+    pub panel: f32,
+    /// Floating sheets: the command palette and the event editor.
+    pub modal: f32,
 }
 
 pub const RADII: Radii = Radii {
@@ -192,6 +264,24 @@ pub const RADII: Radii = Radii {
     toggle: 11.0,
     window: 12.0,
     token: 20.0,
+    panel: 11.0,
+    modal: 13.0,
+};
+
+/// Blackbird's corners (E22.3): the desktop app's window, toolbar-control and label radii, and the
+/// console's tight 4 px for controls, cards and menus.
+pub const BLACKBIRD_RADII: Radii = Radii {
+    micro: 2.0,   // radius/chip
+    label: 8.0,   // radius/desktop-label
+    control: 4.0, // radius/card
+    button: 7.0,  // radius/desktop-toolbar-control
+    chip: 8.0,    // radius/desktop-label
+    card: 4.0,    // radius/card
+    toggle: 11.0, // pill toggles stay round
+    window: 11.0, // radius/desktop-window
+    token: 20.0,  // pill tokens stay round
+    panel: 4.0,   // radius/card
+    modal: 6.0,   // radius/window (the console's dialogs)
 };
 
 /// Window and pane geometry (calendar geometry survives per §1.3).
@@ -227,10 +317,33 @@ pub struct Shadow {
     pub color: Color,
 }
 
+/// The families behind `text::Family` (plan.md §1.3; E22.4). Every one is bundled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fonts {
+    pub ui: &'static str,
+    pub serif: &'static str,
+    pub mono: &'static str,
+}
+
+pub const SNAIL_FONTS: Fonts = Fonts {
+    ui: "Instrument Sans",
+    serif: "Newsreader",
+    mono: "DM Mono",
+};
+
+/// Blackbird's IBM Plex for the interface; long-form reading keeps Snail's serif (owner,
+/// 2026-12-03), since Blackbird has none.
+pub const BLACKBIRD_FONTS: Fonts = Fonts {
+    ui: "IBM Plex Sans",
+    serif: "Newsreader",
+    mono: "IBM Plex Mono",
+};
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Theme {
     pub mode: Mode,
     pub colors: Colors,
+    pub fonts: Fonts,
     pub radii: Radii,
     pub metrics: Metrics,
     pub window_shadow: [Shadow; 2],
@@ -240,6 +353,7 @@ pub struct Theme {
 pub const LIGHT_THEME: Theme = Theme {
     mode: Mode::Light,
     colors: LIGHT,
+    fonts: SNAIL_FONTS,
     radii: RADII,
     metrics: METRICS,
     window_shadow: [
@@ -264,6 +378,7 @@ pub const LIGHT_THEME: Theme = Theme {
 pub const DARK_THEME: Theme = Theme {
     mode: Mode::Dark,
     colors: DARK,
+    fonts: SNAIL_FONTS,
     radii: RADII,
     metrics: METRICS,
     window_shadow: [
@@ -286,11 +401,59 @@ pub const DARK_THEME: Theme = Theme {
     },
 };
 
+pub const BLACKBIRD_THEME: Theme = Theme {
+    mode: Mode::Dark,
+    colors: BLACKBIRD,
+    fonts: BLACKBIRD_FONTS,
+    radii: BLACKBIRD_RADII,
+    metrics: METRICS,
+    window_shadow: [
+        // shadow/window: 0 24px 60px rgba(0, 0, 0, 0.5)
+        Shadow {
+            y: 24.0,
+            blur: 60.0,
+            color: [0, 0, 0, 128],
+        },
+        Shadow {
+            y: 2.0,
+            blur: 6.0,
+            color: [0, 0, 0, 90],
+        },
+    ],
+    // shadow/modal: 0 24px 60px rgba(0, 0, 0, 0.6)
+    modal_shadow: Shadow {
+        y: 24.0,
+        blur: 60.0,
+        color: [0, 0, 0, 153],
+    },
+};
+
+/// Which palette is showing. `Mode` is only light or dark (for the native chrome and gpui-kit);
+/// a theme is a whole palette, and more than one can be dark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemeId {
+    Light,
+    Dark,
+    Blackbird,
+}
+
+impl ThemeId {
+    pub const ALL: [ThemeId; 3] = [ThemeId::Light, ThemeId::Dark, ThemeId::Blackbird];
+}
+
 impl Theme {
     pub fn by_mode(mode: Mode) -> &'static Theme {
         match mode {
             Mode::Light => &LIGHT_THEME,
             Mode::Dark => &DARK_THEME,
+        }
+    }
+
+    pub fn by_id(id: ThemeId) -> &'static Theme {
+        match id {
+            ThemeId::Light => &LIGHT_THEME,
+            ThemeId::Dark => &DARK_THEME,
+            ThemeId::Blackbird => &BLACKBIRD_THEME,
         }
     }
 }
@@ -330,6 +493,12 @@ pub fn contrast(fg: Color, bg: Color) -> f32 {
 mod tests {
     use super::*;
 
+    const THEMES: [(&Theme, &str); 3] = [
+        (&LIGHT_THEME, "light"),
+        (&DARK_THEME, "dark"),
+        (&BLACKBIRD_THEME, "blackbird"),
+    ];
+
     /// Text pairs, all of which must clear AA. `faint` and the decorative hairlines are handled by
     /// their own documented tests below rather than silently loosened here.
     fn text_pairs(colors: &Colors) -> Vec<(&'static str, Color, Color, f32)> {
@@ -354,8 +523,8 @@ mod tests {
     }
 
     #[test]
-    fn both_themes_meet_the_text_contrast_floor() {
-        for (theme, name) in [(&LIGHT_THEME, "light"), (&DARK_THEME, "dark")] {
+    fn every_theme_meets_the_text_contrast_floor() {
+        for (theme, name) in THEMES {
             for (pair, fg, bg, floor) in text_pairs(&theme.colors) {
                 let ratio = contrast(fg, bg);
                 assert!(ratio >= floor, "{name} {pair}: {ratio:.2} < {floor:.1}");
@@ -364,12 +533,34 @@ mod tests {
     }
 
     #[test]
-    fn faint_is_a_known_low_contrast_tone() {
-        // Documented, not guarded: the handoff's faint micro-label tone is below AA.
+    fn filled_button_labels_are_readable() {
+        // E22.1 split the fill from the accent so a theme whose accent cannot carry a label
+        // (Blackbird's indigo) still gets readable buttons. Dark's white-on-blue predates that
+        // split and sits below AA for 12 px text; it is pinned here, not passed, so fixing it is
+        // a deliberate change.
+        for (theme, name, floor) in [
+            (&LIGHT_THEME, "light", 4.5),
+            (&DARK_THEME, "dark", 3.0),
+            (&BLACKBIRD_THEME, "blackbird", 4.5),
+        ] {
+            let ratio = contrast(theme.colors.on_accent, theme.colors.accent_fill);
+            assert!(ratio >= floor, "{name} on_accent/accent_fill: {ratio:.2}");
+        }
+    }
+
+    #[test]
+    fn faint_is_low_contrast_except_where_raised() {
+        // Documented, not guarded: the handoff's faint micro-label tone is below AA. Blackbird
+        // deliberately raised its faint tone to AA (`deviations` in its tokens.json).
         for (theme, name) in [(&LIGHT_THEME, "light"), (&DARK_THEME, "dark")] {
             let ratio = contrast(theme.colors.faint, theme.colors.canvas);
             assert!(ratio < 4.5, "{name} faint unexpectedly passes: {ratio:.2}");
         }
+        let blackbird = contrast(BLACKBIRD.faint, BLACKBIRD.canvas);
+        assert!(
+            blackbird >= 4.5,
+            "blackbird faint lost its AA raise: {blackbird:.2}"
+        );
     }
 
     #[test]
@@ -378,7 +569,7 @@ mod tests {
         // floor. That is acceptable only while a boundary never *carries* meaning on its own: the
         // outlined button in E1.9 paints a fill/label too, and any control whose sole cue is its
         // border must not use these tokens. This test pins the current values so a nudge is noticed.
-        for (theme, name) in [(&LIGHT_THEME, "light"), (&DARK_THEME, "dark")] {
+        for (theme, name) in THEMES {
             let ratio = contrast(theme.colors.border, theme.colors.canvas);
             assert!(ratio < 3.0, "{name} border unexpectedly strong: {ratio:.2}");
         }
@@ -393,22 +584,24 @@ mod tests {
         assert!(luminance(light.sunken) < luminance(light.canvas));
         assert!(luminance(light.canvas) < luminance(light.card));
 
-        // Dark: a neutral dark-grey ground, with desk below it and chrome/sunken/card above
-        // (owner, 2026-09-21).
-        let dark = &DARK_THEME.colors;
-        assert!(
-            luminance(dark.canvas) < 0.02,
-            "dark canvas should be near-black"
-        );
-        assert!(luminance(dark.desk) < luminance(dark.canvas));
-        assert!(luminance(dark.canvas) < luminance(dark.chrome));
-        assert!(luminance(dark.chrome) < luminance(dark.sunken));
-        assert!(luminance(dark.sunken) < luminance(dark.card));
+        // Dark themes: a near-black ground, with desk below it and chrome/sunken/card above
+        // (owner, 2026-09-21; Blackbird keeps the same ranks).
+        for (dark, name) in [(&DARK_THEME.colors, "dark"), (&BLACKBIRD, "blackbird")] {
+            assert!(
+                luminance(dark.canvas) < 0.02,
+                "{name} canvas should be near-black"
+            );
+            assert!(luminance(dark.desk) < luminance(dark.canvas), "{name}");
+            assert!(luminance(dark.canvas) < luminance(dark.chrome), "{name}");
+            assert!(luminance(dark.chrome) < luminance(dark.sunken), "{name}");
+            assert!(luminance(dark.sunken) < luminance(dark.card), "{name}");
+        }
     }
 
     #[test]
     fn borders_are_translucent() {
-        for colors in [LIGHT, DARK] {
+        for (theme, _) in THEMES {
+            let colors = theme.colors;
             assert!(colors.border[3] < 255);
             assert!(colors.search_fill[3] < 255);
             assert!(colors.personal_tint[3] < 255);
@@ -416,22 +609,33 @@ mod tests {
     }
 
     #[test]
+    fn every_theme_id_resolves_and_blackbird_is_dark() {
+        for id in ThemeId::ALL {
+            let _ = Theme::by_id(id);
+        }
+        assert_eq!(Theme::by_id(ThemeId::Blackbird).mode, Mode::Dark);
+        assert_eq!(Theme::by_id(ThemeId::Light), Theme::by_mode(Mode::Light));
+        assert_eq!(Theme::by_id(ThemeId::Dark), Theme::by_mode(Mode::Dark));
+    }
+
+    #[test]
     fn report() {
         // Run with `-- --nocapture` to read the table.
-        for (theme, name) in [(&LIGHT_THEME, "light"), (&DARK_THEME, "dark")] {
+        for (theme, name) in THEMES {
             for (pair, fg, bg, _) in text_pairs(&theme.colors) {
-                eprintln!("{name:<5} {pair:<28} {:.2}", contrast(fg, bg));
+                eprintln!("{name:<9} {pair:<28} {:.2}", contrast(fg, bg));
             }
-            eprintln!(
-                "{name:<5} {:<28} {:.2}",
-                "faint/canvas",
-                contrast(theme.colors.faint, theme.colors.canvas)
-            );
-            eprintln!(
-                "{name:<5} {:<28} {:.2}",
-                "border/canvas",
-                contrast(theme.colors.border, theme.colors.canvas)
-            );
+            for (pair, fg, bg) in [
+                ("faint/canvas", theme.colors.faint, theme.colors.canvas),
+                ("border/canvas", theme.colors.border, theme.colors.canvas),
+                (
+                    "on_accent/accent_fill",
+                    theme.colors.on_accent,
+                    theme.colors.accent_fill,
+                ),
+            ] {
+                eprintln!("{name:<9} {pair:<28} {:.2}", contrast(fg, bg));
+            }
         }
     }
 }

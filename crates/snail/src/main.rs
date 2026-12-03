@@ -370,7 +370,8 @@ fn run_store_cli(paths: &Paths, args: &[String]) -> anyhow::Result<()> {
 }
 
 /// The bundled faces (plan.md §1.3): Instrument Sans (UI), Newsreader (message and event bodies),
-/// DM Mono (times, dates, counts, labels). Self-hosted under the OFL; see `assets/fonts/LICENSES.md`.
+/// DM Mono (times, dates, counts, labels), and IBM Plex Sans/Mono for the Blackbird theme.
+/// Self-hosted under the OFL; see `assets/fonts/LICENSES.md`.
 fn bundled_fonts() -> Vec<Cow<'static, [u8]>> {
     vec![
         Cow::Borrowed(include_bytes!("../assets/fonts/InstrumentSans-400.ttf")),
@@ -381,5 +382,11 @@ fn bundled_fonts() -> Vec<Cow<'static, [u8]>> {
         Cow::Borrowed(include_bytes!("../assets/fonts/Newsreader-500.ttf")),
         Cow::Borrowed(include_bytes!("../assets/fonts/DMMono-Regular.ttf")),
         Cow::Borrowed(include_bytes!("../assets/fonts/DMMono-Medium.ttf")),
+        // The Blackbird theme's interface faces (E22.4).
+        Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexSans-Medium.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexSans-SemiBold.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexMono-Medium.ttf")),
     ]
 }
