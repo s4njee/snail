@@ -20,6 +20,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("v8", V8),
     ("v9", V9),
     ("v10", V10),
+    ("v11", V11),
 ];
 
 /// Migrations that rebuild a table other tables reference. SQLite cannot change a table
@@ -474,6 +475,14 @@ CREATE TRIGGER IF NOT EXISTS message_fts_au AFTER UPDATE OF subject, from_name, 
     INSERT INTO message_fts (rowid, subject, from_name, from_addr, to_json, cc_json, body_text)
     VALUES (new.id, new.subject, new.from_name, new.from_addr, new.to_json, new.cc_json, new.body_text);
 END;
+"#;
+
+/// v11 indexes message dates for browsing mail by month (E21.2): the month and day counts are
+/// range counts on `date`, across All Mail or one account. (One mailbox already has
+/// `message_by_mailbox`.)
+const V11: &str = r#"
+CREATE INDEX IF NOT EXISTS message_by_date ON message (date);
+CREATE INDEX IF NOT EXISTS message_by_account_date ON message (account_id, date);
 "#;
 
 /// The schema version currently recorded, or 0 for an empty store.

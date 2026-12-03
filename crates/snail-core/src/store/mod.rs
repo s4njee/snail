@@ -291,6 +291,13 @@ pub struct SearchQuery {
     pub before: Option<i64>,
 }
 
+/// What a mail count is restricted to (E21.2). `None` everywhere is All Mail.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CountScope {
+    pub account_id: Option<i64>,
+    pub mailbox_id: Option<i64>,
+}
+
 /// One search result row, with its mailbox name so the list can group by mailbox (E9.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchHit {
@@ -1230,6 +1237,95 @@ impl Store {
                 |row| row.get(0),
             )?;
             Ok(count > 0)
+        })
+    }
+
+    /// Messages per range for browsing mail by date (E21.2). `boundaries` are ascending epochs;
+    /// the result has one count per `[boundaries[i], boundaries[i + 1])`. Each count is an index
+    /// range scan (`message_by_mailbox`, `message_by_account_date` or `message_by_date`), so a
+    /// year of months or a month of days costs a dozen or so lookups, not a table scan.
+    pub fn mail_counts(&self, boundaries: &[i64], scope: &CountScope) -> Result<Vec<i64>> {
+        if boundaries.len() < 2 {
+            return Ok(Vec::new());
+        }
+        let sql = match (scope.mailbox_id, scope.account_id) {
+            (Some(_), _) => {
+                "SELECT count(*) FROM message WHERE mailbox_id = ?3 AND date >= ?1 AND date < ?2"
+            }
+            (None, Some(_)) => {
+                "SELECT count(*) FROM message WHERE account_id = ?3 AND date >= ?1 AND date < ?2"
+            }
+            (None, None) => "SELECT count(*) FROM message WHERE date >= ?1 AND date < ?2",
+        };
+        let filter = scope.mailbox_id.or(scope.account_id);
+        self.with_db(|conn| {
+            let mut statement = conn.prepare_cached(sql)?;
+            let mut counts = Vec::with_capacity(boundaries.len() - 1);
+            for range in boundaries.windows(2) {
+                let count: i64 = match filter {
+                    Some(id) => {
+                        statement.query_row(params![range[0], range[1], id], |row| row.get(0))?
+                    }
+                    None => statement.query_row(params![range[0], range[1]], |row| row.get(0))?,
+                };
+                counts.push(count);
+            }
+            Ok(counts)
+        })
+    }
+
+    /// From when local mail can be trusted to be complete (E21.4): an account fetches the last
+    /// `window_secs` when it connects and keeps up incrementally from then on. Across several
+    /// accounts the latest start wins, since that is where *all* mail is present. `None` when no
+    /// remote account exists (local imports only), meaning everything local is all there is.
+    pub fn complete_since(&self, account_id: Option<i64>, window_secs: i64) -> Result<Option<i64>> {
+        use rusqlite::OptionalExtension as _;
+        self.with_db(|conn| {
+            let newest: Option<Option<i64>> = match account_id {
+                Some(id) => conn
+                    .query_row(
+                        "SELECT created_at FROM account WHERE id = ?1 AND kind != 'local'",
+                        [id],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .map(Some),
+                None => Some(conn.query_row(
+                    "SELECT max(created_at) FROM account WHERE kind != 'local'",
+                    [],
+                    |row| row.get(0),
+                )?),
+            };
+            Ok(newest.flatten().map(|created| created - window_secs))
+        })
+    }
+
+    /// The oldest and newest message dates in scope, for bounding the month picker (E21.3).
+    pub fn mail_date_bounds(&self, scope: &CountScope) -> Result<Option<(i64, i64)>> {
+        self.with_db(|conn| {
+            let (sql, filter) = match (scope.mailbox_id, scope.account_id) {
+                (Some(id), _) => (
+                    "SELECT min(date), max(date) FROM message WHERE mailbox_id = ?1 AND date IS NOT NULL",
+                    Some(id),
+                ),
+                (None, Some(id)) => (
+                    "SELECT min(date), max(date) FROM message WHERE account_id = ?1 AND date IS NOT NULL",
+                    Some(id),
+                ),
+                (None, None) => (
+                    "SELECT min(date), max(date) FROM message WHERE date IS NOT NULL",
+                    None,
+                ),
+            };
+            let mut statement = conn.prepare_cached(sql)?;
+            let bounds: (Option<i64>, Option<i64>) = match filter {
+                Some(id) => statement.query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))?,
+                None => statement.query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?,
+            };
+            Ok(match bounds {
+                (Some(oldest), Some(newest)) => Some((oldest, newest)),
+                _ => None,
+            })
         })
     }
 
@@ -4422,5 +4518,92 @@ mod tests {
                 .insert_message_if_new(&imap_message(account, inbox, 5, "<a@x>"))
                 .unwrap()
         );
+    }
+
+    fn dated(account: i64, mailbox: i64, date: i64, id: &str) -> NewMessage {
+        NewMessage {
+            account_id: account,
+            mailbox_id: Some(mailbox),
+            provider: Some(ProviderRef::Gmail {
+                id: id.into(),
+                thread_id: None,
+                history_id: None,
+            }),
+            date: Some(date),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn mail_counts_bucket_by_half_open_ranges_and_scope() {
+        let store = Store::open_in_memory().unwrap();
+        let a = store.insert_account("gmail", "a@x", None, 1_000).unwrap();
+        let b = store.insert_account("gmail", "b@x", None, 5_000).unwrap();
+        let inbox = store.ensure_mailbox(a, "Inbox", "inbox").unwrap();
+        let other = store.ensure_mailbox(b, "Inbox", "inbox").unwrap();
+        for (account, mailbox, date, id) in [
+            (a, inbox, 100, "1"),
+            (a, inbox, 199, "2"),
+            (a, inbox, 200, "3"), // on a boundary: belongs to the later range
+            (b, other, 250, "4"),
+            (b, other, 300, "5"), // the end is exclusive
+        ] {
+            store
+                .insert_message(&dated(account, mailbox, date, id))
+                .unwrap();
+        }
+        let ranges = [100, 200, 300];
+        assert_eq!(
+            store.mail_counts(&ranges, &CountScope::default()).unwrap(),
+            vec![2, 2]
+        );
+        assert_eq!(
+            store
+                .mail_counts(
+                    &ranges,
+                    &CountScope {
+                        account_id: Some(a),
+                        mailbox_id: None
+                    }
+                )
+                .unwrap(),
+            vec![2, 1]
+        );
+        assert_eq!(
+            store
+                .mail_counts(
+                    &ranges,
+                    &CountScope {
+                        account_id: None,
+                        mailbox_id: Some(other)
+                    }
+                )
+                .unwrap(),
+            vec![0, 1]
+        );
+        assert!(
+            store
+                .mail_counts(&[100], &CountScope::default())
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.mail_date_bounds(&CountScope::default()).unwrap(),
+            Some((100, 300))
+        );
+    }
+
+    #[test]
+    fn complete_since_is_the_latest_connection_minus_the_window() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(store.complete_since(None, 30).unwrap(), None);
+        let a = store.insert_account("gmail", "a@x", None, 1_000).unwrap();
+        let b = store.insert_account("icloud", "b@x", None, 5_000).unwrap();
+        store
+            .insert_account("local", "imports", None, 9_000)
+            .unwrap();
+        assert_eq!(store.complete_since(None, 30).unwrap(), Some(4_970));
+        assert_eq!(store.complete_since(Some(a), 30).unwrap(), Some(970));
+        assert_eq!(store.complete_since(Some(b), 30).unwrap(), Some(4_970));
     }
 }
