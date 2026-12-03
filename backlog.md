@@ -448,3 +448,162 @@ it find things faster than text search, and how often does it get used after the
 All of these must work **locally and offline** from the store. None may send mail content to a
 third-party service. Any idea that needs more than 30 days of history should show the same
 honest-coverage state as 21.4.
+
+## E22 — Blackbird theme
+
+### Summary
+
+Add **Blackbird** as a third appearance next to Light and Dark: the cool blue-grey dark palette,
+indigo accent, tighter corners and IBM Plex type of the Blackbird torrent client
+(`~/Projects/blackbird`). It is a dark-only theme. Choosing it pins the native window chrome to
+dark, the same way choosing Dark does today.
+
+The source of truth stays in Blackbird: `design/tokens.json`, which Blackbird already turns into
+web CSS and a Rust palette with `scripts/gen_tokens.py`. Snail copies the values it needs, names
+the source token next to each one, and pins them with a test, so a change on either side is noticed.
+
+### Why
+
+Both apps are GPUI desktop apps owned by the same person. Using one visual language across them
+makes Snail feel like part of the same set of tools, and Blackbird's palette is already
+contrast-checked for dense, list-heavy screens, which is what Snail's mail list and calendar are.
+
+### What Blackbird's design system is
+
+- **Colours.** Near-black, slightly blue grounds (`bg/app #101214`, panels `#0e1012`–`#1a1e22`),
+  opaque grey borders (`#1c1f23`–`#33383e`), and a seven-step text ladder (`text/primary #e8eaed` to
+  `text/faint #7c828a`). Every text step clears 4.5:1 on every ground, including `faint`; Blackbird
+  raised its faint tones on purpose (`deviations` in `tokens.json`).
+- **Accent.** The desktop app's "Blackbird" theme uses **indigo**: a dark fill (`#35418f`) with
+  light text on it (`#f4f2ff`), a pale indigo for accent text (`#9097c1`), and an indigo-tinted
+  selection (`#181c2f`). The web console uses **amber** (`#f59e0b`) instead.
+- **Status and labels.** Green `#3fb950`, red `#e0705a`, warm yellow `#c9a86a`, cyan `#22d3ee`,
+  violet `#a78bfa`, blue `#2f9dff`, with 12% tints for chips.
+- **Shape.** Small radii: 2–4 px for chips, controls and cards in the console; 7 px toolbar
+  controls, 8 px labels and an 11 px window in the desktop app. Shadows are deep and black
+  (`0 24px 60px` at 50–60%).
+- **Type.** IBM Plex Sans for UI and IBM Plex Mono for numbers, with tabular numerals and wide
+  letter-spacing on small capitals. Its sizes (11–13 px for most text) are already close to
+  Snail's, so no type-scale change is needed.
+- **Geometry.** A 52 px toolbar (the same as Snail's titlebar), a 228 px sidebar (Snail: 232) and
+  26–30 px rows.
+
+### How Snail's themes work today
+
+- `snail-ui/src/theme.rs` holds `LIGHT` and `DARK` as one `Colors` struct each, plus `Radii`,
+  `Metrics` and shadows in a `Theme`. Views never write raw colours; they read tokens.
+- `snail/src/style.rs` has `ThemePref { System, Light, Dark }`, picks a `Mode`, and installs the
+  `Theme` plus a mapped gpui-kit theme as a global. Settings → Appearance and the Cycle appearance
+  command (`shell.rs`) list the choices.
+- `snail-ui/src/text.rs` maps every text role to a `Family` (`Ui`, `Serif`, `Mono`) that
+  `style::family` resolves to Instrument Sans, Newsreader and DM Mono.
+- Tests in `theme.rs` check contrast floors, surface order, and that borders are translucent.
+
+### Token mapping
+
+| Snail token | Blackbird source | Value |
+|---|---|---|
+| `desk` | `bg/canvas` | `#0b0c0d` |
+| `canvas` | `bg/app` | `#101214` |
+| `chrome` | `bg/desktop-toolbar` | `#131619` |
+| `sunken` | `bg/desktop-sidebar` | `#16191c` |
+| `card` | `bg/elevated` | `#1a1e22` |
+| `ink` | `text/primary` | `#e8eaed` |
+| `body_ink` | `text/body` | `#d6d9dd` |
+| `secondary` | `text/secondary` | `#b6bbc1` |
+| `muted` | `text/muted` | `#9aa0a7` |
+| `soft` | `text/dim` | `#8b9199` |
+| `faint` | `text/faint` | `#7c828a` (4.84:1 on canvas, so it passes AA) |
+| `accent` (accent-coloured text, links) | `accent/text-indigo` | `#9097c1` (6.60:1) |
+| `accent_fill` *(new)* | `accent/alternate-indigo` | `#35418f` |
+| `on_accent` *(new)* | `text/on-accent-light` | `#f4f2ff` (8.24:1 on the fill) |
+| `accent_hover` | fill lightened, as Blackbird's `control_hover` step | to be measured |
+| `accent_tint` | `indigo/selection` | `#181c2f` |
+| `accent_tint_deep` | `indigo/sidebar-active` | `mix(indigo, bg/panel, 0.3)` |
+| `accent_text` | `accent/text-indigo` | `#9097c1` (5.93:1 on the tint) |
+| `border_hairline` | `border/subtle` | white at 14/255 |
+| `border_soft` | `border/row` | white at about 20/255 |
+| `border` | `border/default` | white at 25/255 |
+| `border_strong` | `border/strong` | white at 41/255 |
+| `search_fill` | `bg/control` | white at 14/255 |
+| `toggle_off` | `border/checkbox` | `#3a3f45` |
+| `caret` | `text/faint` | `#7c828a` |
+| `danger`, `classes` | `status/error` | `#e0705a` |
+| `ok`, `work` | `progress/complete` | `#3fb950` |
+| `syncing`, `home` | `status/warn` | `#c9a86a` |
+| `personal` | `accent/alternate-blue` | `#2f9dff` |
+| `birthdays` | `label/apps` | `#a78bfa` |
+| `offline` | `status/stopped` | `#5d6369` |
+| `*_tint` | the same colour at 12% | alpha 31/255 |
+
+Snail keeps borders translucent (white over the ground) so they look right on every surface;
+the values above are Blackbird's opaque greys converted to the alpha that gives the same colour on
+`canvas`.
+
+### The one structural change: a separate accent fill
+
+Snail uses one `accent` colour for both accent **text** and **filled** controls (New message,
+primary buttons, today in the calendar, 16 places), and paints the label on a fill either in
+`canvas` (shell, compose) or in hard-coded white (`TextColor::Inverted`). Blackbird's indigo cannot
+do both jobs: `canvas` text on the indigo fill is 2.06:1. So:
+
+- Add `accent_fill` and `on_accent` to `Colors`. In `LIGHT` and `DARK` they equal today's values
+  (`accent`, and the label colour each place uses now), so Light and Dark do not change.
+- Change the 16 `.bg(colors.accent)` fills to `accent_fill`, and both `canvas`-on-accent labels
+  and `TextColor::Inverted` to `on_accent`.
+
+This also makes the amber variant possible later. Amber needs dark text on its fill (white on
+amber fails), which is exactly what `on_accent` expresses.
+
+### Product decisions (owner, 2026-12-03)
+
+- **Accent: indigo**, as Blackbird's own desktop theme of that name uses (decided). Amber can be a later
+  variant once `accent_fill`/`on_accent` exist.
+- **Type (decided): IBM Plex Sans and Mono for UI and monospace roles; keep Newsreader** for message bodies,
+  notes and signatures. Blackbird has no serif, and reading long mail in a sans is a different
+  product choice from adopting a palette. Blackbird bundles Plex Sans Regular and SemiBold and Plex
+  Mono Regular and Medium (OFL); Snail also needs **Plex Sans Medium**, since it uses weight 500
+  widely.
+- **Shape: Blackbird desktop radii.** Window 11, buttons 7, chips and labels 8, controls, cards and
+  menus 4, micro 2. Layout metrics (pane widths, titlebar) stay Snail's.
+- **Picker:** `ThemePref` gains `Blackbird` (serialised as `"blackbird"`). Settings → Appearance
+  lists System, Light, Dark, Blackbird; Cycle appearance goes System → Light → Dark → Blackbird.
+- **HTML mail** keeps its white page ground (E6), as in Dark.
+
+### Stories
+
+- [ ] **22.1 — Split the accent.** Add `accent_fill` and `on_accent` to `Colors`, set them in
+  `LIGHT`/`DARK` so nothing changes visually, and move the 16 fills, the `canvas` labels and
+  `TextColor::Inverted` onto them. Screenshot Light and Dark before and after.
+- [ ] **22.2 — The Blackbird palette.** Add `BLACKBIRD` and `BLACKBIRD_THEME` to `theme.rs` from the
+  mapping above, each value commented with its `tokens.json` name. Make the contrast, surface-order
+  and translucency tests run over all three themes; turn "faint is below AA" into a per-theme fact
+  (it is true for Light and Dark, false for Blackbird).
+- [ ] **22.3 — Radii per theme.** `Theme` already carries `Radii`; give Blackbird its own. Audit
+  the few views that hard-code a radius instead of reading `palette.radii`.
+- [ ] **22.4 — Fonts per theme.** Make `style::family` resolve through the active theme, so
+  Blackbird maps `Ui → IBM Plex Sans` and `Mono → IBM Plex Mono` and leaves `Serif` alone. Bundle
+  the Plex files with their licence in `assets/fonts/LICENSES.md`. Check letter-spaced roles
+  (E1.5) still measure correctly with Plex.
+- [ ] **22.5 — Choose it.** `ThemePref::Blackbird`: pin dark native chrome, map the gpui-kit
+  component theme from the Blackbird colours, add it to Settings → Appearance and the cycle
+  command, and keep older settings files loading.
+- [ ] **22.6 — Keep it in sync.** A test that reads a vendored copy of Blackbird's `tokens.json`
+  (or a checked-in subset) and fails if a mapped value drifts, with a note on how to refresh it.
+- [ ] **22.7 — Check every screen.** Mail (list, reading, compose, palette, fallback menu),
+  calendar (all five views, editor), settings and onboarding, at 1× and 2×. Compare with
+  Blackbird's `docs/design/desktop.dc.html` for ground, borders and selection.
+
+### Acceptance criteria
+
+- Light and Dark look exactly as before (22.1 is a pure refactor for them).
+- Blackbird can be chosen from Settings and from Cycle appearance, survives a restart, and switches
+  live without reopening windows.
+- Every text pair Snail checks clears 4.5:1 in Blackbird, and the token-sync test passes.
+- No view paints a raw colour; every Blackbird value traces back to a `tokens.json` name.
+
+### Out of scope
+
+- A light Blackbird variant (Blackbird has none).
+- Blackbird's amber web-console accent, until someone asks for it (22.1 makes it a small change).
+- Changing Snail's layout metrics or type scale to Blackbird's table density.
