@@ -25,6 +25,8 @@ mod commands;
 mod compose;
 mod dev_overlay;
 mod dock;
+mod feeds_model;
+mod feeds_view;
 mod frame_stats;
 mod html_view;
 mod icons;
@@ -147,6 +149,7 @@ fn main() {
             startup::mark("component_theme");
             let mail = mail_model::MailModel::new(store.clone());
             let calendar = calendar_model::CalendarModel::new(store.clone());
+            let feeds = feeds_model::FeedsModel::new(store.clone());
             let settings_model =
                 settings_model::SettingsModel::new(store.clone(), paths.clone(), mail.clone());
             // Fixture and benchmark stores hold made-up accounts; never sync those (E0.5).
@@ -202,7 +205,7 @@ fn main() {
                     // `Root` as the shell's parent so popovers, dialogs and context menus have
                     // somewhere to render (plan.md E1.1).
                     let shell = cx.new(|cx| {
-                        shell::Shell::new(mail, calendar, settings_model, sync, window, cx)
+                        shell::Shell::new(mail, calendar, feeds, settings_model, sync, window, cx)
                     });
                     startup::mark("shell_built");
                     let root = cx.new(|cx| Root::new(shell, window, cx));

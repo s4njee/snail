@@ -26,6 +26,8 @@ use crate::calendar_model::{CalendarModel, RsvpDelivery};
 use crate::calendar_view::{CalendarWorkspace, ShowMailFor};
 use crate::commands::RunCommand;
 use crate::dev_overlay::DevOverlay;
+use crate::feeds_model::FeedsModel;
+use crate::feeds_view::{FeedsEvent, FeedsWorkspace};
 use crate::icons::{Icon, icon};
 use crate::mail_model::{
     CountScope, MailModel, MailReadingSource, MailboxRow, MessageRow, MonthDetail, SearchHit,
@@ -265,6 +267,8 @@ enum SearchListRow {
 enum WorkspaceMode {
     Mail,
     Calendar,
+    /// backlog-rss (experimental): RSS and Atom feeds.
+    Feeds,
     Settings,
 }
 
@@ -280,6 +284,8 @@ pub struct Shell {
     mail: MailModel,
     calendar_model: CalendarModel,
     calendar: Entity<CalendarWorkspace>,
+    feeds: Entity<FeedsWorkspace>,
+    _feeds_sub: Subscription,
     settings_workspace: Entity<SettingsWorkspace>,
     _settings_sub: Subscription,
     workspace: WorkspaceMode,
@@ -408,6 +414,7 @@ impl Shell {
     pub fn new(
         mail: MailModel,
         calendar_model: CalendarModel,
+        feeds_model: FeedsModel,
         settings_model: SettingsModel,
         sync: Entity<SyncHub>,
         window: &mut Window,
@@ -500,6 +507,18 @@ impl Shell {
                 cx,
             );
         });
+        let feeds = cx.new(|cx| FeedsWorkspace::new(feeds_model, window, cx));
+        // "Email this article" (backlog-rss R4.3) opens Compose, which the shell owns.
+        let feeds_sub = cx.subscribe(&feeds, |this, _feeds, event: &FeedsEvent, cx| match event {
+            FeedsEvent::EmailArticle { subject, body } => {
+                let draft = snail_core::compose::Draft {
+                    subject: subject.clone(),
+                    body_text: body.clone(),
+                    ..Default::default()
+                };
+                crate::compose::open(this.mail.clone(), draft, cx);
+            }
+        });
         let settings_workspace =
             cx.new(|cx| SettingsWorkspace::new(settings_model, sync.clone(), window, cx));
         let settings_sub = cx.subscribe_in(
@@ -532,6 +551,8 @@ impl Shell {
             mail,
             calendar_model,
             calendar,
+            feeds,
+            _feeds_sub: feeds_sub,
             settings_workspace,
             _settings_sub: settings_sub,
             workspace: WorkspaceMode::Mail,
@@ -602,6 +623,15 @@ impl Shell {
         };
         shell.reload(cx);
         shell.rebuild_palette(cx);
+        // Development: open Feeds at launch (`SNAIL_OPEN_FEEDS=1`, `=article` or `=add`).
+        if settings::feeds_enabled(cx)
+            && let Ok(value) = std::env::var("SNAIL_OPEN_FEEDS")
+        {
+            shell.workspace = WorkspaceMode::Feeds;
+            shell
+                .feeds
+                .update(cx, |feeds, cx| feeds.dev_open(&value, window, cx));
+        }
         // Development: open a month scope at launch (`SNAIL_OPEN_MONTH=2023-11`, or
         // `2023-11-16` for one day), so the month view can be checked without input.
         if settings::mail_by_month(cx)
@@ -815,6 +845,12 @@ impl Shell {
             .collect::<Vec<_>>();
         let today = snail_ui::calendar::CivilDate::from_naive(chrono::Local::now().date_naive());
         self.palette_results = candidates(&self.palette_query, &mailboxes, &calendars, today);
+        if !settings::feeds_enabled(cx) {
+            self.palette_results.retain(|candidate| match candidate.target {
+                PaletteTarget::Command(id) => command(id).enable != EnableGuard::FeedsEnabled,
+                _ => true,
+            });
+        }
         if settings::mail_by_month(cx) {
             // E21.8: "mar 2021" goes straight to that month's mail.
             if let Some(month) = snail_ui::palette::month_candidate(&self.palette_query, today) {
@@ -917,6 +953,7 @@ impl Shell {
             EnableGuard::ComposeOpen => false,
             EnableGuard::EventEditorOpen => self.calendar.read(cx).has_editor(),
             EnableGuard::Experimental => settings::mail_by_month(cx),
+            EnableGuard::FeedsEnabled => settings::feeds_enabled(cx),
         }
     }
 
@@ -950,6 +987,15 @@ impl Shell {
         }
         if !self.command_enabled(id, cx) {
             return false;
+        }
+        // In Feeds, Escape closes its sheets first and Cmd-F searches articles, not mail.
+        if self.workspace == WorkspaceMode::Feeds
+            && matches!(id, CommandId::Cancel | CommandId::FocusSearch)
+            && self
+                .feeds
+                .update(cx, |feeds, cx| feeds.run(id, window, cx))
+        {
+            return true;
         }
 
         let ids: Vec<i64> = match &self.search {
@@ -1043,6 +1089,36 @@ impl Shell {
             CommandId::ToggleDiagnostics => self.overlay.toggle(),
             CommandId::ShowMail => self.workspace = WorkspaceMode::Mail,
             CommandId::ShowCalendar => self.workspace = WorkspaceMode::Calendar,
+            CommandId::ShowFeeds => {
+                if !settings::feeds_enabled(cx) {
+                    return false;
+                }
+                self.workspace = WorkspaceMode::Feeds;
+                self.feeds
+                    .update(cx, |feeds, cx| feeds.activate(window, cx));
+            }
+            CommandId::FeedsPreviousArticle
+            | CommandId::FeedsNextArticle
+            | CommandId::FeedsNextUnread
+            | CommandId::FeedsToggleRead
+            | CommandId::FeedsToggleStar
+            | CommandId::FeedsOpenInBrowser
+            | CommandId::FeedsRefresh
+            | CommandId::FeedsMarkAllRead
+            | CommandId::FeedsAddFeed => {
+                if !settings::feeds_enabled(cx) {
+                    return false;
+                }
+                // From the palette in another workspace: go to Feeds first.
+                if self.workspace != WorkspaceMode::Feeds {
+                    self.workspace = WorkspaceMode::Feeds;
+                    self.feeds
+                        .update(cx, |feeds, cx| feeds.activate(window, cx));
+                }
+                return self
+                    .feeds
+                    .update(cx, |feeds, cx| feeds.run(id, window, cx));
+            }
             CommandId::ShowSettings => self.workspace = WorkspaceMode::Settings,
             CommandId::Quit => cx.quit(),
             CommandId::Send
@@ -2017,6 +2093,14 @@ impl Shell {
                             WorkspaceMode::Calendar,
                             cx,
                         ))
+                        .when(settings::feeds_enabled(cx), |this| {
+                            this.child(self.workspace_button(
+                                "workspace-feeds",
+                                "Feeds",
+                                WorkspaceMode::Feeds,
+                                cx,
+                            ))
+                        })
                         .child(self.workspace_button(
                             "workspace-settings",
                             "Settings",
@@ -2298,8 +2382,12 @@ impl Shell {
                     .text_color(style::color(palette.colors.accent))
             })
             .hover(|this| this.bg(style::color(palette.colors.sunken)))
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 this.workspace = mode;
+                if mode == WorkspaceMode::Feeds {
+                    this.feeds
+                        .update(cx, |feeds, cx| feeds.activate(window, cx));
+                }
                 if mode == WorkspaceMode::Mail {
                     let general = settings::general(cx);
                     this.remote_enabled = general.load_remote_images
@@ -5369,6 +5457,7 @@ impl Render for Shell {
                 "Global Calendar Editor"
             }
             WorkspaceMode::Calendar => "Global Calendar",
+            WorkspaceMode::Feeds => "Global Feeds",
             WorkspaceMode::Settings => "Global",
         };
         let root = div()
@@ -5406,6 +5495,7 @@ impl Render for Shell {
                             | CommandId::ToggleDiagnostics
                             | CommandId::ShowMail
                             | CommandId::ShowCalendar
+                            | CommandId::ShowFeeds
                             | CommandId::ShowSettings
                             | CommandId::Quit
                     )
@@ -5421,6 +5511,7 @@ impl Render for Shell {
                 WorkspaceMode::Calendar => {
                     div().flex().flex_1().min_h_0().child(self.calendar.clone())
                 }
+                WorkspaceMode::Feeds => div().flex().flex_1().min_h_0().child(self.feeds.clone()),
                 WorkspaceMode::Settings => div()
                     .flex()
                     .flex_1()

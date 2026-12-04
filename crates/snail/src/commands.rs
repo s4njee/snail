@@ -27,6 +27,7 @@ fn binding_predicates(command: &Command) -> Vec<String> {
                     CommandContext::Calendar,
                     CommandContext::Search,
                     CommandContext::Editor,
+                    CommandContext::Feeds,
                 ]
                 .map(|context| format!("{} && Input", context.key_context())),
             );

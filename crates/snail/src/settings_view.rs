@@ -1212,6 +1212,41 @@ impl SettingsWorkspace {
                 )
                 .child(toggle(mail_by_month, palette)),
         );
+        let feeds = settings::feeds_enabled(cx);
+        content = content.child(
+            div()
+                .id("experimental-feeds")
+                .p_4()
+                .flex()
+                .items_center()
+                .gap_4()
+                .rounded(px(palette.radii.card))
+                .border_1()
+                .border_color(style::color(palette.colors.border_soft))
+                .cursor_pointer()
+                .on_click(cx.listener(move |_this, _, _, cx| {
+                    settings::set_feeds_enabled(!feeds, cx);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(style::text(
+                            "Feeds (experimental)",
+                            TextRole::EventTitle,
+                            cx,
+                        ))
+                        .child(style::text(
+                            "Adds a Feeds workspace for RSS and Atom: news, blogs and podcasts, read like mail. Nothing is fetched until you open it.",
+                            TextRole::ReadingMeta,
+                            cx,
+                        )),
+                )
+                .child(toggle(feeds, palette)),
+        );
         content = content
             .child(advanced_action(
                 "Clear cache",

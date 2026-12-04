@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  The feeds Snail subscribes to the first time Feeds opens (backlog-rss R2.7), in a "News" folder.
+  Feeds the user removes are remembered and never added back, even when this list changes.
+  Checked live by `cargo test -p snail-services --test feed_defaults -- --ignored`.
+-->
+<opml version="2.0">
+  <head>
+    <title>Snail default feeds</title>
+  </head>
+  <body>
+    <outline text="News" title="News">
+      <outline type="rss" text="BBC Top Stories" title="BBC Top Stories" xmlUrl="https://feeds.bbci.co.uk/news/rss.xml" htmlUrl="https://www.bbc.co.uk/news"/>
+      <outline type="rss" text="BBC World" title="BBC World" xmlUrl="https://feeds.bbci.co.uk/news/world/rss.xml" htmlUrl="https://www.bbc.co.uk/news/world"/>
+      <outline type="rss" text="NYT Home Page" title="NYT Home Page" xmlUrl="https://rss.nytimes.com/services/xml/rss/nyt/HomePage.xml" htmlUrl="https://www.nytimes.com"/>
+      <outline type="rss" text="NYT World" title="NYT World" xmlUrl="https://rss.nytimes.com/services/xml/rss/nyt/World.xml" htmlUrl="https://www.nytimes.com/section/world"/>
+    </outline>
+  </body>
+</opml>

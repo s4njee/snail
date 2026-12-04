@@ -37,6 +37,9 @@ calcard = { version = "=0.3.14", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 chrono-tz = "0.10"
 quick-xml = "0.41"
+# Feeds (backlog-rss R1): RSS 0.9x/1.0/2.0, Atom and JSON Feed into one model. Its own XML pass
+# resolves only the five predefined entities, so entity expansion cannot be abused.
+feed-rs = { version = "3.1", default-features = false }
 url = "2.5"
 # Web fonts (`webfont.rs`): pure-Rust WOFF/WOFF2 decoding, and validation before a face reaches
 # the platform text system.

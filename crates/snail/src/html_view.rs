@@ -189,9 +189,52 @@ pub struct HtmlView {
     width: f32,
     pub height: f32,
     selection: gpui_kit::base::TextSelectionHandle,
+    /// The colours `adopt_colors` last painted the fragments in.
+    adopted: Option<ReaderColors>,
+}
+
+/// Colours for a document drawn on the app's own ground rather than on white paper: feed
+/// articles, which carry no page colour of their own (backlog-rss R4.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReaderColors {
+    pub text: snail_ui::html::Color,
+    pub link: snail_ui::html::Color,
+    /// Boxes with a background, such as code blocks and table headers.
+    pub fill: snail_ui::html::Color,
+    /// Rules and borders.
+    pub line: snail_ui::html::Color,
 }
 
 impl HtmlView {
+    /// Repaint every word, box and rule in the theme's colours, as a reader mode does, so text
+    /// authored for white paper stays legible on a dark theme. Cheap when nothing changed.
+    pub fn adopt_colors(&mut self, colors: ReaderColors) {
+        if self.adopted == Some(colors) {
+            return;
+        }
+        self.adopted = Some(colors);
+        for fragment in &mut self.fragments {
+            match fragment {
+                Fragment::Rect { rect, color, .. } if color[3] > 0 => {
+                    *color = if rect.w <= 2.0 || rect.h <= 2.0 {
+                        colors.line
+                    } else {
+                        colors.fill
+                    };
+                }
+                Fragment::Border { color, .. } => *color = colors.line,
+                Fragment::Word { color, href, .. } => {
+                    *color = if href.is_some() {
+                        colors.link
+                    } else {
+                        colors.text
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub fn selection(&self) -> gpui_kit::base::TextSelectionHandle {
         self.selection.clone()
     }
@@ -228,6 +271,7 @@ pub fn layout_document(
         width,
         height: result.height,
         selection,
+        adopted: None,
     })
 }
 
@@ -334,6 +378,41 @@ pub fn paint(
     visible_top: f32,
     visible_height: f32,
 ) -> AnyElement {
+    // Email is authored for white paper; give the document its own ground so a dark app theme
+    // does not turn every message black.
+    paint_on(
+        view,
+        images,
+        visible_top,
+        visible_height,
+        Some(rgb(0xffffff).into()),
+        rgb(0x202020).into(),
+    )
+}
+
+/// Paint on the app's own ground, after `HtmlView::adopt_colors`: for documents written without
+/// a page colour of their own, such as feed articles (backlog-rss R4.2).
+pub fn paint_themed(
+    view: &HtmlView,
+    images: &Images,
+    visible_top: f32,
+    visible_height: f32,
+) -> AnyElement {
+    let text = view
+        .adopted
+        .map(|colors| rgba(to_u32(colors.text)).into())
+        .unwrap_or_else(|| rgb(0x202020).into());
+    paint_on(view, images, visible_top, visible_height, None, text)
+}
+
+fn paint_on(
+    view: &HtmlView,
+    images: &Images,
+    visible_top: f32,
+    visible_height: f32,
+    ground: Option<gpui::Hsla>,
+    text: gpui::Hsla,
+) -> AnyElement {
     let overscan = 320.0;
     let min_y = (visible_top - overscan).max(0.0);
     let max_y = visible_top + visible_height.max(600.0) + overscan;
@@ -341,10 +420,8 @@ pub fn paint(
         .relative()
         .w(px(view.width))
         .h(px(view.height))
-        // Email is authored for white paper; give the document its own ground so a dark app theme
-        // does not turn every message black.
-        .bg(rgb(0xffffff))
-        .text_color(rgb(0x202020))
+        .when_some(ground, |this, ground| this.bg(ground))
+        .text_color(text)
         .children(
             view.fragments
                 .iter()

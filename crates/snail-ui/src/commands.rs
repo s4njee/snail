@@ -35,6 +35,17 @@ pub enum CommandId {
     GoToMonth,
     PreviousMonth,
     NextMonth,
+    /// backlog-rss (experimental): the Feeds workspace and its commands.
+    ShowFeeds,
+    FeedsPreviousArticle,
+    FeedsNextArticle,
+    FeedsNextUnread,
+    FeedsToggleRead,
+    FeedsToggleStar,
+    FeedsOpenInBrowser,
+    FeedsRefresh,
+    FeedsMarkAllRead,
+    FeedsAddFeed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -46,6 +57,7 @@ pub enum CommandContext {
     Calendar,
     Search,
     Editor,
+    Feeds,
 }
 
 impl CommandContext {
@@ -58,6 +70,7 @@ impl CommandContext {
             Self::Calendar => "Calendar",
             Self::Search => "Search",
             Self::Editor => "Editor",
+            Self::Feeds => "Feeds",
         }
     }
 
@@ -70,6 +83,7 @@ impl CommandContext {
             Self::Calendar => "Calendar",
             Self::Search => "Search",
             Self::Editor => "Editor",
+            Self::Feeds => "Feeds",
         }
     }
 }
@@ -90,6 +104,8 @@ pub enum EnableGuard {
     EventEditorOpen,
     /// Only while an experimental feature is switched on (E21: browse mail by month).
     Experimental,
+    /// Only while the experimental Feeds workspace is switched on (backlog-rss).
+    FeedsEnabled,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -472,6 +488,106 @@ pub const COMMANDS: &[Command] = &[
         Global,
         Block,
         Experimental
+    ),
+    command!(
+        ShowFeeds,
+        "workspace.feeds",
+        "Show Feeds",
+        "cmd-3",
+        menu(MenuGroup::View, 25),
+        Global,
+        Allow,
+        FeedsEnabled
+    ),
+    command!(
+        FeedsPreviousArticle,
+        "feeds.previous",
+        "Previous article",
+        "up",
+        None,
+        Feeds,
+        Block,
+        FeedsEnabled
+    ),
+    command!(
+        FeedsNextArticle,
+        "feeds.next",
+        "Next article",
+        "down",
+        None,
+        Feeds,
+        Block,
+        FeedsEnabled
+    ),
+    command!(
+        FeedsNextUnread,
+        "feeds.next_unread",
+        "Next unread article",
+        "n",
+        None,
+        Feeds,
+        Block,
+        FeedsEnabled
+    ),
+    command!(
+        FeedsToggleRead,
+        "feeds.toggle_read",
+        "Mark article read or unread",
+        "u",
+        None,
+        Feeds,
+        Block,
+        FeedsEnabled
+    ),
+    command!(
+        FeedsToggleStar,
+        "feeds.toggle_star",
+        "Star or unstar article",
+        "s",
+        None,
+        Feeds,
+        Block,
+        FeedsEnabled
+    ),
+    command!(
+        FeedsOpenInBrowser,
+        "feeds.open_in_browser",
+        "Open article in browser",
+        "o",
+        None,
+        Feeds,
+        Block,
+        FeedsEnabled
+    ),
+    command!(
+        FeedsRefresh,
+        "feeds.refresh",
+        "Refresh feeds",
+        "r",
+        None,
+        Feeds,
+        Block,
+        FeedsEnabled
+    ),
+    command!(
+        FeedsMarkAllRead,
+        "feeds.mark_all_read",
+        "Mark all as read",
+        "shift-a",
+        None,
+        Feeds,
+        Block,
+        FeedsEnabled
+    ),
+    command!(
+        FeedsAddFeed,
+        "feeds.add",
+        "Add feed…",
+        "cmd-n",
+        None,
+        Feeds,
+        Allow,
+        FeedsEnabled
     ),
 ];
 

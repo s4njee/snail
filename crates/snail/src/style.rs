@@ -148,6 +148,21 @@ pub fn text(content: impl Into<SharedString>, role: TextRole, cx: &App) -> Div {
     }
 }
 
+/// `text` for a heading that may run to several lines, such as an article title: the role's face,
+/// size and colour, without its tracking, which is single-line by construction (`tracked`).
+pub fn wrapping_text(content: impl Into<SharedString>, role: TextRole, cx: &App) -> Div {
+    let palette = palette(cx);
+    let spec = text::spec(role);
+    div()
+        .min_w_0()
+        .font_family(family_name(spec.family, cx))
+        .text_size(px(spec.size))
+        .font_weight(weight(spec.weight))
+        .line_height(px(spec.size * spec.line_height))
+        .text_color(color(color_for(&palette.colors, spec.color)))
+        .child(content.into())
+}
+
 fn font(spec: &text::TextSpec, cx: &App) -> Font {
     Font {
         family: family_name(spec.family, cx),

@@ -22,8 +22,12 @@ reqwest = { version = "0.12", default-features = false, features = [
     "blocking",
     "json",
     "rustls-tls",
+    "gzip",
+    "brotli",
+    "deflate",
 ] }
 sha2 = "0.10"
+url = "2.5"
 base64 = "0.22"
 rand = "0.8"
 zeroize = "1"

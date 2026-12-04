@@ -21,6 +21,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("v9", V9),
     ("v10", V10),
     ("v11", V11),
+    ("v12", V12),
 ];
 
 /// Migrations that rebuild a table other tables reference. SQLite cannot change a table
@@ -483,6 +484,108 @@ END;
 const V11: &str = r#"
 CREATE INDEX IF NOT EXISTS message_by_date ON message (date);
 CREATE INDEX IF NOT EXISTS message_by_account_date ON message (account_id, date);
+"#;
+
+/// v12 adds Feeds (backlog-rss R1.2): folders, subscriptions with their fetch state, and items
+/// with their own full-text index. Nothing in the mail tables changes. Item bodies live in the
+/// content-addressed cache, like mail; the row keeps the hash and the plain text for search.
+const V12: &str = r#"
+CREATE TABLE IF NOT EXISTS feed_folder (
+    id       INTEGER PRIMARY KEY,
+    name     TEXT    NOT NULL UNIQUE,
+    position INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS feed (
+    id               INTEGER PRIMARY KEY,
+    url              TEXT    NOT NULL UNIQUE,
+    site_url         TEXT,
+    title            TEXT,
+    custom_title     TEXT,
+    description      TEXT,
+    icon_url         TEXT,
+    folder_id        INTEGER REFERENCES feed_folder(id) ON DELETE SET NULL,
+    refresh_minutes  INTEGER,
+    load_images      INTEGER NOT NULL DEFAULT 1,
+    retention_days   INTEGER,
+    oldest_first     INTEGER NOT NULL DEFAULT 0,
+    is_default       INTEGER NOT NULL DEFAULT 0,
+    etag             TEXT,
+    last_modified    TEXT,
+    body_hash        TEXT,
+    hints_json       TEXT,
+    next_fetch_at    INTEGER NOT NULL DEFAULT 0,
+    last_fetch_at    INTEGER,
+    last_success_at  INTEGER,
+    last_new_item_at INTEGER,
+    error_count      INTEGER NOT NULL DEFAULT 0,
+    unchanged_streak INTEGER NOT NULL DEFAULT 0,
+    last_error       TEXT,
+    http_status      INTEGER,
+    dead             INTEGER NOT NULL DEFAULT 0,
+    created_at       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS feed_by_next_fetch ON feed (dead, next_fetch_at);
+
+CREATE TABLE IF NOT EXISTS feed_item (
+    id                 INTEGER PRIMARY KEY,
+    feed_id            INTEGER NOT NULL REFERENCES feed(id) ON DELETE CASCADE,
+    item_key           TEXT    NOT NULL,
+    title              TEXT,
+    author             TEXT,
+    link               TEXT,
+    published          INTEGER NOT NULL,
+    updated            INTEGER,
+    summary            TEXT,
+    thumbnail_url      TEXT,
+    content_hash       TEXT,
+    body_text          TEXT,
+    enclosures_json    TEXT,
+    read               INTEGER NOT NULL DEFAULT 0,
+    starred            INTEGER NOT NULL DEFAULT 0,
+    updated_after_read INTEGER NOT NULL DEFAULT 0,
+    read_at            INTEGER,
+    fetched_at         INTEGER NOT NULL,
+    -- The last fetch whose document still listed this item. Only items the feed has dropped are
+    -- pruned, or a pruned item would come straight back as new on the next fetch.
+    last_seen_at       INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (feed_id, item_key)
+);
+CREATE INDEX IF NOT EXISTS feed_item_by_feed ON feed_item (feed_id, published DESC);
+CREATE INDEX IF NOT EXISTS feed_item_by_date ON feed_item (published DESC);
+CREATE INDEX IF NOT EXISTS feed_item_unread ON feed_item (read, published DESC);
+CREATE INDEX IF NOT EXISTS feed_item_starred ON feed_item (published DESC) WHERE starred = 1;
+CREATE INDEX IF NOT EXISTS feed_item_by_content ON feed_item (content_hash);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS feed_item_fts USING fts5(
+    title, author, body_text,
+    content = 'feed_item',
+    content_rowid = 'id',
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER IF NOT EXISTS feed_item_fts_ai AFTER INSERT ON feed_item BEGIN
+    INSERT INTO feed_item_fts (rowid, title, author, body_text)
+    VALUES (new.id, new.title, new.author, new.body_text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS feed_item_fts_ad AFTER DELETE ON feed_item BEGIN
+    INSERT INTO feed_item_fts (feed_item_fts, rowid, title, author, body_text)
+    VALUES ('delete', old.id, old.title, old.author, old.body_text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS feed_item_fts_au AFTER UPDATE OF title, author, body_text ON feed_item BEGIN
+    INSERT INTO feed_item_fts (feed_item_fts, rowid, title, author, body_text)
+    VALUES ('delete', old.id, old.title, old.author, old.body_text);
+    INSERT INTO feed_item_fts (rowid, title, author, body_text)
+    VALUES (new.id, new.title, new.author, new.body_text);
+END;
+
+-- Default feeds the user removed (R2.7): never added again, even when the list changes.
+CREATE TABLE IF NOT EXISTS feed_tombstone (
+    url        TEXT    PRIMARY KEY,
+    removed_at INTEGER NOT NULL
+);
 "#;
 
 /// The schema version currently recorded, or 0 for an empty store.

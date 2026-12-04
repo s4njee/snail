@@ -1,0 +1,49 @@
+{
+  "_comment": "The bundled feed directory (backlog-rss R2.8). `content` is what the feed sends: `full` articles or `summary` only; `paywall` marks sites whose articles are behind one (R5.4). Checked live by `cargo test -p snail-services --test feed_defaults -- --ignored`.",
+  "topics": [
+    {
+      "name": "World news",
+      "feeds": [
+        { "title": "BBC Top Stories", "url": "https://feeds.bbci.co.uk/news/rss.xml", "site": "https://www.bbc.co.uk/news", "description": "The BBC's main headlines, UK and world.", "content": "summary", "paywall": false },
+        { "title": "BBC World", "url": "https://feeds.bbci.co.uk/news/world/rss.xml", "site": "https://www.bbc.co.uk/news/world", "description": "International news from the BBC.", "content": "summary", "paywall": false },
+        { "title": "NYT Home Page", "url": "https://rss.nytimes.com/services/xml/rss/nyt/HomePage.xml", "site": "https://www.nytimes.com", "description": "The Times's front page.", "content": "summary", "paywall": true },
+        { "title": "NYT World", "url": "https://rss.nytimes.com/services/xml/rss/nyt/World.xml", "site": "https://www.nytimes.com/section/world", "description": "International news from the Times.", "content": "summary", "paywall": true },
+        { "title": "The Guardian — World", "url": "https://www.theguardian.com/world/rss", "site": "https://www.theguardian.com/world", "description": "World news from the Guardian.", "content": "summary", "paywall": false },
+        { "title": "NPR News", "url": "https://feeds.npr.org/1001/rss.xml", "site": "https://www.npr.org", "description": "Top stories from NPR.", "content": "summary", "paywall": false },
+        { "title": "Al Jazeera", "url": "https://www.aljazeera.com/xml/rss/all.xml", "site": "https://www.aljazeera.com", "description": "All stories from Al Jazeera English.", "content": "summary", "paywall": false }
+      ]
+    },
+    {
+      "name": "Technology",
+      "feeds": [
+        { "title": "BBC Technology", "url": "https://feeds.bbci.co.uk/news/technology/rss.xml", "site": "https://www.bbc.co.uk/news/technology", "description": "Technology news from the BBC.", "content": "summary", "paywall": false },
+        { "title": "NYT Technology", "url": "https://rss.nytimes.com/services/xml/rss/nyt/Technology.xml", "site": "https://www.nytimes.com/section/technology", "description": "Technology coverage from the Times.", "content": "summary", "paywall": true },
+        { "title": "Ars Technica", "url": "https://feeds.arstechnica.com/arstechnica/index", "site": "https://arstechnica.com", "description": "Technology, science and policy, in depth.", "content": "summary", "paywall": false },
+        { "title": "The Verge", "url": "https://www.theverge.com/rss/index.xml", "site": "https://www.theverge.com", "description": "Technology, science and culture.", "content": "full", "paywall": false },
+        { "title": "Hacker News — Front Page", "url": "https://hnrss.org/frontpage", "site": "https://news.ycombinator.com", "description": "Links on Hacker News's front page.", "content": "summary", "paywall": false }
+      ]
+    },
+    {
+      "name": "Science",
+      "feeds": [
+        { "title": "BBC Science", "url": "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml", "site": "https://www.bbc.co.uk/news/science_and_environment", "description": "Science and environment news from the BBC.", "content": "summary", "paywall": false },
+        { "title": "NYT Science", "url": "https://rss.nytimes.com/services/xml/rss/nyt/Science.xml", "site": "https://www.nytimes.com/section/science", "description": "Science coverage from the Times.", "content": "summary", "paywall": true },
+        { "title": "NASA", "url": "https://www.nasa.gov/feed/", "site": "https://www.nasa.gov", "description": "News and features from NASA.", "content": "full", "paywall": false }
+      ]
+    },
+    {
+      "name": "Business",
+      "feeds": [
+        { "title": "BBC Business", "url": "https://feeds.bbci.co.uk/news/business/rss.xml", "site": "https://www.bbc.co.uk/news/business", "description": "Business news from the BBC.", "content": "summary", "paywall": false },
+        { "title": "NYT Business", "url": "https://rss.nytimes.com/services/xml/rss/nyt/Business.xml", "site": "https://www.nytimes.com/section/business", "description": "Business coverage from the Times.", "content": "summary", "paywall": true }
+      ]
+    },
+    {
+      "name": "Sport",
+      "feeds": [
+        { "title": "BBC Sport", "url": "https://feeds.bbci.co.uk/sport/rss.xml", "site": "https://www.bbc.co.uk/sport", "description": "Sport headlines from the BBC.", "content": "summary", "paywall": false },
+        { "title": "The Guardian — Sport", "url": "https://www.theguardian.com/uk/sport/rss", "site": "https://www.theguardian.com/uk/sport", "description": "Sport from the Guardian.", "content": "summary", "paywall": false }
+      ]
+    }
+  ]
+}

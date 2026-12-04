@@ -7,6 +7,7 @@ pub mod atomic_file;
 pub mod cache;
 pub mod calendar;
 pub mod compose;
+pub mod feeds;
 pub mod fixture;
 pub mod html;
 pub mod ical;

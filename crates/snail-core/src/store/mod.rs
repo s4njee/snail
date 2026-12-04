@@ -1,7 +1,10 @@
 //! The local store (plan.md E2): one `rusqlite` connection behind a `Mutex`, WAL, touched only from
 //! the background executor. Every read is served from here, so offline is the normal case.
 
+mod feeds;
 pub mod schema;
+
+pub use feeds::*;
 
 #[cfg(test)]
 use std::path::Path;
@@ -3214,7 +3217,7 @@ fn fts_match(query: &SearchQuery) -> Option<String> {
     }
 }
 
-fn quote_fts(value: &str) -> String {
+pub(crate) fn quote_fts(value: &str) -> String {
     format!("\"{}\"", value.replace('"', "\"\""))
 }
 
@@ -4465,7 +4468,9 @@ mod tests {
                     continue;
                 }
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                let is_view = name == "shell.rs" || path.to_string_lossy().contains("/views/");
+                let is_view = name == "shell.rs"
+                    || name == "feeds_view.rs"
+                    || path.to_string_lossy().contains("/views/");
                 if !is_view || !path.extension().is_some_and(|e| e == "rs") {
                     continue;
                 }

@@ -88,89 +88,127 @@ inherits the titlebar and theme work (E22) and the Linux menu fixes for free.
 
 ## R1 — Workspace and store · **M1**
 
-- [ ] **R1.1 — The Feeds workspace.** `WorkspaceMode::Feeds`, a titlebar button between Calendar
+- [x] **R1.1 — The Feeds workspace.** `WorkspaceMode::Feeds`, a titlebar button between Calendar
       and Settings, `Ctrl/Cmd+3` (Settings stays on `Ctrl/Cmd+,`), and its own key context
       (`Feeds`) so mail shortcuts do not fire there.
-- [ ] **R1.2 — Schema.** A migration adding `feed` (URL, site URL, title, icon, folder, fetch
+      *(Done; behind `experimental.feeds` (Settings → Feeds), `Ctrl/Cmd+3`, root key context `Global
+      Feeds` with `CommandContext::Feeds`.)*
+- [x] **R1.2 — Schema.** A migration adding `feed` (URL, site URL, title, icon, folder, fetch
       state: ETag, Last-Modified, next fetch time, error count, last error, HTTP status),
       `feed_folder`, `feed_item` (feed, stable id, title, author, link, published and updated
       times, summary, content hash, enclosure list, read, starred, fetched-at) and an FTS5 index
       over item title, author and text. Content bodies live in the existing content-addressed
       cache, like mail.
-- [ ] **R1.3 — Item identity.** An item is keyed by the feed's `guid` / Atom `id` / JSON `id`.
+      *(Done; migration v12 also adds `feed_tombstone` for removed defaults, and stores the item's
+      plain text for FTS.)*
+- [x] **R1.3 — Item identity.** An item is keyed by the feed's `guid` / Atom `id` / JSON `id`.
       When a feed has none, fall back to the link, then to a hash of title and date. An updated
       item (same id, new content) replaces the body and stays read, unless it was edited after the
       user read it and the feed says so (`updated`), in which case it shows an "Updated" marker.
-- [ ] **R1.4 — Built-in views.** *Today* (published in the last 24 hours), *All Unread* and
+      *(Done; with no id the key is a SHA-256 of the link and title, never feed-rs's random UUID.
+      The date is left out because feed-rs's ID hook does not see it.)*
+- [x] **R1.4 — Built-in views.** *Today* (published in the last 24 hours), *All Unread* and
       *Starred*, with counts, at the top of the sources list. These are fixed views, not
       user-defined smart folders (see Declined).
-- [ ] **R1.5 — Feeds model.** A `feeds_model` that views read through, like `mail_model`, so no
+      *(Done; Today is since local midnight rather than a rolling 24 hours, and every count is
+      unread, like mail.)*
+- [x] **R1.5 — Feeds model.** A `feeds_model` that views read through, like `mail_model`, so no
       view reaches the store (the architecture test in `store` enforces this).
+      *(Done; `feeds_view.rs` is in the architecture test.)*
 
 ## R2 — Subscribe, discover and organize · **M1**
 
-- [ ] **R2.1 — Add a feed.** Paste or drop a URL. If it is a feed, subscribe. If it is a web page,
+- [x] **R2.1 — Add a feed.** Paste or drop a URL. If it is a feed, subscribe. If it is a web page,
       discover its feeds from `<link rel="alternate">` tags, then common paths (`/feed`,
       `/rss.xml`, `/atom.xml`, `/index.xml`), and let the user pick when there are several.
+      *(Done; pasting only — dropping a URL on the window is not wired yet.)*
 - [ ] **R2.2 — Site helpers.** Turn a YouTube channel or playlist URL, a subreddit, a Mastodon
       profile, a GitHub repository (releases, commits) or a Bluesky profile into its public feed
       URL, so "add this page" just works for them.
-- [ ] **R2.3 — OPML import and export.** Import with folders, skipping duplicates and reporting
+      *(Partly: YouTube channel and playlist, subreddits and users, GitHub releases and commits, and
+      Mastodon profiles work. Bluesky is not done.)*
+- [x] **R2.3 — OPML import and export.** Import with folders, skipping duplicates and reporting
       the ones that failed. Export everything, or one folder. This is how people move in from
       NetNewsWire, Reeder or Feedly.
-- [ ] **R2.4 — Folders.** Create, rename and delete folders; drag feeds between them; one level of
+      *(Done; nested folders are flattened into their outermost folder.)*
+- [x] **R2.4 — Folders.** Create, rename and delete folders; drag feeds between them; one level of
       nesting, as NetNewsWire does.
+      *(Done; drop a feed on a folder, or on the area under the folders to take it out.)*
 - [ ] **R2.5 — Feed settings.** Rename, change URL, folder, refresh interval, images on/off,
       full article on/off (R5), notifications on/off (R7), retention, and Unsubscribe.
+      *(Partly: rename, folder, refresh interval, images, oldest first, retention and Unsubscribe
+      are in the feed sheet. Changing the URL is not; full article and notifications wait for R5 and
+      R7.)*
 - [ ] **R2.6 — System integration.** Handle `feed:` and `feeds:` URLs and `.opml` files from the
       OS, so a browser's subscribe link opens the Add Feed sheet.
-- [ ] **R2.7 — Default feeds.** On the first open of Feeds, subscribe to a starter set in a *News*
+      *(Not done.)*
+- [x] **R2.7 — Default feeds.** On the first open of Feeds, subscribe to a starter set in a *News*
       folder:
 
       | Feed | URL (check before shipping) |
       |---|---|
-      | BBC News — Top Stories | `https://feeds.bbci.co.uk/news/rss.xml` |
-      | BBC News — World | `https://feeds.bbci.co.uk/news/world/rss.xml` |
-      | The New York Times — Home Page | `https://rss.nytimes.com/services/xml/rss/nyt/HomePage.xml` |
-      | The New York Times — World | `https://rss.nytimes.com/services/xml/rss/nyt/World.xml` |
+      | BBC Top Stories | `https://feeds.bbci.co.uk/news/rss.xml` |
+      | BBC World | `https://feeds.bbci.co.uk/news/world/rss.xml` |
+      | NYT Home Page | `https://rss.nytimes.com/services/xml/rss/nyt/HomePage.xml` |
+      | NYT World | `https://rss.nytimes.com/services/xml/rss/nyt/World.xml` |
 
       A one-time banner says "Snail added a few news feeds to get you started" with *Keep* and
       *Remove all*. Feeds the user removes are remembered and never come back, including after an
       app update that changes the list. The list is a bundled OPML file
       (`crates/snail/assets/feeds/defaults.opml`), so changing it needs no code. An OPML import
       before Feeds is first opened replaces it.
-- [ ] **R2.8 — Feed directory.** *Add feed* also offers a short, bundled, curated list by topic
+      *(Done; a name from the defaults, an OPML file or the directory is kept as the user's name, so
+      a fetch never renames the feed. Importing before the first open cannot happen yet, since
+      import lives inside Feeds; R2.6's `.opml` handling makes it possible.)*
+- [x] **R2.8 — Feed directory.** *Add feed* also offers a short, bundled, curated list by topic
       (World news, Technology, Science, Business, Sport), including more BBC and NYT sections
       (Technology, Business, Science) and other well-known publishers with public feeds. The
       default set from R2.7 is the top of the *World news* topic. Each entry shows the
       publisher, a one-line description and whether it sends full articles or summaries.
+      *(Done; 19 feeds in `crates/snail/assets/feeds/directory.json`, each marked full or summary
+      and paywalled or not. NYT Sports was dropped because its feed is empty; The Guardian's sport
+      feed replaces it.)*
 - [ ] **R2.9 — Keep the defaults working.** An ignored-by-default test (`--ignored`, like
       `e21_bench`) fetches every feed in `defaults.opml` and the directory and fails if one is
       gone, redirects permanently or stops parsing, so a dead default is caught before release
       rather than by users. Ships with R11.1 fixture copies of the BBC and NYT feeds, so normal CI
       still never reaches the network.
+      *(Partly: `cargo test -p snail-services --test feed_defaults -- --ignored` checks all 19 live
+      (they passed on 2026-12-04), and offline tests check the files' shape. The fixture copies wait
+      for R11.1.)*
 
 ## R3 — Fetching and refresh · **M1**
 
-- [ ] **R3.1 — Polite fetching.** Conditional GET with `If-None-Match` and `If-Modified-Since`;
+- [x] **R3.1 — Polite fetching.** Conditional GET with `If-None-Match` and `If-Modified-Since`;
       gzip, deflate and brotli; at most 2 requests per host and 8 overall; a 30-second timeout;
       a 10 MB response cap. User-Agent: `Snail/<version> (+<project URL>)`.
-- [ ] **R3.2 — Status codes.** 301 and 308 update the stored URL; 302 and 307 do not. 304 counts
+      *(Done; User-Agent is `Snail/<version> (desktop feed reader)` until there is a public project
+      URL. No cookies, no referrer.)*
+- [x] **R3.2 — Status codes.** 301 and 308 update the stored URL; 302 and 307 do not. 304 counts
       as a successful fetch with nothing new. 410 Gone marks the feed dead and stops fetching.
       429 and 503 honour `Retry-After`. Other errors back off exponentially, up to a day.
+      *(Done; error backoff starts at 5 minutes.)*
 - [ ] **R3.3 — Adaptive schedule.** Default every 30 minutes. Feeds that rarely change are checked
       less often (up to every 24 hours), and the feed's own hints are respected: RSS `ttl`,
       `skipHours` and `skipDays`, and `sy:updatePeriod`. Never more often than every 15 minutes.
-      Uses the existing `SyncScheduler` with keys `feeds:<id>`, so feeds pause when offline and
-      slow down on battery, like mail.
-- [ ] **R3.4 — Refresh now.** A refresh button and `R`, for one feed, a folder or everything, with
+      Feeds pause when offline and slow down on battery, like mail.
+      *(Partly: the schedule, hints and bounds are done, but it does not use `SyncScheduler`, which
+      is keyed by account and in-memory: each feed's next fetch time is stored with the feed so it
+      survives restarts. Not done: pausing while offline (an unreachable site counts as an error and
+      backs off) and slowing down on battery.)*
+- [x] **R3.4 — Refresh now.** A refresh button and `R`, for one feed, a folder or everything, with
       progress in the sidebar footer, like mail sync.
-- [ ] **R3.5 — Feed health.** Show the last successful fetch and the last error in plain words
+      *(Done.)*
+- [x] **R3.5 — Feed health.** Show the last successful fetch and the last error in plain words
       ("The site says this feed is gone", "Not updated since March"). Offer to unsubscribe from
       feeds that are gone, or silent for six months.
-- [ ] **R3.6 — Parsing robustness.** Relative URLs resolved against `xml:base` and the feed URL;
+      *(Done; the feed sheet shows the health line next to Unsubscribe, and the sidebar footer
+      counts failing feeds.)*
+- [x] **R3.6 — Parsing robustness.** Relative URLs resolved against `xml:base` and the feed URL;
       HTML-escaped and CDATA content; missing or local-time dates (fall back to first-seen time,
       never "1970"); non-UTF-8 encodings; duplicate items within one fetch.
+      *(Done; dates before 1995 are dropped and dates in the future are clamped to now, and only
+      XML's own five entities are expanded.)*
 
 ## R4 — Article list and reader · **M1**
 
@@ -178,19 +216,31 @@ inherits the titlebar and theme work (E22) and the Linux menu fixes for free.
       thumbnail when there is one. Unread dot, star. Sort newest first, with an oldest-first
       option per feed. The same `uniform_list` virtualization as mail, so 100,000 items scroll
       smoothly.
-- [ ] **R4.2 — Reader.** Title, feed, author, date and a link to the original, then the content
+      *(Partly: all but feed icons. Favicons are not fetched yet, so a generic icon stands in.
+      Thumbnails come from `media:thumbnail`, image media (typed or sized) and image enclosures.
+      Scrolling at 100,000 items is not yet measured (R11.3).)*
+- [x] **R4.2 — Reader.** Title, feed, author, date and a link to the original, then the content
       through the E6 renderer: the same sanitizer, layout, web fonts and theme-aware text.
       Relative links and image URLs are resolved against the item link.
+      *(Done; articles are recoloured to the theme like a reader mode (`HtmlView::adopt_colors`)
+      rather than drawn on mail's white paper.)*
 - [ ] **R4.3 — Reading controls.** Text size and width (shared with mail's reading settings),
       *Open in browser*, *Copy link*, *Share* (the system share sheet on macOS), and *Email this
       article* (opens Compose with the title, link and excerpt).
+      *(Partly: Open in browser, Copy link and Email this article are done. Text size and width, and
+      Share, are not.)*
 - [ ] **R4.4 — Read state.** Mark read when opened (default), or on scroll past (option); keep
       unread; *Mark all as read* for a feed, folder or view, with *older than a day / a week*
       choices and one undo; *Mark above / below as read*.
-- [ ] **R4.5 — Stars.** Star and unstar; starred items are never pruned.
-- [ ] **R4.6 — Images and media inside articles.** Images load per decision 2 and are cached on
+      *(Partly: mark read on open, toggle with `U`, and Mark all as read with the older-than choices
+      and one undo are done. Mark on scroll past and Mark above / below are not.)*
+- [x] **R4.5 — Stars.** Star and unstar; starred items are never pruned.
+      *(Done.)*
+- [x] **R4.6 — Images and media inside articles.** Images load per decision 2 and are cached on
       disk. YouTube and Vimeo embeds become a thumbnail that opens in the browser (iframes are
       never rendered).
+      *(Done; images go through the existing tracker removal and are cached in the content cache.
+      The global switch from decision 2 is not done; the per-feed one is.)*
 
 ## R5 — Full article (reader mode) · **M2**
 
@@ -304,6 +354,11 @@ So read state matches the phone. Local feeds keep working; one service account a
 | **M3 — Snail's own** | Newsletters in Feeds; built-in player if wanted. | R8.2–R9 |
 | **M4 — Sync** | FreshRSS, Inoreader, Miniflux, Feedbin. | R10 |
 
+**M1 status (2026-12-04):** usable behind the flag. 18 of 26 stories are done. What is left:
+Bluesky (R2.2), changing a feed's URL (R2.5), OS `feed:` and `.opml` handling (R2.6), fixture
+copies of the defaults (R2.9), the offline pause and battery slow-down (R3.3), favicons (R4.1),
+text size and width and Share (R4.3), and mark on scroll and above / below (R4.4).
+
 ## Acceptance criteria (M1–M2)
 
 - Opening Feeds for the first time, with no other setup, shows today's BBC News and New York
@@ -336,7 +391,7 @@ So read state matches the phone. Local feeds keep working; one service account a
 - `crates/snail-core/src/feeds/` — parsing (via `feed-rs`), discovery, OPML, item identity, the
   fetch state machine (pure, testable without a network).
 - `crates/snail-core/src/store/` — the migration, feed and item queries, FTS, retention.
-- `crates/snail-services/src/feeds.rs` — fetching with reqwest, scheduling with `SyncScheduler`,
+- `crates/snail-services/src/feeds.rs` — fetching with reqwest, scheduling from each feed's stored next fetch time,
   sync-service clients (R10).
 - `crates/snail/src/feeds_model.rs` and `feeds_view.rs` — the model and the three-pane workspace,
   reusing `html_view.rs` for the reader.

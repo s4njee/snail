@@ -5,6 +5,7 @@
 
 pub mod auth;
 pub mod calendar_sync;
+pub mod feeds;
 pub mod icloud_account;
 pub mod icloud_imap;
 pub mod icloud_mail;

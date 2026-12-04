@@ -33,6 +33,9 @@ struct ExperimentalSection {
     /// E21: a month picker on the mail list, and browsing mail by month.
     #[serde(default)]
     mail_by_month: bool,
+    /// backlog-rss: the Feeds workspace (RSS, Atom and JSON Feed), until M1 is done.
+    #[serde(default)]
+    feeds: bool,
 }
 
 /// The experimental switches, read once and kept live, since views ask on every render.
@@ -82,6 +85,25 @@ pub fn set_mail_by_month(on: bool, cx: &mut App) {
         .map(|state| state.0)
         .unwrap_or_default();
     section.mail_by_month = on;
+    cx.set_global(ExperimentalState(section));
+    let store = cx.global::<ThemeSettings>().0.clone();
+    if let Err(error) = store.save("experimental", &section) {
+        log::warn!("could not save the experimental settings: {error}");
+    }
+}
+
+/// Whether the Feeds workspace (backlog-rss, experimental) is switched on. Off by default.
+pub fn feeds_enabled(cx: &App) -> bool {
+    cx.try_global::<ExperimentalState>()
+        .is_some_and(|state| state.0.feeds)
+}
+
+pub fn set_feeds_enabled(on: bool, cx: &mut App) {
+    let mut section = cx
+        .try_global::<ExperimentalState>()
+        .map(|state| state.0)
+        .unwrap_or_default();
+    section.feeds = on;
     cx.set_global(ExperimentalState(section));
     let store = cx.global::<ThemeSettings>().0.clone();
     if let Err(error) = store.save("experimental", &section) {
