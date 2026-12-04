@@ -4,6 +4,8 @@
 //! attachment/temp-file handling (plan.md §2).
 
 pub mod auth;
+pub mod caldav_account;
+pub mod calendar_subscriptions;
 pub mod calendar_sync;
 pub mod feeds;
 pub mod icloud_account;

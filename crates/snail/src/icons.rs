@@ -43,6 +43,9 @@ pub enum Icon {
     Pause,
     SkipBack,
     SkipForward,
+    /// Compression activity (E26.2): a filing box with a down arrow. Drawn for Snail in Lucide's
+    /// style (24×24, 2px round strokes).
+    Archiver,
 }
 
 /// The icon element, 16×16, tinted by the caller's text colour.
@@ -54,6 +57,7 @@ fn bytes(name: Icon) -> &'static [u8] {
     match name {
         Icon::Envelope => include_bytes!("../assets/icons/mail.svg"),
         Icon::Archive => include_bytes!("../assets/icons/archive.svg"),
+        Icon::Archiver => include_bytes!("../assets/icons/archiver.svg"),
         Icon::Trash => include_bytes!("../assets/icons/trash.svg"),
         Icon::Reply => include_bytes!("../assets/icons/reply.svg"),
         Icon::Forward => include_bytes!("../assets/icons/forward.svg"),

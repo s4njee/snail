@@ -27,6 +27,10 @@ use crate::calendar_model::{
 use crate::icons::{Icon, icon};
 use crate::style;
 
+mod manage;
+
+use manage::ManageSheet;
+
 const SIDEBAR_WIDTH: f32 = 232.0;
 const AGENDA_DATE_WIDTH: f32 = 132.0;
 const AGENDA_ROW_HEIGHT: f32 = 62.0;
@@ -62,6 +66,14 @@ pub struct CalendarWorkspace {
     drag_preview_day: Option<usize>,
     editor: Option<EventEditor>,
     task_input: Option<Entity<InputState>>,
+    /// New calendar, subscribe, calendar settings or import (C1).
+    sheet: Option<ManageSheet>,
+    sheet_subscriptions: Vec<Subscription>,
+    add_menu_open: bool,
+    /// The last thing a calendar action did, or why it failed, under the calendar list.
+    notice: Option<String>,
+    /// For connecting a CalDAV server from the calendar (C1.6).
+    sync: Option<Entity<crate::sync_model::SyncHub>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,9 +194,24 @@ impl CalendarWorkspace {
             drag_preview_day: None,
             editor: None,
             task_input: None,
+            sheet: None,
+            sheet_subscriptions: Vec::new(),
+            add_menu_open: false,
+            notice: None,
+            sync: None,
         };
         this.request_load(cx);
+        this.start_subscription_refresh(cx);
         this
+    }
+
+    pub fn set_sync_hub(&mut self, hub: Entity<crate::sync_model::SyncHub>) {
+        self.sync = Some(hub);
+    }
+
+    /// Load again, after something outside the workspace changed the calendars.
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.request_load(cx);
     }
 
     pub fn view(&self) -> CalendarView {
@@ -290,10 +317,38 @@ impl CalendarWorkspace {
         let Some(calendar_id) = self.load.as_ref().and_then(|load| {
             load.calendars
                 .iter()
-                .find(|calendar| calendar.visible)
-                .or_else(|| load.calendars.first())
+                .find(|calendar| calendar.visible && !calendar.read_only)
+                .or_else(|| load.calendars.iter().find(|calendar| !calendar.read_only))
                 .map(|calendar| calendar.id)
         }) else {
+            // Nothing to write to yet: make the Personal calendar on this computer (C1.2), then
+            // open the editor on it.
+            let model = self.model.clone();
+            let plan = range_plan(self.view, self.focused);
+            let timezone = self.local_timezone.clone();
+            let task = cx.background_executor().spawn(async move {
+                model.ensure_standalone_calendar(Utc::now().timestamp())?;
+                model.load(plan, &timezone)
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                let result = task.await;
+                this.update_in(cx, |this, window, cx| match result {
+                    Ok(load) if load.calendars.iter().any(|item| !item.read_only) => {
+                        this.load = Some(Arc::new(load));
+                        this.open_new_editor(date, start_minute, window, cx);
+                    }
+                    Ok(_) => {
+                        this.notice = Some("Make a calendar first: + next to Calendars.".into());
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        this.notice = Some(format!("{error:#}"));
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
             return;
         };
         let zone: Tz = self.local_timezone.parse().unwrap_or(chrono_tz::UTC);
@@ -887,46 +942,20 @@ impl CalendarWorkspace {
                     })),
             )
             .child(mini)
-            .child(
-                div()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(style::color(palette.colors.border_soft))
-                    .child(style::text("Calendars", TextRole::WeekdayLabel, cx)),
-            )
-            .children(calendars.into_iter().map(|calendar| {
-                let id = calendar.id;
-                let color = calendar_color(id, palette);
-                div()
-                    .id(("calendar-toggle", id as u64))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_1()
-                    .py_1()
-                    .rounded(px(palette.radii.button))
-                    .cursor_pointer()
-                    .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_calendar(id, cx)))
-                    .child(
-                        div()
-                            .size(px(10.0))
-                            .rounded(px(5.0))
-                            .border_1()
-                            .border_color(color)
-                            .when(calendar.visible, |this| this.bg(color)),
-                    )
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            style::text(calendar.name, TextRole::SidebarItem, cx).truncate(),
-                        ),
-                    )
-                    .child(style::text(
-                        calendar.event_count.to_string(),
-                        TextRole::SidebarCount,
-                        cx,
-                    ))
-            }))
+            .child(self.calendar_list(calendars, cx))
+            .when_some(self.notice.clone(), |this, notice| {
+                this.child(
+                    div()
+                        .id("calendar-notice")
+                        .px_1()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.notice = None;
+                            cx.notify();
+                        }))
+                        .child(style::text(notice, TextRole::SidebarCount, cx)),
+                )
+            })
             .child(
                 div()
                     .mt_2()
@@ -1348,7 +1377,7 @@ impl CalendarWorkspace {
             .items_center()
             .gap_1()
             .rounded(px(palette.radii.label))
-            .bg(calendar_tint(event.calendar_id, palette))
+            .bg(calendar_tint(event.swatch, palette))
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1358,7 +1387,7 @@ impl CalendarWorkspace {
                 div()
                     .size(px(6.0))
                     .rounded(px(3.0))
-                    .bg(calendar_color(event.calendar_id, palette)),
+                    .bg(calendar_color(event.swatch, palette)),
             )
             .child(style::text(event.title.clone(), TextRole::EventNotes, cx).truncate())
             .into_any_element()
@@ -1781,8 +1810,8 @@ impl CalendarWorkspace {
             .cursor_grab()
             .rounded(px(palette.radii.label))
             .border_l_2()
-            .border_color(calendar_color(event.calendar_id, palette))
-            .bg(calendar_tint(event.calendar_id, palette))
+            .border_color(calendar_color(event.swatch, palette))
+            .bg(calendar_tint(event.swatch, palette))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_existing_editor(event_id, occurrence_start, window, cx)
             }))
@@ -2028,7 +2057,7 @@ impl CalendarWorkspace {
                             } else {
                                 event.rendered.local_label.clone()
                             },
-                            calendar_color(event.calendar_id, palette),
+                            calendar_color(event.swatch, palette),
                             event.title.clone(),
                             event.location.clone().unwrap_or_default(),
                             false,
@@ -2274,8 +2303,11 @@ impl CalendarWorkspace {
                         return;
                     };
                     let Some(load) = &this.load else { return };
-                    let writable: Vec<_> =
-                        load.calendars.iter().filter(|item| item.visible).collect();
+                    let writable: Vec<_> = load
+                        .calendars
+                        .iter()
+                        .filter(|item| item.visible && !item.read_only)
+                        .collect();
                     if let Some(index) = writable
                         .iter()
                         .position(|item| item.id == editor.calendar_id)
@@ -2288,7 +2320,7 @@ impl CalendarWorkspace {
                     div()
                         .size(px(11.0))
                         .rounded(px(3.0))
-                        .bg(calendar_color(editor.calendar_id, palette)),
+                        .bg(calendar_color(self.swatch_of(editor.calendar_id), palette)),
                 )
                 .child(style::text(calendar_name, TextRole::ButtonLabel, cx))
                 .child(div().flex_1())
@@ -2874,6 +2906,7 @@ impl Render for CalendarWorkspace {
             CalendarView::Agenda => self.agenda_view(cx),
         };
         let editor = self.editor_sheet(cx);
+        let sheet = self.manage_sheet(cx);
         div()
             .relative()
             .size_full()
@@ -2888,6 +2921,7 @@ impl Render for CalendarWorkspace {
             .child(self.sidebar(cx))
             .child(div().flex_1().min_w_0().h_full().child(main))
             .when_some(editor, |this, editor| this.child(editor))
+            .when_some(sheet, |this, sheet| this.child(sheet))
     }
 }
 
@@ -3035,8 +3069,9 @@ fn date_key(date: CivilDate) -> u64 {
     ((date.year as i64 + 10_000) as u64) * 10_000 + date.month as u64 * 100 + date.day as u64
 }
 
-fn calendar_color(id: i64, palette: &snail_ui::theme::Theme) -> Hsla {
-    style::color(match id.rem_euclid(5) {
+/// One of the theme's five calendar colours (C1.3).
+fn calendar_color(swatch: u8, palette: &snail_ui::theme::Theme) -> Hsla {
+    style::color(match swatch % 5 {
         0 => palette.colors.classes,
         1 => palette.colors.personal,
         2 => palette.colors.work,
@@ -3045,8 +3080,8 @@ fn calendar_color(id: i64, palette: &snail_ui::theme::Theme) -> Hsla {
     })
 }
 
-fn calendar_tint(id: i64, palette: &snail_ui::theme::Theme) -> Hsla {
-    style::color(match id.rem_euclid(5) {
+fn calendar_tint(swatch: u8, palette: &snail_ui::theme::Theme) -> Hsla {
+    style::color(match swatch % 5 {
         0 => palette.colors.classes_tint,
         1 => palette.colors.personal_tint,
         2 => palette.colors.work_tint,

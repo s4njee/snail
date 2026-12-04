@@ -27,8 +27,28 @@ jobs:
           tool: cargo-audit,cargo-deny
       - name: RustSec audit
         run: cargo audit
-      - name: Advisory policy
-        run: cargo deny check advisories
+      - name: Advisory and crate-ban policy
+        run: cargo deny check advisories bans
+
+  fuzz:
+    name: fuzz (pack reader)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      # E24.5: a fixed time on the zstd and xz frame decoders behind the pack reader. A crash
+      # fails the job and uploads its reproducer.
+      - name: Fuzz pack_read for 2 minutes
+        working-directory: fuzz
+        run: cargo fuzz run pack_read -- -max_total_time=120 -rss_limit_mb=2048
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
 
   build-and-test:
     name: ${{ matrix.os }}

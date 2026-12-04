@@ -17,12 +17,19 @@ use snail_core::calendar::{
 use snail_core::ical::{
     expand_event_between, organizer_address, serialize_attendee_reply, serialize_event,
 };
-use snail_core::store::{AttendeeRow, ReminderKind, Store};
+use snail_core::store::{AttendeeRow, LOCAL_PROVIDER, ReminderKind, Store};
+use snail_services::feeds::Fetcher;
 use snail_ui::calendar::{CivilDate, RangePlan, RenderedInterval, render_in_zone};
+
+mod standalone;
+
+pub use standalone::{CalendarKind, ImportPreview, ImportTarget};
 
 #[derive(Clone)]
 pub struct CalendarModel {
     store: Arc<Store>,
+    /// For subscribed calendars (C1.5). `None` only if the HTTP client could not be built.
+    fetcher: Option<Fetcher>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +40,14 @@ pub struct CalendarListItem {
     pub visible: bool,
     pub event_count: i64,
     pub supports_scheduling: bool,
+    /// One of the theme's five calendar colours (C1.3).
+    pub swatch: u8,
+    pub read_only: bool,
+    pub kind: CalendarKind,
+    /// The sidebar heading it sits under: an account address, or "On this computer".
+    pub group: String,
+    /// Why a subscription last failed to refresh.
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +57,7 @@ pub struct CalendarOccurrence {
     pub calendar_id: i64,
     pub calendar_name: String,
     pub color: String,
+    pub swatch: u8,
     pub title: String,
     pub location: Option<String>,
     pub timezone: Option<String>,
@@ -101,7 +117,10 @@ pub enum RsvpDelivery {
 
 impl CalendarModel {
     pub fn new(store: Arc<Store>) -> Self {
-        Self { store }
+        let fetcher = Fetcher::new()
+            .map_err(|error| log::warn!("calendar: no HTTP client: {error}"))
+            .ok();
+        Self { store, fetcher }
     }
 
     pub fn local_timezone() -> String {
@@ -113,24 +132,10 @@ impl CalendarModel {
     }
 
     pub fn calendars(&self) -> Vec<CalendarListItem> {
-        let mut rows = Vec::new();
-        for account in self.store.accounts().unwrap_or_default() {
-            rows.extend(
-                self.store
-                    .calendars_for_account(account.id)
-                    .unwrap_or_default(),
-            );
-        }
-        rows.into_iter()
-            .map(|calendar| CalendarListItem {
-                id: calendar.id,
-                name: calendar.info.name.unwrap_or_else(|| "Calendar".into()),
-                color: calendar.info.color.unwrap_or_else(|| "#2c5fb8".into()),
-                visible: calendar.visible,
-                event_count: calendar.event_count,
-                supports_scheduling: calendar.info.supports_scheduling,
-            })
-            .collect()
+        self.list_items().unwrap_or_else(|error| {
+            log::warn!("calendar list failed: {error:#}");
+            Vec::new()
+        })
     }
 
     pub fn event_details(
@@ -216,10 +221,19 @@ impl CalendarModel {
             ..Default::default()
         };
         let mutation = if let Some(event_id) = draft.event_id {
-            let original = self
+            let mut original = self
                 .store
                 .event_by_id(event_id)?
                 .context("event no longer exists")?;
+            if original.calendar_id != draft.calendar_id {
+                // A new calendar for the event: move the series there first (C1.7), then save
+                // the edit against the moved copy.
+                let moved = self.move_event(event_id, draft.calendar_id, false, now)?;
+                original = self
+                    .store
+                    .event_by_id(moved)?
+                    .context("event no longer exists")?;
+            }
             replacement.remote_id.clone_from(&original.event.remote_id);
             replacement.href.clone_from(&original.event.href);
             replacement.etag.clone_from(&original.event.etag);
@@ -241,6 +255,13 @@ impl CalendarModel {
         ] {
             let Some(mut event) = event else { continue };
             event.raw_ical = Some(serialize_event(&event)?);
+            if calendar.provider == LOCAL_PROVIDER {
+                let id = self.store.put_local_event(draft.calendar_id, &event)?;
+                self.store.replace_event_reminders(id, &draft.reminders)?;
+                self.store.replace_event_attendees(id, &draft.attendees)?;
+                ids.push(id);
+                continue;
+            }
             let write = CalendarWrite::Put {
                 calendar: calendar.info.clone(),
                 base_etag: event.etag.clone(),
@@ -280,6 +301,13 @@ impl CalendarModel {
             .store
             .calendar_by_id(row.calendar_id)?
             .context("calendar no longer exists")?;
+        if calendar.info.read_only {
+            anyhow::bail!("calendar is read-only");
+        }
+        let local = calendar.provider == LOCAL_PROVIDER;
+        if local {
+            return self.delete_local_occurrence(&row, occurrence_start_utc, scope);
+        }
         let recurring = row.event.rrule.is_some() || row.event.rdate.is_some();
         if recurring && scope != EventEditScope::All {
             let mutation = scoped_event_delete(&row.event, occurrence_start_utc, scope);
@@ -322,15 +350,11 @@ impl CalendarModel {
         Ok(())
     }
 
+    /// Reminders live on this computer (they sync nowhere yet), so they hang off the local
+    /// account and work without any account connected (C1.2).
     pub fn create_task(&self, title: &str, due_utc: Option<i64>, now: i64) -> Result<i64> {
-        let account = self
-            .store
-            .accounts()?
-            .into_iter()
-            .next()
-            .context("no account")?;
-        self.store
-            .insert_task(account.id, title, None, due_utc, now)
+        let account = self.store.local_calendar_account(now)?;
+        self.store.insert_task(account, title, None, due_utc, now)
     }
 
     pub fn set_task_done(&self, task_id: i64, done: bool) -> Result<()> {
@@ -461,29 +485,7 @@ impl CalendarModel {
         let start_utc = local_midnight(plan.load_start, zone)?;
         let end_utc = local_midnight(plan.load_end, zone)?;
 
-        let mut calendar_rows = Vec::new();
-        for account in self.store.accounts()? {
-            calendar_rows.extend(self.store.calendars_for_account(account.id)?);
-        }
-        let calendars: Vec<_> = calendar_rows
-            .iter()
-            .map(|calendar| CalendarListItem {
-                id: calendar.id,
-                name: calendar
-                    .info
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| "Calendar".into()),
-                color: calendar
-                    .info
-                    .color
-                    .clone()
-                    .unwrap_or_else(|| "#2c5fb8".into()),
-                visible: calendar.visible,
-                event_count: calendar.event_count,
-                supports_scheduling: calendar.info.supports_scheduling,
-            })
-            .collect();
+        let calendars = self.list_items()?;
         let calendar_meta: HashMap<_, _> = calendars
             .iter()
             .map(|calendar| (calendar.id, calendar.clone()))
@@ -563,6 +565,7 @@ impl CalendarModel {
                     calendar_id: row.calendar_id,
                     calendar_name: calendar.name.clone(),
                     color: calendar.color.clone(),
+                    swatch: calendar.swatch,
                     title: row
                         .event
                         .summary

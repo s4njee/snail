@@ -241,17 +241,34 @@ impl CalDavClient {
     }
 
     fn discover(&self) -> Result<Vec<CalendarInfo>> {
-        let principal = self.dav(
-            propfind(),
-            self.root().join("/.well-known/caldav")?,
-            "0",
-            PRINCIPAL_BODY,
-        )?;
-        let principal_href = principal
-            .responses
-            .iter()
-            .find_map(|r| r.principal_href.as_deref())
-            .context("CalDAV returned no current-user-principal")?;
+        // A server given with a path (Nextcloud's `/remote.php/dav/`) is asked there first;
+        // otherwise, or if that says nothing useful, the well-known address (RFC 6764).
+        let given = self.root();
+        let from_given = if given.path() != "/" {
+            self.dav(propfind(), given.clone(), "0", PRINCIPAL_BODY)
+                .ok()
+                .and_then(|status| {
+                    status
+                        .responses
+                        .iter()
+                        .find_map(|r| r.principal_href.clone())
+                })
+        } else {
+            None
+        };
+        let principal_href = match from_given {
+            Some(href) => href,
+            None => {
+                let well_known = given.join("/.well-known/caldav")?;
+                *self.shard_root.lock().expect("CalDAV shard mutex") = given;
+                self.dav(propfind(), well_known, "0", PRINCIPAL_BODY)?
+                    .responses
+                    .iter()
+                    .find_map(|r| r.principal_href.clone())
+                    .context("CalDAV returned no current-user-principal")?
+            }
+        };
+        let principal_href = principal_href.as_str();
         let home = self.dav(propfind(), self.resolve(principal_href)?, "0", HOME_BODY)?;
         let home_href = home
             .responses

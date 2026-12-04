@@ -44,6 +44,11 @@ enum Step {
     Choose,
 }
 
+/// "Use Snail without an account": the shell opens Calendar on this computer (C1.2).
+pub struct UseWithoutAccount;
+
+impl EventEmitter<UseWithoutAccount> for Onboarding {}
+
 pub struct Onboarding {
     hub: Entity<SyncHub>,
     step: Step,
@@ -491,6 +496,30 @@ impl Render for Onboarding {
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| this.choose_icloud(cx)),
                             )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .p_4()
+                            .rounded(px(palette.radii.card))
+                            .border_1()
+                            .border_color(style::color(palette.colors.border_soft))
+                            .child(style::text("No account", TextRole::EventTitle, cx))
+                            .child(style::text(
+                                "Calendar and reminders kept on this computer. Subscribe to \
+                                 holidays or import a calendar file; connect mail any time.",
+                                TextRole::ReadingMeta,
+                                cx,
+                            ))
+                            .child(
+                                secondary_button("Use Calendar on this computer", cx)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_, _, _, cx| cx.emit(UseWithoutAccount)),
+                                    ),
+                            ),
                     );
             }
             Step::Client => {

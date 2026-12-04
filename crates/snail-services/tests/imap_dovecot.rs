@@ -22,6 +22,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::TryStreamExt;
 
+use snail_core::archive::pack::PackCodec;
 use snail_core::paths::Paths;
 use snail_core::providers::{MailProvider, TerminalSendError};
 use snail_core::store::{NewOp, Store};
@@ -961,4 +962,161 @@ fn a_full_resync_keeps_local_state() {
     assert!(!row.unread, "the pending local change survived the resync");
     assert!(account.store.has_outstanding_ops(id).unwrap());
     assert_eq!(subjects(&account, mailbox(&account, "inbox")).len(), 2);
+}
+
+#[test]
+#[ignore = "needs the Dovecot test server: scripts/imap-test/run.sh"]
+fn all_mail_walks_older_messages_after_new_ones_and_resumes() {
+    use snail_core::store::OfflineHistory;
+    let user = unique_user("history");
+    let mut other = Other::new(&user);
+    other.append("INBOX", &message("Today", "today@x"), "()", None);
+    for index in 0..7 {
+        other.append(
+            "INBOX",
+            &message(&format!("Old {index}"), &format!("old{index}@x")),
+            "(\\Seen)",
+            Some(&days_ago(400 + index)),
+        );
+    }
+    other.append(
+        "Archive",
+        &message("Filed long ago", "filed@x"),
+        "(\\Seen)",
+        Some(&days_ago(3000)),
+    );
+    let account = account(&user, None);
+
+    // Last 30 days: the window only.
+    let report = sync(&account);
+    let inbox = mailbox(&account, "inbox");
+    assert_eq!(
+        (report.inserted, report.history_inserted),
+        (1, 0),
+        "{report:?}"
+    );
+    assert_eq!(
+        account.store.imap_history_progress(account.id).unwrap().0,
+        0
+    );
+
+    // All mail, with a budget smaller than the history: a slice, then the rest next pass.
+    let all = SyncOptions {
+        history: OfflineHistory::All,
+        backfill_limit: 1,
+        ..eager()
+    };
+    let first = account.mail.sync(&all, &mut |_, _| {}).unwrap();
+    assert_eq!(first.history_inserted, 4, "{first:?}");
+    assert!(first.history_more);
+    // New mail still comes first while the walk is under way.
+    other.append("INBOX", &message("Arrived", "arrived@x"), "()", None);
+    let second = account.mail.sync(&all, &mut |_, _| {}).unwrap();
+    assert_eq!(second.inserted, 1, "{second:?}");
+    assert_eq!(second.history_inserted, 3);
+    let third = account.mail.sync(&all, &mut |_, _| {}).unwrap();
+    assert_eq!(third.history_inserted, 1, "{third:?}");
+    assert!(!third.history_more);
+    let (walked, total) = account.store.imap_history_progress(account.id).unwrap();
+    assert_eq!(walked, total);
+    assert_eq!(subjects(&account, inbox).len(), 9);
+    assert_eq!(
+        subjects(&account, mailbox(&account, "archive")),
+        ["Filed long ago"]
+    );
+    let old = account
+        .store
+        .message(message_by_subject(&account, "Old 6"))
+        .unwrap()
+        .unwrap();
+    assert!(!old.unread);
+
+    // Finished: later passes do not walk again.
+    let quiet = account.mail.sync(&all, &mut |_, _| {}).unwrap();
+    assert_eq!(
+        (quiet.inserted, quiet.history_inserted),
+        (0, 0),
+        "{quiet:?}"
+    );
+}
+
+#[test]
+#[ignore = "needs the Dovecot test server: scripts/imap-test/run.sh"]
+fn repair_refetches_damaged_mail_from_the_server_and_repacks_it() {
+    use snail_core::store::{ArchiveWork, OfflineHistory};
+    let user = unique_user("repair");
+    let mut other = Other::new(&user);
+    let old = chrono::DateTime::from_timestamp(now() - 400 * 86_400, 0).unwrap();
+    for index in 0..3 {
+        let raw = format!(
+            "From: Maya <maya@example.com>\r\nTo: me@icloud.com\r\nSubject: Old {index}\r\n\
+             Message-ID: <repair-old{index}@x>\r\nDate: {}\r\n\r\n{}",
+            old.to_rfc2822(),
+            "A paragraph that compresses well alongside its neighbours.\r\n".repeat(20)
+        );
+        other.append("INBOX", raw.as_bytes(), "(\\Seen)", Some(&days_ago(400)));
+    }
+    other.append("INBOX", &message("Today", "repair-today@x"), "()", None);
+
+    let root = std::env::temp_dir().join(format!("snail-repair-{user}"));
+    let paths = Paths {
+        config: root.join("config"),
+        cache: root.join("cache"),
+        log: root.join("log"),
+    };
+    let store = Arc::new(Store::open(&paths).unwrap());
+    let account = account_with_store(&user, store.clone(), None);
+    let all = SyncOptions {
+        history: OfflineHistory::All,
+        ..eager()
+    };
+    while account
+        .mail
+        .sync(&all, &mut |_, _| {})
+        .unwrap()
+        .history_more
+    {}
+    assert!(matches!(
+        store
+            .pack_step(PackCodec::Zstd { level: 9 }, now())
+            .unwrap(),
+        ArchiveWork::Packed { messages: 3, .. }
+    ));
+
+    // Damage both tiers: today's loose object, and the old month's pack.
+    let today_id = message_by_subject(&account, "Today");
+    let today_hash: String = store
+        .with_db(|conn| {
+            Ok(conn.query_row(
+                "SELECT raw_hash FROM message WHERE id = ?1",
+                [today_id],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    std::fs::write(store.cache().path(&today_hash), b"not mail").unwrap();
+    let pack = std::fs::read_dir(root.join("cache/archive").join(account.id.to_string()))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut bytes = std::fs::read(&pack).unwrap();
+    bytes[30] ^= 0x55;
+    std::fs::write(&pack, bytes).unwrap();
+    store.cache().archive().unwrap().forget_frames();
+
+    let report = store.verify_archive(now(), &mut |_, _| {}).unwrap();
+    assert_eq!(report.damaged.len(), 4, "{report:?}");
+    let repair = account.mail.repair_damaged(&report.damaged, now()).unwrap();
+    assert_eq!((repair.repaired, repair.repacked), (4, 1), "{repair:?}");
+    assert!(repair.unrepaired.is_empty());
+
+    let clean = store.verify_archive(now(), &mut |_, _| {}).unwrap();
+    assert!(clean.damaged.is_empty(), "{clean:?}");
+    assert_eq!(clean.packed_messages, 3);
+    assert!(store.cache().get(&today_hash).unwrap().is_some());
+    drop(account);
+    drop(store);
+    let _ = std::fs::remove_dir_all(root);
 }

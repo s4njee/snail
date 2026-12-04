@@ -20,6 +20,8 @@ pub fn open(mail: MailModel, cx: &mut App) {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(520.0), px(380.0))),
             window_decorations: Some(WindowDecorations::Client),
+            // Wayland matches the window to `dev.snail.app.desktop` for its icon.
+            app_id: Some(snail_core::paths::APP_ID.into()),
             ..TitleBar::window_options()
         },
         move |window, cx| {

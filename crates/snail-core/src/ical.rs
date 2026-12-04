@@ -510,9 +510,356 @@ fn unfold(input: &str) -> Vec<String> {
     lines
 }
 
+/// The most a calendar file may be, for import and subscriptions (backlog-calendar C1.4, C1.5).
+pub const MAX_CALENDAR_FILE_BYTES: usize = 64 * 1024 * 1024;
+
+/// A whole calendar file, read into events (C1.4, C1.5).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParsedCalendar {
+    /// `X-WR-CALNAME`, the name calendar apps show.
+    pub name: Option<String>,
+    /// `REFRESH-INTERVAL` or `X-PUBLISHED-TTL`: how often a subscription asks to be read.
+    pub refresh_secs: Option<i64>,
+    /// Masters and moved occurrences. A master's `remote_id` is its UID; a moved occurrence's
+    /// `recurring_event_id` is that UID and its `original_start` the epoch it replaces.
+    pub events: Vec<CalendarEvent>,
+    /// VEVENTs that could not be read, so the caller can say so.
+    pub skipped: usize,
+}
+
+/// Read a calendar file with any number of events.
+pub fn parse_calendar_file(input: &str) -> Result<ParsedCalendar> {
+    if input.len() > MAX_CALENDAR_FILE_BYTES {
+        bail!(
+            "The calendar file is larger than {} MB",
+            MAX_CALENDAR_FILE_BYTES >> 20
+        );
+    }
+    let lines = unfold(input);
+    if !lines
+        .iter()
+        .any(|line| line.trim().eq_ignore_ascii_case("BEGIN:VCALENDAR"))
+    {
+        bail!("This is not a calendar file.");
+    }
+    let header_value = |name: &str| {
+        lines
+            .iter()
+            .take_while(|line| !line.to_ascii_uppercase().starts_with("BEGIN:VEVENT"))
+            .find(|line| {
+                let upper = line.to_ascii_uppercase();
+                upper.starts_with(&format!("{name}:")) || upper.starts_with(&format!("{name};"))
+            })
+            .and_then(|line| line.split_once(':'))
+            .map(|(_, value)| unescape_text(value.trim()))
+            .filter(|value| !value.is_empty())
+    };
+    let name = header_value("X-WR-CALNAME");
+    let refresh_secs = header_value("REFRESH-INTERVAL")
+        .or_else(|| header_value("X-PUBLISHED-TTL"))
+        .and_then(|value| iso_duration_secs(&value));
+
+    let mut events = Vec::new();
+    let mut skipped = 0;
+    for (index, chunk) in split_calendar(&lines).into_iter().enumerate() {
+        match parse_file_event(index, &chunk) {
+            Ok(event) => events.push(event),
+            Err(error) => {
+                log::debug!("calendar file: skipped an event: {error:#}");
+                skipped += 1;
+            }
+        }
+    }
+    Ok(ParsedCalendar {
+        name,
+        refresh_secs,
+        events,
+        skipped,
+    })
+}
+
+/// One event of a file, keyed for storage outside CalDAV: by UID, not by resource address.
+fn parse_file_event(index: usize, chunk: &str) -> Result<CalendarEvent> {
+    let mut event = parse_event_resource("", None, chunk)?;
+    let uid = event
+        .ical_uid
+        .clone()
+        .unwrap_or_else(|| format!("snail-import-{index}-{}", stable_hash(chunk)));
+    event.href = None;
+    event.etag = None;
+    event.ical_uid = Some(uid.clone());
+    match recurrence_instant(chunk, event.tz.as_deref()) {
+        Some(original) => {
+            event.remote_id = format!("{uid}#{original}");
+            event.recurring_event_id = Some(uid);
+            event.original_start = Some(original.to_string());
+        }
+        None if event.original_start.is_some() => bail!("unreadable RECURRENCE-ID"),
+        None => {
+            event.remote_id = uid;
+            event.recurring_event_id = None;
+            event.original_start = None;
+        }
+    }
+    event
+        .start_utc
+        .context("the event has no start")
+        .map(|_| event)
+}
+
+/// One VCALENDAR per VEVENT, each carrying the file's VTIMEZONEs so its times still resolve.
+fn split_calendar(lines: &[String]) -> Vec<String> {
+    let mut timezones: Vec<String> = Vec::new();
+    let mut events: Vec<Vec<String>> = Vec::new();
+    let mut current: Option<(&str, Vec<String>)> = None;
+    let mut depth = 0usize;
+    for line in lines {
+        let upper = line.trim_end().to_ascii_uppercase();
+        if current.is_none() {
+            let kind = match upper.as_str() {
+                "BEGIN:VEVENT" => "VEVENT",
+                "BEGIN:VTIMEZONE" => "VTIMEZONE",
+                _ => continue,
+            };
+            current = Some((kind, vec![line.trim_end().to_string()]));
+            depth = 1;
+            continue;
+        }
+        let Some((kind, block)) = current.as_mut() else {
+            continue;
+        };
+        block.push(line.trim_end().to_string());
+        if upper.starts_with("BEGIN:") {
+            depth += 1;
+        } else if upper.starts_with("END:") {
+            depth -= 1;
+            if depth == 0 {
+                let done = std::mem::take(block);
+                if *kind == "VEVENT" {
+                    events.push(done);
+                } else {
+                    timezones.extend(done);
+                }
+                current = None;
+            }
+        }
+    }
+    let zones = timezones.join("\r\n");
+    events
+        .into_iter()
+        .map(|event| {
+            let mut out =
+                String::from("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Snail//Import//EN\r\n");
+            if !zones.is_empty() {
+                out.push_str(&zones);
+                out.push_str("\r\n");
+            }
+            out.push_str(&event.join("\r\n"));
+            out.push_str("\r\nEND:VCALENDAR\r\n");
+            out
+        })
+        .collect()
+}
+
+/// The instant a `RECURRENCE-ID` names, as an epoch: UTC, a date, or a time in its `TZID` (else
+/// the event's zone, else UTC).
+fn recurrence_instant(chunk: &str, event_tz: Option<&str>) -> Option<i64> {
+    let line = unfold(chunk)
+        .into_iter()
+        .find(|line| line.to_ascii_uppercase().starts_with("RECURRENCE-ID"))?;
+    let (params, value) = line.split_once(':')?;
+    let value = value.trim();
+    if value.len() == 8 {
+        let date = chrono::NaiveDate::parse_from_str(value, "%Y%m%d").ok()?;
+        return Some(date.and_hms_opt(0, 0, 0)?.and_utc().timestamp());
+    }
+    if let Some(utc) = value.strip_suffix('Z').or_else(|| value.strip_suffix('z')) {
+        let naive = chrono::NaiveDateTime::parse_from_str(utc, "%Y%m%dT%H%M%S").ok()?;
+        return Some(naive.and_utc().timestamp());
+    }
+    let naive = chrono::NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%S").ok()?;
+    let tzid = params
+        .split(';')
+        .find_map(|param| {
+            param
+                .split_once('=')
+                .filter(|(key, _)| key.eq_ignore_ascii_case("TZID"))
+        })
+        .map(|(_, zone)| zone.trim_matches('"').to_string());
+    let zone: Option<ChronoTz> = tzid
+        .as_deref()
+        .and_then(|zone| zone.parse().ok())
+        .or_else(|| event_tz.and_then(|zone| zone.parse().ok()));
+    match zone {
+        Some(zone) => {
+            use chrono::TimeZone as _;
+            zone.from_local_datetime(&naive)
+                .earliest()
+                .map(|time| time.timestamp())
+        }
+        None => Some(naive.and_utc().timestamp()),
+    }
+}
+
+/// Write events as one calendar file (C1.4). Moved occurrences follow their series.
+pub fn serialize_calendar(name: Option<&str>, events: &[CalendarEvent]) -> Result<String> {
+    let mut lines = vec![
+        "BEGIN:VCALENDAR".to_string(),
+        "VERSION:2.0".to_string(),
+        "PRODID:-//Snail//Calendar export//EN".to_string(),
+        "CALSCALE:GREGORIAN".to_string(),
+    ];
+    if let Some(name) = name {
+        lines.push(format!("X-WR-CALNAME:{}", ical_text(name)));
+    }
+    for event in events {
+        if event.start_utc.is_none() || event.end_utc.is_none() {
+            continue;
+        }
+        let one = serialize_event(event)?;
+        lines.extend(
+            one.split("\r\n")
+                .skip_while(|line| *line != "BEGIN:VEVENT")
+                .take_while(|line| *line != "END:VCALENDAR")
+                .map(str::to_string),
+        );
+    }
+    lines.push("END:VCALENDAR".into());
+    let mut out = String::new();
+    for line in lines {
+        out.push_str(&fold_line(&line));
+        out.push_str("\r\n");
+    }
+    Ok(out)
+}
+
+/// RFC 5545 §3.1: lines longer than 75 octets continue on the next line after a space.
+fn fold_line(line: &str) -> String {
+    if line.len() <= 75 {
+        return line.to_string();
+    }
+    let mut out = String::with_capacity(line.len() + line.len() / 74 * 3);
+    let mut width = 0;
+    for ch in line.chars() {
+        let size = ch.len_utf8();
+        let limit = if out.is_empty() || width == 0 { 75 } else { 74 };
+        if width + size > limit && width > 0 {
+            out.push_str("\r\n ");
+            width = 0;
+        }
+        out.push(ch);
+        width += size;
+    }
+    out
+}
+
+fn unescape_text(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n' | 'N') => out.push('\n'),
+                Some(other) => out.push(other),
+                None => {}
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// `PT12H`, `P1D`, `P1W`, `PT1H30M` in seconds.
+fn iso_duration_secs(value: &str) -> Option<i64> {
+    let value = value.trim().to_ascii_uppercase();
+    let rest = value.strip_prefix('P')?;
+    let mut total = 0i64;
+    let mut number = String::new();
+    let mut in_time = false;
+    for ch in rest.chars() {
+        match ch {
+            'T' => in_time = true,
+            '0'..='9' => number.push(ch),
+            unit => {
+                let amount: i64 = number.parse().ok()?;
+                number.clear();
+                total += amount
+                    * match (unit, in_time) {
+                        ('W', false) => 7 * 86_400,
+                        ('D', false) => 86_400,
+                        ('H', true) => 3_600,
+                        ('M', true) => 60,
+                        ('S', true) => 1,
+                        _ => return None,
+                    };
+            }
+        }
+    }
+    (total > 0).then_some(total)
+}
+
+fn stable_hash(value: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    value.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_calendar_file_splits_into_events_with_their_timezones_and_overrides() {
+        let input = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nX-WR-CALNAME:Team\\, shared\r\n\
+REFRESH-INTERVAL;VALUE=DURATION:PT12H\r\n\
+BEGIN:VTIMEZONE\r\nTZID:Pacific Standard Time\r\nX-MICROSOFT-CDO-TZID:4\r\nEND:VTIMEZONE\r\n\
+BEGIN:VEVENT\r\nUID:weekly@x\r\nDTSTART;TZID=Pacific Standard Time:20260105T090000\r\n\
+DTEND;TZID=Pacific Standard Time:20260105T093000\r\nRRULE:FREQ=WEEKLY\r\nSUMMARY:Standup\r\n\
+BEGIN:VALARM\r\nTRIGGER:-PT10M\r\nACTION:DISPLAY\r\nEND:VALARM\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:weekly@x\r\nRECURRENCE-ID;TZID=Pacific Standard Time:20260112T090000\r\n\
+DTSTART;TZID=Pacific Standard Time:20260112T100000\r\n\
+DTEND;TZID=Pacific Standard Time:20260112T103000\r\nSUMMARY:Standup (moved)\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:day@x\r\nDTSTART;VALUE=DATE:20260201\r\nDTEND;VALUE=DATE:20260202\r\n\
+SUMMARY:Holiday\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nSUMMARY:No start\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let parsed = parse_calendar_file(input).unwrap();
+        assert_eq!(parsed.name.as_deref(), Some("Team, shared"));
+        assert_eq!(parsed.refresh_secs, Some(12 * 3600));
+        assert_eq!(parsed.skipped, 1);
+        assert_eq!(parsed.events.len(), 3);
+        let master = &parsed.events[0];
+        assert_eq!(master.remote_id, "weekly@x");
+        assert_eq!(master.tz.as_deref(), Some("America/Los_Angeles"));
+        assert_eq!(master.reminders, vec![CalendarReminder::MinutesBefore(10)]);
+        let moved = &parsed.events[1];
+        assert_eq!(moved.recurring_event_id.as_deref(), Some("weekly@x"));
+        // 09:00 Pacific on 12 January is 17:00 UTC.
+        assert_eq!(moved.original_start.as_deref(), Some("1768237200"));
+        assert_eq!(moved.start_utc, Some(1_768_240_800));
+        assert!(parsed.events[2].all_day);
+
+        let exported = serialize_calendar(Some("Team"), &parsed.events).unwrap();
+        let again = parse_calendar_file(&exported).unwrap();
+        assert_eq!(again.name.as_deref(), Some("Team"));
+        assert_eq!(again.events.len(), 3);
+        assert_eq!(again.events[1].original_start, moved.original_start);
+        assert_eq!(again.events[0].start_utc, master.start_utc);
+        assert!(exported.lines().all(|line| line.len() <= 76));
+    }
+
+    #[test]
+    fn durations_and_non_calendars() {
+        assert_eq!(iso_duration_secs("P1W"), Some(604_800));
+        assert_eq!(iso_duration_secs("PT1H30M"), Some(5_400));
+        assert_eq!(iso_duration_secs("P1DT12H"), Some(129_600));
+        assert_eq!(iso_duration_secs("junk"), None);
+        assert!(parse_calendar_file("<html>not here</html>").is_err());
+        let long = format!("DESCRIPTION:{}", "é".repeat(100));
+        assert!(fold_line(&long).split("\r\n").all(|line| line.len() <= 75));
+        assert_eq!(fold_line(&long).replace("\r\n ", ""), long);
+    }
 
     #[test]
     fn exchange_timezone_resolves_through_vtimezone() {

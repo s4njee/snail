@@ -6,10 +6,15 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
+use snail_core::archive::pack::PackCodec;
 use snail_core::paths::Paths;
-use snail_core::store::Store;
+use snail_core::store::{
+    ArchiveStatus, DamagedMessage, ExportFilter, ExportReport, HistoryBackfill, ObjectMigration,
+    OfflineHistory, RemovedHistory, StorageTotals, Store, VerifyReport, YearStorage,
+};
 use snail_services::auth::AccountStore;
 use snail_services::secrets::KeyringStore;
+use snail_services::sync::RepairReport;
 
 use crate::mail_model::MailModel;
 
@@ -59,13 +64,52 @@ pub struct SettingsAccount {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StorageSnapshot {
     pub database_bytes: u64,
-    pub cache_bytes: u64,
     pub messages: i64,
     pub events: i64,
     pub tasks: i64,
     pub database_path: PathBuf,
     pub cache_path: PathBuf,
     pub log_path: PathBuf,
+}
+
+/// One Gmail account's offline history, for its Settings card (backlog E20.2, E20.10).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OfflineSnapshot {
+    /// The historical download, if one was ever started.
+    pub job: Option<HistoryBackfill>,
+    /// This account's stored originals, measured; `None` until measured.
+    pub storage: Option<StorageTotals>,
+    /// Local messages older than the recent window: what Remove downloaded history would delete.
+    pub older: u64,
+    /// IMAP accounts: enabled folders whose complete history is stored, and all enabled folders
+    /// (E23.9).
+    pub imap_folders: Option<(u64, u64)>,
+}
+
+/// Every stored object, and the compression of pre-E20 objects (Settings → Advanced).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ObjectSnapshot {
+    pub totals: StorageTotals,
+    pub migration: ObjectMigration,
+    /// Everything under the cache directory except downloaded episodes, which have their own
+    /// line (R8.3). Walked off the UI thread: with complete history it is hundreds of thousands
+    /// of files.
+    pub cache_bytes: u64,
+}
+
+/// Settings → Storage (backlog E23.8, E23.12): the archive, measured off the UI thread.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ArchiveSnapshot {
+    pub status: ArchiveStatus,
+    /// Each mail account's stored mail by year, newest first.
+    pub accounts: Vec<(String, Vec<YearStorage>)>,
+    /// Packs written at a level other than the current setting, and their original bytes: what
+    /// Recompress would rewrite.
+    pub other_level: (u64, u64),
+    /// The SQLite file, and inside it the messages table and the search index, when SQLite can
+    /// say (`dbstat`).
+    pub database_bytes: u64,
+    pub database_parts: Option<(u64, u64)>,
 }
 
 impl SettingsModel {
@@ -181,10 +225,6 @@ impl SettingsModel {
             database_bytes: std::fs::metadata(self.paths.store_db())
                 .map(|metadata| metadata.len())
                 .unwrap_or(0),
-            // Downloaded episodes sit beside the cache and have their own line (R8.3).
-            cache_bytes: directory_size(&self.paths.cache)
-                .unwrap_or(0)
-                .saturating_sub(directory_size(&self.paths.cache.join("episodes")).unwrap_or(0)),
             messages: stats.messages,
             events: stats.events,
             tasks: stats.tasks,
@@ -194,8 +234,137 @@ impl SettingsModel {
         })
     }
 
+    /// Clear cache (E20.8): remote images and other objects nothing refers to. Stored mail,
+    /// drafts, queued sends and feed articles stay.
     pub fn clear_cache(&self) -> Result<()> {
-        self.store.clear_cache()
+        let sweep = self.store.clear_cache()?;
+        log::info!(
+            "cache cleared: {} objects ({} bytes) removed, {} kept",
+            sweep.removed,
+            sweep.removed_bytes,
+            sweep.kept
+        );
+        Ok(())
+    }
+
+    /// An account's offline history (Gmail's download, or an IMAP account's folder walk).
+    /// `storage` measures every stored original's header, so it is asked for only when the card
+    /// is first shown and after big changes.
+    pub fn offline_snapshot(
+        &self,
+        account_id: i64,
+        imap: bool,
+        storage: bool,
+    ) -> Result<OfflineSnapshot> {
+        Ok(OfflineSnapshot {
+            job: self.store.history_backfill(account_id)?,
+            storage: if storage {
+                Some(self.store.account_storage(account_id)?)
+            } else {
+                None
+            },
+            older: self
+                .store
+                .history_before_count(account_id, recent_cutoff(chrono::Utc::now().timestamp()))?,
+            imap_folders: if imap {
+                Some(self.store.imap_history_progress(account_id)?)
+            } else {
+                None
+            },
+        })
+    }
+
+    pub fn object_snapshot(&self) -> Result<ObjectSnapshot> {
+        Ok(ObjectSnapshot {
+            totals: self.store.object_storage()?,
+            migration: self.store.object_migration()?,
+            cache_bytes: directory_size(&self.paths.cache)
+                .unwrap_or(0)
+                .saturating_sub(directory_size(&self.paths.cache.join("episodes")).unwrap_or(0)),
+        })
+    }
+
+    pub fn archive_snapshot(&self, codec: PackCodec) -> Result<ArchiveSnapshot> {
+        let now = chrono::Utc::now().timestamp();
+        let mut accounts = Vec::new();
+        for account in self.store.accounts()? {
+            if matches!(account.kind.as_str(), "gmail" | "icloud") {
+                accounts.push((
+                    account.address.clone(),
+                    self.store.storage_by_year(account.id)?,
+                ));
+            }
+        }
+        let database_bytes = ["", "-wal"]
+            .iter()
+            .map(|suffix| {
+                let mut path = self.paths.store_db().into_os_string();
+                path.push(suffix);
+                std::fs::metadata(path).map_or(0, |metadata| metadata.len())
+            })
+            .sum();
+        Ok(ArchiveSnapshot {
+            status: self.store.archive_status(now)?,
+            accounts,
+            other_level: self.store.packs_not_at(codec)?,
+            database_bytes,
+            database_parts: self.store.database_breakdown()?,
+        })
+    }
+
+    /// Recompress (E23.8): rewrite every pack at `level`, one month at a time, in the background
+    /// archive job.
+    pub fn start_recompress(&self, codec: PackCodec) -> Result<()> {
+        self.store.start_recompress(codec)
+    }
+
+    pub fn set_recompress_paused(&self, paused: bool) -> Result<()> {
+        self.store.set_recompress_paused(paused)
+    }
+
+    /// Verify archive (E23.10): every pack and loose object, decompressed and hashed.
+    pub fn verify_archive(&self) -> Result<VerifyReport> {
+        self.store
+            .verify_archive(chrono::Utc::now().timestamp(), &mut |_, _| {})
+    }
+
+    /// Fetch damaged messages again from their provider and rewrite their packs (E23.10).
+    pub fn repair_archive(&self, damaged: &[DamagedMessage]) -> Result<RepairReport> {
+        crate::archive_cli::repair_damaged(&self.store, &self.accounts, damaged)
+    }
+
+    /// Export mail as one mbox file (E23.11).
+    pub fn export_mbox(&self, account_id: Option<i64>, path: &Path) -> Result<ExportReport> {
+        self.store.export_mbox(
+            &ExportFilter {
+                account_id,
+                ..Default::default()
+            },
+            path,
+        )
+    }
+
+    /// How new stored mail is compressed (E20.5, E23.1, E24.3): the zstd level of loose objects
+    /// and the codec of new packs. Existing objects and packs keep theirs until Recompress.
+    pub fn set_storage_codec(&self, codec: crate::settings::StorageCodec) {
+        self.store.cache().set_level(codec.loose_level());
+        self.store.cache().set_pack_codec(codec.pack_codec());
+    }
+
+    pub fn set_history_paused(&self, account_id: i64, paused: bool) -> Result<()> {
+        self.store
+            .set_history_paused(account_id, paused, chrono::Utc::now().timestamp())
+    }
+
+    /// Remove downloaded history (E20.8): local messages older than the recent window and the
+    /// objects only they used. Gmail is not touched. The caller switches the account back to
+    /// the recent window first, or the download would bring them back.
+    pub fn remove_downloaded_history(&self, account_id: i64) -> Result<RemovedHistory> {
+        let removed = self
+            .store
+            .remove_history_before(account_id, recent_cutoff(chrono::Utc::now().timestamp()))?;
+        self.store.clear_history_backfill(account_id)?;
+        Ok(removed)
     }
 
     pub fn unlock_encrypted_secret_fallback(&self, passphrase: &str) -> Result<()> {
@@ -238,6 +407,11 @@ impl SettingsModel {
         )?
         .account_id)
     }
+}
+
+/// The start of the recent window an account keeps by default.
+fn recent_cutoff(now: i64) -> i64 {
+    now - i64::from(OfflineHistory::DEFAULT_DAYS) * 86_400
 }
 
 fn directory_size(path: &Path) -> Result<u64> {

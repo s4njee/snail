@@ -1,0 +1,963 @@
+//! Calendar without an account (backlog-calendar C1): local calendars, subscriptions, moving and
+//! copying events between calendars, ICS import and export, and exporting everything.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+
+use snail_core::calendar::{
+    CalendarAttendee, CalendarEvent, CalendarReminder, CalendarWrite, EventEditScope,
+    scoped_event_delete,
+};
+use snail_core::ical::{ParsedCalendar, parse_calendar_file, serialize_calendar, serialize_event};
+use snail_core::store::{
+    AttendeeRow, CalendarRow, EventRow, LOCAL_PROVIDER, ReminderKind, SUBSCRIPTION_PROVIDER,
+};
+use snail_services::calendar_subscriptions::{self, SubscriptionReport};
+
+use super::{CalendarListItem, CalendarModel};
+
+/// The calendar a new user starts with when nothing is connected (C1.2).
+pub const STANDALONE_CALENDAR_NAME: &str = "Personal";
+/// What the sidebar calls the calendars kept on this computer.
+pub const LOCAL_GROUP: &str = "On this computer";
+
+/// Where a calendar's events live.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalendarKind {
+    /// On this computer only.
+    Local,
+    /// Read from an address and refreshed (C1.5).
+    Subscription,
+    /// Synced with an account's provider.
+    Provider,
+}
+
+impl CalendarKind {
+    fn of(provider: &str) -> Self {
+        match provider {
+            LOCAL_PROVIDER => Self::Local,
+            SUBSCRIPTION_PROVIDER => Self::Subscription,
+            _ => Self::Provider,
+        }
+    }
+}
+
+/// A calendar file read and checked, waiting for the user to pick where it goes (C1.4).
+#[derive(Clone, Debug)]
+pub struct ImportPreview {
+    pub path: PathBuf,
+    pub parsed: ParsedCalendar,
+}
+
+impl ImportPreview {
+    /// Events the user would see: masters, not the moved occurrences of a series.
+    pub fn event_count(&self) -> usize {
+        self.parsed
+            .events
+            .iter()
+            .filter(|event| event.recurring_event_id.is_none())
+            .count()
+    }
+
+    /// The file's own name for itself, or its file name.
+    pub fn suggested_name(&self) -> String {
+        self.parsed.name.clone().unwrap_or_else(|| {
+            self.path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Imported".into())
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImportTarget {
+    Calendar(i64),
+    NewCalendar(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImportReport {
+    pub calendar_id: i64,
+    pub added: usize,
+    /// Events whose UID was already in the calendar, so importing a file twice adds nothing.
+    pub duplicates: usize,
+    /// Events the file had that could not be read.
+    pub skipped: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportReport {
+    pub folder: PathBuf,
+    pub calendars: usize,
+    pub events: usize,
+    pub tasks: usize,
+}
+
+#[derive(Serialize)]
+struct TaskExport<'a> {
+    title: &'a str,
+    notes: Option<&'a str>,
+    due: Option<String>,
+    done: bool,
+    created: Option<String>,
+}
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+/// An id no other event has: time, process and a counter.
+fn fresh_id(now: i64) -> String {
+    format!(
+        "{now}-{}-{}",
+        std::process::id(),
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Give a series (master and its moved occurrences) new store identities, keeping the links
+/// between them. With `new_uid` the copy is a different event to every calendar app too.
+fn fresh_identities(events: &mut [CalendarEvent], new_uid: bool, now: i64) {
+    let mut ids: HashMap<String, String> = HashMap::new();
+    let mut uids: HashMap<String, String> = HashMap::new();
+    for event in events.iter_mut() {
+        if event.recurring_event_id.is_none() {
+            ids.insert(event.remote_id.clone(), format!("local-{}", fresh_id(now)));
+        }
+    }
+    for event in events.iter_mut() {
+        event.remote_id = match &event.recurring_event_id {
+            None => ids[&event.remote_id].clone(),
+            Some(_) => format!("local-{}", fresh_id(now)),
+        };
+        if let Some(series) = &event.recurring_event_id
+            && let Some(new_series) = ids.get(series)
+        {
+            event.recurring_event_id = Some(new_series.clone());
+        }
+        if new_uid && let Some(uid) = &event.ical_uid {
+            let replacement = uids
+                .entry(uid.clone())
+                .or_insert_with(|| format!("{}@snail.local", fresh_id(now)))
+                .clone();
+            event.ical_uid = Some(replacement);
+        }
+        event.href = None;
+        event.etag = None;
+        event.raw_ical = None;
+        event.status = None;
+    }
+}
+
+pub(super) fn calendar_reminder(kind: &ReminderKind) -> CalendarReminder {
+    match *kind {
+        ReminderKind::MinutesBefore(value) => CalendarReminder::MinutesBefore(value),
+        ReminderKind::SameDayMinute(value) => CalendarReminder::SameDayMinute(value),
+        ReminderKind::Absolute(value) => CalendarReminder::Absolute(value),
+    }
+}
+
+fn reminder_kind(reminder: &CalendarReminder) -> ReminderKind {
+    match *reminder {
+        CalendarReminder::MinutesBefore(value) => ReminderKind::MinutesBefore(value),
+        CalendarReminder::SameDayMinute(value) => ReminderKind::SameDayMinute(value),
+        CalendarReminder::Absolute(value) => ReminderKind::Absolute(value),
+    }
+}
+
+pub(super) fn calendar_attendee(attendee: &AttendeeRow) -> CalendarAttendee {
+    CalendarAttendee {
+        email: attendee.email.clone(),
+        display_name: attendee.display_name.clone(),
+        role: attendee.role.clone(),
+        status: attendee.status.clone(),
+        is_self: attendee.is_self,
+    }
+}
+
+fn rfc3339(epoch: i64) -> Option<String> {
+    DateTime::<Utc>::from_timestamp(epoch, 0).map(|date| date.to_rfc3339())
+}
+
+/// A name that is safe as a file name on every system.
+fn file_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
+            c if c.is_control() => '-',
+            c => c,
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.').to_string();
+    if cleaned.is_empty() {
+        "Calendar".into()
+    } else {
+        cleaned
+    }
+}
+
+fn csv_field(value: &str) -> String {
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
+impl CalendarModel {
+    /// Every calendar for the sidebar, grouped by account, with how each can be changed.
+    pub(super) fn list_items(&self) -> Result<Vec<CalendarListItem>> {
+        let mut items = Vec::new();
+        for account in self.store.accounts()? {
+            let group = match account.kind.as_str() {
+                "local" => LOCAL_GROUP.to_string(),
+                // "me · dav.example.com" rather than the address with the username in it.
+                "caldav" => account
+                    .display_name
+                    .clone()
+                    .unwrap_or_else(|| account.address.clone()),
+                _ => account.address.clone(),
+            };
+            for calendar in self.store.calendars_for_account(account.id)? {
+                let kind = CalendarKind::of(&calendar.provider);
+                let error = match kind {
+                    CalendarKind::Subscription => self
+                        .store
+                        .calendar_subscription(calendar.id)?
+                        .and_then(|subscription| subscription.error),
+                    _ => None,
+                };
+                items.push(CalendarListItem {
+                    id: calendar.id,
+                    name: calendar.info.name.unwrap_or_else(|| "Calendar".into()),
+                    color: calendar.info.color.unwrap_or_else(|| "#2c5fb8".into()),
+                    visible: calendar.visible,
+                    event_count: calendar.event_count,
+                    supports_scheduling: calendar.info.supports_scheduling,
+                    swatch: calendar
+                        .swatch
+                        .unwrap_or_else(|| calendar.id.rem_euclid(5) as u8),
+                    read_only: calendar.info.read_only,
+                    kind,
+                    group: group.clone(),
+                    error,
+                });
+            }
+        }
+        Ok(items)
+    }
+
+    /// With no calendar to write to, Calendar still works: it keeps a Personal calendar on this
+    /// computer (C1.2). Returns the calendar made, if one was.
+    pub fn ensure_standalone_calendar(&self, now: i64) -> Result<Option<i64>> {
+        if self
+            .store
+            .all_calendars()?
+            .iter()
+            .any(|calendar| !calendar.info.read_only)
+        {
+            return Ok(None);
+        }
+        self.store
+            .create_local_calendar(STANDALONE_CALENDAR_NAME, Some(1), now)
+            .map(Some)
+    }
+
+    /// Whether the user runs Calendar without an account: nothing connected, but calendars kept
+    /// on this computer. Snail then opens on Calendar rather than the connect screen.
+    pub fn standalone_in_use(&self) -> bool {
+        let no_mail = self.store.accounts().is_ok_and(|accounts| {
+            accounts
+                .iter()
+                .all(|account| matches!(account.kind.as_str(), "local" | "caldav"))
+        });
+        no_mail
+            && self
+                .store
+                .all_calendars()
+                .is_ok_and(|calendars| !calendars.is_empty())
+    }
+
+    pub fn create_calendar(&self, name: &str, swatch: Option<u8>, now: i64) -> Result<i64> {
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("A calendar needs a name.");
+        }
+        self.store.create_local_calendar(name, swatch, now)
+    }
+
+    pub fn rename_calendar(&self, calendar_id: i64, name: &str) -> Result<()> {
+        self.store.rename_calendar(calendar_id, name)
+    }
+
+    pub fn set_calendar_swatch(&self, calendar_id: i64, swatch: u8) -> Result<()> {
+        self.store.set_calendar_swatch(calendar_id, Some(swatch))
+    }
+
+    /// Delete a local calendar or end a subscription.
+    pub fn delete_calendar(&self, calendar_id: i64) -> Result<()> {
+        self.store.delete_local_calendar(calendar_id)
+    }
+
+    /// Subscribe to a calendar address (C1.5), named `name` or as the feed names itself.
+    /// Returns the calendar's id.
+    pub fn subscribe(&self, address: &str, name: Option<&str>, now: i64) -> Result<i64> {
+        let fetcher = self
+            .fetcher
+            .as_ref()
+            .context("Snail has no network client")?;
+        calendar_subscriptions::subscribe(&self.store, fetcher, address, name, now)
+    }
+
+    /// Refresh subscriptions that are due, or all of them with `force`.
+    pub fn refresh_subscriptions(&self, now: i64, force: bool) -> Vec<SubscriptionReport> {
+        match &self.fetcher {
+            Some(fetcher) => calendar_subscriptions::refresh_due(&self.store, fetcher, now, force),
+            None => Vec::new(),
+        }
+    }
+
+    /// Refresh one subscription now.
+    pub fn refresh_subscription(&self, calendar_id: i64, now: i64) -> Result<SubscriptionReport> {
+        let fetcher = self
+            .fetcher
+            .as_ref()
+            .context("Snail has no network client")?;
+        let subscription = self
+            .store
+            .calendar_subscription(calendar_id)?
+            .context("That calendar is not a subscription.")?;
+        Ok(calendar_subscriptions::refresh_one(
+            &self.store,
+            fetcher,
+            &subscription,
+            now,
+        ))
+    }
+
+    fn writable_calendar(&self, calendar_id: i64) -> Result<CalendarRow> {
+        let calendar = self
+            .store
+            .calendar_by_id(calendar_id)?
+            .context("That calendar no longer exists.")?;
+        if calendar.info.read_only {
+            bail!("That calendar is read-only.");
+        }
+        Ok(calendar)
+    }
+
+    /// Put new events into a calendar: straight in for a local one, queued for the provider
+    /// otherwise. The events must already have identities of their own in that calendar, and a
+    /// series' master must come before its occurrences. Returns the stored ids in order.
+    pub(super) fn add_events(
+        &self,
+        calendar: &CalendarRow,
+        events: Vec<CalendarEvent>,
+        now: i64,
+    ) -> Result<Vec<i64>> {
+        let mut ids = Vec::new();
+        for mut event in events {
+            event.raw_ical = Some(serialize_event(&event)?);
+            let id = if calendar.provider == LOCAL_PROVIDER {
+                self.store.put_local_event(calendar.id, &event)?
+            } else {
+                let write = CalendarWrite::Put {
+                    calendar: calendar.info.clone(),
+                    base_etag: None,
+                    event: event.clone(),
+                };
+                self.store.queue_calendar_write(
+                    calendar.account_id,
+                    calendar.id,
+                    &event,
+                    &write,
+                    &format!("event:{}:add", event.remote_id),
+                    now,
+                )?
+            };
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
+    /// Move an event (its whole series) to another calendar, or copy it there (C1.7). A copy
+    /// is a new event: new UID, no attendees, so nobody is invited twice. Returns the new id.
+    pub fn move_event(
+        &self,
+        event_id: i64,
+        target_calendar_id: i64,
+        copy: bool,
+        now: i64,
+    ) -> Result<i64> {
+        let row = self
+            .store
+            .event_by_id(event_id)?
+            .context("That event no longer exists.")?;
+        // An occurrence moves with its series.
+        let row = match &row.event.recurring_event_id {
+            Some(series) => self
+                .store
+                .events_in_calendar(row.calendar_id)?
+                .into_iter()
+                .find(|candidate| {
+                    candidate.event.remote_id == *series
+                        && candidate.event.recurring_event_id.is_none()
+                })
+                .unwrap_or(row),
+            None => row,
+        };
+        if row.calendar_id == target_calendar_id && !copy {
+            return Ok(row.id);
+        }
+        let source = self
+            .store
+            .calendar_by_id(row.calendar_id)?
+            .context("That calendar no longer exists.")?;
+        if !copy && source.info.read_only {
+            bail!("Events in a read-only calendar can only be copied.");
+        }
+        let target = self.writable_calendar(target_calendar_id)?;
+
+        let exceptions = self
+            .store
+            .event_exceptions(row.calendar_id, &row.event.remote_id)?;
+        // Master first, so the occurrences have a series to point at.
+        let mut series = Vec::with_capacity(exceptions.len() + 1);
+        let mut reminders = Vec::with_capacity(exceptions.len() + 1);
+        let mut attendees = Vec::with_capacity(exceptions.len() + 1);
+        for stored in std::iter::once(&row).chain(exceptions.iter()) {
+            let kinds: Vec<ReminderKind> = self
+                .store
+                .reminders_for_event(stored.id)?
+                .into_iter()
+                .map(|reminder| reminder.kind)
+                .collect();
+            let people = if copy {
+                Vec::new()
+            } else {
+                self.store.attendees_for_event(stored.id)?
+            };
+            let mut event = stored.event.clone();
+            event.reminders = kinds.iter().map(calendar_reminder).collect();
+            event.attendees = people.iter().map(calendar_attendee).collect();
+            series.push(event);
+            reminders.push(kinds);
+            attendees.push(people);
+        }
+        fresh_identities(&mut series, copy, now);
+        let ids = self.add_events(&target, series, now)?;
+        for ((id, reminders), attendees) in ids.iter().zip(&reminders).zip(&attendees) {
+            self.store.replace_event_reminders(*id, reminders)?;
+            self.store.replace_event_attendees(*id, attendees)?;
+        }
+        if !copy {
+            self.remove_series(&source, &row, now)?;
+        }
+        ids.first().copied().context("nothing was moved")
+    }
+
+    /// Take a whole series out of a calendar: gone at once from a local one, queued for the
+    /// provider otherwise.
+    fn remove_series(&self, calendar: &CalendarRow, row: &EventRow, now: i64) -> Result<()> {
+        if calendar.provider == LOCAL_PROVIDER {
+            return self.store.delete_local_event(row.id);
+        }
+        let mut hidden = row.event.clone();
+        hidden.status = Some("cancelled".into());
+        let write = CalendarWrite::Delete {
+            calendar: calendar.info.clone(),
+            event: row.event.clone(),
+            base_etag: row.event.etag.clone(),
+        };
+        self.store.queue_calendar_write(
+            calendar.account_id,
+            calendar.id,
+            &hidden,
+            &write,
+            &format!("event:{}:delete:{now}", row.event.remote_id),
+            now,
+        )?;
+        Ok(())
+    }
+
+    /// Delete from a local calendar. A moved occurrence is struck from its series too, or the
+    /// series would show it again at its old time; "this and following" also drops the moved
+    /// occurrences after the cut.
+    pub(super) fn delete_local_occurrence(
+        &self,
+        row: &EventRow,
+        occurrence_start_utc: i64,
+        scope: EventEditScope,
+    ) -> Result<()> {
+        let (master, occurrence) = match &row.event.recurring_event_id {
+            Some(series) => {
+                let master = self
+                    .store
+                    .events_in_calendar(row.calendar_id)?
+                    .into_iter()
+                    .find(|candidate| {
+                        candidate.event.remote_id == *series
+                            && candidate.event.recurring_event_id.is_none()
+                    });
+                let original = row
+                    .event
+                    .original_start
+                    .as_deref()
+                    .and_then(super::original_timestamp)
+                    .unwrap_or(occurrence_start_utc);
+                (master, original)
+            }
+            None => (Some(row.clone()), occurrence_start_utc),
+        };
+        let Some(master) = master else {
+            return self.store.delete_local_event(row.id);
+        };
+        let recurring = master.event.rrule.is_some() || master.event.rdate.is_some();
+        if !recurring || scope == EventEditScope::All {
+            return self.store.delete_local_event(master.id);
+        }
+        if let Some(mut event) = scoped_event_delete(&master.event, occurrence, scope).master {
+            event.raw_ical = Some(serialize_event(&event)?);
+            self.store.put_local_event(master.calendar_id, &event)?;
+        }
+        for exception in self
+            .store
+            .event_exceptions(master.calendar_id, &master.event.remote_id)?
+        {
+            let original = exception
+                .event
+                .original_start
+                .as_deref()
+                .and_then(super::original_timestamp);
+            let gone = match scope {
+                EventEditScope::ThisAndFuture => original.is_some_and(|at| at >= occurrence),
+                _ => original == Some(occurrence),
+            };
+            if gone {
+                self.store.delete_local_event(exception.id)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Read a calendar file to show what it holds before anything is imported (C1.4).
+    pub fn read_import(&self, path: &Path) -> Result<ImportPreview> {
+        let metadata = std::fs::metadata(path)
+            .with_context(|| format!("Snail couldn't open {}", path.display()))?;
+        if metadata.len() > snail_core::ical::MAX_CALENDAR_FILE_BYTES as u64 {
+            bail!("That file is too large to be a calendar.");
+        }
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("Snail couldn't read {}", path.display()))?;
+        let parsed = parse_calendar_file(&String::from_utf8_lossy(&bytes))?;
+        Ok(ImportPreview {
+            path: path.to_path_buf(),
+            parsed,
+        })
+    }
+
+    /// Import a file read with [`Self::read_import`]. Events whose UID the calendar already has
+    /// are skipped, so importing the same file twice adds nothing.
+    pub fn import(
+        &self,
+        preview: &ImportPreview,
+        target: &ImportTarget,
+        now: i64,
+    ) -> Result<ImportReport> {
+        let calendar_id = match target {
+            ImportTarget::Calendar(id) => *id,
+            ImportTarget::NewCalendar(name) => self.create_calendar(name, None, now)?,
+        };
+        let calendar = self.writable_calendar(calendar_id)?;
+        let existing = self.store.calendar_uids(calendar_id)?;
+        let duplicate = |event: &CalendarEvent| {
+            event
+                .ical_uid
+                .as_ref()
+                .is_some_and(|uid| existing.contains(uid))
+        };
+        let duplicates = preview
+            .parsed
+            .events
+            .iter()
+            .filter(|event| event.recurring_event_id.is_none() && duplicate(event))
+            .count();
+        let mut events: Vec<CalendarEvent> = preview
+            .parsed
+            .events
+            .iter()
+            .filter(|event| !duplicate(event))
+            .cloned()
+            .collect();
+        // A series' master goes in before the occurrences that point at it.
+        events.sort_by_key(|event| event.recurring_event_id.is_some());
+        let added = events
+            .iter()
+            .filter(|event| event.recurring_event_id.is_none())
+            .count();
+        if calendar.provider != LOCAL_PROVIDER {
+            // A provider makes its own identities; the UIDs stay so the events stay themselves.
+            fresh_identities(&mut events, false, now);
+        }
+        let reminders: Vec<Vec<ReminderKind>> = events
+            .iter()
+            .map(|event| event.reminders.iter().map(reminder_kind).collect())
+            .collect();
+        let ids = self.add_events(&calendar, events, now)?;
+        for (id, reminders) in ids.iter().zip(&reminders) {
+            self.store.replace_event_reminders(*id, reminders)?;
+        }
+        Ok(ImportReport {
+            calendar_id,
+            added,
+            duplicates,
+            skipped: preview.parsed.skipped,
+        })
+    }
+
+    /// One calendar as an ICS file. Returns how many events it holds.
+    pub fn export_calendar(&self, calendar_id: i64, path: &Path) -> Result<usize> {
+        let (text, count) = self.calendar_ics(calendar_id)?;
+        std::fs::write(path, text)
+            .with_context(|| format!("Snail couldn't write {}", path.display()))?;
+        Ok(count)
+    }
+
+    fn calendar_ics(&self, calendar_id: i64) -> Result<(String, usize)> {
+        let calendar = self
+            .store
+            .calendar_by_id(calendar_id)?
+            .context("That calendar no longer exists.")?;
+        let events: Vec<CalendarEvent> = self
+            .store
+            .events_in_calendar(calendar_id)?
+            .into_iter()
+            .filter(|row| {
+                !row.event
+                    .status
+                    .as_deref()
+                    .is_some_and(|status| status.eq_ignore_ascii_case("cancelled"))
+            })
+            .map(|row| -> Result<CalendarEvent> {
+                let mut event = row.event;
+                event.reminders = self
+                    .store
+                    .reminders_for_event(row.id)?
+                    .iter()
+                    .map(|reminder| calendar_reminder(&reminder.kind))
+                    .collect();
+                event.attendees = self
+                    .store
+                    .attendees_for_event(row.id)?
+                    .iter()
+                    .map(calendar_attendee)
+                    .collect();
+                Ok(event)
+            })
+            .collect::<Result<_>>()?;
+        let count = events
+            .iter()
+            .filter(|event| event.recurring_event_id.is_none())
+            .count();
+        Ok((
+            serialize_calendar(calendar.info.name.as_deref(), &events)?,
+            count,
+        ))
+    }
+
+    /// Everything in Calendar, in files any app can read (C1.8): one ICS file per calendar, and
+    /// reminders as JSON and CSV. Written into a new folder inside `parent`.
+    pub fn export_everything(&self, parent: &Path, now: i64) -> Result<ExportReport> {
+        let stamp = DateTime::<Utc>::from_timestamp(now, 0)
+            .map(|date| date.format("%Y-%m-%d").to_string())
+            .unwrap_or_default();
+        let mut folder = parent.join(format!("Snail calendar export {stamp}"));
+        let mut counter = 2;
+        while folder.exists() {
+            folder = parent.join(format!("Snail calendar export {stamp} ({counter})"));
+            counter += 1;
+        }
+        std::fs::create_dir_all(&folder)
+            .with_context(|| format!("Snail couldn't make {}", folder.display()))?;
+
+        let mut used = HashMap::<String, usize>::new();
+        let mut events = 0;
+        let calendars = self.store.all_calendars()?;
+        for calendar in &calendars {
+            let (text, count) = self.calendar_ics(calendar.id)?;
+            let base = file_name(calendar.info.name.as_deref().unwrap_or("Calendar"));
+            let seen = used.entry(base.to_lowercase()).or_insert(0);
+            *seen += 1;
+            let name = if *seen == 1 {
+                format!("{base}.ics")
+            } else {
+                format!("{base} ({seen}).ics")
+            };
+            std::fs::write(folder.join(name), text)?;
+            events += count;
+        }
+
+        let tasks = self.store.tasks_between(i64::MIN, i64::MAX)?;
+        let exported: Vec<TaskExport> = tasks
+            .iter()
+            .map(|task| TaskExport {
+                title: &task.title,
+                notes: task.notes.as_deref(),
+                due: task.due_utc.and_then(rfc3339),
+                done: task.done,
+                created: rfc3339(task.created_at),
+            })
+            .collect();
+        std::fs::write(
+            folder.join("reminders.json"),
+            serde_json::to_string_pretty(&exported)?,
+        )?;
+        let mut csv = String::from("title,notes,due,done,created\r\n");
+        for task in &exported {
+            csv.push_str(&format!(
+                "{},{},{},{},{}\r\n",
+                csv_field(task.title),
+                csv_field(task.notes.unwrap_or_default()),
+                task.due.as_deref().unwrap_or_default(),
+                task.done,
+                task.created.as_deref().unwrap_or_default(),
+            ));
+        }
+        std::fs::write(folder.join("reminders.csv"), csv)?;
+        Ok(ExportReport {
+            folder,
+            calendars: calendars.len(),
+            events,
+            tasks: tasks.len(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use snail_core::store::Store;
+
+    use snail_ui::calendar::CivilDate;
+
+    use super::*;
+    use crate::calendar_model::EventDraft;
+
+    fn model() -> CalendarModel {
+        CalendarModel::new(Arc::new(Store::open_in_memory().unwrap()))
+    }
+
+    fn draft(calendar_id: i64, title: &str, start: i64) -> EventDraft {
+        EventDraft {
+            event_id: None,
+            occurrence_start_utc: None,
+            calendar_id,
+            title: title.into(),
+            location: String::new(),
+            notes: String::new(),
+            start_utc: start,
+            end_utc: start + 3600,
+            all_day: false,
+            timezone: "Europe/London".into(),
+            rrule: None,
+            reminders: vec![ReminderKind::MinutesBefore(10)],
+            attendees: Vec::new(),
+            scope: EventEditScope::All,
+        }
+    }
+
+    const MONDAY_9AM: i64 = 1_798_189_200; // 2026-12-14 09:00 UTC
+
+    #[test]
+    fn a_new_user_gets_a_personal_calendar_that_saves_without_an_account() {
+        let model = model();
+        let id = model.ensure_standalone_calendar(0).unwrap().unwrap();
+        assert_eq!(model.ensure_standalone_calendar(0).unwrap(), None);
+        let calendars = model.calendars();
+        assert_eq!(calendars.len(), 1);
+        assert_eq!(calendars[0].name, STANDALONE_CALENDAR_NAME);
+        assert_eq!(calendars[0].kind, CalendarKind::Local);
+        assert_eq!(calendars[0].group, LOCAL_GROUP);
+
+        let ids = model
+            .save_event(&draft(id, "Dentist", MONDAY_9AM), 10)
+            .unwrap();
+        // Nothing is queued for a provider: there is none.
+        assert!(model.store.pending_ops(10).unwrap().is_empty());
+        let row = model.store.event_by_id(ids[0]).unwrap().unwrap();
+        assert_eq!(row.event.summary.as_deref(), Some("Dentist"));
+        assert!(row.event.raw_ical.is_some());
+
+        model
+            .delete_event(ids[0], MONDAY_9AM, EventEditScope::All, 20)
+            .unwrap();
+        assert!(model.store.event_by_id(ids[0]).unwrap().is_none());
+    }
+
+    fn occurrences_in(model: &CalendarModel, calendar_id: i64) -> Vec<i64> {
+        let plan = snail_ui::calendar::range_plan(
+            snail_ui::calendar::CalendarView::Month,
+            CivilDate::new(2026, 12, 20).unwrap(),
+        );
+        model
+            .load(plan, "Europe/London")
+            .unwrap()
+            .occurrences
+            .iter()
+            .filter(|occurrence| occurrence.calendar_id == calendar_id)
+            .map(|occurrence| occurrence.occurrence_start_utc)
+            .collect()
+    }
+
+    #[test]
+    fn events_move_and_copy_between_local_calendars() {
+        const WEEK: i64 = 7 * 86_400;
+        let model = model();
+        let home = model.create_calendar("Home", Some(4), 0).unwrap();
+        let work = model.create_calendar("Work", Some(2), 0).unwrap();
+        let mut weekly = draft(home, "Gym", MONDAY_9AM);
+        weekly.rrule = Some("FREQ=WEEKLY;COUNT=4".into());
+        let id = model.save_event(&weekly, 1).unwrap()[0];
+        // Move the second occurrence an hour later: a series with an exception.
+        let mut moved = model
+            .event_details(id, MONDAY_9AM + WEEK)
+            .unwrap()
+            .unwrap()
+            .draft;
+        moved.start_utc += 3600;
+        moved.end_utc += 3600;
+        moved.scope = EventEditScope::This;
+        model.save_event(&moved, 2).unwrap();
+        assert_eq!(model.store.events_in_calendar(home).unwrap().len(), 2);
+        let expected = vec![
+            MONDAY_9AM,
+            MONDAY_9AM + WEEK + 3600,
+            MONDAY_9AM + 2 * WEEK,
+            MONDAY_9AM + 3 * WEEK,
+        ];
+        let mut shown = occurrences_in(&model, home);
+        shown.sort();
+        assert_eq!(shown, expected);
+
+        let copy = model.move_event(id, work, true, 3).unwrap();
+        assert_eq!(model.store.events_in_calendar(home).unwrap().len(), 2);
+        let copied = model.store.events_in_calendar(work).unwrap();
+        assert_eq!(copied.len(), 2);
+        let original_uid = model.store.event_by_id(id).unwrap().unwrap().event.ical_uid;
+        let copy_row = model.store.event_by_id(copy).unwrap().unwrap();
+        assert_ne!(copy_row.event.ical_uid, original_uid);
+        // The copied exception still belongs to the copied series.
+        let mut shown = occurrences_in(&model, work);
+        shown.sort();
+        assert_eq!(shown, expected);
+        assert_eq!(model.store.reminders_for_event(copy).unwrap().len(), 1);
+
+        // Deleting the moved occurrence must not bring back its old time.
+        let exception = copied
+            .iter()
+            .find(|row| row.event.recurring_event_id.is_some())
+            .unwrap();
+        model
+            .delete_event(
+                exception.id,
+                MONDAY_9AM + WEEK + 3600,
+                EventEditScope::This,
+                3,
+            )
+            .unwrap();
+        assert_eq!(occurrences_in(&model, work).len(), 3);
+
+        let moved = model.move_event(id, work, false, 4).unwrap();
+        assert!(model.store.events_in_calendar(home).unwrap().is_empty());
+        assert_eq!(model.store.events_in_calendar(work).unwrap().len(), 3);
+        let moved_row = model.store.event_by_id(moved).unwrap().unwrap();
+        assert_eq!(moved_row.event.ical_uid, original_uid);
+        assert_eq!(occurrences_in(&model, work).len(), 7);
+    }
+
+    #[test]
+    fn export_then_import_is_lossless_and_import_twice_adds_nothing() {
+        let model = model();
+        let home = model.create_calendar("Home", None, 0).unwrap();
+        model
+            .save_event(&draft(home, "Boiler service", MONDAY_9AM), 1)
+            .unwrap();
+        let folder = std::env::temp_dir().join(format!("snail-calendar-test-{}", fresh_id(0)));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("home.ics");
+        assert_eq!(model.export_calendar(home, &file).unwrap(), 1);
+
+        let preview = model.read_import(&file).unwrap();
+        assert_eq!(preview.event_count(), 1);
+        assert_eq!(preview.suggested_name(), "Home");
+        let other = model
+            .import(&preview, &ImportTarget::NewCalendar("Copy".into()), 2)
+            .unwrap();
+        assert_eq!((other.added, other.duplicates), (1, 0));
+        let again = model
+            .import(&preview, &ImportTarget::Calendar(other.calendar_id), 3)
+            .unwrap();
+        assert_eq!((again.added, again.duplicates), (0, 1));
+        let imported = model.store.events_in_calendar(other.calendar_id).unwrap();
+        assert_eq!(imported[0].event.summary.as_deref(), Some("Boiler service"));
+        assert_eq!(imported[0].event.start_utc, Some(MONDAY_9AM));
+        assert_eq!(
+            model
+                .store
+                .reminders_for_event(imported[0].id)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        model
+            .create_task("Renew passport", Some(MONDAY_9AM), 5)
+            .unwrap();
+        let report = model.export_everything(&folder, MONDAY_9AM).unwrap();
+        assert_eq!((report.calendars, report.events, report.tasks), (2, 2, 1));
+        let csv = std::fs::read_to_string(report.folder.join("reminders.csv")).unwrap();
+        assert!(csv.contains("Renew passport"));
+        assert!(report.folder.join("Home.ics").exists());
+        assert!(report.folder.join("Copy.ics").exists());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn subscribed_calendars_are_read_only_but_copyable() {
+        let model = model();
+        let home = model.create_calendar("Home", None, 0).unwrap();
+        let holidays = model
+            .store
+            .create_calendar_subscription("https://example.test/h.ics", "Holidays", 0)
+            .unwrap();
+        let mut event = CalendarEvent {
+            remote_id: "ny@x".into(),
+            ical_uid: Some("ny@x".into()),
+            summary: Some("New Year".into()),
+            start_utc: Some(MONDAY_9AM),
+            end_utc: Some(MONDAY_9AM + 3600),
+            ..Default::default()
+        };
+        event.raw_ical = Some(serialize_event(&event).unwrap());
+        model
+            .store
+            .apply_subscription_events(holidays, &[event], None, None, None, None, 0)
+            .unwrap();
+        let id = model.store.events_in_calendar(holidays).unwrap()[0].id;
+        assert!(
+            model
+                .save_event(&draft(holidays, "x", MONDAY_9AM), 1)
+                .is_err()
+        );
+        assert!(model.move_event(id, home, false, 1).is_err());
+        model.move_event(id, home, true, 1).unwrap();
+        assert_eq!(model.store.events_in_calendar(home).unwrap().len(), 1);
+        assert_eq!(model.store.events_in_calendar(holidays).unwrap().len(), 1);
+    }
+}

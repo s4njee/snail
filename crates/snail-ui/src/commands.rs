@@ -27,6 +27,8 @@ pub enum CommandId {
     Cancel,
     CycleAppearance,
     ToggleDiagnostics,
+    /// E26.3: the Compression window.
+    ShowCompressionActivity,
     ShowMail,
     ShowCalendar,
     ShowSettings,
@@ -419,6 +421,16 @@ pub const COMMANDS: &[Command] = &[
         "Toggle diagnostics",
         "f2",
         menu(MenuGroup::View, 80),
+        Global,
+        Allow,
+        Always
+    ),
+    command!(
+        ShowCompressionActivity,
+        "view.compression",
+        "Show Compression Activity",
+        "cmd-shift-c",
+        menu(MenuGroup::View, 85),
         Global,
         Allow,
         Always

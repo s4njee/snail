@@ -54,6 +54,8 @@ pub enum AuthError {
     TwoFactorMissing,
     /// The Apple Account password changed, revoking every app-specific password (E3.4).
     AppPasswordRevoked,
+    /// A CalDAV server refused the saved password (backlog-calendar C1.6).
+    ServerPasswordRefused,
     /// Network unreachable — not an error state, just retry.
     Network(String),
     /// The system clock is wrong, which breaks OAuth and is otherwise invisible.
@@ -88,6 +90,10 @@ impl AuthError {
             AuthError::TwoFactorMissing =>
                 "Two-factor authentication must be enabled on the Apple Account before \
                  app-specific passwords can be created."
+                    .into(),
+            AuthError::ServerPasswordRefused =>
+                "The calendar server refused the saved password. Remove the account in Settings → \
+                 Accounts and connect it again with the new one."
                     .into(),
             AuthError::AppPasswordRevoked =>
                 "Your Apple Account password changed, which silently revokes every app-specific \
@@ -660,6 +666,19 @@ impl AccountStore {
         format!("icloud:imap-username:{address}")
     }
 
+    pub fn caldav_password_key(address: &str) -> String {
+        format!("caldav:password:{address}")
+    }
+
+    pub fn set_caldav_password(&self, address: &str, password: &str) -> Result<()> {
+        self.secrets
+            .set(&Self::caldav_password_key(address), password)
+    }
+
+    pub fn caldav_password(&self, address: &str) -> Result<Option<String>> {
+        self.secrets.get(&Self::caldav_password_key(address))
+    }
+
     pub fn pgp_passphrase_key(fingerprint: &str) -> String {
         format!("pgp:passphrase:{fingerprint}")
     }
@@ -701,6 +720,7 @@ impl AccountStore {
                     .delete(&Self::icloud_imap_username_key(address));
                 password.and(username)
             }
+            "caldav" => self.secrets.delete(&Self::caldav_password_key(address)),
             _ => Ok(()),
         }
     }

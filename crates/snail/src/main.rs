@@ -19,10 +19,13 @@ use snail_core::store::{NewMessage, ProviderRef, Store};
 use snail_services::auth::GoogleOAuth;
 use std::sync::Arc;
 
+mod archive_cli;
 mod calendar_model;
 mod calendar_view;
 mod commands;
 mod compose;
+mod compression_view;
+mod compression_worker;
 mod dev_overlay;
 mod dock;
 mod feeds_model;
@@ -72,9 +75,24 @@ fn main() {
             Arc::new(Store::open_in_memory().expect("in-memory store"))
         }
     };
+    // New stored mail is written at the chosen zstd level (backlog E20.5).
+    let storage = settings::load_storage(&paths);
+    let compression_level = storage.level();
+    store.cache().set_level(compression_level);
+    store.cache().set_pack_codec(storage.codec.pack_codec());
+    // Pause, CPU use and on-battery for background compression (E26.4, E26.5).
+    snail_core::activity::set_control(settings::load_compression(&paths).control());
 
     // Benchmark and fixture modes never open a window (E0.9, E2.9, E17.1).
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // `snail archive …` looks after the mail archive without a window (E23.10, E23.11).
+    if args.first().map(String::as_str) == Some("archive") {
+        if let Err(error) = archive_cli::run(&store, &args[1..]) {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
     if args.iter().any(|arg| {
         arg == "--generate-fixture"
             || arg == "--bench-store"
@@ -93,6 +111,8 @@ fn main() {
     let test_notification = args.iter().any(|arg| arg == "--test-notification");
     if fixture_mode {
         let store = Store::open(&paths).expect("open the fixture store");
+        store.cache().set_level(compression_level);
+        store.cache().set_pack_codec(storage.codec.pack_codec());
         let count: i64 = store
             .with_db(|conn| {
                 Ok(conn.query_row("SELECT count(*) FROM message", [], |row| row.get(0))?)
@@ -213,6 +233,17 @@ fn main() {
                         ..Default::default()
                     }),
                     app_owns_titlebar_drag: true,
+                    // Wayland has no per-window icon: the compositor finds the desktop entry
+                    // named after the app id (`scripts/install-linux.sh` installs
+                    // `dev.snail.app.desktop`) and shows its icon.
+                    app_id: Some(
+                        if fixture_mode {
+                            "dev.snail.fixture"
+                        } else {
+                            snail_core::paths::APP_ID
+                        }
+                        .into(),
+                    ),
                     ..Default::default()
                 },
                 |window, cx| {

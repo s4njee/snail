@@ -22,6 +22,9 @@ use super::session::{Connection, ImapResult, classify, imap_date, uid_set, with_
 
 /// `sync_state.kind` for IMAP folder cursors; `collection` is the mailbox name.
 pub const STATE_KIND: &str = "imap";
+/// `sync_state.kind` for a folder's complete-history walk (backlog E23.9): `uidvalidity` is the
+/// epoch it walked, and `full_resync_needed` stays set until every older message is stored.
+pub const HISTORY_KIND: &str = "imap-history";
 
 /// Bodies fetched per `UID FETCH`. iCloud has no COMPRESS=DEFLATE (E4.19), so a batch is the raw
 /// size on the wire; twenty keeps one round trip well under the per-command timeout.
@@ -52,6 +55,10 @@ pub struct FolderReport {
     pub more: bool,
     /// This was the folder's first pull (or a full resync).
     pub first: bool,
+    /// Older messages stored by the complete-history walk (E23.9).
+    pub history_inserted: usize,
+    /// The walk has more to fetch than this pass's budget allowed.
+    pub history_more: bool,
 }
 
 /// Sync one folder. `budget` caps how many bodies are fetched (shared across a pass's folders) and
@@ -225,6 +232,94 @@ pub async fn sync_folder(
         ..Default::default()
     })?;
     store.recount_mailbox(folder.id)?;
+    Ok(report)
+}
+
+/// One slice of a folder's complete history (E23.9): every message on the server that is not
+/// stored yet, newest first, up to `budget`. Runs only after the folder's live pull has finished,
+/// so new mail never waits behind old. Resumable: the set still to fetch is recomputed from the
+/// server and the store each time, and a new UIDVALIDITY starts the walk over.
+pub async fn history_slice(
+    conn: &mut Connection,
+    store: &Store,
+    folder: &Folder,
+    budget: &mut usize,
+    progress: &mut dyn FnMut(usize, usize),
+) -> anyhow::Result<FolderReport> {
+    let mut report = FolderReport::default();
+    if *budget == 0 {
+        report.history_more = true;
+        return Ok(report);
+    }
+    let selected = conn.select(&folder.name).await?;
+    let uidvalidity = i64::from(selected.uid_validity.unwrap_or_default());
+    let live_ready = store
+        .get_sync_state(folder.account_id, STATE_KIND, &folder.name)?
+        .is_some_and(|state| !state.full_resync_needed && state.uidvalidity == Some(uidvalidity));
+    if !live_ready {
+        return Ok(report);
+    }
+    let walked = store
+        .get_sync_state(folder.account_id, HISTORY_KIND, &folder.name)?
+        .is_some_and(|state| !state.full_resync_needed && state.uidvalidity == Some(uidvalidity));
+    if walked {
+        return Ok(report);
+    }
+    let held: HashSet<u32> = store
+        .imap_rows(folder.id)?
+        .into_iter()
+        .filter(|row| i64::from(row.uidvalidity) == uidvalidity)
+        .map(|row| row.uid)
+        .collect();
+    let mut older: Vec<u32> = conn
+        .uid_search("ALL")
+        .await?
+        .into_iter()
+        .filter(|uid| !held.contains(uid))
+        .collect();
+    older.sort_unstable_by(|left, right| right.cmp(left));
+    let total = older.len();
+    if older.len() > *budget {
+        older.truncate(*budget);
+        report.history_more = true;
+    }
+    *budget -= older.len();
+    let mut done = 0;
+    for chunk in older.chunks(FETCH_BATCH) {
+        let fetched = conn
+            .uid_fetch(&uid_set(chunk), "(UID FLAGS INTERNALDATE BODY.PEEK[])")
+            .await?;
+        for message in fetched {
+            let Some(raw) = message.body.as_deref() else {
+                continue;
+            };
+            if import(
+                store,
+                folder,
+                uidvalidity as u32,
+                message.uid,
+                raw,
+                !message.seen,
+                message.flagged,
+                message.internal_date,
+            )? {
+                report.history_inserted += 1;
+            }
+        }
+        done += chunk.len();
+        store.recount_mailbox(folder.id)?;
+        progress(done, total);
+    }
+    // Recorded after the slice is stored; finished only when nothing was left over.
+    store.set_sync_state(&SyncState {
+        account_id: folder.account_id,
+        kind: HISTORY_KIND.into(),
+        collection: folder.name.clone(),
+        uidvalidity: Some(uidvalidity),
+        full_resync_needed: report.history_more,
+        last_sync: Some(now()),
+        ..Default::default()
+    })?;
     Ok(report)
 }
 

@@ -341,13 +341,15 @@ impl MailModel {
         snail_core::mime::parse_raw(&self.raw(id)?).ok()
     }
 
-    /// The first account's address, to exclude the user from a reply-all.
+    /// The first mail account's address (not local imports or calendars, nor a calendar-only
+    /// server), to exclude the user from a reply-all.
     pub fn first_account_address(&self) -> Option<String> {
         self.store
             .accounts()
             .ok()?
-            .first()
-            .map(|account| account.address.clone())
+            .into_iter()
+            .find(|account| !matches!(account.kind.as_str(), "local" | "caldav"))
+            .map(|account| account.address)
     }
 
     /// Apply a triage action optimistically and queue it (E8.4). Returns the op id for undo.
@@ -579,7 +581,8 @@ impl MailModel {
         self.store
             .accounts()
             .ok()?
-            .first()
+            .into_iter()
+            .find(|account| !matches!(account.kind.as_str(), "local" | "caldav"))
             .map(|account| account.id)
     }
 

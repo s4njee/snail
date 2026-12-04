@@ -13,7 +13,7 @@ use anyhow::{Result, anyhow};
 use snail_core::providers::{
     Changes, MailProvider, OpOutcome, RawMessage, RemoteOp, TerminalSendError,
 };
-use snail_core::store::{Store, SyncState};
+use snail_core::store::{DamagedMessage, Store, SyncState};
 
 use crate::auth::{AuthError, now_epoch};
 use crate::icloud_imap::ICloudEndpoints;
@@ -26,7 +26,7 @@ use crate::imap::session::{
 use crate::imap::{IdleEvent, IdleWatcher};
 use crate::outbox;
 use crate::smtp::{self, DailyUsage, ICLOUD_LIMITS, Limits, SmtpConfig, SmtpErrorKind};
-use crate::sync::{SyncError, SyncOptions, SyncReport};
+use crate::sync::{RepairReport, SyncError, SyncOptions, SyncReport, repair_with};
 
 /// How long to wait for iCloud to file a sent message itself before Snail appends the copy.
 /// Checked rather than assumed (E4.17): filing it twice gives the user duplicate sent mail, and
@@ -183,7 +183,7 @@ impl ICloudMail {
         });
         let since = now - i64::from(options.backfill_days) * 86_400;
         let mut budget = options.backfill_limit.max(1) * 4;
-        for mailbox in folders {
+        for mailbox in &folders {
             let folder = Folder {
                 id: mailbox.id,
                 account_id: self.account_id,
@@ -227,9 +227,74 @@ impl ICloudMail {
             report.backfilled |= folder_report.first;
             report.backfill_more |= folder_report.more;
         }
+
+        // 4. Last and lowest: older mail for All mail (E23.9), with whatever budget is left
+        // once every folder's new mail is in.
+        if options.history.is_all() {
+            for mailbox in &folders {
+                let folder = Folder {
+                    id: mailbox.id,
+                    account_id: self.account_id,
+                    name: mailbox.name.clone(),
+                };
+                let result = {
+                    let mut slot = self.conn.lock().unwrap();
+                    self.runtime.block_on(async {
+                        let conn = self.open(&mut slot).await?;
+                        folder::history_slice(conn, store, &folder, &mut budget, progress).await
+                    })
+                };
+                match result {
+                    Ok(slice) => {
+                        report.history_inserted += slice.history_inserted;
+                        report.history_more |= slice.history_more;
+                    }
+                    // History is never worth failing the pass over; the next pass resumes.
+                    Err(error) => {
+                        log::warn!("history of {}: {error:#}", mailbox.name);
+                        report.history_more = true;
+                        break;
+                    }
+                }
+            }
+        }
         store.recount_account(self.account_id)?;
         self.backoff.lock().unwrap().succeeded();
         Ok(report)
+    }
+
+    /// Fetch this account's damaged messages again over IMAP, from every folder that holds a
+    /// copy, and rewrite the packs that held them (E23.10). A copy whose UIDVALIDITY has changed
+    /// since it was stored is not fetched; such a message is reported as unrepaired.
+    pub fn repair_damaged(
+        &self,
+        damaged: &[DamagedMessage],
+        now: i64,
+    ) -> Result<RepairReport, SyncError> {
+        let store = self.store.as_ref();
+        repair_with(store, self.account_id, damaged, now, |message| {
+            let ids: Vec<String> = store
+                .imap_copies(self.account_id, &message.hash)
+                .map_err(SyncError::Other)?
+                .into_iter()
+                .map(|(folder, uidvalidity, uid)| encode_id(&folder, uidvalidity, uid))
+                .collect();
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            match self.fetch_raw(&ids) {
+                Ok(fetched) => Ok(fetched.into_iter().map(|raw| raw.bytes).collect()),
+                Err(error) => {
+                    self.drop_connection();
+                    let error = to_sync_error(error);
+                    if matches!(error, SyncError::Auth(_)) {
+                        return Err(error);
+                    }
+                    log::warn!("repair: {}: {error}", message.hash);
+                    Ok(Vec::new())
+                }
+            }
+        })
     }
 
     fn drop_connection(&self) {

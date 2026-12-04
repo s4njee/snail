@@ -37,7 +37,7 @@ use crate::mail_model::{
     YearStats,
 };
 use snail_core::months::{Coverage, YearMonth};
-use crate::onboarding::Onboarding;
+use crate::onboarding::{Onboarding, UseWithoutAccount};
 use crate::settings;
 use crate::settings_model::SettingsModel;
 use crate::settings_view::{SettingsEvent, SettingsWorkspace};
@@ -380,8 +380,12 @@ pub struct Shell {
     mail_unread: i64,
     feeds_unread: i64,
     sync_details_open: bool,
+    /// The archiver icon in the sync footer, and the Compression window when open (E26).
+    archiver: Entity<crate::compression_view::ArchiverIcon>,
+    compression: Option<(Entity<crate::compression_view::CompressionPanel>, Subscription)>,
     /// The connect-an-account flow, alive only while it is on screen (E14.3).
     onboarding: Option<Entity<Onboarding>>,
+    _onboarding_sub: Option<Subscription>,
     /// Marks the open message read after a short dwell (the handoff's ~1s); replacing it cancels.
     mark_read: Option<Task<()>>,
     send_failed: i64,
@@ -504,7 +508,13 @@ impl Shell {
             this.sync_refresh(window, cx);
             cx.notify();
         });
-        let calendar = cx.new(|cx| CalendarWorkspace::new(calendar_model.clone(), cx));
+        let calendar = cx.new(|cx| {
+            let mut calendar = CalendarWorkspace::new(calendar_model.clone(), cx);
+            calendar.set_sync_hub(sync.clone());
+            calendar
+        });
+        // Someone using Calendar without an account starts there, not on the connect screen.
+        let start_in_calendar = calendar_model.standalone_in_use();
         // E21.7: "Mail" in the calendar opens Mail scoped to that month or day.
         let show_mail_sub = cx.subscribe(&calendar, |this, _calendar, show: &ShowMailFor, cx| {
             let Some(month) = YearMonth::new(show.year, show.month) else {
@@ -575,13 +585,26 @@ impl Shell {
         let settings_sub = cx.subscribe_in(
             &settings_workspace,
             window,
-            |this, _settings, event: &SettingsEvent, _window, cx| match event {
+            |this, _settings, event: &SettingsEvent, window, cx| match event {
                 SettingsEvent::AddGoogle => {
                     this.workspace = WorkspaceMode::Mail;
                     this.sync.update(cx, |hub, cx| hub.begin_reconnect(cx));
                     cx.notify();
                 }
                 SettingsEvent::OpenPgpManager => crate::pgp_keys::open(this.mail.clone(), cx),
+                SettingsEvent::AddCalDav => {
+                    this.workspace = WorkspaceMode::Calendar;
+                    this.calendar
+                        .update(cx, |calendar, cx| calendar.open_connect_caldav(window, cx));
+                    cx.notify();
+                }
+                SettingsEvent::ExportCalendars => {
+                    // The result shows under the calendar list.
+                    this.workspace = WorkspaceMode::Calendar;
+                    this.calendar
+                        .update(cx, |calendar, cx| calendar.export_everything(cx));
+                    cx.notify();
+                }
                 SettingsEvent::FeedsChanged => {
                     this.update_badge(cx);
                     this.feeds
@@ -615,7 +638,11 @@ impl Shell {
             _feeds_sub: feeds_sub,
             settings_workspace,
             _settings_sub: settings_sub,
-            workspace: WorkspaceMode::Mail,
+            workspace: if start_in_calendar {
+                WorkspaceMode::Calendar
+            } else {
+                WorkspaceMode::Mail
+            },
             mailboxes: Vec::new(),
             selected_mailbox: 0,
             rows: Arc::new(Vec::new()),
@@ -677,7 +704,10 @@ impl Shell {
             mail_unread: 0,
             feeds_unread: 0,
             sync_details_open: false,
+            archiver: cx.new(crate::compression_view::ArchiverIcon::new),
+            compression: None,
             onboarding: None,
+            _onboarding_sub: None,
             mark_read: None,
             send_failed: 0,
             send_pending: 0,
@@ -714,17 +744,41 @@ impl Shell {
                         shell.open_message(id, window, cx);
                     }
                 }
+                // `=accounts` shows Settings → Accounts (offline history, backlog E20.2).
+                "accounts" => {
+                    shell.workspace = WorkspaceMode::Settings;
+                }
                 "advanced" => {
                     shell.workspace = WorkspaceMode::Settings;
                     shell
                         .settings_workspace
                         .update(cx, |settings, cx| settings.dev_show_advanced(cx));
                 }
+                "storage" => {
+                    shell.workspace = WorkspaceMode::Settings;
+                    shell
+                        .settings_workspace
+                        .update(cx, |settings, cx| settings.dev_show_storage(cx));
+                }
                 "goto" => {
                     shell.execute_command(CommandId::FeedsGoToFeed, window, cx);
                 }
                 _ => {}
             }
+        }
+        // Development: open the Compression window at launch (`SNAIL_OPEN_COMPRESSION=1`, E26).
+        if std::env::var("SNAIL_OPEN_COMPRESSION").is_ok_and(|value| !value.is_empty()) {
+            shell.open_compression(window, cx);
+        }
+        // Development: open Calendar at launch (`SNAIL_OPEN_CALENDAR=1`), optionally with a
+        // sheet: `=new`, `=subscribe`, `=caldav` or `=menu`.
+        if let Ok(value) = std::env::var("SNAIL_OPEN_CALENDAR")
+            && !value.is_empty()
+        {
+            shell.workspace = WorkspaceMode::Calendar;
+            shell
+                .calendar
+                .update(cx, |calendar, cx| calendar.dev_open(&value, window, cx));
         }
         // Development: open a month scope at launch (`SNAIL_OPEN_MONTH=2023-11`, or
         // `2023-11-16` for one day), so the month view can be checked without input.
@@ -865,6 +919,27 @@ impl Shell {
             0
         };
         crate::dock::set_unread(self.mail_unread + extra);
+    }
+
+    /// "Use Calendar on this computer" from the connect screen (backlog-calendar C1.2).
+    fn use_without_account(&mut self, cx: &mut Context<Self>) {
+        self.workspace = WorkspaceMode::Calendar;
+        let model = self.calendar_model.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { model.ensure_standalone_calendar(chrono::Utc::now().timestamp()) });
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = task.await {
+                log::warn!("could not make a local calendar: {error:#}");
+            }
+            this.update(cx, |this, cx| {
+                this.calendar.update(cx, |calendar, cx| calendar.reload(cx));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
     }
 
     fn sync_refresh(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1109,6 +1184,12 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.compression.is_some()
+            && matches!(id, CommandId::Cancel | CommandId::ShowCompressionActivity)
+        {
+            self.close_compression(window, cx);
+            return true;
+        }
         if self.palette_open {
             match id {
                 CommandId::PalettePrevious => self.step_palette(-1, cx),
@@ -1233,6 +1314,7 @@ impl Shell {
                 settings::set(next, cx);
             }
             CommandId::ToggleDiagnostics => self.overlay.toggle(),
+            CommandId::ShowCompressionActivity => self.open_compression(window, cx),
             CommandId::ShowMail => self.workspace = WorkspaceMode::Mail,
             CommandId::ShowCalendar => self.workspace = WorkspaceMode::Calendar,
             CommandId::ShowFeeds => {
@@ -2658,7 +2740,15 @@ impl Shell {
                 Self::sidebar_item(palette, cx, index, mailbox, selected)
             }))
             .child(div().flex_1())
-            .child(self.sync_footer(palette, cx))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .pr_1()
+                    .child(div().flex_1().min_w_0().child(self.sync_footer(palette, cx)))
+                    .child(self.archiver.clone()),
+            )
             .when(self.sync_details_open, |this| {
                 this.child(self.sync_details(palette, cx))
             })
@@ -2703,6 +2793,26 @@ impl Shell {
     }
 
     /// Compact aggregate state; clicking it expands the per-account breakdown (E16.6).
+    /// The Compression window (E26.3), over everything, focused so Esc and the arrows reach it.
+    fn open_compression(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.sync.read(cx).store();
+        let panel = cx.new(|cx| crate::compression_view::CompressionPanel::new(store, cx));
+        let subscription =
+            cx.subscribe_in(&panel, window, |this, _, _: &DismissEvent, window, cx| {
+                this.close_compression(window, cx)
+            });
+        window.focus(&panel.focus_handle(cx), cx);
+        self.compression = Some((panel, subscription));
+        cx.notify();
+    }
+
+    fn close_compression(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.compression.take().is_some() {
+            window.focus(&self.focus, cx);
+            cx.notify();
+        }
+    }
+
     fn sync_footer(&self, palette: &snail_ui::theme::Theme, cx: &mut Context<Self>) -> AnyElement {
         let hub = self.sync.read(cx);
         let status = hub.status().clone();
@@ -5510,14 +5620,22 @@ impl Render for Shell {
         // No account yet, or a reconnect in progress: the connect flow replaces the mailbox.
         let onboarding =
             if self.workspace == WorkspaceMode::Mail && self.sync.read(cx).needs_onboarding() {
-                let hub = self.sync.clone();
-                Some(
-                    self.onboarding
-                        .get_or_insert_with(|| cx.new(|cx| Onboarding::new(hub, window, cx)))
-                        .clone(),
-                )
+                if self.onboarding.is_none() {
+                    let hub = self.sync.clone();
+                    let onboarding = cx.new(|cx| Onboarding::new(hub, window, cx));
+                    // C1.2: no account at all; Calendar works on this computer.
+                    self._onboarding_sub = Some(cx.subscribe(
+                        &onboarding,
+                        |this, _onboarding, _: &UseWithoutAccount, cx| {
+                            this.use_without_account(cx);
+                        },
+                    ));
+                    self.onboarding = Some(onboarding);
+                }
+                self.onboarding.clone()
             } else {
                 self.onboarding = None;
+                self._onboarding_sub = None;
                 None
             };
         let onboarding_open = onboarding.is_some();
@@ -5656,6 +5774,7 @@ impl Render for Shell {
                             | CommandId::Cancel
                             | CommandId::CycleAppearance
                             | CommandId::ToggleDiagnostics
+                            | CommandId::ShowCompressionActivity
                             | CommandId::ShowMail
                             | CommandId::ShowCalendar
                             | CommandId::ShowFeeds
@@ -5743,7 +5862,11 @@ impl Render for Shell {
                 )
             })
             .when_some(move_picker, |this, picker| this.child(picker))
-            .when_some(command_palette, |this, palette| this.child(palette));
+            .when_some(command_palette, |this, palette| this.child(palette))
+            .when_some(
+                self.compression.as_ref().map(|(panel, _)| panel.clone()),
+                |this, panel| this.child(panel),
+            );
         self.mail_draws.push(draw_started.elapsed());
         root
     }

@@ -4,8 +4,11 @@ use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+use snail_core::activity::CpuUse;
+use snail_core::archive::pack::PackCodec;
 use snail_core::paths::Paths;
 use snail_core::settings::SettingsStore;
+use snail_core::store::OfflineHistory;
 
 use crate::style::{self, ThemePref};
 
@@ -331,6 +334,215 @@ pub fn set_account_sync_minutes(address: &str, minutes: u32, cx: &mut App) {
     }
 }
 
+/// How much of each Gmail account is kept offline (backlog E20.1), by account address. Stored
+/// as raw JSON values so one unreadable entry falls back to the default on its own.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct OfflineHistorySection {
+    #[serde(default)]
+    accounts: BTreeMap<String, serde_json::Value>,
+}
+
+pub fn offline_history(address: &str, cx: &App) -> OfflineHistory {
+    offline_history_in(
+        &cx.global::<ThemeSettings>()
+            .0
+            .load::<OfflineHistorySection>("offline-history"),
+        address,
+    )
+}
+
+fn offline_history_in(section: &OfflineHistorySection, address: &str) -> OfflineHistory {
+    section
+        .accounts
+        .get(&sender_key(address))
+        .map(OfflineHistory::from_json)
+        .unwrap_or_default()
+}
+
+pub fn set_offline_history(address: &str, value: OfflineHistory, cx: &mut App) {
+    let store = cx.global::<ThemeSettings>().0.clone();
+    let mut section = store.load::<OfflineHistorySection>("offline-history");
+    match serde_json::to_value(value) {
+        Ok(json) => {
+            section.accounts.insert(sender_key(address), json);
+        }
+        Err(error) => {
+            log::warn!("could not encode offline history: {error}");
+            return;
+        }
+    }
+    if let Err(error) = store.save("offline-history", &section) {
+        log::warn!("could not save offline history: {error}");
+    }
+}
+
+/// How stored mail is compressed (backlog E23.1, E24.3). Tagged by codec; an unknown codec or an
+/// out-of-range level reads as the default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "codec", rename_all = "snake_case")]
+pub enum StorageCodec {
+    Zstd {
+        level: i32,
+    },
+    /// Smallest: xz (LZMA2) for monthly packs only. Loose objects, which are opened most and
+    /// rewritten soonest, stay zstd at the Balanced level.
+    Xz {
+        preset: u32,
+        #[serde(default)]
+        extreme: bool,
+    },
+}
+
+impl StorageCodec {
+    pub const FASTER: Self = Self::Zstd { level: 3 };
+    pub const BALANCED: Self = Self::Zstd {
+        level: snail_core::cache::DEFAULT_LEVEL,
+    };
+    pub const SMALLER: Self = Self::Zstd { level: 19 };
+    pub const SMALLEST: Self = Self::Xz {
+        preset: 9,
+        extreme: false,
+    };
+
+    /// The zstd level loose objects are written at.
+    pub fn loose_level(self) -> i32 {
+        match self {
+            Self::Zstd { level } => level,
+            Self::Xz { .. } => snail_core::cache::DEFAULT_LEVEL,
+        }
+    }
+
+    /// The codec monthly packs are written with.
+    pub fn pack_codec(self) -> PackCodec {
+        match self {
+            Self::Zstd { level } => PackCodec::Zstd { level },
+            Self::Xz { preset, extreme } => PackCodec::Xz { preset, extreme },
+        }
+    }
+
+    pub fn is_valid(self) -> bool {
+        match self {
+            Self::Zstd { level } => (1..=19).contains(&level),
+            Self::Xz { preset, .. } => preset <= 9,
+        }
+    }
+
+    /// The named choice this is, or `None` for Custom. Any xz setting is Smallest.
+    pub fn preset(self) -> Option<&'static str> {
+        match self {
+            Self::FASTER => Some("Faster"),
+            Self::BALANCED => Some("Balanced"),
+            Self::SMALLER => Some("Smaller"),
+            Self::Xz { .. } => Some("Smallest"),
+            _ => None,
+        }
+    }
+}
+
+impl Default for StorageCodec {
+    fn default() -> Self {
+        Self::BALANCED
+    }
+}
+
+/// Settings → Storage (E20.5, E23.1). Balanced (zstd 9) unless changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageSettings {
+    #[serde(default)]
+    pub codec: StorageCodec,
+}
+
+impl StorageSettings {
+    fn checked(self) -> Self {
+        if self.codec.is_valid() {
+            self
+        } else {
+            Self::default()
+        }
+    }
+
+    pub fn level(self) -> i32 {
+        self.codec.loose_level()
+    }
+}
+
+/// Read from the settings directory before the app starts, so the store opens at the right
+/// level.
+pub fn load_storage(paths: &Paths) -> StorageSettings {
+    SettingsStore::new(paths)
+        .load::<StorageSettings>("storage")
+        .checked()
+}
+
+pub fn storage(cx: &App) -> StorageSettings {
+    cx.global::<ThemeSettings>()
+        .0
+        .load::<StorageSettings>("storage")
+        .checked()
+}
+
+pub fn set_storage(value: StorageSettings, cx: &mut App) {
+    let store = cx.global::<ThemeSettings>().0.clone();
+    if let Err(error) = store.save("storage", &value) {
+        log::warn!("could not save storage settings: {error}");
+    }
+}
+
+/// The Compression window's controls (backlog E26.4, E26.5, E26.7), in the `compression`
+/// section. Applied to the background worker as soon as they change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompressionSettings {
+    #[serde(default)]
+    pub cpu: CpuUse,
+    #[serde(default = "default_true")]
+    pub low_on_battery: bool,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub hide_subjects: bool,
+}
+
+impl Default for CompressionSettings {
+    fn default() -> Self {
+        Self {
+            cpu: CpuUse::Balanced,
+            low_on_battery: true,
+            paused: false,
+            hide_subjects: false,
+        }
+    }
+}
+
+impl CompressionSettings {
+    pub fn control(self) -> snail_core::activity::Control {
+        snail_core::activity::Control {
+            paused: self.paused,
+            cpu: self.cpu,
+            low_on_battery: self.low_on_battery,
+        }
+    }
+}
+
+/// Read before the app starts, so the worker begins with the user's controls.
+pub fn load_compression(paths: &Paths) -> CompressionSettings {
+    SettingsStore::new(paths).load::<CompressionSettings>("compression")
+}
+
+pub fn compression(cx: &App) -> CompressionSettings {
+    cx.global::<ThemeSettings>()
+        .0
+        .load::<CompressionSettings>("compression")
+}
+
+/// Save and apply at once: no restart.
+pub fn set_compression(value: CompressionSettings, cx: &mut App) {
+    let store = cx.global::<ThemeSettings>().0.clone();
+    if let Err(error) = store.save("compression", &value) {
+        log::warn!("could not save compression settings: {error}");
+    }
+    snail_core::activity::set_control(value.control());
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PassphrasePolicy {
     #[default]
@@ -402,7 +614,10 @@ pub fn allow_images_from(sender: &str, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReaderSection, sender_key};
+    use super::{
+        OfflineHistory, OfflineHistorySection, ReaderSection, StorageCodec, StorageSettings,
+        offline_history_in, sender_key,
+    };
 
     #[test]
     fn sender_keys_are_case_insensitive_and_trimmed() {
@@ -417,5 +632,63 @@ mod tests {
         };
         let json = serde_json::to_string(&value).unwrap();
         assert_eq!(serde_json::from_str::<ReaderSection>(&json).unwrap(), value);
+    }
+
+    #[test]
+    fn offline_history_is_per_account_and_defaults_to_thirty_days() {
+        // Missing section, valid entries, and an unreadable one (E20.1).
+        let section: OfflineHistorySection = serde_json::from_str(
+            r#"{"accounts": {"me@gmail.com": "all", "work@x.com": "forever",
+                             "old@x.com": {"recent_days": 90}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            offline_history_in(&section, " Me@Gmail.com"),
+            OfflineHistory::All
+        );
+        assert_eq!(
+            offline_history_in(&section, "work@x.com"),
+            OfflineHistory::RecentDays(30)
+        );
+        assert_eq!(
+            offline_history_in(&section, "old@x.com"),
+            OfflineHistory::RecentDays(90)
+        );
+        assert_eq!(
+            offline_history_in(&OfflineHistorySection::default(), "new@x.com"),
+            OfflineHistory::RecentDays(30)
+        );
+        assert_eq!(
+            serde_json::from_str::<StorageSettings>("{}").unwrap(),
+            StorageSettings::default()
+        );
+        assert_eq!(StorageSettings::default().level(), 9);
+        let custom: StorageSettings =
+            serde_json::from_str(r#"{"codec":{"codec":"zstd","level":12}}"#).unwrap();
+        assert_eq!((custom.level(), custom.codec.preset()), (12, None));
+        assert_eq!(StorageCodec::SMALLER.preset(), Some("Smaller"));
+        // Out of range, or a codec this build does not know: the default.
+        let wild: StorageSettings =
+            serde_json::from_str(r#"{"codec":{"codec":"zstd","level":99}}"#).unwrap();
+        assert_eq!(wild.checked(), StorageSettings::default());
+        let xz: StorageSettings =
+            serde_json::from_str(r#"{"codec":{"codec":"xz","preset":7}}"#).unwrap();
+        assert_eq!(
+            (xz.level(), xz.codec.pack_codec(), xz.codec.preset()),
+            (
+                9,
+                snail_core::archive::pack::PackCodec::Xz {
+                    preset: 7,
+                    extreme: false
+                },
+                Some("Smallest")
+            )
+        );
+        let wild: StorageSettings =
+            serde_json::from_str(r#"{"codec":{"codec":"xz","preset":12}}"#).unwrap();
+        assert_eq!(wild.checked(), StorageSettings::default());
+        assert!(
+            serde_json::from_str::<StorageSettings>(r#"{"codec":{"codec":"brotli"}}"#).is_err()
+        );
     }
 }

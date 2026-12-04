@@ -7,6 +7,7 @@ Recorded results, with the machine, the fixture and the command. Budgets live in
 | Machine | Details |
 |---|---|
 | Mac | Apple Silicon, macOS 26.5, Rust 1.97.1 |
+| Linux | AMD Ryzen 9 7900X (12 cores, 24 threads), CachyOS (kernel 7.3), Rust 1.98.1 |
 
 ## E2.9 / E0.9 — store, 2026-09-21
 
@@ -65,3 +66,35 @@ real account: **150/150 inserted, Inbox 149 (113 unread), Sent 1, 148 threads**.
 correctly classified retryable. The first version aborted; it now retries with exponential backoff
 (1s → 32s) and the re-run completed. The per-user quota is shared with the user's phone (E16.4), so
 this is the normal case, not an exception.
+
+## E26.6 — CPU use levels, 2026-12-04
+
+Machine: Linux. Corpus: 4,000 pre-E20 messages of about 40 KB of mail-like text (160 MB),
+rewritten by the object migration at each level the way the background worker does it: worker
+threads per level, background priority (`SCHED_IDLE`), and Low's duty cycle. Meanwhile the main
+thread opens a stored message every 50 ms. CPU share is the process's user + system time over
+wall time (`getrusage`), so 100% is one core. The E20 500k benchmark was running at about 20%
+of one core at the same time.
+
+Command: `cargo test --release -p snail-core --test e26_cpu -- --ignored --nocapture`
+
+| Level | Workers | Wall | CPU share | Throughput | Open p50 / p95 |
+|---|---|---|---|---|---|
+| Low | 1 | 10.5 s | **25%** | 15.6 MB/s | 0.06 / 0.11 ms |
+| Balanced | 1 | 2.9 s | 94% | 57.3 MB/s | 0.06 / 0.11 ms |
+| Fast | 12 | 0.4 s | 796% | 408.6 MB/s | 0.05 / 0.07 ms |
+| Maximum | 24 | 0.3 s | 1601% | 648.2 MB/s | 0.04 / 0.04 ms |
+
+**Findings:**
+
+- **Low holds its target.** The duty cycle rests 3*t* after a batch that used *t* of thread CPU
+  time, which keeps Low at exactly a quarter of a core. A fixed `max % of CPU` slider would hold
+  the same way, so E26's slider stays an option rather than a need.
+- **Balanced uses one core when it is free.** Opening a message during the rewrite takes the
+  same time at every level, because the files are in the page cache and the worker runs at idle
+  priority. These are opens from a warm cache: the E20.11 foreground numbers on a full mailbox
+  are still to come with the 500k run.
+- **Fast and Maximum scale.** On this corpus the runs are too short to show the ceiling: 12
+  workers reached 8 cores, and 24 reached 16. Each round of the migration spawns its workers
+  afresh, which costs little next to the compression.
+

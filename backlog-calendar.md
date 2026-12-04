@@ -132,32 +132,71 @@ reminders can be dragged onto the line, or scheduled with a key (C5.4).
 `task.account_id`), so a person with no Google or iCloud account has an empty, read-only
 Calendar.
 
-- [ ] **C1.1 — Local calendars.** An "On this computer" source with any number of calendars the
+- [x] **C1.1 — Local calendars.** An "On this computer" source with any number of calendars the
       user creates, renames, recolours and deletes. Events in them have every feature synced
       events have: recurrence, alerts, the editor and drag to move. Stored like synced calendars,
       with a local provider whose writes never leave the machine.
-- [ ] **C1.2 — First run without mail.** Opening Snail with no account offers *Use Calendar on
+      *(Done. Local calendars hang off a hidden `kind='local'` account, "On this computer";
+      provider `local`, written straight to the store with no pending op
+      (`store/calendars.rs`). New calendar and per-calendar sheet (right-click or ⋯) in
+      `calendar_view/manage.rs`; events get recurrence, alerts and the editor like synced
+      ones. Reminders now live on the local account too, so they work without any account.)*
+- [x] **C1.2 — First run without mail.** Opening Snail with no account offers *Use Calendar on
       this computer* as well as *Add an account*, and lands in Calendar with a local "Personal"
       calendar ready. Mail shows a calm empty state, not an error.
+      *(Done. The connect screen has a *No account* card; *Use Calendar on this computer*
+      makes "Personal" and opens Calendar, and Snail opens on Calendar from then on while no
+      mail account exists. Adding the first event with no writable calendar also makes
+      "Personal". Mail still shows the connect screen, which is the calm state.)*
 - [ ] **C1.3 — Create, rename and recolour calendars where the provider allows.** Google allows
       all three. iCloud creation stays out (E11.19), but renaming and recolouring are tried and,
       if refused, kept as a local display override.
+      *(Partly done. Any calendar can be renamed and given one of the five theme colours;
+      local and subscribed calendars take the new name, provider calendars keep it as a local
+      display override (`calendar.display_name`, `calendar.swatch`, migration v15). Not done:
+      writing the name or colour back to Google or iCloud, and creating calendars on Google.)*
 - [ ] **C1.4 — Import and export ICS.** Import a `.ics` file (or several events from one) into
       a chosen calendar, with a preview and duplicate detection by `UID`. Export a calendar or a
       date range to `.ics`. Opening a `.ics` from the file manager or a mail attachment offers
       the same import.
-- [ ] **C1.5 — Subscribe to a calendar URL.** `webcal://` and `https://` ICS feeds (public
+      *(Partly done. Import from the sidebar's + menu: preview (event count, unreadable
+      events), pick a calendar or a new one named after the file, duplicates skipped by `UID`;
+      moved occurrences keep their series. Export a whole calendar from its sheet. Round trip
+      tested. Not done: exporting a date range, and opening an `.ics` from the file manager or
+      a mail attachment.)*
+- [x] **C1.5 — Subscribe to a calendar URL.** `webcal://` and `https://` ICS feeds (public
       holidays, sports fixtures, school terms, a shared team calendar), read-only, refreshed on
       the feed's own `REFRESH-INTERVAL` or daily, with the same polite fetching as Feeds (ETag,
       backoff). A short built-in list of holiday calendars by country.
+      *(Done. `snail-services/src/calendar_subscriptions.rs` with the Feeds fetcher
+      (conditional GET, Retry-After; a failure waits 6 h and keeps the old events).
+      `REFRESH-INTERVAL`/`X-PUBLISHED-TTL` honoured, at least hourly, daily by default,
+      checked every 15 min. Eleven holiday calendars (GOV.UK plus Google's public ones), each
+      checked to answer and three parsed. Checked live in the app with GOV.UK's bank
+      holidays.)*
 - [ ] **C1.6 — Any CalDAV server.** The iCloud CalDAV code (E11.12–E11.18) is generic RFC 4791
       with iCloud quirks. Expose it as *Other CalDAV account* with server URL, username and
       password, and test against Fastmail, Nextcloud and Radicale.
-- [ ] **C1.7 — Move and copy events between calendars**, including from a synced calendar to a
+      *(Built, not yet tested against a live server. *Connect a CalDAV server…* in Calendar's
+      + menu and Settings → Accounts; account kind `caldav`, the address is the server with
+      the username in it, the password in the keychain
+      (`snail-services/src/caldav_account.rs`). Discovery tries a given path (Nextcloud's
+      `/remote.php/dav/`) before `/.well-known/caldav`. Calendars sync in the normal pass; a
+      refused password shows as needs sign-in. Still to do: try Fastmail, Nextcloud and
+      Radicale (Radicale needs HTTPS in front, since Snail refuses plain http).)*
+- [x] **C1.7 — Move and copy events between calendars**, including from a synced calendar to a
       local one and back, through the editor's calendar picker and by drag onto a sidebar
       calendar.
-- [ ] **C1.8 — Data stays the user's.** *Export everything* writes all calendars as ICS and all
+      *(Done. Changing the calendar in the editor moves the event; dropping an event from the
+      grid onto a sidebar calendar moves it, and with Alt held copies it. The whole series
+      moves with its moved occurrences; a copy gets a new UID and no attendees, so nobody is
+      invited twice. Read-only calendars can be copied from, not moved from. Moves to or from
+      Google and iCloud are queued like any edit; a series with moved occurrences going to a
+      provider is untested.)*
+- [x] **C1.8 — Data stays the user's.** *Export everything* writes all calendars as ICS and all
       reminders as JSON and CSV, so leaving Snail is easy.
+      *(Done. Settings → Advanced → *Export calendars and reminders*: a new folder with one
+      `.ics` per calendar plus `reminders.json` and `reminders.csv`.)*
 
 ## C2 — Everyday calendar polish · **M1**
 

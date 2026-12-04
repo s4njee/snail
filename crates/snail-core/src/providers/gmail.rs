@@ -216,7 +216,10 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 use super::{Changes, LabelChange, MailProvider, OpOutcome, RawMessage, RemoteOp};
 use crate::mime;
-use crate::store::{NewMessage, ProviderRef, Store, SyncState};
+use crate::store::{
+    HistoryBackfill, HistoryStatus, HistoryStepReport, NewMessage, PauseReason, ProviderRef, Store,
+    SyncState,
+};
 
 /// Supplies the current access token; refreshed elsewhere (E3.3).
 pub trait TokenSource: Send + Sync {
@@ -464,6 +467,177 @@ struct BackfillCursor {
     next_page_token: Option<String>,
     processed: usize,
     discovered: usize,
+}
+
+/// What the historical download needs from Gmail, so its state machine can be tested without
+/// the network.
+pub trait HistorySource {
+    /// Gmail's current history id.
+    fn head(&self) -> Result<Option<u64>>;
+    fn list(&self, query: &str, page_token: Option<&str>) -> Result<MessageList>;
+    /// Fetch and store these ids (none of them stored yet); returns how many were inserted.
+    fn import(
+        &self,
+        store: &Store,
+        account_id: i64,
+        ids: &[String],
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<usize>;
+}
+
+impl HistorySource for GmailClient {
+    fn head(&self) -> Result<Option<u64>> {
+        Ok(self.profile()?.history_id)
+    }
+
+    fn list(&self, query: &str, page_token: Option<&str>) -> Result<MessageList> {
+        self.list_ids(query, page_token)
+    }
+
+    fn import(
+        &self,
+        store: &Store,
+        account_id: i64,
+        ids: &[String],
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<usize> {
+        self.import_ids(store, account_id, None, ids, progress)
+    }
+}
+
+/// One durable slice of the historical download: list a page when the last one is used up,
+/// fetch up to `limit` of its ids newest first, and save the cursor. A changed `query` starts a
+/// fresh enumeration (stored ids are skipped, not fetched again). Paused, complete and failed
+/// jobs do nothing until resumed. Low disk (`disk`) pauses before anything is written.
+pub fn history_step_with(
+    source: &dyn HistorySource,
+    store: &Store,
+    account_id: i64,
+    query: &str,
+    limit: usize,
+    disk: Option<crate::disk::DiskSpace>,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<HistoryStepReport> {
+    let now = now_epoch();
+    let mut state = match store.history_backfill(account_id)? {
+        Some(state) if state.query == query => state,
+        _ => HistoryBackfill::fresh(query, now),
+    };
+    if state.status != HistoryStatus::Running {
+        return Ok(HistoryStepReport {
+            status: state.status,
+            ..Default::default()
+        });
+    }
+    if let Some(disk) = disk.filter(crate::disk::DiskSpace::is_low) {
+        state.status = HistoryStatus::Paused;
+        state.pause_reason = Some(PauseReason::LowDisk);
+        state.last_error = Some(format!(
+            "Paused: only {} MB free on this disk; Snail stops below {} MB",
+            disk.available / 1_000_000,
+            crate::disk::floor_bytes(disk.total) / 1_000_000
+        ));
+        state.updated_at = Some(now);
+        store.set_history_backfill(account_id, &state)?;
+        return Ok(HistoryStepReport {
+            status: state.status,
+            ..Default::default()
+        });
+    }
+
+    let result = history_slice(source, store, account_id, &mut state, limit, progress);
+    state.updated_at = Some(now_epoch());
+    match result {
+        Ok(inserted) => {
+            state.last_error = None;
+            if state.exhausted() {
+                state.status = HistoryStatus::Complete;
+                state.completed_at = state.updated_at;
+            }
+            store.set_history_backfill(account_id, &state)?;
+            Ok(HistoryStepReport {
+                inserted,
+                more: state.status == HistoryStatus::Running,
+                status: state.status,
+            })
+        }
+        Err(error) => {
+            match error.downcast_ref::<GmailError>().map(|error| error.kind) {
+                // A page token Gmail no longer honours: list again from the top. Stored mail is
+                // skipped, so this costs list calls, not downloads.
+                Some(ApiError::HistoryExpired) if state.listed && state.pending_ids.is_empty() => {
+                    state.listed = false;
+                    state.next_page_token = None;
+                }
+                Some(ApiError::WorkspaceBlocked | ApiError::Other) => {
+                    state.status = HistoryStatus::Failed;
+                }
+                _ => {}
+            }
+            state.last_error = Some(format!("{error:#}"));
+            store.set_history_backfill(account_id, &state)?;
+            Err(error)
+        }
+    }
+}
+
+fn history_slice(
+    source: &dyn HistorySource,
+    store: &Store,
+    account_id: i64,
+    state: &mut HistoryBackfill,
+    limit: usize,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<usize> {
+    if !state.listed {
+        let head = source.head()?;
+        let page = source.list(&state.query, None)?;
+        state.head_history_id = state.head_history_id.or(head);
+        state.estimate = page.estimate;
+        state.discovered += page.ids.len() as u64;
+        state.pending_ids = page.ids;
+        state.next_page_token = page.next_page_token;
+        state.listed = true;
+    } else if state.pending_ids.is_empty()
+        && let Some(token) = state.next_page_token.clone()
+    {
+        let page = source.list(&state.query, Some(&token))?;
+        state.discovered += page.ids.len() as u64;
+        state.pending_ids = page.ids;
+        state.next_page_token = page.next_page_token;
+    }
+
+    let take = limit.max(1).min(state.pending_ids.len());
+    let ids = state.pending_ids[..take].to_vec();
+    let mut wanted = Vec::with_capacity(ids.len());
+    for id in &ids {
+        if !wanted.contains(id) && !store.gmail_message_exists(account_id, id)? {
+            wanted.push(id.clone());
+        }
+    }
+    let skipped = (take - wanted.len()) as u64;
+    let base = state.processed + skipped;
+    let total = state.total();
+    let inserted = source.import(store, account_id, &wanted, &mut |done, _| {
+        progress((base + done as u64) as usize, total as usize)
+    })?;
+    for id in &wanted {
+        match store.gmail_raw_hash(account_id, id)? {
+            Some(hash) => {
+                state.downloaded += 1;
+                if let Ok(stat) = crate::cache::object_stat(&store.cache().path(&hash)) {
+                    state.logical_bytes += stat.logical;
+                    state.physical_bytes += stat.physical;
+                }
+            }
+            None => state.vanished += 1,
+        }
+    }
+    state.skipped += skipped;
+    state.processed += take as u64;
+    state.pending_ids.drain(..take);
+    progress(state.processed as usize, state.total() as usize);
+    Ok(inserted)
 }
 
 /// Gmail's per-user budget under the quota model in force since 2026-05-01 (plan.md §6.5).
@@ -974,6 +1148,20 @@ impl GmailClient {
         })
     }
 
+    /// One slice of the complete-history download (backlog E20.3, E20.4). Runs only after the
+    /// live cursor exists, as its own job with its own state: see [`history_step_with`].
+    pub fn history_step(
+        &self,
+        store: &Store,
+        account_id: i64,
+        query: &str,
+        limit: usize,
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<HistoryStepReport> {
+        let disk = crate::disk::space(store.cache().root());
+        history_step_with(self, store, account_id, query, limit, disk, progress)
+    }
+
     /// Fetch and insert every id not already stored, [`FETCH_BATCH`] at a time in parallel, in
     /// the order given. A message that is gone by the time it is fetched (404) is skipped; any
     /// other failure aborts, so the caller does not commit a cursor past a message it never got.
@@ -1373,6 +1561,247 @@ mod tests {
              Message-ID: <{message_id}>\r\nDate: Mon, 21 Sep 2026 09:00:00 +0000\r\n\r\nhello\r\n"
         )
         .into_bytes()
+    }
+
+    /// Gmail for the historical download: numbered pages of ids, some gone by fetch time, and
+    /// a switch to fail the next call.
+    struct FakeHistory {
+        pages: Vec<Vec<String>>,
+        gone: Vec<String>,
+        fail_next: std::sync::Mutex<Option<GmailError>>,
+        lists: std::sync::atomic::AtomicUsize,
+        fetched: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl FakeHistory {
+        fn new(pages: &[&[&str]]) -> Self {
+            Self {
+                pages: pages
+                    .iter()
+                    .map(|page| page.iter().map(|id| id.to_string()).collect())
+                    .collect(),
+                gone: Vec::new(),
+                fail_next: std::sync::Mutex::new(None),
+                lists: Default::default(),
+                fetched: Default::default(),
+            }
+        }
+
+        fn fail_with(&self, kind: ApiError, status: u16) {
+            *self.fail_next.lock().unwrap() = Some(GmailError {
+                kind,
+                status,
+                message: "boom".into(),
+            });
+        }
+
+        fn check(&self) -> Result<()> {
+            match self.fail_next.lock().unwrap().take() {
+                Some(error) => Err(error.into()),
+                None => Ok(()),
+            }
+        }
+    }
+
+    impl HistorySource for FakeHistory {
+        fn head(&self) -> Result<Option<u64>> {
+            Ok(Some(777))
+        }
+
+        fn list(&self, _query: &str, page_token: Option<&str>) -> Result<MessageList> {
+            self.check()?;
+            self.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let index: usize = page_token.map_or(0, |token| token[1..].parse().unwrap());
+            Ok(MessageList {
+                ids: self.pages[index].clone(),
+                next_page_token: (index + 1 < self.pages.len()).then(|| format!("p{}", index + 1)),
+                estimate: Some(self.pages.iter().map(Vec::len).sum::<usize>() as u64),
+            })
+        }
+
+        fn import(
+            &self,
+            store: &Store,
+            account_id: i64,
+            ids: &[String],
+            progress: &mut dyn FnMut(usize, usize),
+        ) -> Result<usize> {
+            self.check()?;
+            let mut inserted = 0;
+            for (index, id) in ids.iter().enumerate() {
+                if self.gone.contains(id) {
+                    continue;
+                }
+                self.fetched.lock().unwrap().push(id.clone());
+                let body = raw(&format!("message {id}"), &format!("{id}@x"));
+                if import_message(store, account_id, None, id, &meta(id, &["INBOX"]), &body)? {
+                    inserted += 1;
+                }
+                progress(index + 1, ids.len());
+            }
+            Ok(inserted)
+        }
+    }
+
+    fn step(fake: &FakeHistory, store: &Store, account: i64, query: &str) -> HistoryStepReport {
+        history_step_with(fake, store, account, query, 2, None, &mut |_, _| {}).unwrap()
+    }
+
+    #[test]
+    fn history_pages_through_everything_and_completes() {
+        let store = Store::open_in_memory().unwrap();
+        let account = store
+            .insert_account("gmail", "me@example.com", None, 0)
+            .unwrap();
+        let mut fake = FakeHistory::new(&[&["m5", "m4", "m3"], &["m2", "m1"]]);
+        fake.gone = vec!["m2".into()];
+        // Recent mail the live sync already has is skipped, not fetched.
+        import_message(
+            &store,
+            account,
+            None,
+            "m4",
+            &meta("m4", &["INBOX"]),
+            &raw("m4", "m4@x"),
+        )
+        .unwrap();
+
+        let mut reports = Vec::new();
+        for _ in 0..10 {
+            let report = step(&fake, &store, account, "-in:chats");
+            reports.push(report.clone());
+            if !report.more {
+                break;
+            }
+        }
+        assert_eq!(reports.last().unwrap().status, HistoryStatus::Complete);
+        assert_eq!(fake.lists.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            *fake.fetched.lock().unwrap(),
+            ["m5", "m3", "m1"],
+            "newest first"
+        );
+        let state = store.history_backfill(account).unwrap().unwrap();
+        assert_eq!(
+            (
+                state.discovered,
+                state.processed,
+                state.downloaded,
+                state.skipped,
+                state.vanished
+            ),
+            (5, 5, 3, 1, 1)
+        );
+        assert_eq!(state.head_history_id, Some(777));
+        assert!(state.logical_bytes > 0 && state.physical_bytes > 0);
+        assert!(state.completed_at.is_some());
+        assert_eq!(
+            store.get_sync_state(account, "gmail", "").unwrap(),
+            None,
+            "live untouched"
+        );
+        // Complete stays complete.
+        assert_eq!(
+            step(&fake, &store, account, "-in:chats").status,
+            HistoryStatus::Complete
+        );
+    }
+
+    #[test]
+    fn history_survives_failures_restarts_and_query_changes() {
+        let store = Store::open_in_memory().unwrap();
+        let account = store
+            .insert_account("gmail", "me@example.com", None, 0)
+            .unwrap();
+        let fake = FakeHistory::new(&[&["a3", "a2"], &["a1"]]);
+        assert!(step(&fake, &store, account, "q1").more);
+
+        // A throttled fetch keeps the slice and the cursor, and records the error.
+        fake.fail_with(ApiError::Retryable, 429);
+        let run = |fake: &FakeHistory| {
+            history_step_with(fake, &store, account, "q1", 2, None, &mut |_, _| {})
+        };
+        assert!(run(&fake).is_err());
+        let state = store.history_backfill(account).unwrap().unwrap();
+        assert_eq!(state.status, HistoryStatus::Running);
+        assert!(state.pending_ids.is_empty(), "the first page is used up");
+        assert!(state.last_error.is_some());
+        assert_eq!(
+            state.next_page_token.as_deref(),
+            Some("p1"),
+            "the token is not lost"
+        );
+
+        // An expired page token lists again from the top; stored mail is skipped.
+        fake.fail_with(ApiError::HistoryExpired, 404);
+        assert!(run(&fake).is_err());
+        assert!(!store.history_backfill(account).unwrap().unwrap().listed);
+        while step(&fake, &store, account, "q1").more {}
+        assert_eq!(
+            *fake.fetched.lock().unwrap(),
+            ["a3", "a2", "a1"],
+            "nothing twice"
+        );
+
+        // Pause holds; resume continues.
+        let fresh = FakeHistory::new(&[&["b2", "b1"], &["b0"]]);
+        assert!(
+            step(&fresh, &store, account, "q2").more,
+            "a new query starts over"
+        );
+        store.set_history_paused(account, true, 1).unwrap();
+        let paused = step(&fresh, &store, account, "q2");
+        assert_eq!((paused.status, paused.more), (HistoryStatus::Paused, false));
+        store.set_history_paused(account, false, 2).unwrap();
+        while step(&fresh, &store, account, "q2").more {}
+        assert_eq!(*fresh.fetched.lock().unwrap(), ["b2", "b1", "b0"]);
+
+        // A refused query fails until Retry.
+        let refused = FakeHistory::new(&[&["c1"]]);
+        refused.fail_with(ApiError::Other, 400);
+        assert!(
+            history_step_with(&refused, &store, account, "q3", 2, None, &mut |_, _| {}).is_err()
+        );
+        assert_eq!(
+            step(&refused, &store, account, "q3").status,
+            HistoryStatus::Failed
+        );
+        store.set_history_paused(account, false, 3).unwrap();
+        assert_eq!(
+            step(&refused, &store, account, "q3").status,
+            HistoryStatus::Complete
+        );
+    }
+
+    #[test]
+    fn history_pauses_on_low_disk_until_resumed() {
+        let store = Store::open_in_memory().unwrap();
+        let account = store
+            .insert_account("gmail", "me@example.com", None, 0)
+            .unwrap();
+        let fake = FakeHistory::new(&[&["m1"]]);
+        let gib = 1024 * 1024 * 1024;
+        let low = crate::disk::DiskSpace {
+            available: gib,
+            total: 500 * gib,
+        };
+        let report =
+            history_step_with(&fake, &store, account, "q", 2, Some(low), &mut |_, _| {}).unwrap();
+        assert_eq!(report.status, HistoryStatus::Paused);
+        let state = store.history_backfill(account).unwrap().unwrap();
+        assert_eq!(state.pause_reason, Some(PauseReason::LowDisk));
+        assert!(state.last_error.unwrap().contains("free"));
+        assert!(fake.fetched.lock().unwrap().is_empty(), "nothing written");
+        // Space freed is not enough on its own: the user resumes.
+        assert_eq!(
+            step(&fake, &store, account, "q").status,
+            HistoryStatus::Paused
+        );
+        store.set_history_paused(account, false, 1).unwrap();
+        assert_eq!(
+            step(&fake, &store, account, "q").status,
+            HistoryStatus::Complete
+        );
     }
 
     fn meta(id: &str, labels: &[&str]) -> MessageMeta {

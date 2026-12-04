@@ -17,3 +17,10 @@ path = "fuzz_targets/pgp_parse.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "pack_read"
+path = "fuzz_targets/pack_read.rs"
+test = false
+doc = false
+bench = false

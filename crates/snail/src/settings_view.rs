@@ -1,5 +1,8 @@
 //! In-window Settings workspace (plan.md E14): a 236px navigation rail and card-and-row panes.
 
+mod storage;
+
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -13,10 +16,14 @@ use snail_ui::text::{Family, TextRole};
 use crate::feeds_model::{FeedMute, FeedsModel, MuteAction};
 use crate::settings::{self, FeedsSettings, GeneralSettings, PassphrasePolicy, PgpSettings};
 use crate::settings_model::{
-    CollectionKind, SettingsAccount, SettingsCollection, SettingsModel, StorageSnapshot,
+    CollectionKind, ObjectSnapshot, OfflineSnapshot, SettingsAccount, SettingsCollection,
+    SettingsModel, StorageSnapshot,
 };
 use crate::style::{self, ThemePref};
 use crate::sync_model::{SyncHub, SyncStatus};
+use snail_core::store::{
+    HistoryBackfill, HistoryStatus, OfflineHistory, PauseReason, StorageTotals,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pane {
@@ -27,11 +34,12 @@ enum Pane {
     Appearance,
     Feeds,
     Keyboard,
+    Storage,
     Advanced,
 }
 
 impl Pane {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Accounts,
         Self::General,
         Self::Signature,
@@ -39,6 +47,7 @@ impl Pane {
         Self::Appearance,
         Self::Feeds,
         Self::Keyboard,
+        Self::Storage,
         Self::Advanced,
     ];
 
@@ -51,6 +60,7 @@ impl Pane {
             Self::Appearance => "Appearance",
             Self::Feeds => "Feeds",
             Self::Keyboard => "Keyboard",
+            Self::Storage => "Storage",
             Self::Advanced => "Advanced",
         }
     }
@@ -64,16 +74,21 @@ impl Pane {
             Self::Appearance => "Choose how Snail follows the desktop appearance.",
             Self::Feeds => "News, blogs and podcasts, read like mail.",
             Self::Keyboard => "Every binding comes from Snail’s command catalogue.",
-            Self::Advanced => "Storage, recovery and diagnostics.",
+            Self::Storage => "Your mail, compressed on this computer, for as long as you keep it.",
+            Self::Advanced => "Recovery and diagnostics.",
         }
     }
 }
 
 pub enum SettingsEvent {
     AddGoogle,
+    /// Connect any CalDAV server for calendars (backlog-calendar C1.6); the form is in Calendar.
+    AddCalDav,
     OpenPgpManager,
     /// Settings → Feeds changed: the badge, pictures or muted phrases.
     FeedsChanged,
+    /// Export every calendar and reminder to files (backlog-calendar C1.8).
+    ExportCalendars,
 }
 
 pub struct SettingsWorkspace {
@@ -103,6 +118,22 @@ pub struct SettingsWorkspace {
     add_icloud: bool,
     remove_confirm: Option<i64>,
     clear_confirm: bool,
+    /// Each Gmail account's offline history (backlog E20.2), loaded off the UI thread.
+    offline: HashMap<i64, OfflineSnapshot>,
+    offline_loading: bool,
+    /// The account whose All mail choice is waiting for confirmation.
+    history_confirm: Option<i64>,
+    /// The account whose Remove downloaded history is waiting for confirmation.
+    remove_history_confirm: Option<i64>,
+    /// Every stored object, for Settings → Storage (E20.10).
+    objects: Option<ObjectSnapshot>,
+    /// The mail archive, for Settings → Storage (E23.12).
+    archive: Option<crate::settings_model::ArchiveSnapshot>,
+    recompress_confirm: bool,
+    /// A re-read of Recompress progress is scheduled.
+    archive_polling: bool,
+    archive_check: storage::ArchiveCheck,
+    exporting: bool,
     busy: bool,
     notice: Option<String>,
     error: Option<String>,
@@ -154,13 +185,21 @@ impl SettingsWorkspace {
                 .placeholder("A word or phrase")
                 .clean_on_escape()
         });
-        let subscriptions = vec![cx.subscribe(&signature, |this, _, event, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.notice = None;
-                cx.notify();
-            }
-        })];
-        Self {
+        let subscriptions = vec![
+            cx.subscribe(&signature, |this, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.notice = None;
+                    cx.notify();
+                }
+            }),
+            // Download progress moves with sync; re-read it while Accounts is showing.
+            cx.subscribe(&sync, |this, _, _: &crate::sync_model::SyncChanged, cx| {
+                if this.pane == Pane::Accounts {
+                    this.refresh_offline(false, cx);
+                }
+            }),
+        ];
+        let mut workspace = Self {
             storage: model.storage().unwrap_or_default(),
             general: settings::general(cx),
             pgp: settings::pgp(cx),
@@ -185,11 +224,417 @@ impl SettingsWorkspace {
             add_icloud: false,
             remove_confirm: None,
             clear_confirm: false,
+            offline: HashMap::new(),
+            offline_loading: false,
+            history_confirm: None,
+            remove_history_confirm: None,
+            objects: None,
+            archive: None,
+            recompress_confirm: false,
+            archive_polling: false,
+            archive_check: storage::ArchiveCheck::default(),
+            exporting: false,
             busy: false,
             notice: None,
             error: None,
             _subscriptions: subscriptions,
+        };
+        workspace.refresh_offline(true, cx);
+        workspace
+    }
+
+    /// Re-read every Gmail account's offline history off the UI thread. `storage` also measures
+    /// the stored originals, which reads one header per message.
+    fn refresh_offline(&mut self, storage: bool, cx: &mut Context<Self>) {
+        if self.offline_loading && !storage {
+            return;
         }
+        let ids: Vec<(i64, bool)> = self
+            .accounts
+            .iter()
+            .filter(|account| has_offline_history(&account.kind))
+            .map(|account| (account.id, account.kind != "gmail"))
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        self.offline_loading = true;
+        let model = self.model.clone();
+        let task = cx.background_executor().spawn(async move {
+            ids.into_iter()
+                .filter_map(
+                    |(id, imap)| match model.offline_snapshot(id, imap, storage) {
+                        Ok(snapshot) => Some((id, snapshot)),
+                        Err(error) => {
+                            log::warn!("offline history for account {id}: {error:#}");
+                            None
+                        }
+                    },
+                )
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let snapshots = task.await;
+            this.update(cx, |this, cx| {
+                this.offline_loading = false;
+                for (id, mut snapshot) in snapshots {
+                    if snapshot.storage.is_none() {
+                        snapshot.storage = this.offline.get(&id).and_then(|old| old.storage);
+                    }
+                    this.offline.insert(id, snapshot);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn load_objects(&mut self, cx: &mut Context<Self>) {
+        let model = self.model.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { model.object_snapshot() });
+        cx.spawn(async move |this, cx| {
+            let objects = task.await;
+            this.update(cx, |this, cx| {
+                match objects {
+                    Ok(objects) => this.objects = Some(objects),
+                    Err(error) => log::warn!("stored objects: {error:#}"),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Last 30 days or All mail (E20.2). All mail waits for the confirmation in the card.
+    fn choose_history(&mut self, account: &SettingsAccount, all: bool, cx: &mut Context<Self>) {
+        let current = settings::offline_history(&account.address, cx);
+        self.remove_history_confirm = None;
+        if all {
+            if current.is_all() {
+                return;
+            }
+            self.history_confirm = Some(account.id);
+        } else {
+            self.history_confirm = None;
+            if !current.is_all() {
+                return;
+            }
+            settings::set_offline_history(&account.address, OfflineHistory::default(), cx);
+            self.notice =
+                Some("The older-mail download stopped. Mail already downloaded stays.".into());
+        }
+        cx.notify();
+    }
+
+    fn confirm_all_mail(&mut self, account: &SettingsAccount, cx: &mut Context<Self>) {
+        self.history_confirm = None;
+        settings::set_offline_history(&account.address, OfflineHistory::All, cx);
+        let account_id = account.id;
+        self.sync.update(cx, |hub, cx| {
+            hub.history_changed(account_id);
+            hub.sync_account_now(account_id, cx);
+        });
+        self.notice = Some("Downloading all mail in the background.".into());
+        self.refresh_offline(false, cx);
+        cx.notify();
+    }
+
+    /// Pause, or resume (which also retries a failed download and clears a low-disk pause).
+    fn pause_history(&mut self, account_id: i64, paused: bool, cx: &mut Context<Self>) {
+        let model = self.model.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { model.set_history_paused(account_id, paused) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        if !paused {
+                            this.sync
+                                .update(cx, |hub, _| hub.history_changed(account_id));
+                        }
+                        this.refresh_offline(false, cx);
+                    }
+                    Err(error) => {
+                        this.error = Some(format!("Could not change the download: {error:#}"))
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Remove downloaded history (E20.8), after its own confirmation. Switches the account back
+    /// to the last 30 days first, so the download does not bring the mail back.
+    fn remove_history(&mut self, account: &SettingsAccount, cx: &mut Context<Self>) {
+        if self.remove_history_confirm != Some(account.id) {
+            self.remove_history_confirm = Some(account.id);
+            self.history_confirm = None;
+            cx.notify();
+            return;
+        }
+        if self.busy {
+            return;
+        }
+        self.remove_history_confirm = None;
+        settings::set_offline_history(&account.address, OfflineHistory::default(), cx);
+        self.busy = true;
+        let model = self.model.clone();
+        let account_id = account.id;
+        let task = cx
+            .background_executor()
+            .spawn(async move { model.remove_downloaded_history(account_id) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.busy = false;
+                match result {
+                    Ok(removed) => {
+                        this.notice = Some(format!(
+                            "Removed {} older messages from this computer. Gmail still has them.",
+                            count_label(removed.messages)
+                        ));
+                        this.reload();
+                        this.refresh_offline(true, cx);
+                    }
+                    Err(error) => {
+                        this.error = Some(format!("Could not remove downloaded history: {error:#}"))
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Storage → loose objects (E20.10): measured totals, and the background conversion of
+    /// older objects.
+    fn compression_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let palette = style::palette(cx);
+        let mut card = div()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .rounded(px(palette.radii.card))
+            .border_1()
+            .border_color(style::color(palette.colors.border_soft))
+            .child(style::text("Loose objects", TextRole::EventTitle, cx))
+            .child(style::text(
+                "Recent mail, drafts, attachments and pictures are kept as one compressed file \
+                 each until their month is packed.",
+                TextRole::ReadingMeta,
+                cx,
+            ));
+        match &self.objects {
+            Some(objects) => {
+                card = card.child(style::text(
+                    format!(
+                        "All stored objects: {}, {}",
+                        count_label(objects.totals.objects),
+                        sizes_text(objects.totals.logical, objects.totals.physical)
+                    ),
+                    TextRole::ReadingMeta,
+                    cx,
+                ));
+                let migration = &objects.migration;
+                let line = if migration.complete && migration.rewritten > 0 {
+                    Some(format!(
+                        "Older objects compressed: {} rewritten, {} → {}{}",
+                        count_label(migration.rewritten),
+                        bytes_label(migration.bytes_before),
+                        bytes_label(migration.bytes_after),
+                        if migration.corrupt > 0 {
+                            format!(", {} damaged and left as they were", migration.corrupt)
+                        } else {
+                            String::new()
+                        }
+                    ))
+                } else if !migration.complete && objects.totals.legacy > 0 {
+                    Some(format!(
+                        "Compressing older objects in the background: {} done, {} to go",
+                        count_label(migration.rewritten),
+                        count_label(objects.totals.legacy)
+                    ))
+                } else {
+                    None
+                };
+                if let Some(line) = line {
+                    card = card.child(style::text(line, TextRole::ReadingMeta, cx));
+                }
+            }
+            None => {
+                card = card.child(style::text("Measuring…", TextRole::ReadingMeta, cx));
+            }
+        }
+        card.into_any_element()
+    }
+
+    /// The Offline history section of a Gmail account's card.
+    fn offline_section(&self, account: &SettingsAccount, cx: &mut Context<Self>) -> AnyElement {
+        let palette = style::palette(cx);
+        let policy = settings::offline_history(&account.address, cx);
+        let snapshot = self.offline.get(&account.id).cloned().unwrap_or_default();
+        let job = snapshot.job.clone();
+        let pill = |label: &'static str, selected: bool, all: bool, cx: &mut Context<Self>| {
+            let account = account.clone();
+            div()
+                .id(SharedString::from(format!(
+                    "offline-{}-{label}",
+                    account.id
+                )))
+                .px_3()
+                .h(px(28.0))
+                .flex()
+                .items_center()
+                .rounded(px(palette.radii.button))
+                .cursor_pointer()
+                .when(selected, |this| {
+                    this.bg(style::color(palette.colors.accent_tint))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.choose_history(&account, all, cx)))
+                .child(style::text(label, TextRole::SidebarCount, cx))
+        };
+        let mut controls = div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(style::text("Offline history", TextRole::SectionLabel, cx))
+            .child(pill("Last 30 days", !policy.is_all(), false, cx))
+            .child(pill("All mail", policy.is_all(), true, cx))
+            .child(div().flex_1());
+        let account_id = account.id;
+        if policy.is_all()
+            && let Some(job) = &job
+        {
+            let action = match job.status {
+                HistoryStatus::Running => Some(("Pause", true)),
+                HistoryStatus::Paused => Some(("Resume", false)),
+                HistoryStatus::Failed => Some(("Retry", false)),
+                HistoryStatus::Complete => None,
+            };
+            if let Some((label, pause)) = action {
+                controls = controls.child(
+                    labelled_button(format!("history-{label}-{account_id}"), label, palette, cx)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.pause_history(account_id, pause, cx)
+                        })),
+                );
+            }
+        }
+        let mut section = div()
+            .px_4()
+            .py_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .border_t_1()
+            .border_color(style::color(palette.colors.border_soft))
+            .child(controls)
+            .child(style::text(
+                match snapshot.imap_folders {
+                    Some((walked, total)) => imap_history_text(policy, walked, total),
+                    None => history_status_text(policy, job.as_ref()),
+                },
+                TextRole::ReadingMeta,
+                cx,
+            ));
+        if let Some(storage) = snapshot.storage {
+            section = section.child(style::text(
+                storage_text(&storage),
+                TextRole::ReadingMeta,
+                cx,
+            ));
+        }
+        if self.history_confirm == Some(account.id) {
+            let confirm = account.clone();
+            section = section.child(
+                confirm_block(
+                    if account.kind == "gmail" {
+                        "Download all of this account’s mail? The first download can take hours or \
+                         days, uses your Gmail quota and network, and can take several gigabytes of \
+                         disk even compressed. Snail stays usable while it runs, and you can pause \
+                         it. Spam and Trash are not downloaded."
+                    } else {
+                        "Download all of this account’s mail? Every synced folder is fetched in \
+                         full, newest first, after each sync’s new mail. It can take hours and \
+                         several gigabytes of disk even compressed. Choose Last 30 days to stop."
+                    },
+                    labelled_button(format!("history-confirm-{account_id}"), "Download all mail", palette, cx)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.confirm_all_mail(&confirm, cx)
+                        })),
+                    labelled_button(format!("history-cancel-{account_id}"), "Cancel", palette, cx)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.history_confirm = None;
+                            cx.notify();
+                        })),
+                    palette,
+                    cx,
+                ),
+            );
+        }
+        if snapshot.older > 0 {
+            if self.remove_history_confirm == Some(account.id) {
+                let remove = account.clone();
+                section = section.child(confirm_block(
+                    format!(
+                        "Delete {} messages older than 30 days from this computer? Gmail keeps \
+                         them and nothing changes there. {}",
+                        count_label(snapshot.older),
+                        if policy.is_all() {
+                            "This account goes back to keeping the last 30 days."
+                        } else {
+                            ""
+                        }
+                    ),
+                    labelled_button(
+                        format!("history-remove-yes-{account_id}"),
+                        "Remove from this computer",
+                        palette,
+                        cx,
+                    )
+                    .text_color(style::color(palette.colors.danger))
+                    .on_click(cx.listener(move |this, _, _, cx| this.remove_history(&remove, cx))),
+                    labelled_button(
+                        format!("history-remove-no-{account_id}"),
+                        "Cancel",
+                        palette,
+                        cx,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.remove_history_confirm = None;
+                        cx.notify();
+                    })),
+                    palette,
+                    cx,
+                ));
+            } else {
+                let remove = account.clone();
+                section = section.child(
+                    div().flex().child(
+                        labelled_button(
+                            format!("history-remove-{account_id}"),
+                            "Remove downloaded history…",
+                            palette,
+                            cx,
+                        )
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.remove_history(&remove, cx)),
+                        ),
+                    ),
+                );
+            }
+        }
+        section.into_any_element()
     }
 
     fn reload(&mut self) {
@@ -415,6 +860,10 @@ impl SettingsWorkspace {
                 match result {
                     Ok(()) => {
                         this.reload();
+                        if this.pane == Pane::Storage {
+                            this.load_objects(cx);
+                            this.load_archive(cx);
+                        }
                         this.notice = Some(label.into());
                     }
                     Err(error) => this.error = Some(format!("{label} failed: {error:#}")),
@@ -466,6 +915,14 @@ impl SettingsWorkspace {
                         }
                         if pane == Pane::Advanced {
                             this.load_episode_usage(cx);
+                            this.load_objects(cx);
+                        }
+                        if pane == Pane::Storage {
+                            this.load_objects(cx);
+                            this.load_archive(cx);
+                        }
+                        if pane == Pane::Accounts {
+                            this.refresh_offline(true, cx);
                         }
                         cx.notify();
                     }))
@@ -516,6 +973,7 @@ impl SettingsWorkspace {
             Pane::Appearance => self.appearance_pane(cx),
             Pane::Feeds => self.feeds_pane(cx),
             Pane::Keyboard => self.keyboard_pane(cx),
+            Pane::Storage => self.storage_pane(cx),
             Pane::Advanced => self.advanced_pane(cx),
         };
         div()
@@ -539,9 +997,14 @@ impl SettingsWorkspace {
                     .unwrap_or_else(|| match account.kind.as_str() {
                         "gmail" | "google" => "Google".into(),
                         "icloud" => "iCloud".into(),
+                        "caldav" => "Calendar server".into(),
                         _ => "Account".into(),
                     });
-            let initial = if account.kind == "icloud" { "iC" } else { "G" };
+            let initial = match account.kind.as_str() {
+                "icloud" => "iC",
+                "caldav" => "Cal",
+                _ => "G",
+            };
             let status = self
                 .sync
                 .read(cx)
@@ -667,7 +1130,7 @@ impl SettingsWorkspace {
                                     .rounded(px(palette.radii.button))
                                     .cursor_pointer()
                                     .when(selected, |this| {
-                                        this.bg(style::color(palette.colors.card))
+                                        this.bg(style::color(palette.colors.accent_tint))
                                     })
                                     .on_click(cx.listener(move |_this, _, _, cx| {
                                         settings::set_account_sync_minutes(&address, minutes, cx);
@@ -696,7 +1159,10 @@ impl SettingsWorkspace {
                                     },
                                 )),
                             ),
-                    ),
+                    )
+                    .when(has_offline_history(&account.kind), |card| {
+                        card.child(self.offline_section(&account, cx))
+                    }),
             );
         }
         content = content.child(
@@ -737,7 +1203,12 @@ impl SettingsWorkspace {
                                 this.add_icloud = true;
                                 cx.notify();
                             },
-                        ))),
+                        )))
+                        .child(
+                            button("Other calendar server (CalDAV)", palette, cx).on_click(
+                                cx.listener(|_this, _, _, cx| cx.emit(SettingsEvent::AddCalDav)),
+                            ),
+                        ),
                 );
         }
         if self.add_icloud {
@@ -1097,10 +1568,18 @@ impl SettingsWorkspace {
         self.load_feed_mutes(cx);
     }
 
+    /// Development (`SNAIL_OPEN_FEEDS=storage`): open on the Storage pane.
+    pub fn dev_show_storage(&mut self, cx: &mut Context<Self>) {
+        self.pane = Pane::Storage;
+        self.load_objects(cx);
+        self.load_archive(cx);
+    }
+
     /// Development (`SNAIL_OPEN_FEEDS=advanced`): open on the Advanced pane.
     pub fn dev_show_advanced(&mut self, cx: &mut Context<Self>) {
         self.pane = Pane::Advanced;
         self.load_episode_usage(cx);
+        self.load_objects(cx);
     }
 
     /// Load what the Feeds pane lists: muted phrases and the feeds they belong to.
@@ -1563,7 +2042,9 @@ impl SettingsWorkspace {
                     format!(
                         "{} database · {} cache · {} messages · {} events · {} tasks",
                         bytes_label(self.storage.database_bytes),
-                        bytes_label(self.storage.cache_bytes),
+                        self.objects
+                            .as_ref()
+                            .map_or_else(|| "…".into(), |objects| bytes_label(objects.cache_bytes)),
                         self.storage.messages,
                         self.storage.events,
                         self.storage.tasks,
@@ -1623,6 +2104,37 @@ impl SettingsWorkspace {
                     ))
                 }),
         );
+        content = content.child(
+            div()
+                .p_4()
+                .flex()
+                .items_center()
+                .gap_4()
+                .rounded(px(palette.radii.card))
+                .border_1()
+                .border_color(style::color(palette.colors.border_soft))
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(style::text(
+                            "Export calendars and reminders",
+                            TextRole::EventTitle,
+                            cx,
+                        ))
+                        .child(style::text(
+                            "Every calendar as an .ics file any calendar app can import, and \
+                             reminders as JSON and CSV, in a new folder you choose.",
+                            TextRole::ReadingMeta,
+                            cx,
+                        )),
+                )
+                .child(primary_button("Export…", palette, cx).on_click(
+                    cx.listener(|_this, _, _, cx| cx.emit(SettingsEvent::ExportCalendars)),
+                )),
+        );
         content = content.child(self.episodes_card(cx));
         let mail_by_month = settings::mail_by_month(cx);
         content = content.child(
@@ -1662,7 +2174,7 @@ impl SettingsWorkspace {
         content = content
             .child(advanced_action(
                 "Clear cache",
-                "Message bodies and images will be fetched again when needed.",
+                "Remote images and other downloaded extras are fetched again when needed. Stored mail, drafts and feed articles stay.",
                 if self.clear_confirm {
                     "Confirm clear"
                 } else {
@@ -1671,7 +2183,7 @@ impl SettingsWorkspace {
                 cx.listener(|this, _, _, cx| {
                     if !this.clear_confirm {
                         this.clear_confirm = true;
-                        this.notice = Some("Press Confirm clear to remove the local cache.".into());
+                        this.notice = Some("Press Confirm clear to remove cached images and extras.".into());
                         cx.notify();
                     } else {
                         this.clear_confirm = false;
@@ -1969,7 +2481,7 @@ fn interval_label(minutes: u32) -> String {
     }
 }
 
-fn bytes_label(bytes: u64) -> String {
+pub(crate) fn bytes_label(bytes: u64) -> String {
     if bytes >= 1024 * 1024 * 1024 {
         format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
     } else if bytes >= 1024 * 1024 {
@@ -1978,5 +2490,240 @@ fn bytes_label(bytes: u64) -> String {
         format!("{:.1} KB", bytes as f64 / 1024.0)
     } else {
         format!("{bytes} B")
+    }
+}
+
+/// A button whose element id is its own, for buttons repeated per account.
+fn labelled_button(
+    id: String,
+    label: &'static str,
+    palette: &snail_ui::theme::Theme,
+    cx: &App,
+) -> Stateful<Div> {
+    div()
+        .id(SharedString::from(id))
+        .h(px(30.0))
+        .px_3()
+        .flex()
+        .items_center()
+        .rounded(px(palette.radii.button))
+        .border_1()
+        .border_color(style::color(palette.colors.border_soft))
+        .bg(style::color(palette.colors.card))
+        .cursor_pointer()
+        .child(style::text(label, TextRole::ButtonLabel, cx))
+}
+
+/// A question with its two answers, inside a card.
+fn confirm_block(
+    question: impl Into<SharedString>,
+    yes: Stateful<Div>,
+    no: Stateful<Div>,
+    palette: &snail_ui::theme::Theme,
+    cx: &App,
+) -> AnyElement {
+    div()
+        .p_3()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .rounded(px(palette.radii.card))
+        .bg(style::color(palette.colors.chrome))
+        .child(style::text(question.into(), TextRole::ReadingMeta, cx))
+        .child(div().flex().gap_2().child(yes).child(no))
+        .into_any_element()
+}
+
+/// Accounts whose mail can be kept offline in full (E20, E23.9).
+fn has_offline_history(kind: &str) -> bool {
+    matches!(kind, "gmail" | "icloud")
+}
+
+/// An IMAP account's folder walk (E23.9).
+fn imap_history_text(policy: OfflineHistory, walked: u64, total: u64) -> String {
+    match (policy.is_all(), walked) {
+        (false, 0) => {
+            "Snail keeps the last 30 days of this account’s mail on this computer.".into()
+        }
+        (false, _) => {
+            "Keeping the last 30 days for new downloads; older mail downloaded earlier stays."
+                .into()
+        }
+        (true, walked) if walked >= total => {
+            format!("All mail is on this computer, in all {total} synced folders.")
+        }
+        (true, walked) => format!(
+            "Downloading older mail, folder by folder: {walked} of {total} folders complete."
+        ),
+    }
+}
+
+/// What an account's offline history is doing, in words (E20.2).
+fn history_status_text(policy: OfflineHistory, job: Option<&HistoryBackfill>) -> String {
+    let progress = |job: &HistoryBackfill| {
+        format!(
+            "{} of {}",
+            count_label(job.processed),
+            count_label(job.total())
+        )
+    };
+    let Some(job) = job else {
+        return if policy.is_all() {
+            "All mail: the download starts after this account’s next sync.".into()
+        } else {
+            "Snail keeps the last 30 days of this account’s mail on this computer.".into()
+        };
+    };
+    if !policy.is_all() {
+        return match job.status {
+            HistoryStatus::Complete => {
+                "Keeping the last 30 days for new downloads; older mail downloaded earlier stays."
+                    .into()
+            }
+            _ => format!(
+                "Older-mail download stopped at {}. Choose All mail to continue.",
+                progress(job)
+            ),
+        };
+    }
+    let mut text = match job.status {
+        HistoryStatus::Running if !job.listed => "Discovering messages…".into(),
+        HistoryStatus::Running => format!("Downloading older mail: {}", progress(job)),
+        HistoryStatus::Paused if job.pause_reason == Some(PauseReason::LowDisk) => format!(
+            "{}. Free some space, then Resume.",
+            job.last_error
+                .as_deref()
+                .unwrap_or("Paused: low disk space")
+        ),
+        HistoryStatus::Paused => format!("Paused at {}.", progress(job)),
+        HistoryStatus::Complete => format!(
+            "All mail is on this computer: {} messages checked, {} downloaded.",
+            count_label(job.processed),
+            count_label(job.downloaded)
+        ),
+        HistoryStatus::Failed => format!(
+            "Stopped: {}. Retry to try again.",
+            job.last_error
+                .as_deref()
+                .unwrap_or("Gmail refused the download")
+        ),
+    };
+    if job.status == HistoryStatus::Running
+        && let Some(error) = &job.last_error
+    {
+        text.push_str(&format!(" Retrying after: {error}"));
+    }
+    if job.downloaded > 0 && job.status != HistoryStatus::Complete {
+        text.push_str(&format!(
+            " · {} downloaded: {}",
+            count_label(job.downloaded),
+            sizes_text(job.logical_bytes, job.physical_bytes)
+        ));
+    }
+    text
+}
+
+/// "522.6 MB, 120.1 MB on disk (4.4×)": measured, never estimated (E20.10).
+fn sizes_text(logical: u64, physical: u64) -> String {
+    let ratio = StorageTotals {
+        logical,
+        physical,
+        ..Default::default()
+    }
+    .ratio();
+    match ratio {
+        Some(ratio) => format!(
+            "{}, {} on disk ({ratio:.1}×)",
+            bytes_label(logical),
+            bytes_label(physical)
+        ),
+        None => bytes_label(logical),
+    }
+}
+
+fn storage_text(storage: &StorageTotals) -> String {
+    let mut text = format!(
+        "Stored originals: {} messages, {}",
+        count_label(storage.objects),
+        sizes_text(storage.logical, storage.physical)
+    );
+    if storage.legacy > 0 {
+        text.push_str(&format!(
+            " · {} not compressed yet",
+            count_label(storage.legacy)
+        ));
+    }
+    if storage.missing > 0 {
+        text.push_str(&format!(
+            " · {} fetched again when opened",
+            count_label(storage.missing)
+        ));
+    }
+    text
+}
+
+/// 312804 → "312,804".
+pub(crate) fn count_label(count: u64) -> String {
+    let digits = count.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+#[cfg(test)]
+mod offline_tests {
+    use super::{
+        HistoryBackfill, HistoryStatus, OfflineHistory, PauseReason, count_label,
+        history_status_text, sizes_text,
+    };
+
+    #[test]
+    fn counts_and_sizes_read_naturally() {
+        assert_eq!(count_label(0), "0");
+        assert_eq!(count_label(999), "999");
+        assert_eq!(count_label(312_804), "312,804");
+        assert_eq!(count_label(1_000_000), "1,000,000");
+        assert_eq!(
+            sizes_text(522_600_000, 119_600_000),
+            "498.4 MB, 114.1 MB on disk (4.4×)"
+        );
+    }
+
+    #[test]
+    fn history_status_says_what_is_happening() {
+        let recent = OfflineHistory::default();
+        assert!(history_status_text(recent, None).contains("last 30 days"));
+        assert!(history_status_text(OfflineHistory::All, None).contains("starts"));
+        let mut job = HistoryBackfill::fresh("q", 0);
+        assert_eq!(
+            history_status_text(OfflineHistory::All, Some(&job)),
+            "Discovering messages…"
+        );
+        job.listed = true;
+        job.estimate = Some(312_804);
+        job.processed = 84_210;
+        job.downloaded = 80_000;
+        job.logical_bytes = 4_000_000_000;
+        job.physical_bytes = 1_000_000_000;
+        let running = history_status_text(OfflineHistory::All, Some(&job));
+        assert!(
+            running.starts_with("Downloading older mail: 84,210 of 312,804"),
+            "{running}"
+        );
+        assert!(running.contains("(4.0×)"), "{running}");
+        job.status = HistoryStatus::Paused;
+        job.pause_reason = Some(PauseReason::LowDisk);
+        job.last_error = Some("Paused: only 900 MB free on this disk".into());
+        assert!(history_status_text(OfflineHistory::All, Some(&job)).contains("Resume"));
+        job.status = HistoryStatus::Failed;
+        job.last_error = Some("Gmail 400".into());
+        assert!(history_status_text(OfflineHistory::All, Some(&job)).contains("Retry"));
+        job.status = HistoryStatus::Running;
+        assert!(history_status_text(recent, Some(&job)).contains("stopped at 84,210"));
     }
 }

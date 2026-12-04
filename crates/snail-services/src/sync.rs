@@ -15,7 +15,7 @@ use snail_core::calendar::CalendarProvider;
 use snail_core::providers::gmail::{GmailClient, TokenSource};
 use snail_core::providers::google_calendar::GoogleCalendarClient;
 use snail_core::providers::{MailProvider, RemoteOp};
-use snail_core::store::{AccountRow, Store, SyncState};
+use snail_core::store::{AccountRow, DamagedMessage, OfflineHistory, Store, SyncState};
 use snail_core::triage::{TriageAction, TriagePayload};
 
 use crate::auth::{AccountStore, AuthError, GoogleOAuth, Tokens, now_epoch};
@@ -150,6 +150,11 @@ pub fn connect_google(
 pub struct SyncOptions {
     /// The backfill window (plan.md §8 open question 3: the last 30 days).
     pub backfill_days: u32,
+    /// How much Gmail history to keep offline (backlog E20.1). "All mail" adds a separate,
+    /// slower historical job once the live cursor exists.
+    pub history: OfflineHistory,
+    /// Messages fetched in one historical slice (E20.3).
+    pub history_limit: usize,
     /// Message bodies fetched in one resumable first-sync slice. Further slices are scheduled
     /// immediately, keeping interaction responsive without truncating a large mailbox.
     pub backfill_limit: usize,
@@ -161,12 +166,23 @@ pub struct SyncOptions {
 impl SyncOptions {
     /// The backfill window (plan.md §8 open question 3): the last 30 days.
     pub const DEFAULT_BACKFILL_DAYS: u32 = 30;
+
+    /// The options for an account's chosen history policy (E20.1).
+    pub fn for_history(history: OfflineHistory) -> Self {
+        Self {
+            backfill_days: history.recent_days(),
+            history,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for SyncOptions {
     fn default() -> Self {
         Self {
             backfill_days: Self::DEFAULT_BACKFILL_DAYS,
+            history: OfflineHistory::default(),
+            history_limit: 50,
             backfill_limit: 32,
             settle_secs: 8,
         }
@@ -179,6 +195,10 @@ pub struct SyncReport {
     pub backfilled: bool,
     /// More persisted first-sync pages remain and should be scheduled promptly.
     pub backfill_more: bool,
+    /// Older messages the historical job stored this pass (E20.3). Not new mail: no alerts.
+    pub history_inserted: usize,
+    /// The historical job has more to do and is running: schedule another slice soon.
+    pub history_more: bool,
     pub inserted: usize,
     pub deleted: usize,
     pub relabelled: usize,
@@ -206,6 +226,7 @@ impl SyncReport {
             + self.calendar_deleted
             + self.calendar_conflicts
             + self.calendar_full_resyncs
+            + self.history_inserted
             > 0
             || self.backfilled
     }
@@ -227,6 +248,60 @@ impl std::fmt::Display for SyncError {
     }
 }
 
+/// What Repair did (backlog E23.10).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RepairReport {
+    /// Messages fetched again whose bytes matched what was stored.
+    pub repaired: u64,
+    /// Packs rewritten with the repaired messages.
+    pub repacked: u64,
+    /// Messages that could not be repaired: gone from the provider, changed there, or from a
+    /// provider Repair cannot fetch by id.
+    pub unrepaired: Vec<DamagedMessage>,
+}
+
+/// Repair (E23.10) for one account: `fetch` returns the provider's candidate copies of a damaged
+/// message, and the first whose SHA-256 matches the stored identity is kept as a loose object,
+/// so Repair never swaps one message for another. Packs that held a repaired message are then
+/// rewritten with it. Messages of other accounts are left as they are.
+pub fn repair_with(
+    store: &Store,
+    account_id: i64,
+    damaged: &[DamagedMessage],
+    now: i64,
+    mut fetch: impl FnMut(&DamagedMessage) -> Result<Vec<Vec<u8>>, SyncError>,
+) -> Result<RepairReport, SyncError> {
+    let mut report = RepairReport::default();
+    let mut packs = std::collections::BTreeSet::new();
+    for message in damaged {
+        if message.account_id != Some(account_id) {
+            continue;
+        }
+        let good = fetch(message)?
+            .into_iter()
+            .find(|bytes| snail_core::cache::hash_bytes(bytes) == message.hash);
+        match good {
+            Some(bytes) => {
+                store.cache().put_loose(&bytes).map_err(SyncError::Other)?;
+                report.repaired += 1;
+                if let Some(pack) = &message.pack {
+                    packs.insert(pack.clone());
+                }
+            }
+            None => report.unrepaired.push(message.clone()),
+        }
+    }
+    for pack in packs {
+        if !matches!(
+            store.repack(&pack, now).map_err(SyncError::Other)?,
+            snail_core::store::ArchiveWork::Idle
+        ) {
+            report.repacked += 1;
+        }
+    }
+    Ok(report)
+}
+
 /// One Gmail account, ready to sync.
 pub struct GmailAccount {
     pub account_id: i64,
@@ -245,6 +320,35 @@ impl GmailAccount {
             client: GmailClient::new(tokens.clone())?,
             calendar: GoogleCalendarClient::new(tokens.clone())?,
             tokens,
+        })
+    }
+
+    /// Fetch this account's damaged messages again from Gmail and rewrite the packs that held
+    /// them (E23.10). Other accounts' entries are left as they are.
+    pub fn repair_damaged(
+        &self,
+        store: &Store,
+        damaged: &[DamagedMessage],
+        now: i64,
+    ) -> Result<RepairReport, SyncError> {
+        repair_with(store, self.account_id, damaged, now, |message| {
+            let Some(id) = message
+                .gmail_id
+                .as_deref()
+                .filter(|id| !id.starts_with("sent-"))
+            else {
+                return Ok(Vec::new());
+            };
+            match self.client.raw_message(id) {
+                Ok(bytes) => Ok(vec![bytes]),
+                Err(error) => {
+                    if let Some(auth) = self.tokens.failure() {
+                        return Err(SyncError::Auth(auth));
+                    }
+                    log::warn!("repair: Gmail message {id}: {error:#}");
+                    Ok(Vec::new())
+                }
+            }
         })
     }
 
@@ -353,6 +457,7 @@ impl GmailAccount {
         // With every mailbox disabled, mail pulling pauses while calendar and outbound work keep
         // functioning. A later re-enable still has no cursor and therefore receives a backfill.
         let enabled_mailboxes = store.enabled_mailbox_filters(self.account_id)?;
+        let mut live_ready = false;
         if !enabled_mailboxes.is_empty() {
             let state = store
                 .get_sync_state(self.account_id, "gmail", "")?
@@ -361,6 +466,7 @@ impl GmailAccount {
                 Some(state) => Some(self.client.list_changes(state)?),
                 None => None,
             };
+            live_ready = changes.as_ref().is_some_and(|changes| !changes.full_resync);
             match changes {
                 Some(changes) if !changes.full_resync => {
                     let applied =
@@ -412,7 +518,79 @@ impl GmailAccount {
         report.calendar_deleted = calendar.deleted;
         report.calendar_conflicts = calendar.conflicts;
         report.calendar_full_resyncs = calendar.full_resyncs;
+
+        // 3. Last and lowest: one slice of the complete history (E20.3), only once live change
+        // tracking is established, so new mail never waits for the archive. Its failure is kept
+        // on its own state and does not fail the pass, except a sign-in problem.
+        if options.history.is_all() && live_ready {
+            self.history_slice(store, options, &enabled_mailboxes, &mut report)?;
+        }
         Ok(report)
+    }
+
+    /// Only the complete-history job (E20.3): one slice, when the policy is All mail and live
+    /// change tracking is established. The app runs this between live passes, at the lowest
+    /// priority, without touching the live cursor.
+    pub fn sync_history(
+        &self,
+        store: &Store,
+        options: &SyncOptions,
+    ) -> Result<SyncReport, SyncError> {
+        let result = (|| {
+            let mut report = SyncReport::default();
+            let enabled_mailboxes = store.enabled_mailbox_filters(self.account_id)?;
+            let live_ready = store
+                .get_sync_state(self.account_id, "gmail", "")?
+                .is_some_and(|state| !state.full_resync_needed && state.history_id.is_some());
+            if options.history.is_all() && live_ready && !enabled_mailboxes.is_empty() {
+                self.history_slice(store, options, &enabled_mailboxes, &mut report)?;
+            }
+            Ok(report)
+        })();
+        result.map_err(|error: anyhow::Error| {
+            match self
+                .tokens
+                .failure()
+                .or_else(|| error.downcast_ref::<AuthError>().cloned())
+            {
+                Some(auth) => SyncError::Auth(auth),
+                None => SyncError::Other(error),
+            }
+        })
+    }
+
+    /// One historical slice into `report`. Its failure is kept on the job's own state and does
+    /// not fail the pass, except a sign-in problem.
+    fn history_slice(
+        &self,
+        store: &Store,
+        options: &SyncOptions,
+        enabled_mailboxes: &[(String, String)],
+        report: &mut SyncReport,
+    ) -> Result<()> {
+        let query = history_mail_query(enabled_mailboxes);
+        match self.client.history_step(
+            store,
+            self.account_id,
+            &query,
+            options.history_limit,
+            &mut |_, _| {},
+        ) {
+            Ok(step) => {
+                report.history_inserted = step.inserted;
+                report.history_more = step.more;
+            }
+            Err(error) => {
+                if let Some(auth) = self.tokens.failure() {
+                    return Err(auth.into());
+                }
+                log::warn!(
+                    "complete history for account {}: {error:#}",
+                    self.account_id
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Push every settled triage op for this account. Returns `(pushed, rejected)`. A network
@@ -498,12 +676,27 @@ impl GmailAccount {
 }
 
 fn selected_mail_query(days: u32, mailboxes: &[(String, String)]) -> String {
+    match selected_mail_terms(mailboxes) {
+        None => snail_core::providers::gmail::backfill_query(days),
+        Some(terms) => format!("newer_than:{days}d {terms}"),
+    }
+}
+
+/// The complete-history search (E20.4): the same mailbox selection with no date term. With every
+/// mailbox enabled it is everything but chat transcripts; Gmail's list leaves out Spam and Trash
+/// unless asked, so neither is downloaded.
+fn history_mail_query(mailboxes: &[(String, String)]) -> String {
+    selected_mail_terms(mailboxes).unwrap_or_else(|| "-in:chats".into())
+}
+
+/// The Gmail search terms for the enabled mailboxes, or `None` when all five are enabled.
+fn selected_mail_terms(mailboxes: &[(String, String)]) -> Option<String> {
     const ALL: [&str; 5] = ["inbox", "sent", "drafts", "archive", "trash"];
     if ALL
         .iter()
         .all(|kind| mailboxes.iter().any(|(_, value)| value == kind))
     {
-        return snail_core::providers::gmail::backfill_query(days);
+        return None;
     }
     let mut terms: Vec<String> = Vec::new();
     for kind in ALL {
@@ -528,7 +721,7 @@ fn selected_mail_query(days: u32, mailboxes: &[(String, String)]) -> String {
             terms.push(format!("label:\"{}\"", name.replace('"', "")));
         }
     }
-    format!("newer_than:{days}d {{{}}}", terms.join(" "))
+    Some(format!("{{{}}}", terms.join(" ")))
 }
 
 /// A 4xx from Gmail other than throttling: the change itself was refused, so retrying is useless.
@@ -704,6 +897,31 @@ mod tests {
                 ],
             ),
             "newer_than:30d"
+        );
+    }
+
+    #[test]
+    fn the_history_query_keeps_the_selection_and_drops_the_date() {
+        let all: Vec<(String, String)> = ["inbox", "sent", "drafts", "archive", "trash"]
+            .iter()
+            .map(|kind| (kind.to_string(), kind.to_string()))
+            .collect();
+        assert_eq!(history_mail_query(&all), "-in:chats");
+        assert_eq!(
+            history_mail_query(&[
+                ("Inbox".into(), "inbox".into()),
+                ("Receipts".into(), "other".into())
+            ]),
+            "{in:inbox label:\"Receipts\"}"
+        );
+        assert_eq!(
+            SyncOptions::for_history(OfflineHistory::All).backfill_days,
+            30,
+            "All mail starts live sync from the recent window"
+        );
+        assert_eq!(
+            SyncOptions::for_history(OfflineHistory::RecentDays(90)).backfill_days,
+            90
         );
     }
 }

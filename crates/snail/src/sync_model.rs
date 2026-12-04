@@ -15,8 +15,9 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::*;
 
-use snail_core::store::{AccountRow, Store};
+use snail_core::store::{AccountRow, OfflineHistory, Store};
 use snail_services::auth::{AccountStore, AuthError, GoogleOAuth};
+use snail_services::caldav_account::CALDAV_KIND;
 use snail_services::icloud_mail::ICloudMail;
 use snail_services::imap::{IdleEvent, IdleWatcher};
 use snail_services::scheduler::{FailureClass, ScheduleKey, SyncScheduler};
@@ -115,6 +116,8 @@ pub struct SyncHub {
     /// New-mail notifications cover messages stored after this id. Starts at the newest message
     /// at launch, so opening the app never replays the mailbox.
     notified_through: i64,
+    /// Gmail accounts whose complete-history download has another slice ready (E20.3).
+    history_due: HashSet<i64>,
     _loop: Task<()>,
 }
 
@@ -147,8 +150,15 @@ struct Job {
     accounts: Arc<AccountStore>,
     rows: Vec<AccountRow>,
     icloud_rows: Vec<AccountRow>,
+    /// Calendar-only CalDAV servers (backlog-calendar C1.6).
+    caldav_rows: Vec<AccountRow>,
     live: HashMap<i64, Arc<GmailAccount>>,
     icloud_live: HashMap<i64, Arc<ICloudMail>>,
+    /// Each Gmail account's offline history policy (backlog E20.1), read from Settings.
+    history: HashMap<i64, OfflineHistory>,
+    /// Only the complete-history slice for `rows`, nothing live (E20.3): the lowest-priority
+    /// work, run when no live sync is due.
+    history_only: bool,
 }
 
 #[derive(Default)]
@@ -168,6 +178,7 @@ struct PassResult {
     backfilling: bool,
     attempted: Vec<AccountRow>,
     outcomes: Vec<(AccountRow, Result<SyncReport, SyncError>)>,
+    history_only: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,6 +198,11 @@ pub struct SetupCollection {
 
 impl SyncHub {
     /// Create the hub and make it reachable from any window via [`SyncHub::global`].
+    /// The store this hub syncs into (the Compression window reads labels from it).
+    pub fn store(&self) -> Arc<Store> {
+        self.store.clone()
+    }
+
     pub fn install(store: Arc<Store>, enabled: bool, cx: &mut App) -> Entity<SyncHub> {
         let hub = cx.new(|cx| SyncHub::new(store, enabled, cx));
         cx.set_global(Global(hub.clone()));
@@ -255,6 +271,9 @@ impl SyncHub {
                 }
             }
         });
+        // The object migration (E20.7) and the mail archive (E23) run on one background-priority
+        // thread under the Compression window's controls (E26).
+        crate::compression_worker::start(store.clone());
         let notified_through = store.max_message_id().unwrap_or(0);
         let remote_accounts = store
             .accounts()
@@ -289,6 +308,7 @@ impl SyncHub {
             token_refresh_due: Instant::now() + Duration::from_secs(5 * 60),
             power_probe_due: Instant::now(),
             notified_through,
+            history_due: HashSet::new(),
             _loop: run,
         }
     }
@@ -391,7 +411,11 @@ impl SyncHub {
     /// Show onboarding instead of the mailbox: there is no account yet, or the user asked to
     /// (re)connect one.
     pub fn needs_onboarding(&self) -> bool {
-        self.reconnecting || self.remote_accounts().is_empty()
+        self.reconnecting
+            || self
+                .remote_accounts()
+                .iter()
+                .all(|account| account.kind == CALDAV_KIND)
     }
 
     pub fn has_accounts(&self) -> bool {
@@ -618,6 +642,42 @@ impl SyncHub {
         })
     }
 
+    /// Connect a CalDAV server for calendars only (backlog-calendar C1.6), then sync it now.
+    /// Resolves to how many calendars it has.
+    pub fn connect_caldav(
+        &mut self,
+        server: String,
+        username: String,
+        password: String,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<usize, String>> {
+        let accounts = self.accounts.clone();
+        let connect = cx.background_executor().spawn(async move {
+            snail_services::caldav_account::connect(
+                &accounts,
+                &server,
+                &username,
+                &password,
+                current_epoch(),
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let result = connect.await;
+            this.update(cx, |hub, cx| match result {
+                Ok(connected) => {
+                    hub.forced_accounts.insert(connected.account_id);
+                    hub.account_status
+                        .insert(connected.account_id, SyncStatus::Starting);
+                    cx.emit(SyncChanged);
+                    cx.notify();
+                    Ok(connected.calendars)
+                }
+                Err(error) => Err(format!("{error:#}")),
+            })
+            .unwrap_or_else(|_| Err("Snail is shutting down".into()))
+        })
+    }
+
     pub fn connect_icloud(
         &mut self,
         address: String,
@@ -697,14 +757,23 @@ impl SyncHub {
             .cloned()
             .collect();
         let icloud_rows: Vec<AccountRow> = accounts
-            .into_iter()
+            .iter()
             .filter(|account| account.kind == "icloud")
+            .cloned()
             .collect();
-        if rows.is_empty() && icloud_rows.is_empty() {
-            return None;
+        let caldav_rows: Vec<AccountRow> = accounts
+            .into_iter()
+            .filter(|account| account.kind == CALDAV_KIND)
+            .collect();
+        if rows.is_empty() && icloud_rows.is_empty() && caldav_rows.is_empty() {
+            return self.take_history_job(cx);
         }
         self.running = true;
-        for account in rows.iter().chain(icloud_rows.iter()) {
+        for account in rows
+            .iter()
+            .chain(icloud_rows.iter())
+            .chain(caldav_rows.iter())
+        {
             self.account_status.insert(
                 account.id,
                 SyncStatus::Syncing {
@@ -722,14 +791,63 @@ impl SyncHub {
             };
             cx.notify();
         }
+        let history = rows
+            .iter()
+            .chain(icloud_rows.iter())
+            .map(|row| (row.id, crate::settings::offline_history(&row.address, cx)))
+            .collect();
         Some(Job {
             store: self.store.clone(),
             accounts: self.accounts.clone(),
             rows,
             icloud_rows,
+            caldav_rows,
             live: std::mem::take(&mut self.live),
             icloud_live: std::mem::take(&mut self.icloud_live),
+            history,
+            history_only: false,
         })
+    }
+
+    /// One complete-history slice for each Gmail account that has one ready (E20.3), when no
+    /// live sync is due. Quiet: the sync status stays as it is, since this can run for days.
+    fn take_history_job(&mut self, cx: &mut Context<Self>) -> Option<Job> {
+        if self.history_due.is_empty() || !self.scheduler.is_online() {
+            return None;
+        }
+        let rows: Vec<AccountRow> = self
+            .remote_accounts()
+            .into_iter()
+            .filter(|account| account.kind == "gmail" && self.history_due.contains(&account.id))
+            .filter(|account| crate::settings::offline_history(&account.address, cx).is_all())
+            .collect();
+        self.history_due
+            .retain(|id| rows.iter().any(|row| row.id == *id));
+        if rows.is_empty() {
+            return None;
+        }
+        self.running = true;
+        let history = rows
+            .iter()
+            .map(|row| (row.id, OfflineHistory::All))
+            .collect();
+        Some(Job {
+            store: self.store.clone(),
+            accounts: self.accounts.clone(),
+            rows,
+            icloud_rows: Vec::new(),
+            caldav_rows: Vec::new(),
+            live: std::mem::take(&mut self.live),
+            icloud_live: std::mem::take(&mut self.icloud_live),
+            history,
+            history_only: true,
+        })
+    }
+
+    /// The user changed an account's offline history, or paused or resumed its download: look
+    /// again soon rather than at the next poll.
+    pub fn history_changed(&mut self, account_id: i64) {
+        self.history_due.insert(account_id);
     }
 
     fn refresh_schedule(&mut self, cx: &App) {
@@ -834,6 +952,10 @@ impl SyncHub {
     }
 
     fn finish(&mut self, result: PassResult, cx: &mut Context<Self>) {
+        if result.history_only {
+            self.finish_history(result, cx);
+            return;
+        }
         self.running = false;
         self.live = result.live;
         self.icloud_live = result.icloud_live;
@@ -854,9 +976,16 @@ impl SyncHub {
             match outcome {
                 Ok(report) => {
                     self.scheduler.mark_success(account.id, now);
-                    if report.backfill_more {
+                    // An iCloud history walk continues as a further pass; Gmail's has its own
+                    // quieter job.
+                    if report.backfill_more || (account.kind == "icloud" && report.history_more) {
                         self.scheduler.force_account(account.id, now);
                         self.forced_accounts.insert(account.id);
+                    }
+                    if report.history_more {
+                        self.history_due.insert(account.id);
+                    } else {
+                        self.history_due.remove(&account.id);
                     }
                     self.auth_prompted.remove(&account.id);
                     self.account_status
@@ -909,6 +1038,45 @@ impl SyncHub {
         self.notify_new_mail(result.backfilling, failed, cx);
         cx.emit(SyncChanged);
         cx.notify();
+    }
+
+    /// A complete-history slice finished (E20.3). Live sync's status and schedule are left
+    /// alone; a failure waits for the next live pass, which runs a slice of its own.
+    fn finish_history(&mut self, result: PassResult, cx: &mut Context<Self>) {
+        self.running = false;
+        self.live = result.live;
+        self.icloud_live = result.icloud_live;
+        // Whether anything Settings or the mail list shows changed.
+        let mut stored = false;
+        for (account, outcome) in result.outcomes {
+            match outcome {
+                Ok(report) => {
+                    stored |= report.history_inserted > 0;
+                    if !report.history_more {
+                        // Finished, paused or stopped: Settings shows the new state.
+                        stored = true;
+                        self.history_due.remove(&account.id);
+                    }
+                }
+                Err(SyncError::Auth(error)) => {
+                    log::warn!("history {}: needs sign-in: {error}", account.address);
+                    self.history_due.remove(&account.id);
+                    self.live.remove(&account.id);
+                    self.scheduler.force_account(account.id, Instant::now());
+                    self.forced_accounts.insert(account.id);
+                }
+                Err(SyncError::Other(error)) => {
+                    log::warn!("history {}: {error:#}", account.address);
+                    self.history_due.remove(&account.id);
+                }
+            }
+        }
+        // Old mail is not news: only mail dated in the last two days is ever announced.
+        self.notify_new_mail(false, false, cx);
+        if stored {
+            cx.emit(SyncChanged);
+            cx.notify();
+        }
     }
 
     /// Keep exactly one IDLE watcher per connected iCloud account (E4.15). Watchers start once
@@ -1009,12 +1177,16 @@ fn run_pass(job: Job, progress: &Mutex<Progress>) -> PassResult {
         accounts,
         rows,
         icloud_rows,
+        caldav_rows,
         mut live,
         mut icloud_live,
+        history,
+        history_only,
     } = job;
     let attempted = rows
         .iter()
         .chain(icloud_rows.iter())
+        .chain(caldav_rows.iter())
         .cloned()
         .collect::<Vec<_>>();
     let mut outcomes = Vec::new();
@@ -1022,8 +1194,12 @@ fn run_pass(job: Job, progress: &Mutex<Progress>) -> PassResult {
 
     // iCloud: mail over IMAP, then calendar over CalDAV, with the one app-specific password from
     // the keychain. A refused password is a sign-in problem, never a retry.
-    let options = SyncOptions::default();
     for row in icloud_rows {
+        // All mail walks every folder's older messages after the new ones (E23.9).
+        let options = SyncOptions {
+            history: history.get(&row.id).copied().unwrap_or_default(),
+            ..SyncOptions::default()
+        };
         let password = match accounts.icloud_app_password(&row.address) {
             Ok(Some(password)) => password,
             Ok(None) => {
@@ -1088,6 +1264,12 @@ fn run_pass(job: Job, progress: &Mutex<Progress>) -> PassResult {
         outcomes.push((row, outcome));
     }
 
+    // Other CalDAV servers: calendars only, with the password from the keychain.
+    for row in caldav_rows {
+        let outcome = sync_caldav_calendar(&store, &accounts, &row);
+        outcomes.push((row, outcome));
+    }
+
     let oauth = match accounts.google_client() {
         Ok(Some(oauth)) => oauth,
         Ok(None) if rows.is_empty() => {
@@ -1098,6 +1280,7 @@ fn run_pass(job: Job, progress: &Mutex<Progress>) -> PassResult {
                 backfilling,
                 attempted,
                 outcomes,
+                history_only,
             };
         }
         Ok(None) => {
@@ -1108,6 +1291,7 @@ fn run_pass(job: Job, progress: &Mutex<Progress>) -> PassResult {
                 backfilling,
                 attempted,
                 outcomes,
+                history_only,
             };
         }
         Err(error) => {
@@ -1123,6 +1307,7 @@ fn run_pass(job: Job, progress: &Mutex<Progress>) -> PassResult {
                 backfilling,
                 attempted,
                 outcomes,
+                history_only,
             };
         }
     };
@@ -1144,6 +1329,12 @@ fn run_pass(job: Job, progress: &Mutex<Progress>) -> PassResult {
                 }
             },
         };
+        let options = SyncOptions::for_history(history.get(&row.id).copied().unwrap_or_default());
+        if history_only {
+            let outcome = account.sync_history(&store, &options);
+            outcomes.push((row, outcome));
+            continue;
+        }
         let first = store
             .get_sync_state(row.id, "gmail", "")
             .ok()
@@ -1166,12 +1357,13 @@ fn run_pass(job: Job, progress: &Mutex<Progress>) -> PassResult {
         backfilling,
         attempted,
         outcomes,
+        history_only,
     }
 }
 
 /// Build the IMAP/SMTP side of an iCloud account: endpoints by SRV discovery (E3.5) and the
 /// username variant that worked at setup (E3.4b).
-fn connect_icloud_mail(
+pub(crate) fn connect_icloud_mail(
     store: &Arc<Store>,
     accounts: &AccountStore,
     row: &AccountRow,
@@ -1189,6 +1381,36 @@ fn connect_icloud_mail(
         &username,
         password,
     )
+}
+
+/// A calendar-only CalDAV account (backlog-calendar C1.6). A 401 means the saved password no
+/// longer works: a sign-in problem, not something to retry.
+fn sync_caldav_calendar(
+    store: &Store,
+    accounts: &AccountStore,
+    row: &AccountRow,
+) -> Result<SyncReport, SyncError> {
+    use snail_core::providers::caldav::{CalDavError, CalDavErrorKind};
+    let client =
+        snail_services::caldav_account::client(accounts, &row.address).map_err(SyncError::Other)?;
+    snail_services::calendar_sync::sync_account(store, row.id, "caldav", &client, current_epoch())
+        .map(|calendar| SyncReport {
+            calendar_upserted: calendar.upserted,
+            calendar_deleted: calendar.deleted,
+            calendar_conflicts: calendar.conflicts,
+            calendar_full_resyncs: calendar.full_resyncs,
+            ..Default::default()
+        })
+        .map_err(|error| {
+            if error
+                .downcast_ref::<CalDavError>()
+                .is_some_and(|error| error.kind == CalDavErrorKind::CredentialRevoked)
+            {
+                SyncError::Auth(AuthError::ServerPasswordRefused)
+            } else {
+                SyncError::Other(error)
+            }
+        })
 }
 
 /// iCloud Calendar over CalDAV (E11). A 401 is the app password being revoked.

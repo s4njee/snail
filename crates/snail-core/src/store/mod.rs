@@ -1,14 +1,22 @@
 //! The local store (plan.md E2): one `rusqlite` connection behind a `Mutex`, WAL, touched only from
 //! the background executor. Every read is served from here, so offline is the normal case.
 
+mod archive;
+mod calendars;
 mod episodes;
 mod feeds;
 mod newsletters;
+mod offline_history;
 pub mod schema;
 
+pub use archive::*;
+pub use calendars::{
+    CalendarSubscription, LOCAL_CALENDAR_ADDRESS, LOCAL_PROVIDER, SUBSCRIPTION_PROVIDER,
+};
 pub use episodes::Episode;
 pub use feeds::*;
 pub use newsletters::{MailFeedSync, Newsletter};
+pub use offline_history::*;
 
 #[cfg(test)]
 use std::path::Path;
@@ -175,6 +183,8 @@ pub struct CalendarRow {
     pub info: crate::calendar::CalendarInfo,
     pub visible: bool,
     pub event_count: i64,
+    /// One of the theme's calendar colours, chosen by the user (backlog-calendar C1.3).
+    pub swatch: Option<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -346,9 +356,21 @@ impl Store {
             .with_context(|| format!("open {}", paths.store_db().display()))?;
         configure(&conn)?;
         schema::migrate(&mut conn, None)?;
+        let cache = CacheStore::new(paths.cache_files());
+        // Packed mail (E23) reads through its own read-only connection.
+        let cache = match crate::archive::ArchiveReader::open(
+            paths.cache.join("archive"),
+            &paths.store_db(),
+        ) {
+            Ok(reader) => cache.with_archive(reader),
+            Err(error) => {
+                log::warn!("the mail archive cannot be opened: {error:#}");
+                cache
+            }
+        };
         Ok(Self {
             conn: Mutex::new(conn),
-            cache: CacheStore::new(paths.cache_files()),
+            cache,
         })
     }
 
@@ -1735,8 +1757,11 @@ impl Store {
     ) -> Result<usize> {
         self.with_db(|conn| {
             Ok(conn.execute(
+                // A range rather than `LIKE 'sent-%'`, which SQLite cannot answer from the
+                // (account, provider, gmail_id) index: this runs once per imported message.
                 "DELETE FROM message
-                 WHERE account_id = ?1 AND provider = 'gmail' AND gmail_id LIKE 'sent-%'
+                 WHERE account_id = ?1 AND provider = 'gmail'
+                   AND gmail_id >= 'sent-' AND gmail_id < 'sent.'
                    AND message_id = ?2",
                 params![account_id, message_id_header],
             )?)
@@ -2257,10 +2282,10 @@ impl Store {
     pub fn calendars_for_account(&self, account_id: i64) -> Result<Vec<CalendarRow>> {
         self.with_db(|conn| {
             let mut statement = conn.prepare(
-                "SELECT id, provider, remote_id, href, name, color, selected, read_only,
-                        access_role, subscribed, ctag, supports_sync_collection,
-                        supports_scheduling, visible,
-                        (SELECT count(*) FROM event WHERE event.calendar_id = calendar.id)
+                "SELECT id, provider, remote_id, href, COALESCE(display_name, name), color,
+                        selected, read_only, access_role, subscribed, ctag,
+                        supports_sync_collection, supports_scheduling, visible,
+                        (SELECT count(*) FROM event WHERE event.calendar_id = calendar.id), swatch
                  FROM calendar WHERE account_id = ?1 ORDER BY id",
             )?;
             let rows = statement.query_map([account_id], |row| {
@@ -2283,6 +2308,7 @@ impl Store {
                     },
                     visible: row.get::<_, i64>(13)? != 0,
                     event_count: row.get(14)?,
+                    swatch: row.get::<_, Option<i64>>(15)?.map(|swatch| swatch as u8),
                 })
             })?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -2601,10 +2627,10 @@ impl Store {
         use rusqlite::OptionalExtension as _;
         self.with_db(|conn| {
             conn.query_row(
-                "SELECT account_id, provider, remote_id, href, name, color, selected, read_only,
-                        access_role, subscribed, ctag, supports_sync_collection,
-                        supports_scheduling, visible,
-                        (SELECT count(*) FROM event WHERE event.calendar_id = calendar.id)
+                "SELECT account_id, provider, remote_id, href, COALESCE(display_name, name),
+                        color, selected, read_only, access_role, subscribed, ctag,
+                        supports_sync_collection, supports_scheduling, visible,
+                        (SELECT count(*) FROM event WHERE event.calendar_id = calendar.id), swatch
                  FROM calendar WHERE id = ?1",
                 [calendar_id],
                 |row| {
@@ -2627,6 +2653,7 @@ impl Store {
                         },
                         visible: row.get::<_, i64>(13)? != 0,
                         event_count: row.get(14)?,
+                        swatch: row.get::<_, Option<i64>>(15)?.map(|swatch| swatch as u8),
                     })
                 },
             )
@@ -2912,8 +2939,9 @@ impl Store {
         })
     }
 
-    pub fn clear_cache(&self) -> Result<()> {
-        self.cache.clear()
+    /// Settings → Clear cache: regenerable data only. Stored mail stays (E20.8).
+    pub fn clear_cache(&self) -> Result<CacheSweep> {
+        self.clear_transient_cache()
     }
 
     pub fn rebuild_search_index(&self) -> Result<()> {
@@ -2948,6 +2976,7 @@ impl Store {
 
     /// Remove an account and everything that cascades from it (E14.9).
     pub fn delete_account(&self, account_id: i64) -> Result<()> {
+        self.remove_account_packs(account_id)?;
         let hashes = self.with_db(|conn| {
             let mut statement = conn.prepare(
                 "SELECT raw_hash FROM message WHERE account_id = ?1 AND raw_hash IS NOT NULL
@@ -2960,24 +2989,7 @@ impl Store {
             conn.execute("DELETE FROM account WHERE id = ?1", [account_id])?;
             Ok(hashes)
         })?;
-        for hash in hashes {
-            let referenced = self.with_db(|conn| {
-                let messages: i64 = conn.query_row(
-                    "SELECT count(*) FROM message WHERE raw_hash = ?1 OR body_hash = ?1",
-                    [&hash],
-                    |row| row.get(0),
-                )?;
-                let operations: i64 = conn.query_row(
-                    "SELECT count(*) FROM pending_op WHERE payload_json LIKE '%' || ?1 || '%'",
-                    [&hash],
-                    |row| row.get(0),
-                )?;
-                Ok(messages + operations)
-            })?;
-            if referenced == 0 {
-                self.cache.remove(&hash)?;
-            }
-        }
+        self.remove_unreferenced(hashes)?;
         Ok(())
     }
 }

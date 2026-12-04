@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Snail
+GenericName=Mail, Calendar and Feeds
+Comment=Mail, calendar and feeds on your own computer
+Icon=dev.snail.app
+Exec=snail %U
+Terminal=false
+Categories=Office;Email;Calendar;
+Keywords=mail;email;calendar;rss;feeds;
+StartupNotify=true
+StartupWMClass=dev.snail.app

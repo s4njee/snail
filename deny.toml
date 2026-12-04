@@ -23,3 +23,22 @@ ignore = [
     "RUSTSEC-2026-0555",
     "RUSTSEC-2026-0192",
 ]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+deny = [
+    # E24.1: xz comes from lzma-rust2 (pure Rust, pinned exactly in snail-core). The C liblzma and
+    # its bindings stay out: the project the 2024 backdoor came from, and C behind a decoder that
+    # reads files from disk. Remove an entry only with a new decision recorded in backlog E24.
+    { crate = "lzma-sys", reason = "E24.1: no C liblzma" },
+    { crate = "liblzma-sys", reason = "E24.1: no C liblzma" },
+    { crate = "liblzma", reason = "E24.1: no C liblzma" },
+    { crate = "xz2", reason = "E24.1: no C liblzma" },
+]
+
+[[bans.features]]
+# E24.1: without `optimization` lzma-rust2 is `#![forbid(unsafe_code)]`; the E24 spike measured no
+# speed difference on real mail.
+crate = "lzma-rust2"
+deny = ["optimization"]

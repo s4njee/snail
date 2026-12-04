@@ -24,6 +24,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("v12", V12),
     ("v13", V13),
     ("v14", V14),
+    ("v15", V15),
+    ("v16", V16),
+    ("v17", V17),
+    ("v18", V18),
 ];
 
 /// Migrations that rebuild a table other tables reference. SQLite cannot change a table
@@ -651,6 +655,96 @@ CREATE TABLE IF NOT EXISTS episode (
     played_at     INTEGER,
     finished      INTEGER NOT NULL DEFAULT 0
 );
+"#;
+
+/// v15: Calendar on its own (backlog-calendar C1). Local and subscribed calendars live on a
+/// `kind = 'local'` account, like `.eml` imports. `swatch` picks one of the theme's calendar
+/// colours (NULL: chosen by id); `display_name` renames a provider's calendar on this computer
+/// only. A subscription is a read-only calendar refreshed from an ICS address.
+const V15: &str = r#"
+ALTER TABLE calendar ADD COLUMN swatch INTEGER;
+ALTER TABLE calendar ADD COLUMN display_name TEXT;
+
+CREATE TABLE IF NOT EXISTS calendar_subscription (
+    calendar_id   INTEGER PRIMARY KEY REFERENCES calendar(id) ON DELETE CASCADE,
+    url           TEXT    NOT NULL,
+    etag          TEXT,
+    last_modified TEXT,
+    fetched_at    INTEGER,
+    next_fetch_at INTEGER NOT NULL DEFAULT 0,
+    refresh_secs  INTEGER,
+    error         TEXT
+);
+"#;
+
+/// v16 (backlog E20): mailbox totals and unread counts read from an index alone. Recounting reads
+/// every row of a mailbox to see `unread`, and the complete-history download recounts after each
+/// batch, so without this the download slowed as the mailbox grew (E20.11 measured 115 ms a
+/// recount at 51k messages).
+const V16: &str = r#"
+CREATE INDEX IF NOT EXISTS message_by_mailbox_unread ON message (mailbox_id, unread);
+"#;
+
+/// v17 (backlog E23.4): the mail archive. Packs hold settled months of one account; frames and
+/// entries say where each message's bytes are. `loose_cleared` records that the loose objects a
+/// pack replaced were deleted, so a crash between commit and cleanup is finished on next start.
+/// Packs are not cascaded from `account`: removing an account first rescues bytes another
+/// account still shares, then deletes its packs itself.
+const V17: &str = r#"
+CREATE TABLE IF NOT EXISTS archive_pack (
+    id             INTEGER PRIMARY KEY,
+    account_id     INTEGER NOT NULL,
+    month          TEXT    NOT NULL,
+    path           TEXT    NOT NULL UNIQUE,
+    codec          INTEGER NOT NULL,
+    level          INTEGER NOT NULL,
+    dict_id        INTEGER,
+    frames         INTEGER NOT NULL,
+    entries        INTEGER NOT NULL,
+    bytes_logical  INTEGER NOT NULL,
+    bytes_physical INTEGER NOT NULL,
+    created_at     INTEGER NOT NULL,
+    verified_at    INTEGER,
+    loose_cleared  INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS archive_pack_by_month ON archive_pack (account_id, month);
+
+CREATE TABLE IF NOT EXISTS archive_frame (
+    pack_id    INTEGER NOT NULL REFERENCES archive_pack(id) ON DELETE CASCADE,
+    frame      INTEGER NOT NULL,
+    offset     INTEGER NOT NULL,
+    compressed INTEGER NOT NULL,
+    logical    INTEGER NOT NULL,
+    checksum   BLOB    NOT NULL,
+    PRIMARY KEY (pack_id, frame)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS archive_entry (
+    raw_hash TEXT    NOT NULL,
+    pack_id  INTEGER NOT NULL REFERENCES archive_pack(id) ON DELETE CASCADE,
+    frame    INTEGER NOT NULL,
+    offset   INTEGER NOT NULL,
+    length   INTEGER NOT NULL,
+    PRIMARY KEY (raw_hash, pack_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS archive_entry_by_pack ON archive_entry (pack_id);
+
+CREATE TABLE IF NOT EXISTS archive_tombstone (
+    pack_id    INTEGER NOT NULL REFERENCES archive_pack(id) ON DELETE CASCADE,
+    raw_hash   TEXT    NOT NULL,
+    deleted_at INTEGER NOT NULL,
+    PRIMARY KEY (pack_id, raw_hash)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS message_by_raw_hash ON message (raw_hash) WHERE raw_hash IS NOT NULL;
+"#;
+
+/// Lookups that ran once per imported message scanned a whole account, which made a complete
+/// history download quadratic (found by the E20.11 500k benchmark): a Gmail thread by its id,
+/// and a thread by an ancestor's Message-ID (IMAP threading).
+const V18: &str = r#"
+CREATE INDEX IF NOT EXISTS thread_by_provider_id ON thread (account_id, provider_thread_id);
+CREATE INDEX IF NOT EXISTS message_by_account_message_id ON message (account_id, message_id);
 "#;
 
 /// The schema version currently recorded, or 0 for an empty store.

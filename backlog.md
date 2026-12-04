@@ -97,11 +97,11 @@ all existing database references. Store each raw message as its own zstd frame r
 large archive so reads, repairs, deletion, and crash recovery remain message-granular.
 
 Add a small versioned Snail object envelope containing a magic value, format version, codec, and
-uncompressed length. New incoming Gmail messages use zstd level 3 with a frame checksum. Reads
-auto-detect legacy uncompressed objects and return exactly the original bytes. Decompression is
-bounded by the recorded length and the provider's message-size metadata; malformed, oversized,
-truncated, or checksum-invalid objects are reported as corrupt rather than passed to the MIME or
-PGP parser.
+uncompressed length. New incoming Gmail messages use zstd with a frame checksum, at the level E23
+configures (level 9 by default; this epic originally chose 3). Reads auto-detect legacy
+uncompressed objects and return exactly the original bytes. Decompression is bounded by the
+recorded length and the provider's message-size metadata; malformed, oversized, truncated, or
+checksum-invalid objects are reported as corrupt rather than passed to the MIME or PGP parser.
 
 All writes remain atomic (`temp + rename`). A crash can leave either the old valid object or the
 new valid object, never a half-written replacement. If compression does not reduce an object's
@@ -140,39 +140,83 @@ large message or a fast connection cannot cause unbounded memory growth.
 
 ### Stories
 
-- [ ] **20.1 — Persist the per-account history policy.** Add the typed setting, backward-compatible
+- [x] **20.1 — Persist the per-account history policy.** Add the typed setting, backward-compatible
       JSON defaults, Settings model plumbing, and tests for missing, valid, and invalid values.
-- [ ] **20.2 — Add the account UI.** Render Last 30 days / All mail, confirmation copy, pause and
+      Done (2026-12-04): `OfflineHistory {RecentDays(u32), All}` in snail-core, stored per account
+      in the `offline-history` settings section, read leniently (missing, `0` or unreadable → 30
+      days); `SyncOptions::for_history` replaces the hard-coded default per Gmail account.
+- [x] **20.2 — Add the account UI.** Render Last 30 days / All mail, confirmation copy, pause and
       resume controls, progress, measured storage, and accessible status text.
-- [ ] **20.3 — Split live sync from historical backfill.** Establish the live Gmail cursor first
+      Done: Settings → Accounts card for each Gmail account: Last 30 days / All mail, the
+      confirmation, Pause / Resume / Retry, progress, measured storage, and Remove downloaded
+      history. Status is plain text (GPUI has no accessibility tree to annotate yet).
+- [x] **20.3 — Split live sync from historical backfill.** Establish the live Gmail cursor first
       and run a separately persisted, newest-first historical job so new messages never wait for
       the archive to finish.
-- [ ] **20.4 — Make full enumeration resumable and unbounded.** Remove the date term for All mail,
+      Done: the job keeps its own `sync_state` row (`gmail-history`) and only runs once the live
+      cursor exists. A live pass ends with one slice, and between passes `SyncHub` runs quiet
+      history-only jobs, which never touch the live cursor or the sync status.
+- [x] **20.4 — Make full enumeration resumable and unbounded.** Remove the date term for All mail,
       page until Gmail is exhausted, checkpoint every slice, deduplicate existing IDs, tolerate
       messages deleted between list and fetch, and restart cleanly after a query change.
-- [ ] **20.5 — Implement the versioned zstd object envelope.** Hash uncompressed bytes, write zstd
-      level 3 with checksum, keep raw when compression would grow the object, transparently read
-      both new and legacy formats, and enforce decompression limits.
-- [ ] **20.6 — Route Gmail imports through compressed storage.** Preserve exact RFC 822 bytes and
+      Done: `history_step_with` (unit-tested against a fake Gmail): no date term (`-in:chats`, or
+      the mailbox selection), pages to the end, checkpoints every 50, skips stored ids, counts
+      vanished ones, and restarts after a query change or an expired page token.
+- [x] **20.5 — Implement the versioned zstd object envelope.** Hash uncompressed bytes, write zstd
+      at the configured level (E23.1: level 9 by default, was level 3 here) with checksum, keep raw
+      when compression would grow the object, transparently read both new and legacy formats, and
+      enforce decompression limits.
+      Done: a 16-byte header (`\x89SNLOB\r\n`, version, codec, level, length) plus one checksummed
+      zstd frame at level 9 (Fast 3 / Balanced 9 / Smallest 19 in Settings → Advanced). Objects are
+      kept raw when that is smaller, legacy files are read as they are, every read is
+      hash-verified, and output is bounded by the recorded length.
+- [x] **20.6 — Route Gmail imports through compressed storage.** Preserve exact RFC 822 bytes and
       keep MIME parsing, HTML rendering, PGP verification/decryption, attachment access, search,
       reply, forward, and resend behavior unchanged.
-- [ ] **20.7 — Migrate existing raw-message objects.** Add a resumable low-priority converter with
+      Done: every writer already went through `CacheStore::put`/`get`, so imports, drafts, the
+      outbox and feeds are all compressed. `tests/e20_storage.rs` proves HTML, inline images, large
+      attachments and the GnuPG/Thunderbird multipart/signed fixtures read back byte-identical with
+      identical canonical signed entities. There is no cryptographic round trip, because Snail has
+      no key-generation fixture.
+- [x] **20.7 — Migrate existing raw-message objects.** Add a resumable low-priority converter with
       atomic replacement, reference deduplication, round-trip/hash verification, progress, and
       crash-restart tests.
-- [ ] **20.8 — Protect retained mail from cache maintenance.** Narrow Clear cache to transient
+      Done: `migrate_objects_step` walks every object (a superset of Gmail `raw_hash`) in hash
+      order, 64 at a time every 0.5 s from 20 s after launch. It verifies each round trip before an
+      atomic replace and keeps its cursor in `meta`, with resume tests. Checked in the app: 150
+      legacy objects, 1.43 MB → 176 KB. There are no literal kill-at-fsync tests; atomicity comes
+      from `atomic_write` and its own tests.
+- [x] **20.8 — Protect retained mail from cache maintenance.** Narrow Clear cache to transient
       data, add a separately confirmed Remove downloaded history action, and make reference-aware
       garbage collection safe for shared objects and pending sends.
-- [ ] **20.9 — Add resource and lifecycle controls.** Prioritize live activity, bound memory and
+      Done: Clear cache drops aliases, unreferenced objects and stale temp files (with a 15-minute
+      grace). Mail, drafts, queued sends and feed articles stay. Remove downloaded history is
+      confirmed separately, deletes local mail older than 30 days and the objects only it used, and
+      never queues a Gmail operation. Account removal now shares the same reference-aware GC.
+- [x] **20.9 — Add resource and lifecycle controls.** Prioritize live activity, bound memory and
       worker concurrency, pause on low disk, and resume across offline, sleep, auth refresh,
       process restart, and application upgrade.
-- [ ] **20.10 — Surface honest storage telemetry.** Report discovered/processed message counts,
+      Done: the free-space check (`disk.rs`: statvfs / GetDiskFreeSpaceExW) pauses below max(2 GiB,
+      5%) until Resume. History only runs when no live sync is due, imports stay batch-bounded, and
+      every slice is durable. Schema v16 adds a `(mailbox_id, unread)` index after the benchmark
+      found mailbox recounts growing with the store. Sleep/wake and a real auth refresh were not
+      exercised by hand.
+- [x] **20.10 — Surface honest storage telemetry.** Report discovered/processed message counts,
       logical bytes, physical bytes, ratio, migration progress, and failures per account.
+      Done: per account, discovered/processed/downloaded/skipped/vanished counts, original vs
+      on-disk bytes and ratio, plus a measured total per account; in Advanced, totals for every
+      object and the migration's progress. Failures are shown on the card.
 - [ ] **20.11 — Verify at mailbox scale.** Add a synthetic benchmark of at least 500,000 messages
       plus an opt-in live Gmail soak test; record throughput, peak RSS, SQLite size, object-store
       size, restart time, and foreground interaction latency.
-- [ ] **20.12 — Document recovery and limits.** Explain that Gmail is the source of truth, this is
+      Partly: `tests/e20_bench.rs` runs the real history state machine over a synthetic Gmail
+      (default 500k, with a restart halfway) and reports throughput, peak RSS, SQLite size,
+      object-store size and ratio, restart time, message-open latency and the migration rate
+      (results below). The opt-in live Gmail soak test is not written yet.
+- [x] **20.12 — Document recovery and limits.** Explain that Gmail is the source of truth, this is
       not a backup, Spam/Trash behavior, expected poor savings for compressed attachments, disk
       pause behavior, and how to remove or rebuild the local archive.
+      Done: `docs/OFFLINE_HISTORY.md`.
 
 ### Acceptance criteria
 
@@ -218,7 +262,8 @@ large message or a fast connection cannot cause unbounded memory growth.
 - A standalone backup/export format or a promise that local data survives deletion from Gmail.
 - Changing the default away from 30 days.
 - Compressing SQLite, FTS5, logs, calendars, or settings.
-- A trained zstd dictionary or cross-message solid archive.
+- A trained zstd dictionary or cross-message solid archive: now E23 (monthly packs, optional
+  dictionaries), with xz in E24 and the deciding benchmark in E25.
 - Provider-wide rollout to iCloud/IMAP in this epic. The object codec should be reusable, but the
   complete-history policy ships for Gmail first.
 - Downloading Spam and Trash without the user explicitly enabling those collections.
@@ -648,3 +693,549 @@ for 12 px text; `filled_button_labels_are_readable` pins it.*
   darkened to read on white, and `faint` raised to AA like Blackbird's.
 - Blackbird's amber web-console accent, until someone asks for it (22.1 makes it a small change).
 - Changing Snail's layout metrics or type scale to Blackbird's table density.
+
+
+## E23 — Mail archive: decades of mail, compressed, on this computer
+
+### Summary
+
+Keep every message of a mailbox on this computer, for decades, in as little space as is
+reasonable, without making a message slower to open. E20 brings the complete Gmail history down
+and stores each raw message as its own zstd object. This epic builds the long-term layer on top:
+
+- **zstd level 9 by default** for every stored message, recent or old, with the codec and level
+  configurable in Settings → Storage.
+- **Monthly archive packs.** Once a month is old enough to have settled, its messages move out of
+  loose per-message objects into one pack file per account and month, made of independently
+  decompressible frames. A pack compresses several times better than loose objects (measured
+  below) and one message still opens by decompressing a single small frame.
+- **Full history for every account kind**, not only Gmail: iCloud and other IMAP mailboxes drop
+  their `SINCE` window when the account is set to All mail.
+- **The archive stays the user's:** verify it, repair it from the provider, and export it to
+  mbox or `.eml` without Snail.
+
+E24 adds xz as an optional "smallest" codec for packs. E25 benchmarks all of this against the
+owner's complete Gmail mailbox once it is downloaded, and its results set the shipped defaults.
+
+### Why
+
+Snail downloads 30 days today (`newer_than:30d` for Gmail, `SINCE` for IMAP), and stores each
+raw message uncompressed (`snail-core/src/cache.rs` writes plain files named by SHA-256). That
+keeps a laptop's cache small, but it means mail older than a month is not searchable or readable
+offline, and a full mailbox would be stored at its full size.
+
+Mail is very compressible, and much more so in bulk: newsletters, receipts and notifications
+repeat the same templates thousands of times, and one message alone cannot exploit that.
+
+### What the numbers say (owner's cache, 2026-12-04)
+
+Measured with the `zstd` and `xz` command-line tools on the owner's current cache: 5,402
+objects, 522.6 MB of raw RFC 822 mail, median message 84 KB, p90 149 KB, largest 9 MB; objects
+over 1 MB are only 3% of the bytes. Per-message sizes include the same "store raw if it would
+grow" rule the E20 envelope uses. Times include starting a process per file, so they are only
+rough.
+
+| Layout | Codec | Size | Ratio |
+|---|---|---|---|
+| One object per message | none | 522.6 MB | 1.00× |
+| | zstd -3 (E20's plan) | 128.9 MB | 4.05× |
+| | **zstd -9** | **119.5 MB** | **4.37×** |
+| | zstd -9 + trained dictionary (110 KB, 2,000 samples) | 108.6 MB | 4.81× |
+| | zstd -19 | 111.5 MB | 4.69× |
+| | xz -6 / xz -9e | 109.1 / 108.4 MB | 4.79× / 4.82× |
+| One solid stream (upper bound for packs) | zstd -9 | 101.4 MB | 5.16× |
+| | zstd -19 --long=27 | 73.5 MB | 7.11× |
+| | xz -9e | 72.8 MB | 7.18× |
+
+Decompression of the solid stream: zstd about 2,300 MB/s, xz about 320 MB/s (single thread).
+
+What this suggests, to be confirmed by E25 at full-mailbox scale:
+
+- zstd -9 is a good default for loose objects: 8% smaller than -3 for little extra time.
+- Per message, a trained dictionary gets zstd -9 to xz -9e's size at seven times xz's
+  decompression speed. xz is not worth it for single messages.
+- The big win is grouping: a month compressed as a whole is about 40% smaller than the same mail
+  compressed message by message. Packs with long-range matching are where xz earns its place.
+- The owner's cache is on ZFS, which already compresses: those 522.6 MB take 215 MB on disk.
+  Snail's savings must be measured as physical blocks against that baseline, and Snail's
+  compressed objects will not shrink further on such a filesystem.
+
+### Product decisions (recommended defaults, for the owner to confirm)
+
+1. **Codec default: zstd level 9** for all stored mail (owner's request). Configurable from
+   zstd 1–19 and, with E24, xz presets 0–9 and "extreme" for packs only.
+2. **History default.** All mail becomes the default for new accounts once E25 shows backfill
+   time, disk use and responsiveness are acceptable on the owner's mailbox; until then it is
+   offered at account setup with a size estimate, and 30 days stays available.
+3. **When a month is packed:** 60 days after it ends, so the month a user is still triaging stays
+   as loose objects that are cheap to change.
+4. **Frame size in packs:** about 1 MiB of uncompressed mail per frame, subject to E25 (it trades
+   ratio against open latency).
+5. **A changed codec or level** applies to new writes at once; existing packs are rewritten by a
+   background "Recompress" job the user starts, never silently.
+6. **Gmail and IMAP stay the source of truth** for flags, labels and deletion. The archive is a
+   local replica that can be exported, not a backup service.
+
+### Architecture
+
+#### Two tiers
+
+- **Loose objects (hot):** E20's versioned envelope, one zstd frame per message, at the
+  configured level. New mail, drafts, the outbox and recent months live here.
+- **Packs (cold):** `archive/<account-id>/<YYYY-MM>.snailpack`. A pack is a sequence of frames,
+  each an independently decompressible zstd (or, with E24, xz) frame holding several whole
+  messages back to back, followed by a seek table (the zstd seekable format's layout) and a
+  footer carrying a magic number, format version, codec, dictionary id and checksums.
+
+SHA-256 of the uncompressed message stays the identity (`message.raw_hash`), so nothing that
+reads mail changes. A new table maps each hash to where its bytes live:
+
+```text
+archive_pack(id, account_id, month, path, codec, level, dict_id, frames, bytes_logical,
+             bytes_physical, created_at, verified_at)
+archive_entry(raw_hash, pack_id, frame, offset, length)   -- offset within the frame
+archive_tombstone(pack_id, raw_hash, deleted_at)
+```
+
+`CacheStore::get(hash)` looks for a loose object first, then an `archive_entry`, decompresses
+that one frame, checks the SHA-256 of the slice and returns the bytes. A small LRU of
+decompressed frames (16 MB) makes reading through a thread cheap.
+
+#### Packing, safely
+
+The packer is a low-priority background job, like E20's backfill. For one account-month:
+
+1. Read the month's loose objects in `internal_date` order (related mail compresses together).
+2. Write frames to a temporary pack, fsync it, and read it back to verify every hash.
+3. Rename it into place, then in one SQLite transaction insert its `archive_entry` rows.
+4. Only after commit, delete the loose objects it replaced (if they are not referenced elsewhere).
+
+A crash at any step leaves either the loose objects or a complete pack with its index, never a
+message that cannot be read. On start, an orphan pack with no index rows is deleted; loose
+objects that an index already covers are deleted.
+
+#### Change after packing
+
+Labels, flags and folders live in SQLite and never touch a pack. When a packed message is deleted
+or expunged, its hash gets a tombstone; when a pack's tombstoned bytes pass 25%, the packer
+rewrites it. A packed message that is edited (drafts never are) becomes a new loose object.
+
+#### Dictionaries
+
+Optionally (story 23.7), each account trains a zstd dictionary from a sample of its own mail. It
+is stored versioned (`archive_dict`), referenced by id from packs and envelopes, and never
+deleted while referenced. Within 1 MiB frames a dictionary matters less than for loose objects;
+E25 decides whether it is worth its complexity.
+
+#### Resources
+
+Packing and recompression yield to live sync, sends, search and message opens; they use one
+worker thread by default, bounded memory (a frame at a time plus the zstd window), and pause on
+battery and on low disk, using E20's floor. Compressing at level 9 runs off the UI thread like
+every other store operation.
+
+### Stories
+
+- [x] **23.1 — A storage codec setting.** A typed `StorageCodec { Zstd { level }, Xz { preset,
+      extreme } }` in settings, default `Zstd { level: 9 }`, with invalid values rejected and a
+      missing value meaning the default. Settings → Storage shows it as Balanced (zstd 9), Faster
+      (zstd 3), Smaller (zstd 19) and Custom; Smallest (xz) comes with E24.
+      *Done:* `StorageCodec` in `crates/snail/src/settings.rs`, tagged by codec so E24 adds
+      xz without a new settings version; an unknown codec or a level outside 1–19 reads as the
+      default. Settings → Storage offers Faster, Balanced, Smaller and Custom (− / + steps).
+- [x] **23.2 — Loose objects use the configured level.** E20.5's envelope writes at the setting
+      (zstd 9 by default) rather than a fixed level 3; the envelope records codec and level.
+      *Done in E20.5:* the envelope records codec and level; the setting feeds
+      `CacheStore::set_level` at launch and on change.
+- [x] **23.3 — Pack format.** Writer and reader for `.snailpack`: seekable frames, seek table,
+      footer, per-frame checksum, codec and dictionary id; golden fixtures; reads reject
+      truncated, oversized, unknown-version and wrong-hash packs as corrupt.
+      *Done:* `crates/snail-core/src/archive/pack.rs`. Frames of about 1 MiB, then a frame and
+      entry table and a 48-byte footer (magic, version, codec, level, counts, table offset and
+      SHA-256 prefix). Snail's own table rather than the zstd seekable layout: the SQLite index is
+      the seek table in practice, and the file's table lets Verify and recovery work without it.
+      Tests cover round trips, large messages and rejection of truncated, future-version,
+      foreign and bent packs; no golden files yet. Dictionary id is reserved for 23.7.
+- [x] **23.4 — Index and read path.** Migration for `archive_pack`, `archive_entry` and
+      `archive_tombstone`; `CacheStore::get` reads loose then packed bytes, verifying the hash;
+      a bounded frame cache. MIME, HTML, PGP, attachments, reply and forward see identical bytes.
+      *Done:* schema v17; `ArchiveReader` (own read-only connection, 16 MB frame LRU) behind
+      `CacheStore::get`, loose first. A damaged loose copy falls back to a good packed one.
+- [x] **23.5 — The packer.** Packs settled months per account, oldest first, crash-safe in the
+      order above, resumable, at low priority, with progress in Settings → Storage.
+      *Done:* `Store::pack_step`, run by the app's archive job every 2 s while there is work and
+      every 5 min otherwise, waiting on battery and under E20's disk floor. Messages go in date
+      order; the oldest month of a running Gmail history download waits. Crash order as above;
+      `Store::recover_archive` runs at launch. `snail archive pack` runs it by hand.
+- [x] **23.6 — Deletion and compaction.** Tombstones on delete and expunge; compaction past 25%
+      dead bytes; reference-aware garbage collection that never drops an object a message, a
+      draft or a pending send still points at.
+      *Done:* tombstones are worked out at each compaction pass from entries no message uses
+      (and cleared if the message comes back), rather than written on every delete path.
+      Compaction merges a month's packs (late mail), drops dead bytes past 25%, never drops an
+      entry a queued operation needs, and stops if a live damaged message has no good copy.
+      Removing an account copies out messages another account shares before its packs go.
+- [ ] **23.7 — Per-account dictionaries** *(gated on E25)*. Train, version, store and use a zstd
+      dictionary for loose objects and packs; retrain when the mail mix drifts; old dictionaries
+      kept while referenced.
+- [x] **23.8 — Recompress.** When the codec or level changes, Settings offers *Recompress
+      archive* with an estimate; the job rewrites packs one at a time, can be paused, and never
+      leaves a month unreadable.
+      *Done:* Settings → Storage offers Recompress with a size and time estimate when packs are
+      at another level; it runs in the archive job one month at a time, with Pause and Resume,
+      and shows live progress. Checked on a scratch profile: 68 packs rewritten 9 → 19, Verify
+      clean, and an mbox export byte-identical before and after.
+- [x] **23.9 — Full history for IMAP accounts.** iCloud and other IMAP accounts get the same
+      Offline history choice as E20's Gmail; All mail drops `SINCE`, walks every enabled folder by
+      UID ranges, resumes across restarts and survives `UIDVALIDITY` changes.
+      *Done:* All mail on an iCloud account walks every enabled folder's older UIDs, newest
+      first, after every folder's new mail and only once its live cursor is complete; the
+      `imap-history` state resumes across restarts and restarts on a new UIDVALIDITY. Tested
+      against Dovecot (`all_mail_walks_older_messages_after_new_ones_and_resumes`), not yet
+      against iCloud itself.
+- [x] **23.10 — Verify and repair.** *Verify archive* (Settings and `snail-cli archive verify`)
+      decompresses everything and checks every hash; a damaged message is fetched again from the
+      provider and repacked, and anything that cannot be repaired is listed by subject and date.
+      *Done:* Verify in Settings and `snail archive verify [--repair]` checks every pack and
+      loose object and lists damage by subject and date. Repair fetches Gmail messages by id and
+      iCloud messages by folder and UID (every folder holding a copy), keeps a copy only if its
+      SHA-256 matches, and rewrites the packs that held them. Tested against Dovecot with a
+      damaged loose object and a damaged pack; Gmail repair is not yet tested against live
+      Gmail. A copy whose UIDVALIDITY changed since it was stored is reported as unrepaired.
+- [x] **23.11 — Export.** `snail-cli archive export --mbox|--eml <dir>` and a Settings button
+      write an account, a folder or a date range as standard mbox or `.eml` files, so decades of
+      mail are never locked into Snail's format.
+      *Done:* `snail archive export --mbox <file> | --eml <dir>` with `--account`, `--mailbox`,
+      `--since`, `--until` (`snail-cli` forwards it on Windows), and Export all mail… in
+      Settings → Storage. mboxrd quoting, LF endings. A 3,000-message export reads back with the
+      same count in Python's `mailbox`; not yet opened in Thunderbird.
+- [x] **23.12 — Honest storage numbers.** Settings → Storage shows, per account and per year:
+      messages, logical size, size on disk (allocated blocks, so filesystem compression shows),
+      ratio, loose versus packed, SQLite and search index size, and what the packer is doing.
+      *Done:* Settings → Storage shows per account and year: messages, original size, size on
+      disk from allocated blocks, ratio, packed versus loose; the database with its message and
+      search-index parts (`dbstat`); and what the packer is doing. Also `snail archive status`.
+
+### Acceptance criteria
+
+- With the default setting, every newly stored message is zstd level 9 compressed (or raw where
+  that is smaller), and reads return byte-identical RFC 822 content.
+- Months older than the packing age end up in packs; opening a packed message stays within the
+  existing message-open budget (E25 sets the number) and needs no network.
+- Killing Snail at any point while packing, compacting or recompressing loses no message and
+  leaves no orphan after the next start.
+- A deleted message disappears from the UI at once and its bytes go at the next compaction.
+- Changing the codec affects only new writes until the user chooses Recompress.
+- Verify finds a deliberately damaged frame, and repair restores it from the provider.
+- An exported mbox of a whole account opens in Thunderbird with the same message count.
+- Search, PGP verification and attachments behave the same for loose and packed mail.
+
+### Out of scope
+
+- Compressing SQLite or the search index (E25.4 measures whether the stored `body_text` copy
+  should go instead).
+- Deduplicating attachments across messages (a later epic if E25 shows it matters).
+- Encrypting the archive at rest; that is the operating system's disk encryption for now.
+- Cloud backup or sync of the archive between computers.
+
+### Likely implementation areas
+
+- `crates/snail-core/src/cache.rs` — envelope, codec setting, read path, frame cache.
+- `crates/snail-core/src/archive/` (new) — pack writer/reader, packer, compaction, dictionaries,
+  verify and export.
+- `crates/snail-core/src/store/schema.rs` — the archive tables.
+- `crates/snail-services/src/sync.rs`, `icloud_mail.rs` — full history for IMAP, scheduling.
+- `crates/snail/src/settings_view.rs` — Settings → Storage.
+- `crates/snail/src/bin/snail-cli.rs` — `archive verify`, `archive export`.
+
+
+## E24 — xz as an optional archive codec
+
+### Summary
+
+Offer xz (LZMA2) as a **Smallest** choice for archive packs, for people who would rather spend
+CPU than disk on decades of mail. In the measurements above xz -9e beats zstd only slightly in
+packs (72.8 MB against 73.5 MB for zstd -19 with long-range matching) and decompresses about
+seven times slower, so it is never the default and never used for loose objects; E25 decides
+whether it ships at all.
+
+### Product decisions (recommended, for the owner to confirm)
+
+- xz only for packs. Loose objects stay zstd, because they are opened most and rewritten soonest.
+- Offered as *Smallest (xz, slower to open old mail)* in Settings → Storage, presets 0–9 plus
+  extreme, default preset 9.
+- Every pack records its codec, so a store can hold zstd and xz packs at once and switching is
+  just Recompress (23.8).
+
+### Supply chain
+
+xz's own project was compromised in 2024 (CVE-2024-3094, the liblzma backdoor). The codec must
+come from a pinned, reviewed source: prefer a pure-Rust implementation if E25 shows it is fast
+enough, otherwise a pinned `liblzma` crate built from vendored, checksum-verified source rather
+than the system library. Either way it goes through `deny.toml` and gets a fuzz target.
+
+### Stories
+
+- [x] **24.1 — Choose and pin the implementation.** Compare a pure-Rust xz crate against
+      `liblzma` bindings for ratio, speed and maintenance; record the choice and its provenance;
+      add it to `deny.toml` with an exact version.
+      *Done 2026-12-04: `lzma-rust2 =0.26.0`, features `std` + `encoder` only. Without its
+      `optimization` feature the crate is `#![forbid(unsafe_code)]`. Spike on 50 MB of real mail,
+      1 MiB frames: zstd 9 4.80×, zstd 19 5.26×, lzma-rust2 raw LZMA2 preset 9 5.46× (9e 5.53×),
+      the same bytes as liblzma 9. It decodes at about 186 MB/s against zstd's 2,150, so one
+      frame opens in 6 ms against 0.5 ms; liblzma took 5 ms. The alternatives: liblzma is C from
+      the project behind the 2024 backdoor; xz-native was a month old (2.4k downloads, 65
+      unsafe blocks). lzma-rust2 had 39M downloads, and its 16 unsafe blocks are all behind
+      `optimization`. Turning `optimization` off cost nothing measurable. `deny.toml` bans
+      lzma-sys, liblzma-sys, liblzma and xz2, and lzma-rust2's `optimization` feature; CI runs
+      `cargo deny check bans`.*
+- [x] **24.2 — xz frames in packs.** Each pack frame is one xz block with its own index entry, so
+      a single message still needs only one block decompressed; the footer records the codec.
+      *Done: each frame is a raw LZMA2 stream; the pack's checksums already cover it, so the xz
+      container's own headers and CRCs would only add bytes. The footer and `archive_pack` record
+      the codec: 1 is zstd, 2 is xz. The level byte holds the preset, plus 0x80 for extreme. The
+      dictionary is capped at the frame's size. Decoding stops one byte past the frame's
+      recorded length.*
+- [x] **24.3 — The setting.** Smallest (xz) in Settings → Storage with the slower-open warning and
+      the estimate from E25; xz applies to packs only.
+      *Done: a Smallest pill (xz 9) with preset −/+ and Extreme, and a warning that uses the
+      spike's numbers until E25 measures a whole mailbox. Loose objects stay at zstd 9.
+      `storage.json` gains `{"codec":"xz","preset":9,"extreme":false}`.*
+- [x] **24.4 — Mixed stores.** Reading, verifying, exporting and compacting work across zstd and
+      xz packs in one store; Recompress converts in either direction.
+      *Done: each pack is read with its own codec, and compaction keeps it unless Recompress has
+      a target. Covered by `a_store_holds_zstd_and_xz_packs_and_recompresses_either_way`. On the
+      E23 scratch profile, 68 zstd 19 packs went to xz 9; Verify was clean and the mbox export
+      was byte-identical.*
+- [x] **24.5 — Fuzz both decoders.** Fuzz targets for the pack reader with zstd and xz frames
+      (`fuzz/`), run in CI for a fixed time.
+      *Done: `fuzz/fuzz_targets/pack_read.rs` reads arbitrary files as packs, then seals
+      arbitrary frame bytes into a well-formed pack for each codec so they pass the checksums
+      and reach the decoders. CI runs it for 2 minutes. Fuzzing found no crash, but it led to two
+      reader fixes: a frame offset that could overflow, and Verify holding every decompressed
+      frame at once.*
+
+### Acceptance criteria
+
+- A store with xz packs reads, searches, verifies and exports exactly like a zstd one.
+- Opening a message from an xz pack stays within the budget E25 sets for the slow tier.
+- The xz dependency is exactly pinned, built from vendored source, and passes `cargo deny`.
+
+
+## E25 — Benchmark the archive on a complete Gmail mailbox
+
+### Summary
+
+Once the owner's complete Gmail mailbox is downloaded (E20 All mail), measure everything this
+archive design trades off, on that real mail, and use the results to set E23's and E24's
+defaults. A synthetic 500,000-message run (E20.11) keeps guarding against regressions
+afterwards.
+
+### Stories
+
+- [ ] **25.1 — `snail-cli archive bench`.** Read-only: copies nothing out of the store and writes
+      only to a temporary directory. For each candidate (zstd 3, 9 and 19, zstd 9 with a
+      dictionary, zstd 19 with long-range matching, xz 6 and 9e) and each layout (loose, and
+      packs with 256 KiB, 1 MiB and 4 MiB frames) it reports: bytes on disk, compression and
+      decompression MB/s, CPU time, peak memory, and the time to open one message cold and warm
+      (p50, p95, p99 over a random sample). Output as JSON plus a Markdown table for `BENCH.md`.
+- [ ] **25.2 — Record the full download.** For the complete Gmail backfill: messages and bytes,
+      wall time, messages per second over time, Gmail 429s and retries, CPU, and disk at the
+      end, split into the live and historical jobs.
+- [ ] **25.3 — Responsiveness while working.** With backfill, packing and recompression running,
+      measure message open, list scrolling (`--bench-mail-scroll`) and search latency against
+      their existing budgets.
+- [ ] **25.4 — Where the disk goes.** Split total use into packs, loose objects, SQLite, the FTS
+      index and the stored `body_text`; decide whether the plain-text copy should stay now that
+      raw mail is always available.
+- [ ] **25.5 — The filesystem's part.** Measure on the owner's ZFS (which already compresses)
+      and on a plain ext4 or APFS volume: physical blocks for raw, Snail-compressed and packed
+      mail, so the UI and the defaults reflect real savings, not double counting.
+- [ ] **25.6 — Decide and record.** A dated decision in `BENCH.md` and in E23/E24: the default
+      codec and level, pack frame size, packing age, whether dictionaries and xz ship, and the
+      open-latency budget for packed mail; then update the defaults in code.
+- [ ] **25.7 — Keep it honest.** Turn the chosen numbers into a scaled synthetic benchmark in CI
+      (with E20.11) that fails if ratio, open latency or packing throughput regress.
+
+### Acceptance criteria
+
+- Every number behind a default in E23 or E24 traces to a dated run in `BENCH.md`.
+- The benchmark never modifies the store, and can be rerun on any account.
+- The chosen defaults keep opening packed mail within budget on the owner's machine.
+
+
+## E26 — Compression activity: an archiver icon, a live log, and a CPU limit
+
+### Summary
+
+Make the work behind E20 and E23 visible and controllable. A small **archiver icon** sits in
+the bottom status area. It shows at a glance whether Snail is compressing, paused, or idle.
+Clicking it opens a **Compression** modal with:
+
+- a live, console-style log of what is being compressed;
+- the totals so far;
+- a **CPU use** control that sets how hard compression may work.
+
+### Why
+
+E20 compresses every newly stored message, and a background job rewrites older objects. E23
+adds monthly packing and recompression. On a complete mailbox, that is hours of CPU work the
+user cannot see. Today the only traces are a line in the log file and a sentence in Settings →
+Advanced. Users notice fans and battery drain before they notice savings. They should be able
+to see what is happening, see that it is working, and turn it down.
+
+### Where it lives
+
+Snail has no window-wide status bar. The bottom of the mail sidebar holds the sync footer
+(`shell.rs`, `sync_footer`), so the icon goes there, at the right of that row. If a window-wide
+status bar is added later, the icon moves to it unchanged.
+
+- The icon is a new `Icon::Archiver` (a filing box with a down arrow), 16 px, in the footer's
+  muted ink.
+- It has four states:
+  - **Idle:** muted.
+  - **Working:** accent colour with a small activity dot.
+  - **Paused** (by the user, low disk, or on battery): a pause badge.
+  - **Problem** (a damaged object, a failed rewrite): a danger dot.
+- Its tooltip summarises the state, for example "Compressing · 1,204 of 5,402 · 4.2× so far",
+  "Paused on battery" or "Idle · 5,402 objects, 4.4×".
+- Clicking it, or the `Show Compression Activity` command, opens the modal. The command can be
+  reached from the command palette and has a keyboard shortcut.
+
+### The modal
+
+- **Header.** What is running now (new mail, older objects, monthly packs from E23, or
+  recompression), progress with counts, and measured totals: originals, on disk, ratio and bytes
+  saved. The numbers come from the same counters Settings uses (E20.10), never estimates.
+- **Log.** A monospaced, scrolling, console-style view, newest line at the bottom. It follows new
+  lines until the user scrolls up, then shows "Jump to latest". Example lines:
+
+  ```text
+  14:02:11  new     gmail me@…  2021-03 "Your March statement"   84.2 KB → 19.1 KB  4.4×  zstd 9   3 ms
+  14:02:11  migrate 7f3a…c1      legacy object                    212 KB → 61 KB    3.5×  zstd 9   9 ms
+  14:02:12  raw     gmail me@…  2019-07 "IMG_2231.jpg"            2.1 MB → 2.1 MB  1.0×  stored raw
+  14:02:14  pause   low disk: 1.8 GB free, floor 2.0 GB
+  14:02:20  error   9c01…44  hash mismatch; left as is
+  ```
+
+  - Each line shows the time, the job, the account, the message's month, and its subject
+    truncated, or the object's hash for objects with no message.
+  - Then it shows original → stored size, ratio, codec and level, and time taken.
+  - Pauses, resumes, errors and settings changes get lines of their own.
+- **Log controls.**
+  - Filter by job and by errors only.
+  - **Hide subjects** shows hashes only, for screenshots.
+  - **Copy** copies the visible lines.
+  - **Pause / Resume all compression.**
+- **CPU use.** Four choices:
+  - **Low:** one worker at background priority, and at most 25% of one core averaged.
+  - **Balanced** (default): one worker at background priority, with no duty cycle.
+  - **Fast:** half the cores.
+  - **Maximum:** all cores, for overnight runs.
+
+  Each choice states what it means in a short sentence. A finer **max % of CPU** slider may
+  replace the four choices if E25 shows the duty cycle holds its target. The setting applies
+  immediately and persists.
+- **On battery.** A toggle that drops to Low while on battery power, on by default. The existing
+  `system_on_battery()` probe in the scheduler supplies the state.
+
+### Decisions
+
+- **The log lives in memory only.** It is a ring buffer of the last 2,000 lines, kept in the app
+  process, and is never written to disk: subjects are private. Warnings and errors still reach
+  the rotating diagnostic log, without subjects.
+- **Producers publish typed events and never block.** The cache, the history download, the
+  migration job and E23's packer send typed `CompressionEvent`s on a bounded channel. If the
+  buffer is full, the oldest lines are dropped. A slow or closed modal never slows compression.
+- **The CPU limit has three levers:**
+  - the number of worker threads;
+  - OS priority: `nice` / `SCHED_IDLE` on Linux, the background QoS class on macOS, and
+    `THREAD_MODE_BACKGROUND_BEGIN` on Windows;
+  - a duty cycle: after a batch that took *t* of CPU time, sleep until the job's average share
+    is back under the limit.
+
+  The limit governs background compression only: the object migration, E23 packing and
+  recompression. Compressing a message as it arrives stays inline, so new mail never waits;
+  at Low its level drops to 3 until the backlog is clear.
+- Encoding stays off the UI thread at every setting. The modal only reads counters and the ring
+  buffer.
+
+### Stories
+
+- [x] **26.1 — Compression events.** A `CompressionEvent` type (job, account, object hash,
+      optional message id, month and subject, sizes, codec, level, duration, outcome) and a
+      process-wide bounded publisher. Emitted by `CacheStore::put`, the history download,
+      `migrate_objects_step` and, later, E23's packer. Unit tests that a full buffer drops the
+      oldest events and never blocks the producer.
+      *Done 2026-12-04: `snail_core::activity`. Object lines come from the cache's inline writes
+      (job `new`) and the object migration (`migrate`). Month lines come from the archive
+      (`pack`, `compact`, `recompress`). Notes cover pauses, CPU level changes and errors. The
+      ring keeps 2,000 lines and drops the oldest. A publish is an O(1) push under a lock that
+      a reader holds only to copy new lines. Lines carry hashes, not subjects: the window looks
+      subjects up by hash (`Store::object_labels`, on the v17 raw-hash index). History
+      downloads appear as `new`, because they store through the same cache path.*
+- [x] **26.2 — The archiver icon.** `Icon::Archiver` in light and dark themes, placed in the sync
+      footer with its four states and tooltip. It updates from the event stream at most 4 times a
+      second.
+      *Done: `Icon::Archiver`, drawn in Lucide's style and tinted with `currentColor`, so it
+      works in both themes. It sits at the right of the sync footer, polls the status at
+      4 Hz, and re-renders only when its state changes; the tooltip is built when shown.*
+- [x] **26.3 — The Compression modal.** The header totals, the virtualised console log with
+      follow mode, filters, Hide subjects and Copy, opened from the icon and from the command.
+      It is keyboard accessible: Esc closes it, the log scrolls with the keyboard, and screen
+      readers get the state as text.
+      *Done: `compression_view.rs`. The header shows what is running and the measured totals
+      (loose objects plus packs, re-read every 30 s). The log is a `uniform_list` that follows
+      new lines until you scroll up, then offers Jump to latest. It has job filters, Errors
+      only, Hide subjects and Copy. It opens from the icon and from Show Compression Activity
+      (⌘/Ctrl-Shift-C, View menu, palette). Esc and Close shut it, and the arrows, Page
+      Up/Down, Home and End scroll it. GPUI gives screen readers only the text that is drawn,
+      so every state is written out in words.*
+- [x] **26.4 — Pause and resume all compression.** One switch over migration, packing and
+      recompression, persisted across restarts, and shown on the icon. Incoming mail is still
+      stored, as above.
+      *Done: one switch in `compression.json`. The worker checks it between rounds of four
+      objects per worker and between months. Inline storage of new mail is unaffected.
+      Checked on the E23 scratch profile: with `paused: true` saved, a queued Recompress to
+      xz did not run after a restart, and the log showed "Paused by you".*
+- [x] **26.5 — CPU use control.** Implement the four levels with the thread pool, OS priority
+      and duty cycle. Persist the choice in a `compression` settings section, applied live
+      without a restart. Add the on-battery override.
+      *Done: one `snail-compress` thread replaces the separate migration and archive tasks.
+      The levers are worker threads for the object rewrite (1, 1, half the cores, all of
+      them), OS background priority, and Low's duty cycle, measured with per-thread CPU time
+      (`CLOCK_THREAD_CPUTIME_ID`, or `GetThreadTimes` on Windows). Changes apply at once and
+      wake the worker. Low on battery is on by default; it replaces E23's skip on battery.*
+- [x] **26.6 — Measure the limit.** A test harness that runs migration at each level on a fixed
+      corpus and records CPU share (from `getrusage` / the process times), throughput and
+      message-open latency. Low must hold near its target, and Balanced must not regress the
+      E20.11 foreground numbers. Results go in `BENCH.md` with E25.
+      *Done: `snail-core/tests/e26_cpu.rs`, with results in BENCH.md. On 24 threads: Low held
+      25% of one core at 15.6 MB/s, Balanced 94% at 57 MB/s, Fast 8 cores, Maximum 16. Opening
+      a message took 0.06 / 0.11 ms (p50 / p95) at every level. The comparison with E20.11's
+      foreground numbers waits for the 500k run.*
+- [x] **26.7 — Privacy and copy.** Subjects only in memory; Hide subjects remembered; the
+      diagnostic log gets hashes only. Plain-language text for every state, error and setting.
+      *Done: subjects and addresses are only ever in the window's memory, and are not looked up
+      while Hide subjects is on (remembered). Notes reach the diagnostic log only as errors,
+      and only hashes.*
+- [x] **26.8 — Docs.** Extend `docs/OFFLINE_HISTORY.md` with the icon, the modal, what each CPU
+      level means, and how to read the log.
+      *Done: "Compression activity (E26)" in `docs/OFFLINE_HISTORY.md`.*
+
+### Acceptance criteria
+
+- While a migration or history download is running, the icon shows Working within a second.
+  The modal's log shows each object as it is compressed, with true before and after sizes.
+- Choosing Low brings Snail's background compression to about 25% of one core within a few
+  seconds, and Maximum uses the configured cores. Both take effect without a restart.
+- Closing the modal, or never opening it, has no measurable cost on compression throughput.
+- Pausing stops all background compression after the current object, and the pause survives
+  a restart. New mail is still stored readable.
+- No subject or address is ever written to disk by this feature.
+
+### Out of scope
+
+- Charts and history across sessions (the log is the last 2,000 lines of this run).
+- Per-account CPU limits.
+- Controlling Gmail download bandwidth; E20's quota and concurrency rules still govern it.

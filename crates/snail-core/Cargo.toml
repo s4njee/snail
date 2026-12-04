@@ -15,6 +15,14 @@ dirs = "6"
 env_logger = { workspace = true }
 rusqlite = { version = "0.43", features = ["bundled"] }
 sha2 = "0.10"
+# Stored mail and other cached objects are zstd frames inside Snail's object envelope (backlog
+# E20.5). Pinned to a minor so all three platforms read the same frames.
+zstd = { version = "0.13", default-features = false }
+# Smallest (xz) archive packs (backlog E24): raw LZMA2 blocks from a pure-Rust port of XZ for
+# Java, chosen over liblzma bindings after the 2024 liblzma backdoor (CVE-2024-3094). Exactly
+# pinned; `optimization` (its only unsafe code) and the xz/lzip containers stay off, so the crate
+# builds with `forbid(unsafe_code)`. deny.toml bans the feature and the C bindings.
+lzma-rust2 = { version = "=0.26.0", default-features = false, features = ["std", "encoder"] }
 mail-parser = "0.11"
 mail-builder = "1.0.0"
 reqwest = { version = "0.12", default-features = false, features = [
@@ -51,8 +59,14 @@ url = "2.5"
 wuff = "0.2"
 ttf-parser = "0.25"
 
+[target.'cfg(unix)'.dependencies]
+# Free disk space for the low-disk pause (E20.9); thread CPU time and priority (E26.5).
+libc = "0.2"
+
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
+    # Background thread priority and per-thread CPU time (E26.5).
+    "Win32_System_Threading",
 ] }
