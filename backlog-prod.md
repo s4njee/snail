@@ -278,7 +278,7 @@ What lets other people trust it with their mail, and lets you help them when som
 | Import from Apple Mail, Thunderbird or mbox (Thunderbird) | `plan.md`: no local-mbox import. The mail is on the server; adding the account brings it back. |
 | Exchange EWS / ActiveSync (Apple Mail) | See D2. |
 | Add-ons and extensions (Thunderbird) | Security and maintenance cost; against the premise. |
-| RSS, newsgroups, chat (Thunderbird) | Not mail. |
+| Newsgroups, chat (Thunderbird) | Not mail. (RSS was declined here too; it is now planned as its own workspace in `backlog-rss.md`.) |
 | Mail Drop (Apple Mail) | Apple-only service. |
 | AI summaries and Priority messages (Apple Mail) | Not without an on-device model that keeps mail local; revisit then. |
 | Categories: Primary, Transactions, Updates, Promotions (Apple Mail) | Adapt later through E21's "sender kind" experiment, which has to prove its precision first. |
