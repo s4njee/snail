@@ -4,7 +4,7 @@ use anyhow::{Result, anyhow};
 use rusqlite::types::Value;
 use rusqlite::{OptionalExtension, Row, params};
 
-use super::{Store, quote_fts};
+use super::{Store, like_pattern, quote_fts};
 use crate::feeds::schedule::{FetchState, ScheduleHints};
 use crate::feeds::{Enclosure, content};
 
@@ -58,6 +58,14 @@ pub struct FeedRow {
     pub error_count: i64,
     pub dead: bool,
     pub next_fetch_at: i64,
+    /// Fetch each new item's full article (R5.2).
+    pub full_article: bool,
+    /// Notify when new items arrive (R7.1).
+    pub notify: bool,
+    /// Set for a newsletter read from Mail (R9.2): its list key. Never fetched over HTTP.
+    pub mail_list: Option<String>,
+    /// Its new issues are archived from the Inbox as they arrive (R9.2).
+    pub mail_archive: bool,
 }
 
 /// Per-feed settings the user can change (R2.5).
@@ -69,6 +77,8 @@ pub struct FeedSettings {
     pub load_images: bool,
     pub retention_days: Option<i64>,
     pub oldest_first: bool,
+    pub full_article: bool,
+    pub notify: bool,
 }
 
 /// A feed that is due, with what the fetcher needs to fetch it politely.
@@ -136,6 +146,7 @@ pub enum FeedScope {
     All,
 }
 
+/// What a list or a search asks for (R1.4, R6.1). Empty fields mean no constraint.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FeedItemQuery {
     pub scope: FeedScope,
@@ -143,6 +154,22 @@ pub struct FeedItemQuery {
     pub oldest_first: bool,
     /// Full-text terms, all of which must match.
     pub terms: Vec<String>,
+    /// Exact phrases, all of which must match.
+    pub phrases: Vec<String>,
+    /// `from:`: the feed's name or the item's author contains each of these.
+    pub from: Vec<String>,
+    /// `subject:`: the title contains each of these.
+    pub title: Vec<String>,
+    /// `in:`: a feed or folder whose name contains this.
+    pub source: Option<String>,
+    /// `is:unread` / `is:read`.
+    pub unread: Option<bool>,
+    /// `is:starred` / `is:unstarred`.
+    pub starred: Option<bool>,
+    /// Published at or after this epoch.
+    pub after: Option<i64>,
+    /// Published before this epoch.
+    pub before: Option<i64>,
 }
 
 impl FeedItemQuery {
@@ -152,8 +179,106 @@ impl FeedItemQuery {
             unread_only: false,
             oldest_first: false,
             terms: Vec::new(),
+            phrases: Vec::new(),
+            from: Vec::new(),
+            title: Vec::new(),
+            source: None,
+            unread: None,
+            starred: None,
+            after: None,
+            before: None,
         }
     }
+
+    /// Whether this is a search rather than a plain list.
+    pub fn is_search(&self) -> bool {
+        !self.terms.is_empty()
+            || !self.phrases.is_empty()
+            || !self.from.is_empty()
+            || !self.title.is_empty()
+            || self.source.is_some()
+            || self.unread.is_some()
+            || self.starred.is_some()
+            || self.after.is_some()
+            || self.before.is_some()
+    }
+}
+
+/// What a muted phrase does to the items it matches (R6.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MuteAction {
+    /// Left out of every list and count.
+    Hide,
+    /// Arrives already read.
+    MarkRead,
+}
+
+impl MuteAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Hide => "hide",
+            Self::MarkRead => "read",
+        }
+    }
+
+    fn parse(value: &str) -> Self {
+        if value == "read" {
+            Self::MarkRead
+        } else {
+            Self::Hide
+        }
+    }
+}
+
+/// A muted phrase, for every feed or for one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FeedMute {
+    pub id: i64,
+    pub feed_id: Option<i64>,
+    pub phrase: String,
+    pub action: MuteAction,
+}
+
+/// How fetching an item's full article went (R5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FullArticleState {
+    /// The article was extracted and is stored.
+    Ok,
+    /// The page held only an excerpt, as behind a paywall (R5.4).
+    Teaser,
+    /// The page could not be fetched or read.
+    Failed,
+    /// The link points at a private or loopback address (R5.3).
+    Blocked,
+}
+
+impl FullArticleState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Teaser => "teaser",
+            Self::Failed => "failed",
+            Self::Blocked => "blocked",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "ok" => Self::Ok,
+            "teaser" => Self::Teaser,
+            "failed" => Self::Failed,
+            "blocked" => Self::Blocked,
+            _ => return None,
+        })
+    }
+}
+
+/// An item whose full article is to be fetched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FullArticleJob {
+    pub id: i64,
+    pub link: String,
+    pub feed_url: String,
 }
 
 /// An item as the article list shows it.
@@ -182,6 +307,16 @@ pub struct FeedItemDetail {
     pub enclosures: Vec<Enclosure>,
     pub site_url: Option<String>,
     pub load_images: bool,
+    /// The extracted article, when there is one (R5).
+    pub full_html: Option<String>,
+    pub full_state: Option<FullArticleState>,
+    /// The feed's "always load the full article" setting.
+    pub feed_full_article: bool,
+    pub feed_url: String,
+    /// The feed's artwork, for podcast episodes (R8.1).
+    pub feed_icon_url: Option<String>,
+    /// The message a newsletter issue mirrors (R9.2), to open it in Mail.
+    pub mail_message_id: Option<i64>,
 }
 
 /// The counts beside Today, All Unread and Starred.
@@ -197,6 +332,21 @@ pub struct FeedCounts {
 /// title.
 type StoredItem = (i64, Option<String>, Option<i64>, i64, Option<String>);
 
+/// `feed_item`'s query row, before its bodies are read from the cache.
+struct DetailRow {
+    row: FeedItemRow,
+    hash: Option<String>,
+    enclosures: Option<String>,
+    site_url: Option<String>,
+    load_images: bool,
+    full_hash: Option<String>,
+    full_state: Option<String>,
+    feed_full_article: bool,
+    feed_url: String,
+    feed_icon_url: Option<String>,
+    mail_message_id: Option<i64>,
+}
+
 /// What storing a fetch's items changed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ApplyResult {
@@ -205,10 +355,11 @@ pub struct ApplyResult {
 }
 
 const FEED_COLUMNS: &str = "f.id, f.url, f.site_url, f.title, f.custom_title, f.icon_url, \
-    f.folder_id, (SELECT count(*) FROM feed_item i WHERE i.feed_id = f.id AND i.read = 0), \
+    f.folder_id, \
+    (SELECT count(*) FROM feed_item i WHERE i.feed_id = f.id AND i.read = 0 AND i.muted = 0), \
     f.refresh_minutes, f.load_images, f.retention_days, f.oldest_first, f.is_default, \
     f.last_fetch_at, f.last_success_at, f.last_new_item_at, f.last_error, f.http_status, \
-    f.error_count, f.dead, f.next_fetch_at";
+    f.error_count, f.dead, f.next_fetch_at, f.full_article, f.notify, f.mail_list, f.mail_archive";
 
 const ITEM_COLUMNS: &str = "i.id, i.feed_id, COALESCE(f.custom_title, f.title, f.url), i.title, \
     i.author, i.link, i.published, i.summary, i.thumbnail_url, i.read, i.starred, \
@@ -245,6 +396,10 @@ fn feed_row(row: &Row) -> rusqlite::Result<FeedRow> {
         error_count: row.get(18)?,
         dead: row.get::<_, i64>(19)? != 0,
         next_fetch_at: row.get(20)?,
+        full_article: row.get::<_, i64>(21)? != 0,
+        notify: row.get::<_, i64>(22)? != 0,
+        mail_list: row.get(23)?,
+        mail_archive: row.get::<_, i64>(24)? != 0,
     })
 }
 
@@ -447,7 +602,8 @@ impl Store {
         self.with_db(|conn| {
             conn.execute(
                 "UPDATE feed SET custom_title = ?2, folder_id = ?3, refresh_minutes = ?4,
-                     load_images = ?5, retention_days = ?6, oldest_first = ?7
+                     load_images = ?5, retention_days = ?6, oldest_first = ?7,
+                     full_article = ?8, notify = ?9
                  WHERE id = ?1",
                 params![
                     id,
@@ -461,6 +617,8 @@ impl Store {
                     settings.load_images as i64,
                     settings.retention_days,
                     settings.oldest_first as i64,
+                    settings.full_article as i64,
+                    settings.notify as i64,
                 ],
             )?;
             Ok(())
@@ -483,7 +641,8 @@ impl Store {
     pub fn delete_feed(&self, id: i64, now: i64) -> Result<()> {
         let hashes = self.with_db(|conn| {
             let mut statement = conn.prepare(
-                "SELECT DISTINCT content_hash FROM feed_item WHERE feed_id = ?1 AND content_hash IS NOT NULL",
+                "SELECT content_hash FROM feed_item WHERE feed_id = ?1 AND content_hash IS NOT NULL
+                 UNION SELECT full_hash FROM feed_item WHERE feed_id = ?1 AND full_hash IS NOT NULL",
             )?;
             let hashes = statement
                 .query_map([id], |row| row.get::<_, String>(0))?
@@ -526,7 +685,7 @@ impl Store {
     /// Feeds due at `now`, soonest first. Dead feeds are never due.
     pub fn due_feeds(&self, now: i64, limit: u32) -> Result<Vec<DueFeed>> {
         self.feeds_for_fetch(
-            "dead = 0 AND next_fetch_at <= ?1",
+            "dead = 0 AND mail_list IS NULL AND next_fetch_at <= ?1",
             Value::Integer(now),
             limit,
         )
@@ -535,7 +694,7 @@ impl Store {
     /// One feed's fetch details, due or not (refresh now).
     pub fn due_feed(&self, id: i64) -> Result<Option<DueFeed>> {
         Ok(self
-            .feeds_for_fetch("id = ?1", Value::Integer(id), 1)?
+            .feeds_for_fetch("id = ?1 AND mail_list IS NULL", Value::Integer(id), 1)?
             .into_iter()
             .next())
     }
@@ -577,7 +736,7 @@ impl Store {
     pub fn next_feed_due(&self) -> Result<Option<i64>> {
         self.with_db(|conn| {
             Ok(conn.query_row(
-                "SELECT min(next_fetch_at) FROM feed WHERE dead = 0",
+                "SELECT min(next_fetch_at) FROM feed WHERE dead = 0 AND mail_list IS NULL",
                 [],
                 |row| row.get(0),
             )?)
@@ -760,6 +919,12 @@ impl Store {
             }
             Ok(result)
         })
+        .and_then(|result| {
+            if result.new_items > 0 {
+                self.apply_mutes(Some((feed_id, now)), now)?;
+            }
+            Ok(result)
+        })
     }
 
     // ----- reading -------------------------------------------------------------------------
@@ -770,12 +935,54 @@ impl Store {
         let mut sql = format!(
             "SELECT {ITEM_COLUMNS} FROM feed_item i JOIN feed f ON f.id = i.feed_id WHERE {scope}"
         );
-        if query.unread_only {
+        if query.unread_only || query.unread == Some(true) {
             sql.push_str(" AND i.read = 0");
+        } else if query.unread == Some(false) {
+            sql.push_str(" AND i.read = 1");
+        }
+        match query.starred {
+            Some(true) => sql.push_str(" AND i.starred = 1"),
+            Some(false) => sql.push_str(" AND i.starred = 0"),
+            None => {}
+        }
+        // Muted items stay out of sight, except among the starred: starring one is a choice.
+        if query.scope != FeedScope::Starred && query.starred != Some(true) {
+            sql.push_str(" AND i.muted = 0");
+        }
+        for value in &query.from {
+            let pattern = like_pattern(value);
+            values.push(Value::Text(pattern.clone()));
+            values.push(Value::Text(pattern));
+            sql.push_str(
+                " AND (COALESCE(f.custom_title, f.title, f.url) LIKE ? ESCAPE '\\' \
+                 OR i.author LIKE ? ESCAPE '\\')",
+            );
+        }
+        for value in &query.title {
+            values.push(Value::Text(like_pattern(value)));
+            sql.push_str(" AND i.title LIKE ? ESCAPE '\\'");
+        }
+        if let Some(source) = &query.source {
+            let pattern = like_pattern(source);
+            values.push(Value::Text(pattern.clone()));
+            values.push(Value::Text(pattern));
+            sql.push_str(
+                " AND (COALESCE(f.custom_title, f.title, f.url) LIKE ? ESCAPE '\\' \
+                 OR f.folder_id IN (SELECT id FROM feed_folder WHERE name LIKE ? ESCAPE '\\'))",
+            );
+        }
+        if let Some(after) = query.after {
+            values.push(Value::Integer(after));
+            sql.push_str(" AND i.published >= ?");
+        }
+        if let Some(before) = query.before {
+            values.push(Value::Integer(before));
+            sql.push_str(" AND i.published < ?");
         }
         let terms: Vec<String> = query
             .terms
             .iter()
+            .chain(&query.phrases)
             .filter(|term| term.chars().any(char::is_alphanumeric))
             .map(|term| quote_fts(term))
             .collect();
@@ -806,40 +1013,60 @@ impl Store {
             Ok(conn
                 .query_row(
                     &format!(
-                        "SELECT {ITEM_COLUMNS}, i.content_hash, i.enclosures_json, f.site_url, f.load_images
+                        "SELECT {ITEM_COLUMNS}, i.content_hash, i.enclosures_json, f.site_url,
+                                f.load_images, i.full_hash, i.full_state, f.full_article, f.url,
+                                f.icon_url, i.mail_message_id
                          FROM feed_item i JOIN feed f ON f.id = i.feed_id WHERE i.id = ?1"
                     ),
                     [id],
                     |row| {
-                        Ok((
-                            item_row(row)?,
-                            row.get::<_, Option<String>>(13)?,
-                            row.get::<_, Option<String>>(14)?,
-                            row.get::<_, Option<String>>(15)?,
-                            row.get::<_, i64>(16)? != 0,
-                        ))
+                        Ok(DetailRow {
+                            row: item_row(row)?,
+                            hash: row.get(13)?,
+                            enclosures: row.get(14)?,
+                            site_url: row.get(15)?,
+                            load_images: row.get::<_, i64>(16)? != 0,
+                            full_hash: row.get(17)?,
+                            full_state: row.get(18)?,
+                            feed_full_article: row.get::<_, i64>(19)? != 0,
+                            feed_url: row.get(20)?,
+                            feed_icon_url: row.get(21)?,
+                            mail_message_id: row.get(22)?,
+                        })
                     },
                 )
                 .optional()?)
         })?;
-        let Some((row, hash, enclosures, site_url, load_images)) = found else {
+        let Some(found) = found else {
             return Ok(None);
         };
-        let body_html = match hash {
-            Some(hash) => self
-                .cache()
-                .get(&hash)?
-                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
-            None => None,
+        let read = |hash: Option<String>| -> Result<Option<String>> {
+            Ok(match hash {
+                Some(hash) => self
+                    .cache()
+                    .get(&hash)?
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+                None => None,
+            })
         };
         Ok(Some(FeedItemDetail {
-            row,
-            body_html,
-            enclosures: enclosures
+            row: found.row,
+            body_html: read(found.hash)?,
+            enclosures: found
+                .enclosures
                 .and_then(|json| serde_json::from_str(&json).ok())
                 .unwrap_or_default(),
-            site_url,
-            load_images,
+            site_url: found.site_url,
+            load_images: found.load_images,
+            full_html: read(found.full_hash)?,
+            full_state: found
+                .full_state
+                .as_deref()
+                .and_then(FullArticleState::parse),
+            feed_full_article: found.feed_full_article,
+            feed_url: found.feed_url,
+            feed_icon_url: found.feed_icon_url,
+            mail_message_id: found.mail_message_id,
         }))
     }
 
@@ -847,8 +1074,8 @@ impl Store {
         self.with_db(|conn| {
             Ok(conn.query_row(
                 "SELECT
-                    (SELECT count(*) FROM feed_item WHERE published >= ?1 AND read = 0),
-                    (SELECT count(*) FROM feed_item WHERE read = 0),
+                    (SELECT count(*) FROM feed_item WHERE published >= ?1 AND read = 0 AND muted = 0),
+                    (SELECT count(*) FROM feed_item WHERE read = 0 AND muted = 0),
                     (SELECT count(*) FROM feed_item WHERE starred = 1)",
                 [today_since],
                 |row| {
@@ -920,7 +1147,7 @@ impl Store {
         let cutoff_seen = now - UNLISTED_GRACE;
         let (removed, hashes) = self.transaction(|tx| {
             let mut statement = tx.prepare(
-                "SELECT i.id, i.content_hash FROM feed_item i JOIN feed f ON f.id = i.feed_id
+                "SELECT i.id, i.content_hash, i.full_hash FROM feed_item i JOIN feed f ON f.id = i.feed_id
                  WHERE i.starred = 0 AND i.last_seen_at < ?1 AND (
                      (i.read = 1 AND COALESCE(i.read_at, i.fetched_at)
                          < ?2 - COALESCE(f.retention_days, ?3) * 86400)
@@ -931,15 +1158,25 @@ impl Store {
             let doomed = statement
                 .query_map(
                     params![cutoff_seen, now, DEFAULT_RETENTION_DAYS, PER_FEED_CAP],
-                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    },
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             drop(statement);
             let mut delete = tx.prepare("DELETE FROM feed_item WHERE id = ?1")?;
-            for (id, _) in &doomed {
+            for (id, ..) in &doomed {
                 delete.execute([id])?;
             }
-            let hashes: Vec<String> = doomed.iter().filter_map(|(_, hash)| hash.clone()).collect();
+            let hashes: Vec<String> = doomed
+                .iter()
+                .flat_map(|(_, body, full)| [body.clone(), full.clone()])
+                .flatten()
+                .collect();
             Ok((doomed.len(), hashes))
         })?;
         self.forget_unreferenced_bodies(&hashes)?;
@@ -952,7 +1189,7 @@ impl Store {
             let used: bool = self.with_db(|conn| {
                 Ok(conn
                     .query_row(
-                        "SELECT 1 FROM feed_item WHERE content_hash = ?1 LIMIT 1",
+                        "SELECT 1 FROM feed_item WHERE content_hash = ?1 OR full_hash = ?1 LIMIT 1",
                         [hash],
                         |_| Ok(()),
                     )
@@ -964,6 +1201,231 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    // ----- full articles (R5) --------------------------------------------------------------
+
+    /// Store what extracting an item's article produced. Its text replaces the feed's excerpt in
+    /// the search index, so the full article is searchable offline.
+    pub fn set_feed_item_full(
+        &self,
+        id: i64,
+        html: Option<&str>,
+        state: FullArticleState,
+    ) -> Result<()> {
+        let (hash, text) = match html.filter(|html| !html.trim().is_empty()) {
+            Some(html) => (
+                Some(self.cache().put(html.as_bytes())?),
+                Some(content::plain_text(html)),
+            ),
+            None => (None, None),
+        };
+        let old: Option<String> = self.with_db(|conn| {
+            let old = conn
+                .query_row(
+                    "SELECT full_hash FROM feed_item WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            conn.execute(
+                "UPDATE feed_item SET full_hash = ?2, full_state = ?3,
+                     body_text = COALESCE(?4, body_text)
+                 WHERE id = ?1",
+                params![id, hash, state.as_str(), text],
+            )?;
+            Ok(old)
+        })?;
+        match old {
+            Some(old) if Some(&old) != hash.as_ref() => self.forget_unreferenced_bodies(&[old]),
+            _ => Ok(()),
+        }
+    }
+
+    /// New items in feeds set to always load the full article, not yet tried, newest first.
+    pub fn pending_full_articles(&self, limit: u32) -> Result<Vec<FullArticleJob>> {
+        self.with_db(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT i.id, i.link, f.url FROM feed_item i JOIN feed f ON f.id = i.feed_id
+                 WHERE f.full_article = 1 AND i.full_state IS NULL AND i.link IS NOT NULL
+                   AND i.muted = 0
+                 ORDER BY i.published DESC LIMIT ?1",
+            )?;
+            let rows = statement
+                .query_map([limit], |row| {
+                    Ok(FullArticleJob {
+                        id: row.get(0)?,
+                        link: row.get(1)?,
+                        feed_url: row.get(2)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// The link and feed address of one item, for extracting it now.
+    pub fn full_article_job(&self, id: i64) -> Result<Option<FullArticleJob>> {
+        self.with_db(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT i.id, i.link, f.url FROM feed_item i JOIN feed f ON f.id = i.feed_id
+                     WHERE i.id = ?1 AND i.link IS NOT NULL",
+                    [id],
+                    |row| {
+                        Ok(FullArticleJob {
+                            id: row.get(0)?,
+                            link: row.get(1)?,
+                            feed_url: row.get(2)?,
+                        })
+                    },
+                )
+                .optional()?)
+        })
+    }
+
+    // ----- notifications (R7.1) ------------------------------------------------------------
+
+    /// Unread, unmuted items fetched since `since` in feeds that notify, newest first.
+    pub fn feed_items_to_notify(&self, since: i64, limit: u32) -> Result<Vec<FeedItemRow>> {
+        self.with_db(|conn| {
+            let mut statement = conn.prepare(&format!(
+                "SELECT {ITEM_COLUMNS} FROM feed_item i JOIN feed f ON f.id = i.feed_id
+                 WHERE f.notify = 1 AND i.fetched_at >= ?1 AND i.read = 0 AND i.muted = 0
+                 ORDER BY i.published DESC LIMIT ?2"
+            ))?;
+            let rows = statement
+                .query_map(params![since, limit], item_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    // ----- muted phrases (R6.2) ------------------------------------------------------------
+
+    pub fn feed_mutes(&self) -> Result<Vec<FeedMute>> {
+        self.with_db(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT id, feed_id, phrase, action FROM feed_mute
+                 ORDER BY feed_id IS NOT NULL, phrase COLLATE NOCASE",
+            )?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok(FeedMute {
+                        id: row.get(0)?,
+                        feed_id: row.get(1)?,
+                        phrase: row.get(2)?,
+                        action: MuteAction::parse(&row.get::<_, String>(3)?),
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Mute a phrase, for every feed (`None`) or one, and apply it to the items already here:
+    /// hidden ones disappear, and unread ones are marked read. A phrase already muted in the
+    /// same place has its action changed instead.
+    pub fn add_feed_mute(
+        &self,
+        feed_id: Option<i64>,
+        phrase: &str,
+        action: MuteAction,
+        now: i64,
+    ) -> Result<i64> {
+        let phrase = phrase.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !phrase.chars().any(char::is_alphanumeric) {
+            return Err(anyhow!("a muted phrase needs a word in it"));
+        }
+        let id = self.with_db(|conn| {
+            let existing: Option<i64> = conn
+                .query_row(
+                    "SELECT id FROM feed_mute WHERE feed_id IS ?1 AND phrase = ?2 COLLATE NOCASE",
+                    params![feed_id, phrase],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(match existing {
+                Some(id) => {
+                    conn.execute(
+                        "UPDATE feed_mute SET action = ?2 WHERE id = ?1",
+                        params![id, action.as_str()],
+                    )?;
+                    id
+                }
+                None => {
+                    conn.execute(
+                        "INSERT INTO feed_mute (feed_id, phrase, action, created_at)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![feed_id, phrase, action.as_str(), now],
+                    )?;
+                    conn.last_insert_rowid()
+                }
+            })
+        })?;
+        self.recompute_mutes(now)?;
+        Ok(id)
+    }
+
+    /// Unmute. Items it hid come back; items it marked read stay read.
+    pub fn remove_feed_mute(&self, id: i64, now: i64) -> Result<()> {
+        self.with_db(|conn| {
+            conn.execute("DELETE FROM feed_mute WHERE id = ?1", [id])?;
+            Ok(())
+        })?;
+        self.recompute_mutes(now)
+    }
+
+    fn recompute_mutes(&self, now: i64) -> Result<()> {
+        self.with_db(|conn| {
+            conn.execute("UPDATE feed_item SET muted = 0 WHERE muted = 1", [])?;
+            Ok(())
+        })?;
+        self.apply_mutes(None, now)
+    }
+
+    /// Apply every muted phrase, to the items one fetch just added (`(feed, fetched_at)`) or to
+    /// every item. Matching goes through the search index, so it is by whole words: muting "AI"
+    /// does not hide "said". Starred items are never marked read by a mute.
+    fn apply_mutes(&self, fresh: Option<(i64, i64)>, now: i64) -> Result<()> {
+        let mutes = self.feed_mutes()?;
+        if mutes.is_empty() {
+            return Ok(());
+        }
+        self.transaction(|tx| {
+            for mute in &mutes {
+                let mut values = vec![Value::Text(format!(
+                    "{{title body_text}} : {}",
+                    quote_fts(&mute.phrase)
+                ))];
+                let mut sql = match mute.action {
+                    MuteAction::Hide => String::from("UPDATE feed_item SET muted = 1"),
+                    MuteAction::MarkRead => {
+                        values.push(Value::Integer(now));
+                        String::from("UPDATE feed_item SET read = 1, read_at = ?2")
+                    }
+                };
+                sql.push_str(
+                    " WHERE id IN (SELECT rowid FROM feed_item_fts WHERE feed_item_fts MATCH ?1)",
+                );
+                if mute.action == MuteAction::MarkRead {
+                    sql.push_str(" AND read = 0 AND starred = 0");
+                }
+                if let Some(feed_id) = mute.feed_id {
+                    values.push(Value::Integer(feed_id));
+                    sql.push_str(&format!(" AND feed_id = ?{}", values.len()));
+                }
+                if let Some((feed_id, fetched_at)) = fresh {
+                    values.push(Value::Integer(feed_id));
+                    sql.push_str(&format!(" AND feed_id = ?{}", values.len()));
+                    values.push(Value::Integer(fetched_at));
+                    sql.push_str(&format!(" AND fetched_at = ?{}", values.len()));
+                }
+                tx.execute(&sql, rusqlite::params_from_iter(values))?;
+            }
+            Ok(())
+        })
     }
 
     /// Rows and bytes Feeds holds, for Settings → Advanced.
@@ -1314,5 +1776,189 @@ mod tests {
             .collect();
         assert_eq!(left.len(), 3);
         assert!(!left.contains(&"https://news.test/read".to_string()));
+    }
+
+    #[test]
+    fn search_filters_narrow_by_feed_author_title_state_and_date() {
+        let store = store();
+        let tech = subscribe(&store, "https://tech.test/rss", Some("Tech"));
+        let news = subscribe(&store, "https://news.test/rss", None);
+        let mut by_ada = item("t1", "Rust 2.0 released", NOW - 3600, "<p>compilers</p>");
+        by_ada.author = Some("Ada".into());
+        store
+            .apply_feed_items(
+                tech,
+                &[by_ada, item("t2", "Go news", NOW - 7200, "<p>gophers</p>")],
+                NOW,
+            )
+            .unwrap();
+        store
+            .apply_feed_items(
+                news,
+                &[item(
+                    "n1",
+                    "Election night",
+                    NOW - 3 * 86_400,
+                    "<p>votes</p>",
+                )],
+                NOW,
+            )
+            .unwrap();
+        let ids = |query: &FeedItemQuery| -> Vec<String> {
+            store
+                .feed_items(query, 10)
+                .unwrap()
+                .into_iter()
+                .filter_map(|row| row.title)
+                .collect()
+        };
+
+        let mut query = FeedItemQuery::new(FeedScope::All);
+        query.from = vec!["ada".into()];
+        assert_eq!(
+            ids(&query),
+            ["Rust 2.0 released"],
+            "from: matches the author"
+        );
+        query.from = vec!["news.test".into()];
+        assert_eq!(ids(&query), ["Election night"], "from: matches the feed");
+
+        let mut query = FeedItemQuery::new(FeedScope::All);
+        query.source = Some("tech".into());
+        assert_eq!(ids(&query).len(), 2, "in: matches the folder");
+
+        let mut query = FeedItemQuery::new(FeedScope::All);
+        query.title = vec!["night".into()];
+        assert_eq!(ids(&query), ["Election night"]);
+
+        let mut query = FeedItemQuery::new(FeedScope::All);
+        query.after = Some(NOW - 86_400);
+        assert_eq!(ids(&query).len(), 2);
+        query.after = None;
+        query.before = Some(NOW - 86_400);
+        assert_eq!(ids(&query), ["Election night"]);
+
+        let first = store
+            .feed_items(&FeedItemQuery::new(FeedScope::All), 10)
+            .unwrap()[0]
+            .id;
+        store.set_feed_item_starred(first, true).unwrap();
+        let mut query = FeedItemQuery::new(FeedScope::All);
+        query.starred = Some(true);
+        assert_eq!(store.feed_items(&query, 10).unwrap().len(), 1);
+        query.starred = None;
+        query.phrases = vec!["Rust 2.0".into()];
+        assert_eq!(ids(&query), ["Rust 2.0 released"]);
+    }
+
+    #[test]
+    fn muted_phrases_hide_or_mark_read_by_whole_words() {
+        let store = store();
+        let feed = subscribe(&store, "https://news.test/rss", None);
+        store
+            .apply_feed_items(
+                feed,
+                &[
+                    item(
+                        "a",
+                        "Football: late winner",
+                        NOW - 60,
+                        "<p>match report</p>",
+                    ),
+                    item("b", "What she said", NOW - 120, "<p>an interview</p>"),
+                    item("c", "AI chips", NOW - 180, "<p>silicon</p>"),
+                ],
+                NOW,
+            )
+            .unwrap();
+        let visible = |store: &Store| -> Vec<String> {
+            store
+                .feed_items(&FeedItemQuery::new(FeedScope::All), 10)
+                .unwrap()
+                .into_iter()
+                .filter_map(|row| row.title)
+                .collect()
+        };
+        let hide = store
+            .add_feed_mute(None, "football", MuteAction::Hide, NOW)
+            .unwrap();
+        assert_eq!(visible(&store), ["What she said", "AI chips"]);
+        assert_eq!(
+            store.feed_counts(0).unwrap().unread,
+            2,
+            "hidden items are not counted"
+        );
+
+        store
+            .add_feed_mute(Some(feed), "AI", MuteAction::MarkRead, NOW)
+            .unwrap();
+        let rows = store
+            .feed_items(&FeedItemQuery::new(FeedScope::All), 10)
+            .unwrap();
+        assert!(!rows[0].read, "\"said\" is not the word \"AI\"");
+        assert!(rows[1].read);
+
+        // A later fetch is muted as it arrives.
+        store
+            .apply_feed_items(
+                feed,
+                &[item("d", "More football", NOW, "<p>goals</p>")],
+                NOW + 60,
+            )
+            .unwrap();
+        assert_eq!(visible(&store).len(), 2);
+
+        store.remove_feed_mute(hide, NOW).unwrap();
+        assert_eq!(
+            visible(&store).len(),
+            4,
+            "unmuting brings hidden items back"
+        );
+        assert_eq!(store.feed_mutes().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_full_article_replaces_the_excerpt_in_search_and_is_kept_with_the_item() {
+        let store = store();
+        let feed = subscribe(&store, "https://news.test/rss", None);
+        store
+            .apply_feed_items(feed, &[item("a", "Short", NOW, "<p>teaser only</p>")], NOW)
+            .unwrap();
+        let id = store
+            .feed_items(&FeedItemQuery::new(FeedScope::All), 1)
+            .unwrap()[0]
+            .id;
+        let mut settings = FeedSettings {
+            custom_title: None,
+            folder_id: None,
+            refresh_minutes: None,
+            load_images: true,
+            retention_days: None,
+            oldest_first: false,
+            full_article: true,
+            notify: true,
+        };
+        store.set_feed_settings(feed, &settings).unwrap();
+        assert_eq!(store.pending_full_articles(10).unwrap().len(), 1);
+
+        store
+            .set_feed_item_full(
+                id,
+                Some("<p>The whole story about volcanoes.</p>"),
+                FullArticleState::Ok,
+            )
+            .unwrap();
+        assert!(store.pending_full_articles(10).unwrap().is_empty());
+        let detail = store.feed_item(id).unwrap().unwrap();
+        assert_eq!(detail.full_state, Some(FullArticleState::Ok));
+        assert!(detail.full_html.unwrap().contains("volcanoes"));
+        let mut search = FeedItemQuery::new(FeedScope::All);
+        search.terms = vec!["volcanoes".into()];
+        assert_eq!(store.feed_items(&search, 10).unwrap().len(), 1);
+
+        assert_eq!(store.feed_items_to_notify(NOW, 10).unwrap().len(), 1);
+        settings.notify = false;
+        store.set_feed_settings(feed, &settings).unwrap();
+        assert!(store.feed_items_to_notify(NOW, 10).unwrap().is_empty());
     }
 }

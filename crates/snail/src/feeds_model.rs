@@ -4,6 +4,7 @@
 //! the store (the architecture test in `snail_core::store` enforces it). Every method is
 //! synchronous so the view can move it to GPUI's background executor.
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use anyhow::{Result, anyhow};
@@ -13,10 +14,12 @@ use snail_services::feeds::{self as service, Fetcher};
 
 pub use snail_core::feeds::Enclosure;
 pub use snail_core::store::{
-    FeedCounts, FeedFolderRow, FeedItemDetail, FeedItemQuery, FeedItemRow, FeedRow, FeedScope,
-    FeedSettings,
+    Episode, FeedCounts, FeedFolderRow, FeedItemDetail, FeedItemQuery, FeedItemRow, FeedMute,
+    FeedRow, FeedScope, FeedSettings, FullArticleState, MailFeedSync, MuteAction, Newsletter,
 };
-pub use snail_services::feeds::{Candidate, Directory, DirectoryFeed, ImportReport, RefreshReport};
+pub use snail_services::feeds::{
+    Candidate, Directory, DirectoryFeed, DownloadProgress, ImportReport, RefreshReport,
+};
 
 /// The feeds Snail subscribes to when Feeds first opens (R2.7).
 const DEFAULTS_OPML: &[u8] = include_bytes!("../assets/feeds/defaults.opml");
@@ -51,12 +54,20 @@ pub struct Article {
 pub struct FeedsModel {
     store: Arc<Store>,
     fetcher: Option<Fetcher>,
+    /// Where downloaded episodes live (R8.3): beside the cache, not in it, so "Clear cache"
+    /// leaves them.
+    episodes_dir: PathBuf,
     /// One refresh at a time: the background loop and "refresh now" never fetch a feed twice.
     refresh_lock: Arc<std::sync::Mutex<()>>,
 }
 
 /// Set while the "we added some feeds" banner should show (R2.7).
 const DEFAULTS_BANNER: &str = "feeds.defaults_banner";
+/// Messages classified per newsletter pass, and passes per call (R9.1).
+const MAIL_INDEX_BATCH: u32 = 500;
+const MAIL_INDEX_PASSES: usize = 20;
+/// The largest episode Download saves (R8.1): long video podcasts run to a few GB.
+const MAX_DOWNLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 pub fn now_epoch() -> i64 {
     chrono::Utc::now().timestamp()
@@ -74,13 +85,14 @@ pub fn today_since() -> i64 {
 }
 
 impl FeedsModel {
-    pub fn new(store: Arc<Store>) -> Self {
+    pub fn new(store: Arc<Store>, episodes_dir: PathBuf) -> Self {
         let fetcher = Fetcher::new()
             .map_err(|error| log::warn!("feeds: no HTTP client: {error}"))
             .ok();
         Self {
             store,
             fetcher,
+            episodes_dir,
             refresh_lock: Arc::default(),
         }
     }
@@ -200,6 +212,29 @@ impl FeedsModel {
         service::refresh_due(&self.store, fetcher, now_epoch())
     }
 
+    /// Fetch the full articles of new items in feeds set to always load them (R5.2). Blocks.
+    pub fn fetch_pending_full_articles(&self) -> usize {
+        let Ok(fetcher) = self.fetcher() else {
+            return 0;
+        };
+        service::fetch_pending_full_articles(&self.store, fetcher, &DIRECTORY, 20)
+    }
+
+    /// Fetch one item's full article now (R5.2's button). Paywalled sites are never asked
+    /// (R5.4). Blocks.
+    pub fn load_full_article(&self, id: i64) -> FullArticleState {
+        let Some(job) = self.store.full_article_job(id).ok().flatten() else {
+            return FullArticleState::Failed;
+        };
+        if service::is_paywalled(&DIRECTORY, &job.feed_url) {
+            return FullArticleState::Teaser;
+        }
+        match self.fetcher() {
+            Ok(fetcher) => service::fetch_full_article(&self.store, fetcher, &job),
+            Err(_) => FullArticleState::Failed,
+        }
+    }
+
     /// Refresh now (R3.4): one feed, a folder, or everything, whether due or not.
     pub fn refresh_now(&self, scope: Option<FeedScope>) -> Vec<RefreshReport> {
         let result = match scope {
@@ -261,6 +296,10 @@ impl FeedsModel {
     }
 
     pub fn unsubscribe(&self, id: i64) {
+        // A newsletter's source puts back the mail it archived (R9.2).
+        if let Err(error) = self.store.restore_mail_archives(id, now_epoch()) {
+            log::warn!("feeds: could not put back archived mail for {id}: {error}");
+        }
         if let Err(error) = self.store.delete_feed(id, now_epoch()) {
             log::warn!("feeds: could not unsubscribe from {id}: {error}");
         }
@@ -270,6 +309,39 @@ impl FeedsModel {
         if let Err(error) = self.store.set_feed_settings(id, settings) {
             log::warn!("feeds: could not save settings for {id}: {error}");
         }
+    }
+
+    /// Whether a feed's site is known to keep its articles behind a paywall (R5.4).
+    pub fn is_paywalled(&self, feed_url: &str) -> bool {
+        service::is_paywalled(&DIRECTORY, feed_url)
+    }
+
+    // ----- muted phrases (R6.2) ------------------------------------------------------------
+
+    pub fn mutes(&self) -> Vec<FeedMute> {
+        self.store.feed_mutes().unwrap_or_default()
+    }
+
+    /// Mute a phrase for every feed (`None`) or one; it applies to articles already here too.
+    pub fn add_mute(&self, feed_id: Option<i64>, phrase: &str, action: MuteAction) -> Result<()> {
+        self.store
+            .add_feed_mute(feed_id, phrase, action, now_epoch())
+            .map(|_| ())
+    }
+
+    pub fn remove_mute(&self, id: i64) {
+        if let Err(error) = self.store.remove_feed_mute(id, now_epoch()) {
+            log::warn!("feeds: could not unmute {id}: {error}");
+        }
+    }
+
+    // ----- notifications and badge (R7) ----------------------------------------------------
+
+    /// Unread articles fetched since `since` in feeds that notify, newest first.
+    pub fn items_to_notify(&self, since: i64) -> Vec<FeedItemRow> {
+        self.store
+            .feed_items_to_notify(since, 50)
+            .unwrap_or_default()
     }
 
     pub fn create_folder(&self, name: &str) -> Result<i64> {
@@ -303,6 +375,227 @@ impl FeedsModel {
         Ok(())
     }
 
+    /// Save a copy of an episode to `dest` (R8.1's Download, now "Save a copy"): from the
+    /// managed download when there is one, else from the web. Blocks.
+    pub fn save_enclosure_copy(&self, feed_url: &str, url: &str, dest: &Path) -> Result<u64> {
+        if let Some(path) = self.episode_file(url) {
+            return Ok(std::fs::copy(path, dest)?);
+        }
+        // Only a feed on the user's own network may point downloads at it (R5.3).
+        let public_only = !service::is_private_feed(feed_url);
+        self.fetcher()?
+            .download(url, dest, MAX_DOWNLOAD_BYTES, public_only, None)
+    }
+
+    // ----- episodes (R8.2, R8.3) ------------------------------------------------------------
+
+    /// What Snail knows about an episode: where playback stopped, and its download, if the file
+    /// is still there.
+    pub fn episode(&self, url: &str) -> Option<Episode> {
+        let mut episode = self.store.episode(url).ok().flatten()?;
+        if episode.file_name.is_some() && self.episode_file(url).is_none() {
+            episode.file_name = None;
+            episode.bytes = 0;
+        }
+        Some(episode)
+    }
+
+    /// The downloaded file, when it exists. A file that went missing is forgotten.
+    pub fn episode_file(&self, url: &str) -> Option<PathBuf> {
+        let name = self.store.episode(url).ok().flatten()?.file_name?;
+        let path = self.episodes_dir.join(name);
+        if path.is_file() {
+            Some(path)
+        } else {
+            let _ = self.store.forget_episode_download(url);
+            None
+        }
+    }
+
+    /// Download an episode into Snail's episode folder, then keep the folder within `limit`
+    /// bytes by removing other episodes, finished ones first, never the one `playing` (R8.3).
+    /// Blocks; `progress` reports and cancels.
+    pub fn download_episode(
+        &self,
+        item_id: Option<i64>,
+        feed_url: &str,
+        url: &str,
+        limit: Option<u64>,
+        playing: Option<&str>,
+        progress: &DownloadProgress,
+    ) -> Result<PathBuf> {
+        if let Some(path) = self.episode_file(url) {
+            return Ok(path);
+        }
+        std::fs::create_dir_all(&self.episodes_dir)?;
+        let name = episode_file_name(url);
+        let dest = self.episodes_dir.join(&name);
+        let public_only = !service::is_private_feed(feed_url);
+        let bytes = self.fetcher()?.download(
+            url,
+            &dest,
+            MAX_DOWNLOAD_BYTES,
+            public_only,
+            Some(progress),
+        )?;
+        self.store
+            .record_episode_download(url, item_id, &name, bytes, now_epoch())?;
+        if let Some(limit) = limit {
+            let keep: Vec<&str> = [Some(url), playing].into_iter().flatten().collect();
+            self.enforce_episode_limit(limit, &keep);
+        }
+        Ok(dest)
+    }
+
+    /// Remove downloads, first to go first, until they fit in `limit`. `keep` are never removed
+    /// (the episode playing, or just downloaded). Returns how many went.
+    pub fn enforce_episode_limit(&self, limit: u64, keep: &[&str]) -> usize {
+        let Ok(episodes) = self.store.downloaded_episodes() else {
+            return 0;
+        };
+        let mut total: u64 = episodes.iter().map(|episode| episode.bytes).sum();
+        let mut removed = 0;
+        for episode in &episodes {
+            if total <= limit {
+                break;
+            }
+            if keep.contains(&episode.url.as_str()) {
+                continue;
+            }
+            self.remove_episode_download(&episode.url);
+            total = total.saturating_sub(episode.bytes);
+            removed += 1;
+        }
+        removed
+    }
+
+    /// Delete an episode's download. Where playback stopped is kept.
+    pub fn remove_episode_download(&self, url: &str) {
+        match self.store.forget_episode_download(url) {
+            Ok(Some(name)) => {
+                if let Err(error) = std::fs::remove_file(self.episodes_dir.join(name))
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    log::warn!("feeds: could not delete an episode: {error}");
+                }
+            }
+            Ok(None) => {}
+            Err(error) => log::warn!("feeds: could not forget an episode: {error}"),
+        }
+    }
+
+    /// Delete every download. Returns how many went.
+    pub fn remove_all_episode_downloads(&self) -> usize {
+        let episodes = self.store.downloaded_episodes().unwrap_or_default();
+        for episode in &episodes {
+            self.remove_episode_download(&episode.url);
+        }
+        // Anything left behind by an interrupted download.
+        if let Ok(entries) = std::fs::read_dir(&self.episodes_dir) {
+            for entry in entries.flatten() {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        episodes.len()
+    }
+
+    /// Downloaded episodes and the bytes they take, for Settings (R8.3).
+    pub fn episode_usage(&self) -> (usize, u64) {
+        let episodes = self.store.downloaded_episodes().unwrap_or_default();
+        (
+            episodes.len(),
+            episodes.iter().map(|episode| episode.bytes).sum(),
+        )
+    }
+
+    /// Where playback stands (R8.2). A finished episode loses its download when the user asked
+    /// for that (`remove_played`).
+    pub fn save_episode_position(
+        &self,
+        url: &str,
+        item_id: Option<i64>,
+        position_secs: f64,
+        duration_secs: Option<f64>,
+        finished: bool,
+        remove_played: bool,
+    ) {
+        if let Err(error) = self.store.save_episode_position(
+            url,
+            item_id,
+            position_secs,
+            duration_secs,
+            finished,
+            now_epoch(),
+        ) {
+            log::warn!("feeds: could not save where an episode stopped: {error}");
+        }
+        if finished && remove_played {
+            self.remove_episode_download(url);
+        }
+    }
+
+    // ----- newsletters from Mail (R9) -------------------------------------------------------
+
+    /// Classify mail not yet looked at, then mirror new issues into newsletter sources. Bounded
+    /// per call so a large mailbox is indexed over several passes. Blocks.
+    pub fn sync_mail(&self) -> MailFeedSync {
+        for _ in 0..MAIL_INDEX_PASSES {
+            match self.store.index_mail_lists(MAIL_INDEX_BATCH) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error) => {
+                    log::warn!("feeds: could not index newsletters: {error:#}");
+                    break;
+                }
+            }
+        }
+        self.store
+            .sync_mail_feeds(now_epoch())
+            .unwrap_or_else(|error| {
+                log::warn!("feeds: could not mirror newsletters: {error:#}");
+                MailFeedSync::default()
+            })
+    }
+
+    /// The newsletter a message is from, if it is one (R9.1).
+    pub fn newsletter_for_message(&self, message_id: i64) -> Option<Newsletter> {
+        self.store
+            .newsletter_for_message(message_id)
+            .unwrap_or_else(|error| {
+                log::warn!("feeds: could not classify message {message_id}: {error:#}");
+                None
+            })
+    }
+
+    /// Read a newsletter in Feeds (R9.2): a source of its own, outside any folder, filled now.
+    pub fn read_in_feeds(&self, newsletter: &Newsletter) -> Result<i64> {
+        let id =
+            self.store
+                .create_mail_feed(&newsletter.key, &newsletter.name, None, now_epoch())?;
+        self.store.sync_mail_feeds(now_epoch())?;
+        Ok(id)
+    }
+
+    /// Archive a newsletter's issues from the Inbox, or put back what was archived (R9.2).
+    pub fn set_mail_archive(&self, feed_id: i64, on: bool) -> Result<usize> {
+        self.store.set_mail_feed_archive(feed_id, on, now_epoch())
+    }
+
+    /// The feed the newsletter's own site publishes, if one is found (R9.3). Blocks on the
+    /// network.
+    pub fn newsletter_site_feed(&self, newsletter: &Newsletter) -> Option<Candidate> {
+        let sites = snail_core::newsletter::site_candidates(
+            &newsletter.key,
+            newsletter.from_addr.as_deref(),
+        );
+        service::newsletter_feed(self.fetcher().ok()?, &sites, now_epoch())
+    }
+
+    /// RFC 8058 one-click unsubscribe (R9.3). Blocks on the network.
+    pub fn unsubscribe_one_click(&self, url: &str) -> Result<()> {
+        self.fetcher()?.unsubscribe_one_click(url)
+    }
+
     pub fn fetch_image(&self, url: &str) -> Option<Vec<u8>> {
         service::fetch_image(&self.store, self.fetcher().ok()?, url)
     }
@@ -314,5 +607,38 @@ impl FeedsModel {
             Ok(count) => log::info!("feeds: pruned {count} old item(s)"),
             Err(error) => log::warn!("feeds: could not prune: {error}"),
         }
+    }
+}
+
+/// A downloaded episode's file name: unique per URL, with the URL's extension when it has a
+/// sensible one.
+fn episode_file_name(url: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    url.hash(&mut hasher);
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    let extension = path
+        .rsplit('/')
+        .next()
+        .and_then(|segment| segment.rsplit_once('.'))
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .filter(|extension| {
+            (1..=5).contains(&extension.len())
+                && extension.chars().all(|ch| ch.is_ascii_alphanumeric())
+        })
+        .unwrap_or_else(|| "audio".into());
+    format!("{:016x}.{extension}", hasher.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::episode_file_name;
+
+    #[test]
+    fn episode_files_are_named_by_url_and_keep_their_extension() {
+        let a = episode_file_name("https://cdn.test/show/ep1.MP3?token=1");
+        assert!(a.ends_with(".mp3"), "{a}");
+        assert_ne!(a, episode_file_name("https://cdn.test/show/ep2.mp3"));
+        assert!(episode_file_name("https://cdn.test/play?id=7").ends_with(".audio"));
     }
 }

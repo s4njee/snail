@@ -11,7 +11,8 @@
 //! ```
 //!
 //! Bare tokens and phrases are free text (AND-ed). `from:`, `to:` and `subject:` filter by field;
-//! `in:mailbox`, `is:unread`/`is:read` and `has:attachment` are flags; `before:`/`after:` take a
+//! `in:mailbox`, `is:unread`/`is:read`, `is:starred` (feeds; mail has no stars) and
+//! `has:attachment` are flags; `before:`/`after:` take a
 //! date (`2026-09-01`) or a word (`today`, `yesterday`, `week`, `month`), and the two-token forms
 //! `last week` / `last month` are understood too.
 //!
@@ -31,6 +32,8 @@ pub struct Query {
     pub mailbox: Option<String>,
     /// `Some(true)` for `is:unread`, `Some(false)` for `is:read`.
     pub unread: Option<bool>,
+    /// `Some(true)` for `is:starred`, `Some(false)` for `is:unstarred` (Feeds, R6.1).
+    pub starred: Option<bool>,
     pub has_attachment: bool,
     /// `date >= after` (epoch seconds).
     pub after: Option<i64>,
@@ -52,6 +55,7 @@ impl Query {
             || !self.subject.is_empty()
             || self.mailbox.is_some()
             || self.unread.is_some()
+            || self.starred.is_some()
             || self.has_attachment
             || self.after.is_some()
             || self.before.is_some()
@@ -81,6 +85,11 @@ impl Query {
         match self.unread {
             Some(true) => parts.push("is:unread".into()),
             Some(false) => parts.push("is:read".into()),
+            None => {}
+        }
+        match self.starred {
+            Some(true) => parts.push("is:starred".into()),
+            Some(false) => parts.push("is:unstarred".into()),
             None => {}
         }
         if self.has_attachment {
@@ -177,6 +186,8 @@ fn parse_tokens(input: &str, now: i64) -> Result<Query, ()> {
                     "is" => match value.to_ascii_lowercase().as_str() {
                         "unread" => query.unread = Some(true),
                         "read" => query.unread = Some(false),
+                        "starred" | "flagged" => query.starred = Some(true),
+                        "unstarred" | "unflagged" => query.starred = Some(false),
                         _ => return Err(()),
                     },
                     "has" => {
@@ -357,6 +368,9 @@ mod tests {
         assert_eq!(parse("is:read", NOW).unread, Some(false));
         assert!(parse("has:attachment", NOW).has_attachment);
         assert_eq!(parse("in:Archive", NOW).mailbox.as_deref(), Some("Archive"));
+        assert_eq!(parse("is:starred", NOW).starred, Some(true));
+        assert_eq!(parse("is:unstarred", NOW).starred, Some(false));
+        assert!(parse("is:starred", NOW).has_filters());
     }
 
     #[test]

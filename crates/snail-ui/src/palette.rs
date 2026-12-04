@@ -19,6 +19,12 @@ pub enum PaletteTarget {
     Date(CivilDate),
     /// A month of mail (E21.8): year and 1-based month.
     Month(i32, u32),
+    /// A feed or a folder of feeds (backlog-rss R6.4).
+    Feed(i64),
+    FeedFolder(i64),
+    /// Search mail or articles for what was typed (R6.1).
+    SearchMail(String),
+    SearchFeeds(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,7 +41,27 @@ pub fn candidates(
     calendars: &[NamedTarget],
     today: CivilDate,
 ) -> Vec<PaletteCandidate> {
-    let query = query.trim().to_ascii_lowercase();
+    candidates_with_feeds(query, mailboxes, calendars, None, today)
+}
+
+/// Feeds and their folders, offered when the Feeds workspace is shown (backlog-rss R6.4).
+#[derive(Clone, Copy, Debug)]
+pub struct FeedTargets<'a> {
+    pub feeds: &'a [NamedTarget],
+    pub folders: &'a [NamedTarget],
+}
+
+/// The palette's matches. Typing anything also offers to search for it: in mail, and in
+/// articles when there are feeds; those two always come last.
+pub fn candidates_with_feeds(
+    query: &str,
+    mailboxes: &[NamedTarget],
+    calendars: &[NamedTarget],
+    feeds: Option<FeedTargets<'_>>,
+    today: CivilDate,
+) -> Vec<PaletteCandidate> {
+    let typed = query.trim().to_string();
+    let query = typed.to_ascii_lowercase();
     let mut matches = Vec::new();
 
     for command in commands() {
@@ -68,6 +94,28 @@ pub fn candidates(
             });
         }
     }
+    if let Some(targets) = feeds {
+        for feed in targets.feeds {
+            if let Some(score) = match_score(&query, &feed.title, "feed") {
+                matches.push(PaletteCandidate {
+                    target: PaletteTarget::Feed(feed.id),
+                    title: feed.title.clone(),
+                    detail: "Feed",
+                    score: score.saturating_add(1),
+                });
+            }
+        }
+        for folder in targets.folders {
+            if let Some(score) = match_score(&query, &folder.title, "feed folder") {
+                matches.push(PaletteCandidate {
+                    target: PaletteTarget::FeedFolder(folder.id),
+                    title: folder.title.clone(),
+                    detail: "Feed folder",
+                    score: score.saturating_add(1),
+                });
+            }
+        }
+    }
     if !query.is_empty()
         && let Some(date) = parse_natural_date(&query, today)
     {
@@ -90,6 +138,22 @@ pub fn candidates(
             .then_with(|| left.title.cmp(&right.title))
     });
     matches.truncate(12);
+    if !typed.is_empty() {
+        matches.push(PaletteCandidate {
+            target: PaletteTarget::SearchMail(typed.clone()),
+            title: format!("Search mail for “{typed}”"),
+            detail: "Search",
+            score: u8::MAX,
+        });
+        if feeds.is_some() {
+            matches.push(PaletteCandidate {
+                target: PaletteTarget::SearchFeeds(typed.clone()),
+                title: format!("Search articles for “{typed}”"),
+                detail: "Search",
+                score: u8::MAX,
+            });
+        }
+    }
     matches
 }
 
@@ -355,6 +419,45 @@ mod tests {
             candidates("next tuesday", &[], &[], today())
                 .iter()
                 .any(|item| matches!(item.target, PaletteTarget::Date(_)))
+        );
+    }
+
+    #[test]
+    fn feeds_and_their_folders_are_palette_targets_and_searches_come_last() {
+        let feeds = [NamedTarget {
+            id: 7,
+            title: "BBC World".into(),
+        }];
+        let folders = [NamedTarget {
+            id: 3,
+            title: "News".into(),
+        }];
+        let targets = Some(FeedTargets {
+            feeds: &feeds,
+            folders: &folders,
+        });
+        let matches = candidates_with_feeds("bbc", &[], &[], targets, today());
+        assert!(matches!(matches[0].target, PaletteTarget::Feed(7)));
+        assert!(matches!(
+            matches.last().unwrap().target,
+            PaletteTarget::SearchFeeds(ref text) if text == "bbc"
+        ));
+        let all_feeds = candidates_with_feeds("feed", &[], &[], targets, today());
+        assert!(
+            all_feeds
+                .iter()
+                .any(|item| matches!(item.target, PaletteTarget::Feed(7)))
+        );
+        assert!(
+            candidates_with_feeds("news", &[], &[], targets, today())
+                .iter()
+                .any(|item| matches!(item.target, PaletteTarget::FeedFolder(3)))
+        );
+        assert!(
+            !candidates("bbc", &[], &[], today())
+                .iter()
+                .any(|item| matches!(item.target, PaletteTarget::SearchFeeds(_))),
+            "no article search without Feeds"
         );
     }
 

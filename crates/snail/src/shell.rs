@@ -3,6 +3,8 @@
 //! mailbox changes (cheap local queries); the background-executor move and the paint budget are
 //! E5.12's job.
 
+mod newsletter;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -18,7 +20,7 @@ use snail_core::pgp::VerificationState;
 use snail_ui::calendar::CalendarView;
 use snail_ui::commands::{CommandId, EnableGuard, ShortcutPlatform, command, display_binding};
 use snail_ui::empty::EmptyState;
-use snail_ui::palette::{NamedTarget, PaletteCandidate, PaletteTarget, candidates};
+use snail_ui::palette::{NamedTarget, PaletteCandidate, PaletteTarget};
 use snail_ui::selection::Selection;
 use snail_ui::text::{Family, TextRole};
 
@@ -28,6 +30,7 @@ use crate::commands::RunCommand;
 use crate::dev_overlay::DevOverlay;
 use crate::feeds_model::FeedsModel;
 use crate::feeds_view::{FeedsEvent, FeedsWorkspace};
+use newsletter::NewsletterBanner;
 use crate::icons::{Icon, icon};
 use crate::mail_model::{
     CountScope, MailModel, MailReadingSource, MailboxRow, MessageRow, MonthDetail, SearchHit,
@@ -40,7 +43,8 @@ use crate::settings_model::SettingsModel;
 use crate::settings_view::{SettingsEvent, SettingsWorkspace};
 use crate::style::{self, ThemePref};
 use crate::sync_model::{
-    AccountSyncSummary, OpenCalendarAt, OpenMessage, SyncChanged, SyncHub, SyncStatus,
+    AccountSyncSummary, FeedItemNotification, OpenCalendarAt, OpenMessage, SyncChanged, SyncHub,
+    SyncStatus,
 };
 
 /// A full mailbox's lightweight row metadata. 200k rows is the explicit E5.12 fixture ceiling;
@@ -367,6 +371,14 @@ pub struct Shell {
     _open_sub: Subscription,
     _open_calendar_sub: Subscription,
     _show_mail_sub: Subscription,
+    _feed_note_sub: Subscription,
+    /// Newsletters in Mail (backlog-rss R9): the model, and the open message's banner.
+    newsletters: FeedsModel,
+    newsletter: Option<NewsletterBanner>,
+    /// Inbox unread, and unread feed articles: the app badge adds the second when
+    /// Settings → Feeds says so (backlog-rss R7.2).
+    mail_unread: i64,
+    feeds_unread: i64,
     sync_details_open: bool,
     /// The connect-an-account flow, alive only while it is on screen (E14.3).
     onboarding: Option<Entity<Onboarding>>,
@@ -507,9 +519,10 @@ impl Shell {
                 cx,
             );
         });
-        let feeds = cx.new(|cx| FeedsWorkspace::new(feeds_model, window, cx));
+        let feeds = cx.new(|cx| FeedsWorkspace::new(feeds_model.clone(), window, cx));
+        let newsletters = feeds_model.clone();
         // "Email this article" (backlog-rss R4.3) opens Compose, which the shell owns.
-        let feeds_sub = cx.subscribe(&feeds, |this, _feeds, event: &FeedsEvent, cx| match event {
+        let feeds_sub = cx.subscribe_in(&feeds, window, |this, _feeds, event: &FeedsEvent, window, cx| match event {
             FeedsEvent::EmailArticle { subject, body } => {
                 let draft = snail_core::compose::Draft {
                     subject: subject.clone(),
@@ -518,9 +531,47 @@ impl Shell {
                 };
                 crate::compose::open(this.mail.clone(), draft, cx);
             }
+            FeedsEvent::UnreadChanged(unread) => {
+                this.feeds_unread = *unread;
+                this.update_badge(cx);
+            }
+            // Feeds archived a newsletter's issues or put them back (R9.2).
+            FeedsEvent::MailMoved => {
+                this.reload(cx);
+                this.load_newsletter(cx);
+            }
+            FeedsEvent::OpenMessage(id) => {
+                this.workspace = WorkspaceMode::Mail;
+                this.open_message(*id, window, cx);
+                cx.notify();
+            }
         });
-        let settings_workspace =
-            cx.new(|cx| SettingsWorkspace::new(settings_model, sync.clone(), window, cx));
+        feeds.update(cx, |feeds, cx| feeds.load_sources(cx));
+        // A new-article notification (R7.1): "Open" shows it in Feeds, "Mark as read" doesn't
+        // need the window.
+        let feed_note_sub = cx.subscribe_in(
+            &sync,
+            window,
+            |this, _hub, note: &FeedItemNotification, window, cx| {
+                if note.mark_read {
+                    if let Some(id) = note.id {
+                        this.feeds
+                            .update(cx, |feeds, cx| feeds.mark_read_from_notification(id, cx));
+                    }
+                    return;
+                }
+                this.workspace = WorkspaceMode::Feeds;
+                if let Some(id) = note.id {
+                    this.feeds
+                        .update(cx, |feeds, cx| feeds.open_item(id, window, cx));
+                }
+                cx.activate(true);
+                cx.notify();
+            },
+        );
+        let settings_workspace = cx.new(|cx| {
+            SettingsWorkspace::new(settings_model, sync.clone(), feeds_model, window, cx)
+        });
         let settings_sub = cx.subscribe_in(
             &settings_workspace,
             window,
@@ -531,6 +582,15 @@ impl Shell {
                     cx.notify();
                 }
                 SettingsEvent::OpenPgpManager => crate::pgp_keys::open(this.mail.clone(), cx),
+                SettingsEvent::FeedsChanged => {
+                    this.update_badge(cx);
+                    this.feeds
+                        .update(cx, |feeds, cx| feeds.settings_changed(cx));
+                    if !settings::feeds_enabled(cx) && this.workspace == WorkspaceMode::Feeds {
+                        this.workspace = WorkspaceMode::Mail;
+                    }
+                    cx.notify();
+                }
             },
         );
         let general = settings::general(cx);
@@ -611,6 +671,11 @@ impl Shell {
             _open_sub: open_sub,
             _open_calendar_sub: open_calendar_sub,
             _show_mail_sub: show_mail_sub,
+            _feed_note_sub: feed_note_sub,
+            newsletters,
+            newsletter: None,
+            mail_unread: 0,
+            feeds_unread: 0,
             sync_details_open: false,
             onboarding: None,
             mark_read: None,
@@ -623,6 +688,9 @@ impl Shell {
         };
         shell.reload(cx);
         shell.rebuild_palette(cx);
+        if settings::feeds_enabled(cx) {
+            shell.feeds.update(cx, |feeds, cx| feeds.sync_mail(cx));
+        }
         // Development: open Feeds at launch (`SNAIL_OPEN_FEEDS=1`, `=article` or `=add`).
         if settings::feeds_enabled(cx)
             && let Ok(value) = std::env::var("SNAIL_OPEN_FEEDS")
@@ -631,6 +699,32 @@ impl Shell {
             shell
                 .feeds
                 .update(cx, |feeds, cx| feeds.dev_open(&value, window, cx));
+            // `=settings` shows Settings → Feeds; `=goto` the palette's feed list.
+            match value.as_str() {
+                "settings" => {
+                    shell.workspace = WorkspaceMode::Settings;
+                    shell
+                        .settings_workspace
+                        .update(cx, |settings, cx| settings.dev_show_feeds(cx));
+                }
+                // `=message:<id>` opens that message in Mail, as "Open in Mail" does.
+                message if message.starts_with("message:") => {
+                    if let Ok(id) = message["message:".len()..].parse() {
+                        shell.workspace = WorkspaceMode::Mail;
+                        shell.open_message(id, window, cx);
+                    }
+                }
+                "advanced" => {
+                    shell.workspace = WorkspaceMode::Settings;
+                    shell
+                        .settings_workspace
+                        .update(cx, |settings, cx| settings.dev_show_advanced(cx));
+                }
+                "goto" => {
+                    shell.execute_command(CommandId::FeedsGoToFeed, window, cx);
+                }
+                _ => {}
+            }
         }
         // Development: open a month scope at launch (`SNAIL_OPEN_MONTH=2023-11`, or
         // `2023-11-16` for one day), so the month view can be checked without input.
@@ -715,13 +809,13 @@ impl Shell {
                 this.selected_mailbox = snapshot.selected_mailbox;
                 this.send_failed = snapshot.send_failed;
                 this.send_pending = snapshot.send_pending;
-                crate::dock::set_unread(
-                    this.mailboxes
-                        .iter()
-                        .filter(|mailbox| mailbox.kind == "inbox")
-                        .map(|mailbox| mailbox.unread)
-                        .sum(),
-                );
+                this.mail_unread = this
+                    .mailboxes
+                    .iter()
+                    .filter(|mailbox| mailbox.kind == "inbox")
+                    .map(|mailbox| mailbox.unread)
+                    .sum();
+                this.update_badge(cx);
                 this.rows = Arc::new(snapshot.rows);
                 this.row_ids = Arc::new(this.rows.iter().map(|row| row.id).collect());
                 log::info!(
@@ -761,8 +855,24 @@ impl Shell {
 
     /// Sync changed the store: refresh metadata in the background and keep the open reading pane
     /// unless reconciliation moves its stable id.
+    /// The app badge: inbox unread, plus unread feed articles when Settings → Feeds counts them
+    /// (backlog-rss R7.2).
+    fn update_badge(&self, cx: &App) {
+        let feeds = settings::feeds(cx);
+        let extra = if feeds.show && feeds.in_badge {
+            self.feeds_unread
+        } else {
+            0
+        };
+        crate::dock::set_unread(self.mail_unread + extra);
+    }
+
     fn sync_refresh(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.reload(cx);
+        // New mail may be a newsletter's next issue (backlog-rss R9).
+        if settings::feeds_enabled(cx) {
+            self.feeds.update(cx, |feeds, cx| feeds.sync_mail(cx));
+        }
     }
 
     fn select_mailbox(&mut self, index: usize, _window: &mut Window, cx: &mut Context<Self>) {
@@ -844,7 +954,21 @@ impl Shell {
             })
             .collect::<Vec<_>>();
         let today = snail_ui::calendar::CivilDate::from_naive(chrono::Local::now().date_naive());
-        self.palette_results = candidates(&self.palette_query, &mailboxes, &calendars, today);
+        let (feeds, feed_folders) = if settings::feeds_enabled(cx) {
+            self.feeds.read(cx).palette_targets()
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        self.palette_results = snail_ui::palette::candidates_with_feeds(
+            &self.palette_query,
+            &mailboxes,
+            &calendars,
+            settings::feeds_enabled(cx).then_some(snail_ui::palette::FeedTargets {
+                feeds: &feeds,
+                folders: &feed_folders,
+            }),
+            today,
+        );
         if !settings::feeds_enabled(cx) {
             self.palette_results.retain(|candidate| match candidate.target {
                 PaletteTarget::Command(id) => command(id).enable != EnableGuard::FeedsEnabled,
@@ -938,6 +1062,28 @@ impl Shell {
                 if let Some(month) = YearMonth::new(year, month) {
                     self.set_time_scope(Some(TimeScope::month(month)), cx);
                 }
+                window.focus(&self.list_focus, cx);
+            }
+            PaletteTarget::Feed(id) | PaletteTarget::FeedFolder(id) => {
+                self.workspace = WorkspaceMode::Feeds;
+                let source = match candidate.target {
+                    PaletteTarget::Feed(_) => crate::feeds_view::Source::Feed(id),
+                    _ => crate::feeds_view::Source::Folder(id),
+                };
+                self.feeds
+                    .update(cx, |feeds, cx| feeds.show_source(source, window, cx));
+            }
+            PaletteTarget::SearchFeeds(text) => {
+                self.workspace = WorkspaceMode::Feeds;
+                self.feeds
+                    .update(cx, |feeds, cx| feeds.search_for(&text, window, cx));
+            }
+            PaletteTarget::SearchMail(text) => {
+                self.workspace = WorkspaceMode::Mail;
+                let input = self.search_input.clone();
+                input.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
+                self.search_query = text;
+                self.run_search(cx);
                 window.focus(&self.list_focus, cx);
             }
         }
@@ -1097,12 +1243,27 @@ impl Shell {
                 self.feeds
                     .update(cx, |feeds, cx| feeds.activate(window, cx));
             }
+            CommandId::FeedsGoToFeed => {
+                if !settings::feeds_enabled(cx) {
+                    return false;
+                }
+                // The palette, showing every feed: "feed" matches them all by kind.
+                self.open_palette(window, cx);
+                self.palette_query = "feed ".into();
+                let input = self.palette_input.clone();
+                input.update(cx, |state, cx| state.set_value("feed ", window, cx));
+                self.rebuild_palette(cx);
+                return true;
+            }
             CommandId::FeedsPreviousArticle
             | CommandId::FeedsNextArticle
             | CommandId::FeedsNextUnread
             | CommandId::FeedsToggleRead
             | CommandId::FeedsToggleStar
             | CommandId::FeedsOpenInBrowser
+            | CommandId::FeedsFullArticle
+            | CommandId::FeedsPreviousUnread
+            | CommandId::FeedsScrollOrNextUnread
             | CommandId::FeedsRefresh
             | CommandId::FeedsMarkAllRead
             | CommandId::FeedsAddFeed => {
@@ -1153,6 +1314,7 @@ impl Shell {
         self.reading_id = Some(id);
         self.reading = None;
         self.reading_loading = true;
+        self.load_newsletter(cx);
         let mail = self.mail.clone();
         let preference = settings::body_preference(cx);
         let task = cx
@@ -1852,8 +2014,8 @@ impl Shell {
                 PaletteTarget::Command(id) => format!(
                     "{}  ·  {}",
                     candidate.detail,
-                    display_binding(
-                        command(id).default_binding,
+                    snail_ui::commands::bindings_label(
+                        command(id),
                         if cfg!(target_os = "macos") {
                             ShortcutPlatform::Mac
                         } else {
@@ -4776,6 +4938,7 @@ impl Shell {
                             }),
                     ),
             )
+            .when_some(self.newsletter_banner(palette, cx), |this, banner| this.child(banner))
             .when_some(reading.invite.clone(), |this, invite| {
                 let starts = invite
                     .start_utc

@@ -37,7 +37,8 @@ That list sets the bar; the stories below say where Snail matches it and where i
   third-party iframes.
 - **Behind a flag until R1–R5 are done.** `experimental.feeds` in Settings → Advanced, off by
   default, like E21. The workspace button, palette entries and keyboard shortcuts appear only
-  when it is on.
+  when it is on. *(The flag came off with M2. Settings → Feeds → *Show Feeds* turns the
+  workspace off.)*
 - **Additive storage.** New tables in a schema migration. Nothing in the mail tables changes, so
   the branch rebases cleanly onto `main`.
 - **No naming clash.** `crates/snail/src/rss.rs` already exists: it measures resident memory (RSS)
@@ -246,67 +247,135 @@ inherits the titlebar and theme work (E22) and the Linux menu fixes for free.
 
 Many feeds send only a summary. Reeder, NetNewsWire and Feedbin can fetch the full article.
 
-- [ ] **R5.1 — Extract.** Fetch the item's link and extract the main content with a Readability
+- [x] **R5.1 — Extract.** Fetch the item's link and extract the main content with a Readability
       port, then render it through the same sanitizer. Evaluate the maintained Rust ports against
       a fixture set of real pages before choosing one.
-- [ ] **R5.2 — When.** A *Full article* button in the reader, and a per-feed *Always load full
+      *(Done; `dom_smoothie` 0.20 (MIT), chosen after running `dom_smoothie`, `legible` and
+      `readabilityrs` over 15 real pages: the first two were equally accurate at about 2 ms a
+      page, `readabilityrs` lost most of Ars Technica and PBS and was 8× slower, and
+      `dom_smoothie` brings 59 crates to `legible`'s 84 and shares `html5ever` with `ammonia`.
+      `feeds/extract.rs`; the result goes through the article sanitizer like any body.)*
+- [x] **R5.2 — When.** A *Full article* button in the reader, and a per-feed *Always load full
       article* setting. Extracted content is cached with the item.
-- [ ] **R5.3 — Safety.** Extraction never follows a link to a private or loopback address
+      *(Done; `f` or the reader's *Full article* button, which then reads *Feed version* to switch
+      back. Feeds set to always load fetch on open and after each refresh. The text replaces the
+      item's search text, so offline search finds it, and is kept and pruned with the item.)*
+- [x] **R5.3 — Safety.** Extraction never follows a link to a private or loopback address
       (`127.0.0.0/8`, `10/8`, `192.168/16`, `::1`, link-local) unless the feed itself is on one.
       Same no-cookie, no-referrer rules as feed fetching.
-- [ ] **R5.4 — Paywalls.** Snail never tries to get around a paywall. For sites that put
+      *(Done; a resolver that never returns private, loopback, link-local or CGNAT addresses, plus
+      a check of IP literals and `localhost` at every redirect hop. Episode downloads follow the
+      same rule.)*
+- [x] **R5.4 — Paywalls.** Snail never tries to get around a paywall. For sites that put
       articles behind one (The New York Times among the defaults), *Full article* is hidden and
       the reader shows the feed's summary with *Open in browser*, where the user's own
       subscription applies. Known paywalled hosts are marked in the bundled directory (R2.8);
       for other feeds, an extraction that returns only a teaser is treated the same way.
+      *(Done; directory-marked hosts get no request at all. Elsewhere, under 120 words, or barely
+      longer than the summary, or a 401–403, counts as a teaser and the reader says so.)*
 
 ## R6 — Search, filters and keyboard · **M2**
 
-- [ ] **R6.1 — Search.** Full-text search over feeds with the same syntax as mail where it applies
+- [x] **R6.1 — Search.** Full-text search over feeds with the same syntax as mail where it applies
       (`from:` becomes the feed or author, `is:unread`, `is:starred`, `before:` and `after:`).
       Searching from the Feeds workspace searches articles; the palette can search both.
-- [ ] **R6.2 — Mute keywords (Adapt).** Hide or auto-mark-read items whose title or text contains
+      *(Done; also `subject:` for the title, `in:` for a feed or folder, quoted phrases and
+      `is:read`. `has:attachment` is ignored. The palette offers *Search mail for* and *Search
+      articles for* whatever was typed.)*
+- [x] **R6.2 — Mute keywords (Adapt).** Hide or auto-mark-read items whose title or text contains
       a phrase, globally or per feed. Inoreader and Feedbin offer this, and feed readers need it
       more than mail does. Kept to phrases only, with no conditions or actions, so it does not
       grow into the rules engine `plan.md` rules out.
-- [ ] **R6.3 — Keyboard.** Through the existing command registry, so it shows in Settings →
+      *(Done; whole words, any case, matched through the FTS index. Per feed in the feed's
+      settings; for every feed in Settings → Feeds. Muted items leave lists and counts but stay
+      in Starred. A new or removed phrase reapplies to what is already there.)*
+- [x] **R6.3 — Keyboard.** Through the existing command registry, so it shows in Settings →
       Keyboard and the palette: `j`/`k` next and previous article, `n`/`p` next and previous
       unread, `Space` scroll, then next unread at the bottom, `m` toggle read, `s` star, `o` or
       `Enter` open in the browser, `f` full article, `r` refresh, `Shift+A` mark all read.
-- [ ] **R6.4 — Palette.** "Go to feed…", "Add feed…", "Refresh feeds" and folder and feed names as
+      *(Done; the arrow keys, `u` and `Enter` are second bindings. `g` is *Go to feed…*. Settings →
+      Keyboard lists both bindings, as in "j or ↓".)*
+- [x] **R6.4 — Palette.** "Go to feed…", "Add feed…", "Refresh feeds" and folder and feed names as
       palette targets, like mailboxes.
+      *(Done; each feed and folder is a target, and *Go to feed…* (`g`) opens the palette on
+      them.)*
 
 ## R7 — Notifications and badges · **M2**
 
-- [ ] **R7.1 — Per-feed notifications.** Off by default, on per feed. New items from that feed
+- [x] **R7.1 — Per-feed notifications.** Off by default, on per feed. New items from that feed
       notify, grouped when several arrive together, with *Open* and *Mark as read* actions where
       the platform supports them.
-- [ ] **R7.2 — Badge.** A setting for whether feed unread counts join mail in the Dock and taskbar
+      *(Done; *Notifications* in the feed's settings. More than three at once become one "From A,
+      B and N other feeds". Articles more than two days old are not announced. Built and
+      unit-tested, not yet seen on screen: the scratch profile has no feed set to notify.)*
+- [x] **R7.2 — Badge.** A setting for whether feed unread counts join mail in the Dock and taskbar
       badge (default: no, mail only).
+      *(Done; Settings → Feeds → *Count articles in the app badge*.)*
 
 ## R8 — Podcasts and other media · **M2 / M3**
 
-- [ ] **R8.1 — Enclosures (M2).** Show audio and video enclosures as an episode bar with length,
+- [x] **R8.1 — Enclosures (M2).** Show audio and video enclosures as an episode bar with length,
       duration (from `itunes:duration`) and *Play* (opens the system player), *Download* and
       *Copy link*. Podcast artwork from `itunes:image`.
-- [ ] **R8.2 — Built-in audio player (M3).** Play, pause, skip, speed and position remembered per
+      *(Done; *Download* asks where, then streams in the background up to 4 GB and writes the
+      file only once it is complete. A duration on the iTunes object is used when the enclosure
+      has none. feed-rs drops an iTunes object with no title or summary, and its duration with
+      it; real episodes nearly always have one.)*
+- [x] **R8.2 — Built-in audio player (M3).** Play, pause, skip, speed and position remembered per
       episode, using a cross-platform audio stack (for example `rodio` with `symphonia`). Only if
       people use R8.1 enough to want it; Snail is not trying to be a podcast app.
-- [ ] **R8.3 — Download management (M3).** Downloaded episodes count towards a storage limit, are
+      *(Done; a bar along the bottom of Feeds: artwork, back 15 s, play / pause, forward 30 s, a
+      seek bar, time left, speed (0.8–2×, kept between episodes) and close. `rodio` 0.23 decodes
+      and plays on its own thread, which opens the sound device only on the first Play. Speed
+      goes through `wsola` 0.3, because rodio's own speed raises the pitch. Measured against
+      libsonic on a 200 Hz tone and on speech, wsola left the tone as clean as the input
+      (−72 dB THD+N, libsonic −37 to −41 dB) and was closer on speech (2.2–3.0 dB spectral
+      distance against 3.2–4.9 dB), at about 57× real time. Normal speed bypasses the stretch.
+      Where an episode stopped is saved every 10 s of playback and on pause, seek and close, and
+      it resumes there unless it was played to within 5 s of the end. Audio only: video still
+      opens the system player. The engine is tested on the real output device with a silent
+      file (play, pause, seek, 2×, finish); in the app the bar was seen with a Planet Money
+      episode loaded, but not listened to or clicked through.)*
+- [x] **R8.3 — Download management (M3).** Downloaded episodes count towards a storage limit, are
       shown in Settings → Advanced next to the cache, and are removed after playing (option).
+      *(Done; audio downloads go to an `episodes` folder beside the cache, so *Clear cache* leaves
+      them, and the cache figure no longer counts them. Play downloads first, with progress in
+      the bar; the card shows *Download* / *Cancel download* / *Remove download*, how much is
+      left or *Played*, and a *Save a copy…* button that copies the file where you choose.
+      Settings → Advanced → *Podcast episodes* shows the count and size, a limit (1, 5 or 20 GB
+      or none; 5 GB by default), *Remove episodes after playing* (off by default) and *Remove
+      all*. Over the limit, finished episodes go first, then those played longest ago, never the
+      one playing. Checked on screen with one downloaded episode.)*
 
 ## R9 — Newsletters from Mail · **M3**
 
 The integration only Snail can offer: mail and feeds in one store.
 
-- [ ] **R9.1 — Spot newsletters.** In Mail, recognize newsletter senders by `List-Id`,
+- [x] **R9.1 — Spot newsletters.** In Mail, recognize newsletter senders by `List-Id`,
       `List-Unsubscribe` and `Precedence: bulk` (the same signals as E21's "sender kind" idea).
-- [ ] **R9.2 — Read it in Feeds.** *Read in Feeds* on a newsletter creates a mail-backed source in
+      *(Done; read from the cached message's headers into a `message_list` side table, a bounded
+      batch at each sync, so no mail producer changed. A list is keyed by its `List-Id`, else by
+      the sender's address. A banner over the message says *Newsletter · Field Notes*, how many
+      issues are in your mail, and offers *Read in Feeds* and *Unsubscribe*. Seen on screen with
+      a seeded issue.)*
+- [x] **R9.2 — Read it in Feeds.** *Read in Feeds* on a newsletter creates a mail-backed source in
       Feeds: its existing and future messages appear as articles, rendered by the same renderer.
       An option archives them from the Inbox as they arrive. Undo puts everything back.
-- [ ] **R9.3 — Prefer the feed.** When a newsletter also publishes a feed (its site has a feed
+      *(Done; the source sits with the other feeds and mirrors issues at each sync, skipping
+      Trash, Junk, Drafts and Sent. Issues read in Mail arrive read, and pruned ones do not come
+      back. An issue has *Open in Mail*. Its sheet hides the refresh interval, offers *Archive
+      from Inbox* in place of *Full articles*, and *Remove from Feeds* moves archived issues back
+      to the Inbox (only those still in the archive). Archiving uses Mail's own triage, so it
+      syncs like any archive. Unit-tested; on screen the source, an issue and the sheet were
+      seen, with the source row created as *Read in Feeds* would, not by clicking it.)*
+- [x] **R9.3 — Prefer the feed.** When a newsletter also publishes a feed (its site has a feed
       link), offer to subscribe to that instead and unsubscribe the email (with
       `List-Unsubscribe`, D5.1 in `backlog-prod.md`).
+      *(Done; *Read in Feeds* first looks for a feed on the `List-Id` host and the sender's
+      domain (mail-only prefixes such as `news.` dropped, and mailing services such as Mailchimp
+      skipped). If there is one, the banner offers to follow it, then to unsubscribe from the
+      email. Without one, it makes the mail-backed source. Not seen on screen: the seeded
+      newsletter's site does not exist.)*
 
 ## R10 — Sync with a feed service · **M4**
 
@@ -345,6 +414,10 @@ So read state matches the phone. Local feeds keep working; one service account a
 
 ---
 
+**M3 status (2026-12-04):** done. All five stories, R8.2, R8.3 and R9.1–R9.3, are ticked, with
+D5.1 from `backlog-prod.md`. Not yet tried by hand: listening to an episode in the app, *Read in
+Feeds* and *Unsubscribe* clicked through, and a newsletter whose site has a feed.
+
 ## Milestones
 
 | | What it means | Epics |
@@ -358,6 +431,13 @@ So read state matches the phone. Local feeds keep working; one service account a
 Bluesky (R2.2), changing a feed's URL (R2.5), OS `feed:` and `.opml` handling (R2.6), fixture
 copies of the defaults (R2.9), the offline pause and battery slow-down (R3.3), favicons (R4.1),
 text size and width and Share (R4.3), and mark on scroll and above / below (R4.4).
+
+**M2 status (2026-12-04):** done, and the flag is off. Feeds shows by default; Settings → Feeds
+can hide it, add feed articles to the badge, stop pictures and hold the muted phrases for every
+feed. All 11 stories, R5–R8.1, are ticked. Notifications are built and unit-tested but have not
+been seen on screen yet. Episode *Download* is tested against a local server; the save dialog
+itself has not been clicked through. The reader now sets article spacing, since multi-paragraph
+full articles showed the renderer's zero paragraph margins.
 
 ## Acceptance criteria (M1–M2)
 

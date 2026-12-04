@@ -1,10 +1,14 @@
 //! The local store (plan.md E2): one `rusqlite` connection behind a `Mutex`, WAL, touched only from
 //! the background executor. Every read is served from here, so offline is the normal case.
 
+mod episodes;
 mod feeds;
+mod newsletters;
 pub mod schema;
 
+pub use episodes::Episode;
 pub use feeds::*;
+pub use newsletters::{MailFeedSync, Newsletter};
 
 #[cfg(test)]
 use std::path::Path;
@@ -3222,7 +3226,7 @@ pub(crate) fn quote_fts(value: &str) -> String {
 }
 
 /// A LIKE pattern matching `value` anywhere, escaping LIKE's metacharacters.
-fn like_pattern(value: &str) -> String {
+pub(crate) fn like_pattern(value: &str) -> String {
     let mut pattern = String::with_capacity(value.len() + 2);
     pattern.push('%');
     for ch in value.chars() {

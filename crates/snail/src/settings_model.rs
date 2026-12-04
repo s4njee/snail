@@ -181,7 +181,10 @@ impl SettingsModel {
             database_bytes: std::fs::metadata(self.paths.store_db())
                 .map(|metadata| metadata.len())
                 .unwrap_or(0),
-            cache_bytes: directory_size(&self.paths.cache).unwrap_or(0),
+            // Downloaded episodes sit beside the cache and have their own line (R8.3).
+            cache_bytes: directory_size(&self.paths.cache)
+                .unwrap_or(0)
+                .saturating_sub(directory_size(&self.paths.cache.join("episodes")).unwrap_or(0)),
             messages: stats.messages,
             events: stats.events,
             tasks: stats.tasks,

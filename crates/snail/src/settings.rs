@@ -33,10 +33,67 @@ struct ExperimentalSection {
     /// E21: a month picker on the mail list, and browsing mail by month.
     #[serde(default)]
     mail_by_month: bool,
-    /// backlog-rss: the Feeds workspace (RSS, Atom and JSON Feed), until M1 is done.
-    #[serde(default)]
-    feeds: bool,
 }
+
+/// Settings → Feeds (backlog-rss M2: the workspace is no longer experimental).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedsSettings {
+    /// The Feeds workspace and its titlebar button. On unless switched off.
+    #[serde(default = "default_true")]
+    pub show: bool,
+    /// Feed unread counts join mail's in the Dock and taskbar badge (R7.2). Off: mail only.
+    #[serde(default)]
+    pub in_badge: bool,
+    /// Pictures in articles load (decision 2). Each feed can still turn its own off.
+    #[serde(default = "default_true")]
+    pub load_images: bool,
+    /// The most downloaded episodes may take, in GB (R8.3). `0`: no limit.
+    #[serde(default = "default_episode_limit_gb")]
+    pub episode_limit_gb: u32,
+    /// A downloaded episode is removed once it has been played to the end (R8.3).
+    #[serde(default)]
+    pub remove_played: bool,
+    /// The episode player's speed in percent (R8.2), kept between episodes.
+    #[serde(default = "default_speed_percent")]
+    pub playback_speed_percent: u32,
+}
+
+fn default_speed_percent() -> u32 {
+    100
+}
+
+fn default_episode_limit_gb() -> u32 {
+    5
+}
+
+impl FeedsSettings {
+    /// The player's speed, 1.0 being normal.
+    pub fn playback_speed(&self) -> f32 {
+        (self.playback_speed_percent.clamp(50, 300) as f32) / 100.0
+    }
+
+    /// The episode limit in bytes, if there is one.
+    pub fn episode_limit_bytes(&self) -> Option<u64> {
+        (self.episode_limit_gb > 0).then(|| u64::from(self.episode_limit_gb) * 1_000_000_000)
+    }
+}
+
+impl Default for FeedsSettings {
+    fn default() -> Self {
+        Self {
+            show: true,
+            in_badge: false,
+            load_images: true,
+            episode_limit_gb: default_episode_limit_gb(),
+            remove_played: false,
+            playback_speed_percent: default_speed_percent(),
+        }
+    }
+}
+
+/// The Feeds settings, read once and kept live, since views ask on every render.
+struct FeedsState(FeedsSettings);
+impl Global for FeedsState {}
 
 /// The experimental switches, read once and kept live, since views ask on every render.
 struct ExperimentalState(ExperimentalSection);
@@ -54,6 +111,7 @@ pub fn load(paths: &Paths) -> ThemePref {
 
 pub fn install(store: SettingsStore, pref: ThemePref, cx: &mut App) {
     cx.set_global(ExperimentalState(store.load("experimental")));
+    cx.set_global(FeedsState(store.load("feeds")));
     cx.set_global(ThemeSettings(store));
     cx.set_global(ThemeState { pref });
     style::apply(pref, cx);
@@ -92,22 +150,22 @@ pub fn set_mail_by_month(on: bool, cx: &mut App) {
     }
 }
 
-/// Whether the Feeds workspace (backlog-rss, experimental) is switched on. Off by default.
+/// Whether the Feeds workspace is shown. On by default.
 pub fn feeds_enabled(cx: &App) -> bool {
-    cx.try_global::<ExperimentalState>()
-        .is_some_and(|state| state.0.feeds)
+    feeds(cx).show
 }
 
-pub fn set_feeds_enabled(on: bool, cx: &mut App) {
-    let mut section = cx
-        .try_global::<ExperimentalState>()
+pub fn feeds(cx: &App) -> FeedsSettings {
+    cx.try_global::<FeedsState>()
         .map(|state| state.0)
-        .unwrap_or_default();
-    section.feeds = on;
-    cx.set_global(ExperimentalState(section));
+        .unwrap_or_default()
+}
+
+pub fn set_feeds(value: FeedsSettings, cx: &mut App) {
+    cx.set_global(FeedsState(value));
     let store = cx.global::<ThemeSettings>().0.clone();
-    if let Err(error) = store.save("experimental", &section) {
-        log::warn!("could not save the experimental settings: {error}");
+    if let Err(error) = store.save("feeds", &value) {
+        log::warn!("could not save the feeds settings: {error}");
     }
 }
 

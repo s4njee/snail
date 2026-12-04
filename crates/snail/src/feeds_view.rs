@@ -16,19 +16,25 @@ use snail_ui::commands::CommandId;
 use snail_ui::text::TextRole;
 
 use crate::feeds_model::{
-    Article, Candidate, DirectoryFeed, Enclosure, FeedItemQuery, FeedItemRow, FeedRow, FeedScope,
-    FeedSettings, FeedsModel, Sources, now_epoch,
+    Article, Candidate, DirectoryFeed, Enclosure, FeedItemQuery, FeedItemRow, FeedMute, FeedRow,
+    FeedScope, FeedSettings, FeedsModel, FullArticleState, MuteAction, Sources, now_epoch,
 };
 use crate::icons::{Icon, icon};
+use crate::notify::NotificationBackend as _;
 use crate::style;
 
 /// Items loaded into one list. Older ones are a search away.
+mod episodes;
+use episodes::{Episodes, tip};
+
 const LIST_LIMIT: u32 = 2_000;
 /// Height of one article row: feed line, title, two lines of summary.
 const ROW_HEIGHT: f32 = 96.0;
 /// The refresh loop never sleeps longer than this, so a new feed's schedule is picked up.
 const MAX_SLEEP: u64 = 15 * 60;
 const MIN_SLEEP: u64 = 30;
+/// Articles published longer ago than this aren't announced when they arrive (R7.1).
+const NOTIFY_MAX_AGE_SECS: i64 = 2 * 24 * 60 * 60;
 /// Thumbnails are decoded at this size (twice the drawn size, for HiDPI).
 const THUMB_PX: u32 = 112;
 /// Remote images fetched at once for an open article.
@@ -62,15 +68,59 @@ impl Source {
 pub enum FeedsEvent {
     /// "Email this article" (R4.3): open Compose with this subject and body.
     EmailArticle { subject: String, body: String },
+    /// The unread count across every feed changed, for the app badge (R7.2).
+    UnreadChanged(i64),
+    /// Feeds archived mail or put it back (R9.2): Mail's lists are stale.
+    MailMoved,
+    /// "Open in Mail" on a newsletter issue (R9.2).
+    OpenMessage(i64),
 }
 
 impl EventEmitter<FeedsEvent> for FeedsWorkspace {}
+
+/// Where the reader stands with the item's full article (R5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FullStatus {
+    /// Not asked for yet.
+    NotTried,
+    Loading,
+    /// Extracted and stored; `Reader::showing_full` says which version is on screen.
+    Ready,
+    /// Only an excerpt was on the page (R5.4).
+    Teaser,
+    /// The link points at a private address (R5.3).
+    Blocked,
+    Failed,
+}
+
+impl FullStatus {
+    fn from_state(state: Option<FullArticleState>) -> Self {
+        match state {
+            None => Self::NotTried,
+            Some(FullArticleState::Ok) => Self::Ready,
+            Some(FullArticleState::Teaser) => Self::Teaser,
+            Some(FullArticleState::Blocked) => Self::Blocked,
+            Some(FullArticleState::Failed) => Self::Failed,
+        }
+    }
+}
 
 /// The open article.
 struct Reader {
     id: i64,
     row: FeedItemRow,
-    document: snail_core::html::SanitizedDocument,
+    /// The body the feed sent.
+    feed_document: snail_core::html::SanitizedDocument,
+    /// The extracted article, once there is one.
+    full_document: Option<snail_core::html::SanitizedDocument>,
+    showing_full: bool,
+    full: FullStatus,
+    /// The feed's address: downloads from a feed on a private network may stay there (R5.3).
+    feed_url: String,
+    /// The message a newsletter issue mirrors (R9.2).
+    mail_message_id: Option<i64>,
+    /// Podcast artwork: the episode's own, else the feed's (R8.1).
+    artwork: Option<String>,
     view: Option<crate::html_view::HtmlView>,
     images: crate::html_view::Images,
     enclosures: Vec<Enclosure>,
@@ -79,6 +129,20 @@ struct Reader {
     images_requested: bool,
     /// The feed sent no body at all.
     empty: bool,
+}
+
+impl Reader {
+    fn document(&self) -> &snail_core::html::SanitizedDocument {
+        match &self.full_document {
+            Some(full) if self.showing_full => full,
+            _ => &self.feed_document,
+        }
+    }
+
+    /// Whether the body on screen is only the feed's headline.
+    fn headline_only(&self) -> bool {
+        self.empty && !(self.showing_full && self.full_document.is_some())
+    }
 }
 
 struct PendingImage {
@@ -114,6 +178,13 @@ struct SettingsSheet {
     load_images: bool,
     oldest_first: bool,
     retention_days: Option<i64>,
+    full_article: bool,
+    notify: bool,
+    /// A newsletter read from Mail: archive its issues from the Inbox (R9.2).
+    mail_archive: bool,
+    /// The site keeps articles behind a paywall, so *Always load full article* is not offered.
+    paywalled: bool,
+    mute_input: Entity<InputState>,
     confirm_unsubscribe: bool,
 }
 
@@ -192,7 +263,20 @@ pub struct FeedsWorkspace {
     undo: Option<UndoBar>,
     search_input: Entity<InputState>,
     search: String,
+    /// Every muted phrase, for the feed sheet (R6.2).
+    mutes: Vec<FeedMute>,
+    /// The unread total the shell last heard, so the badge updates only on a change.
+    announced_unread: Option<i64>,
+    /// When the running refresh began: articles fetched since are the ones to announce.
+    refresh_started: i64,
+    /// A newsletter pass is running, and another was asked for meanwhile (R9).
+    mail_syncing: bool,
+    mail_sync_again: bool,
     thumbs: Arc<Mutex<HashMap<String, Thumb>>>,
+    /// Episodes being saved to a chosen place (R8.1), by address.
+    downloading: Vec<String>,
+    /// The player and managed downloads (R8.2, R8.3).
+    episodes: Episodes,
     wanted_thumbs: Arc<Mutex<Vec<String>>>,
     _search_sub: Subscription,
     _loop: Option<Task<()>>,
@@ -243,7 +327,14 @@ impl FeedsWorkspace {
             undo: None,
             search_input,
             search: String::new(),
+            mutes: Vec::new(),
+            announced_unread: None,
+            refresh_started: 0,
+            mail_syncing: false,
+            mail_sync_again: false,
             thumbs: Arc::default(),
+            downloading: Vec::new(),
+            episodes: Episodes::default(),
             wanted_thumbs: Arc::default(),
             _search_sub: search_sub,
             _loop: None,
@@ -284,14 +375,107 @@ impl FeedsWorkspace {
     }
 
     /// Development hook (`SNAIL_OPEN_FEEDS`): `add` opens the Add Feed sheet, `article` opens
-    /// the first article, so the workspace can be checked without input.
+    /// the first article, `feed:<id>` that feed's first article, `episode:<id>` that and its
+    /// episode in the player, paused, `sheet:<id>` that feed's settings, so the workspace can be
+    /// checked without input.
     pub fn dev_open(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.activate(window, cx);
-        match value {
-            "add" => self.open_add(window, cx),
-            "article" => self.dev_open_article = true,
-            _ => {}
+        match value.split_once(':') {
+            Some(("feed", id)) => {
+                if let Ok(id) = id.parse() {
+                    self.selected = Source::Feed(id);
+                    self.dev_open_article = true;
+                }
+            }
+            Some(("episode", id)) => {
+                if let Ok(id) = id.parse() {
+                    self.selected = Source::Feed(id);
+                    self.dev_open_article = true;
+                    self.episodes.dev_load_paused = true;
+                }
+            }
+            Some(("sheet", id)) => {
+                if let Ok(id) = id.parse() {
+                    self.sources = self.model.sources();
+                    self.open_settings(id, window, cx);
+                }
+            }
+            _ => match value {
+                "add" => self.open_add(window, cx),
+                "article" => self.dev_open_article = true,
+                _ => {}
+            },
         }
+    }
+
+    /// Feeds and folders by name, for the palette (R6.4).
+    pub fn palette_targets(
+        &self,
+    ) -> (
+        Vec<snail_ui::palette::NamedTarget>,
+        Vec<snail_ui::palette::NamedTarget>,
+    ) {
+        let named = |id, title: &str| snail_ui::palette::NamedTarget {
+            id,
+            title: title.to_string(),
+        };
+        (
+            self.sources
+                .feeds
+                .iter()
+                .map(|feed| named(feed.id, &feed.title))
+                .collect(),
+            self.sources
+                .folders
+                .iter()
+                .map(|folder| named(folder.id, &folder.name))
+                .collect(),
+        )
+    }
+
+    /// Show a feed or a folder (the palette's "Go to feed…").
+    pub fn show_source(&mut self, source: Source, window: &mut Window, cx: &mut Context<Self>) {
+        self.activate(window, cx);
+        if !self.search.is_empty() {
+            self.search_input
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            self.search.clear();
+        }
+        if let Source::Folder(id) = source {
+            self.collapsed.remove(&id);
+        }
+        self.select_source(source, cx);
+    }
+
+    /// Search articles for `text` (the palette's "Search articles for …", R6.1).
+    pub fn search_for(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.activate(window, cx);
+        self.search_input.update(cx, |state, cx| {
+            state.set_value(text.to_string(), window, cx)
+        });
+        self.search = text.trim().to_string();
+        self.reload(cx);
+    }
+
+    /// The sources column's names and counts, without fetching anything: for the palette and
+    /// the badge before Feeds is first opened.
+    pub fn load_sources(&mut self, cx: &mut Context<Self>) {
+        let model = self.model.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { model.sources() });
+        cx.spawn(async move |this, cx| {
+            let sources = task.await;
+            this.update(cx, |this, cx| {
+                if this.sources.feeds.is_empty() {
+                    this.sources = sources;
+                    this.announce_unread(cx);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub fn is_open_sheet(&self) -> bool {
@@ -319,12 +503,12 @@ impl FeedsWorkspace {
                 .is_some_and(|feed| feed.oldest_first),
             _ => false,
         };
-        FeedItemQuery {
-            scope,
-            unread_only: false,
-            oldest_first,
-            terms: self.search.split_whitespace().map(str::to_string).collect(),
+        let mut query = FeedItemQuery::new(scope);
+        query.oldest_first = oldest_first;
+        if searching {
+            apply_search(&mut query, &self.search);
         }
+        query
     }
 
     /// Reload the sources and the list, keeping the open article.
@@ -351,6 +535,7 @@ impl FeedsWorkspace {
                     _ => true,
                 };
                 this.sources = sources;
+                this.announce_unread(cx);
                 this.items = Arc::new(items);
                 this.list_loading = false;
                 if this.dev_open_article
@@ -390,6 +575,7 @@ impl FeedsWorkspace {
             loop {
                 let Ok(model) = this.update(cx, |this, cx| {
                     this.refreshing = true;
+                    this.refresh_started = now_epoch();
                     cx.notify();
                     this.model.clone()
                 }) else {
@@ -425,6 +611,7 @@ impl FeedsWorkspace {
             return;
         }
         self.refreshing = true;
+        self.refresh_started = now_epoch();
         let scope = match self.selected {
             Source::Feed(id) => Some(FeedScope::Feed(id)),
             Source::Folder(id) => Some(FeedScope::Folder(id)),
@@ -461,8 +648,116 @@ impl FeedsWorkspace {
                 reports.len()
             );
             self.reload(cx);
+            if new > 0 {
+                self.after_new_items(cx);
+            }
         }
         cx.notify();
+    }
+
+    /// New articles arrived: announce those from feeds that notify (R7.1), then fetch full
+    /// text for feeds that always load it (R5.2), so it is there offline.
+    fn after_new_items(&mut self, cx: &mut Context<Self>) {
+        let model = self.model.clone();
+        // Late arrivals that are days old are not news.
+        let since = self.refresh_started;
+        let oldest = now_epoch() - NOTIFY_MAX_AGE_SECS;
+        let notify = cx.background_executor().spawn({
+            let model = model.clone();
+            async move {
+                let mut rows = model.items_to_notify(since);
+                rows.retain(|row| row.published >= oldest);
+                rows
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let fresh = notify.await;
+            this.update(cx, |_this, cx| {
+                for note in crate::notify::new_articles(&fresh) {
+                    cx.post_notification(note);
+                }
+            })
+            .ok();
+            let fetched = cx
+                .background_executor()
+                .spawn(async move { model.fetch_pending_full_articles() })
+                .await;
+            if fetched > 0 {
+                log::info!("feeds: fetched {fetched} full article(s)");
+            }
+        })
+        .detach();
+    }
+
+    /// Open an article from a notification (R7.1): show its feed and select it.
+    pub fn open_item(&mut self, id: i64, _window: &mut Window, cx: &mut Context<Self>) {
+        let model = self.model.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { model.article(id).map(|article| article.detail.row.feed_id) });
+        cx.spawn(async move |this, cx| {
+            let feed_id = task.await;
+            this.update(cx, |this, cx| {
+                if let Some(feed_id) = feed_id {
+                    this.selected = Source::Feed(feed_id);
+                }
+                this.search.clear();
+                this.reload(cx);
+                this.select_item(id, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// "Mark as read" on a notification (R7.1).
+    pub fn mark_read_from_notification(&mut self, id: i64, cx: &mut Context<Self>) {
+        let model = self.model.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { model.set_read(&[id], true) });
+        cx.spawn(async move |this, cx| {
+            task.await;
+            this.update(cx, |this, cx| this.reload(cx)).ok();
+        })
+        .detach();
+    }
+
+    /// Mail synced: classify new mail and bring new newsletter issues in (R9). One pass at a
+    /// time; a sync during a pass runs another after it.
+    pub fn sync_mail(&mut self, cx: &mut Context<Self>) {
+        if self.mail_syncing {
+            self.mail_sync_again = true;
+            return;
+        }
+        self.mail_syncing = true;
+        let model = self.model.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { model.sync_mail() });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.mail_syncing = false;
+                if result.new_items > 0 {
+                    this.reload(cx);
+                }
+                if result.archived > 0 {
+                    cx.emit(FeedsEvent::MailMoved);
+                }
+                if std::mem::take(&mut this.mail_sync_again) {
+                    this.sync_mail(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Settings → Feeds changed something this workspace shows: images, or muted phrases.
+    pub fn settings_changed(&mut self, cx: &mut Context<Self>) {
+        self.load_mutes(cx);
+        self.reload(cx);
     }
 
     // ----- articles ------------------------------------------------------------------------
@@ -492,20 +787,27 @@ impl FeedsWorkspace {
                 .clone()
                 .filter(|html| !html.trim().is_empty());
             let empty = html.is_none();
-            let document = crate::html_view::prepare_document(&html.unwrap_or_else(|| {
-                "<p>This feed sends only a headline. Open it in your browser to read it.</p>".into()
-            }));
-            Some((article, document, empty))
+            let document = if article.detail.mail_message_id.is_some() {
+                // A newsletter brings its own layout, as it does in Mail.
+                crate::html_view::prepare_document(&html.unwrap_or_default())
+            } else {
+                article_document(&html.unwrap_or_else(|| {
+                    "<p>This feed sends only a headline. Open it in your browser to read it.</p>"
+                        .into()
+                }))
+            };
+            let full = article.detail.full_html.as_deref().map(article_document);
+            Some((article, document, full, empty))
         });
         cx.spawn(async move |this, cx| {
-            let Some((article, document, empty)) = task.await else {
+            let Some((article, document, full, empty)) = task.await else {
                 return;
             };
             this.update(cx, |this, cx| {
                 if this.generation != generation {
                     return;
                 }
-                this.open_reader(article, document, empty, cx);
+                this.open_reader(article, document, full, empty, cx);
             })
             .ok();
         })
@@ -517,6 +819,7 @@ impl FeedsWorkspace {
         &mut self,
         article: Article,
         document: snail_core::html::SanitizedDocument,
+        full_document: Option<snail_core::html::SanitizedDocument>,
         empty: bool,
         cx: &mut Context<Self>,
     ) {
@@ -526,21 +829,109 @@ impl FeedsWorkspace {
         row.read = true;
         self.set_row(row.id, |item| item.read = true);
         if was_unread {
-            self.adjust_unread(row.feed_id, -1, row.published);
+            self.adjust_unread(row.feed_id, -1, row.published, cx);
         }
         self.reader_scroll.set_offset(point(px(0.0), px(0.0)));
+        let full = if full_document.is_some() {
+            FullStatus::Ready
+        } else {
+            FullStatus::from_state(detail.full_state)
+        };
+        let load_images = detail.load_images && crate::settings::feeds(cx).load_images;
+        // Episodes show artwork (R8.1); it comes through the list's thumbnail cache.
+        let artwork = row
+            .thumbnail_url
+            .clone()
+            .or_else(|| detail.feed_icon_url.clone())
+            .filter(|_| load_images && !detail.enclosures.is_empty());
+        if let Some(url) = &artwork {
+            let mut thumbs = self.thumbs.lock().unwrap_or_else(|p| p.into_inner());
+            if !thumbs.contains_key(url) {
+                thumbs.insert(url.clone(), Thumb::Loading);
+                self.wanted_thumbs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(url.clone());
+            }
+        }
+        let fetch_now = detail.feed_full_article
+            && full == FullStatus::NotTried
+            && !paywalled
+            && row.link.is_some();
         self.reader = Some(Reader {
             id: row.id,
             row,
-            document,
+            feed_document: document,
+            showing_full: full_document.is_some(),
+            full_document,
+            full,
+            feed_url: detail.feed_url.clone(),
+            mail_message_id: detail.mail_message_id,
+            artwork,
             view: None,
             images: crate::html_view::Images::default(),
             enclosures: detail.enclosures,
             paywalled,
-            load_images: detail.load_images,
+            // Settings → Feeds can turn pictures off everywhere; each feed can too.
+            load_images,
             images_requested: false,
             empty,
         });
+        self.load_episodes(cx);
+        self.dev_load_episode(cx);
+        if fetch_now {
+            self.load_full_article(cx);
+        }
+        cx.notify();
+    }
+
+    /// `F` and the *Full article* button (R5.2): fetch the item's full article, or switch
+    /// between it and the feed's version once it is here.
+    fn load_full_article(&mut self, cx: &mut Context<Self>) {
+        let Some(reader) = self.reader.as_mut() else {
+            return;
+        };
+        if reader.paywalled || reader.row.link.is_none() || reader.full == FullStatus::Loading {
+            return;
+        }
+        if reader.full_document.is_some() {
+            reader.showing_full = !reader.showing_full;
+            reader.view = None;
+            reader.images_requested = false;
+            self.reader_scroll.set_offset(point(px(0.0), px(0.0)));
+            cx.notify();
+            return;
+        }
+        reader.full = FullStatus::Loading;
+        let id = reader.id;
+        let model = self.model.clone();
+        let task = cx.background_executor().spawn(async move {
+            let state = model.load_full_article(id);
+            let document = model
+                .article(id)
+                .and_then(|article| article.detail.full_html)
+                .map(|html| article_document(&html));
+            (state, document)
+        });
+        cx.spawn(async move |this, cx| {
+            let (state, document) = task.await;
+            this.update(cx, |this, cx| {
+                let Some(reader) = this.reader.as_mut().filter(|reader| reader.id == id) else {
+                    return;
+                };
+                reader.full = FullStatus::from_state(Some(state));
+                if let Some(document) = document {
+                    reader.full = FullStatus::Ready;
+                    reader.full_document = Some(document);
+                    reader.showing_full = true;
+                    reader.view = None;
+                    reader.images_requested = false;
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
         cx.notify();
     }
 
@@ -554,7 +945,7 @@ impl FeedsWorkspace {
     }
 
     /// Keep the counts honest without a reload: one item's read state changed.
-    fn adjust_unread(&mut self, feed_id: i64, delta: i64, published: i64) {
+    fn adjust_unread(&mut self, feed_id: i64, delta: i64, published: i64, cx: &mut Context<Self>) {
         if let Some(feed) = self
             .sources
             .feeds
@@ -567,6 +958,16 @@ impl FeedsWorkspace {
         counts.unread = (counts.unread + delta).max(0);
         if published >= crate::feeds_model::today_since() {
             counts.today = (counts.today + delta).max(0);
+        }
+        self.announce_unread(cx);
+    }
+
+    /// Tell the shell when the unread total changes, for the app badge (R7.2).
+    fn announce_unread(&mut self, cx: &mut Context<Self>) {
+        let unread = self.sources.counts.unread;
+        if self.announced_unread != Some(unread) {
+            self.announced_unread = Some(unread);
+            cx.emit(FeedsEvent::UnreadChanged(unread));
         }
     }
 
@@ -607,6 +1008,44 @@ impl FeedsWorkspace {
         }
     }
 
+    /// `P` (R6.3): the nearest unread article above the cursor, wrapping round.
+    fn previous_unread(&mut self, cx: &mut Context<Self>) {
+        let end = self.cursor_index().unwrap_or(self.items.len());
+        let found = self.items[..end]
+            .iter()
+            .rev()
+            .chain(self.items[end..].iter().rev())
+            .find(|item| !item.read && Some(item.id) != self.cursor)
+            .map(|item| item.id);
+        match found {
+            Some(id) => self.select_item(id, cx),
+            None => {
+                self.status = Some("No more unread articles here".into());
+                cx.notify();
+            }
+        }
+    }
+
+    /// `Space` (R6.3): scroll the article down a screen; at its end, go to the next unread.
+    fn scroll_or_next_unread(&mut self, cx: &mut Context<Self>) {
+        if self.reader.is_none() {
+            self.next_unread(cx);
+            return;
+        }
+        let offset = self.reader_scroll.offset();
+        let max = self.reader_scroll.max_offset().y;
+        let page: f32 = self.reader_scroll.bounds().size.height.into();
+        let top: f32 = (-offset.y).into();
+        let bottom: f32 = max.into();
+        if top + 1.0 >= bottom {
+            self.next_unread(cx);
+            return;
+        }
+        let next = (top + (page - 48.0).max(48.0)).min(bottom);
+        self.reader_scroll.set_offset(point(offset.x, px(-next)));
+        cx.notify();
+    }
+
     fn toggle_read(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.cursor else { return };
         let Some(row) = self.items.iter().find(|item| item.id == id).cloned() else {
@@ -617,7 +1056,7 @@ impl FeedsWorkspace {
         if let Some(reader) = self.reader.as_mut().filter(|reader| reader.id == id) {
             reader.row.read = read;
         }
-        self.adjust_unread(row.feed_id, if read { -1 } else { 1 }, row.published);
+        self.adjust_unread(row.feed_id, if read { -1 } else { 1 }, row.published, cx);
         let model = self.model.clone();
         cx.background_executor()
             .spawn(async move { model.set_read(&[id], read) })
@@ -767,9 +1206,12 @@ impl FeedsWorkspace {
             CommandId::FeedsPreviousArticle => self.step(-1, cx),
             CommandId::FeedsNextArticle => self.step(1, cx),
             CommandId::FeedsNextUnread => self.next_unread(cx),
+            CommandId::FeedsPreviousUnread => self.previous_unread(cx),
+            CommandId::FeedsScrollOrNextUnread => self.scroll_or_next_unread(cx),
             CommandId::FeedsToggleRead => self.toggle_read(cx),
             CommandId::FeedsToggleStar => self.toggle_star(cx),
             CommandId::FeedsOpenInBrowser => self.open_in_browser(cx),
+            CommandId::FeedsFullArticle => self.load_full_article(cx),
             CommandId::FeedsRefresh => self.refresh_now(cx),
             CommandId::FeedsMarkAllRead => self.mark_all_read(None, cx),
             CommandId::FeedsAddFeed => self.open_add(window, cx),
@@ -932,18 +1374,90 @@ impl FeedsWorkspace {
             state
         });
         let new_folder = cx.new(|cx| InputState::new(window, cx).placeholder("New folder"));
+        let mute_input = cx.new(|cx| InputState::new(window, cx).placeholder("A word or phrase"));
         self.settings = Some(SettingsSheet {
             folder_id: feed.folder_id,
             refresh_minutes: feed.refresh_minutes,
             load_images: feed.load_images,
             oldest_first: feed.oldest_first,
             retention_days: feed.retention_days,
+            full_article: feed.full_article,
+            notify: feed.notify,
+            mail_archive: feed.mail_archive,
+            paywalled: self.model.is_paywalled(&feed.url),
+            mute_input,
             confirm_unsubscribe: false,
             feed,
             title,
             new_folder,
         });
+        self.load_mutes(cx);
         cx.notify();
+    }
+
+    /// Load the muted phrases (R6.2) for the feed sheet and the Settings pane.
+    fn load_mutes(&mut self, cx: &mut Context<Self>) {
+        let model = self.model.clone();
+        let task = cx.background_executor().spawn(async move { model.mutes() });
+        cx.spawn(async move |this, cx| {
+            let mutes = task.await;
+            this.update(cx, |this, cx| {
+                this.mutes = mutes;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Mute what the feed sheet's phrase box holds, for that feed.
+    fn add_feed_mute(&mut self, action: MuteAction, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sheet) = self.settings.as_ref() else {
+            return;
+        };
+        let phrase = sheet.mute_input.read(cx).value().trim().to_string();
+        if phrase.is_empty() {
+            return;
+        }
+        let feed_id = sheet.feed.id;
+        sheet
+            .mute_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.change_mutes(Some((Some(feed_id), phrase, action)), None, cx);
+    }
+
+    /// Add or remove a muted phrase, then reload what it changed.
+    fn change_mutes(
+        &mut self,
+        add: Option<(Option<i64>, String, MuteAction)>,
+        remove: Option<i64>,
+        cx: &mut Context<Self>,
+    ) {
+        let model = self.model.clone();
+        let task = cx.background_executor().spawn(async move {
+            let mut error = None;
+            if let Some((feed_id, phrase, action)) = add
+                && let Err(failed) = model.add_mute(feed_id, &phrase, action)
+            {
+                error = Some(failed.to_string());
+            }
+            if let Some(id) = remove {
+                model.remove_mute(id);
+            }
+            (model.mutes(), error)
+        });
+        cx.spawn(async move |this, cx| {
+            let (mutes, error) = task.await;
+            this.update(cx, |this, cx| {
+                this.mutes = mutes;
+                if let Some(error) = error {
+                    this.status = Some(error);
+                }
+                this.reload(cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -967,19 +1481,40 @@ impl FeedsWorkspace {
             load_images: sheet.load_images,
             retention_days: sheet.retention_days,
             oldest_first: sheet.oldest_first,
+            full_article: sheet.full_article && !sheet.paywalled,
+            notify: sheet.notify,
         };
         let model = self.model.clone();
         let id = sheet.feed.id;
+        let archive = (sheet.feed.mail_list.is_some()
+            && sheet.mail_archive != sheet.feed.mail_archive)
+            .then_some(sheet.mail_archive);
         let task = cx.background_executor().spawn(async move {
             let mut settings = settings;
             if !new_folder.is_empty() {
                 settings.folder_id = model.create_folder(&new_folder).ok();
             }
             model.set_settings(id, &settings);
+            archive.map(|on| model.set_mail_archive(id, on))
         });
         cx.spawn(async move |this, cx| {
-            task.await;
-            this.update(cx, |this, cx| this.reload(cx)).ok();
+            let moved = task.await;
+            this.update(cx, |this, cx| {
+                match moved {
+                    Some(Ok(0)) | None => {}
+                    Some(Ok(count)) => {
+                        this.status = Some(if archive == Some(true) {
+                            format!("Archived {count} message(s) from the Inbox")
+                        } else {
+                            format!("Put {count} message(s) back in the Inbox")
+                        });
+                        cx.emit(FeedsEvent::MailMoved);
+                    }
+                    Some(Err(error)) => this.status = Some(format!("Couldn't move mail: {error}")),
+                }
+                this.reload(cx);
+            })
+            .ok();
         })
         .detach();
         window.focus(&self.focus, cx);
@@ -1003,10 +1538,21 @@ impl FeedsWorkspace {
         let task = cx
             .background_executor()
             .spawn(async move { model.unsubscribe(id) });
-        self.status = Some(format!("Unsubscribed from {}", sheet.feed.title));
+        let mail = sheet.feed.mail_list.is_some();
+        self.status = Some(if mail {
+            format!("Removed {} from Feeds", sheet.feed.title)
+        } else {
+            format!("Unsubscribed from {}", sheet.feed.title)
+        });
         cx.spawn(async move |this, cx| {
             task.await;
-            this.update(cx, |this, cx| this.reload(cx)).ok();
+            this.update(cx, |this, cx| {
+                if mail {
+                    cx.emit(FeedsEvent::MailMoved);
+                }
+                this.reload(cx)
+            })
+            .ok();
         })
         .detach();
         window.focus(&self.focus, cx);
@@ -1123,6 +1669,53 @@ impl FeedsWorkspace {
                 ));
                 this.selected = Source::Today;
                 this.reload(cx);
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Download an episode (R8.1): ask where, then save it in the background.
+    fn download_enclosure(&mut self, feed_url: &str, url: &str, cx: &mut Context<Self>) {
+        if self.downloading.iter().any(|busy| busy == url) {
+            return;
+        }
+        let name = enclosure_file_name(url);
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Download episode")
+            .set_file_name(&name)
+            .save_file()
+        else {
+            return;
+        };
+        self.downloading.push(url.to_string());
+        self.status = Some(format!("Downloading {name}…"));
+        let model = self.model.clone();
+        let (feed_url, url) = (feed_url.to_string(), url.to_string());
+        let task = cx.background_executor().spawn({
+            let url = url.clone();
+            async move {
+                model
+                    .save_enclosure_copy(&feed_url, &url, &path)
+                    .map(|bytes| (path, bytes))
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.downloading.retain(|busy| *busy != url);
+                this.status = Some(match result {
+                    Ok((path, bytes)) => format!(
+                        "Saved {} ({})",
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or(name),
+                        size_label(bytes)
+                    ),
+                    Err(error) => format!("Couldn't download: {error}"),
+                });
+                cx.notify();
             })
             .ok();
         })
@@ -1254,7 +1847,7 @@ impl FeedsWorkspace {
         if needs {
             let selection = reader.view.as_ref().map(|view| view.selection());
             match crate::html_view::layout_document(
-                &reader.document,
+                reader.document(),
                 width,
                 window,
                 &reader.images,
@@ -1279,7 +1872,7 @@ impl FeedsWorkspace {
             reader.images_requested = true;
             if reader.load_images {
                 let urls: Vec<(String, String)> = reader
-                    .document
+                    .document()
                     .remote_resources
                     .iter()
                     .filter(|resource| !reader.images.contains(&resource.token))
@@ -1391,6 +1984,45 @@ impl FeedsWorkspace {
 }
 
 /// Decode and shrink an image for the list.
+/// Mail's search syntax, read for articles (R6.1): `from:` is the feed or the author,
+/// `subject:` the title, `in:` a feed or folder, plus `is:unread`, `is:read`, `is:starred`,
+/// `before:` and `after:`. `has:attachment` means an episode or other enclosure is not
+/// supported and is ignored.
+pub fn apply_search(query: &mut FeedItemQuery, text: &str) {
+    let parsed = snail_ui::search::parse(text, now_epoch());
+    query.terms = parsed.terms;
+    query.phrases = parsed.phrases;
+    query.from = parsed.from;
+    query.title = parsed.subject;
+    query.source = parsed.mailbox;
+    query.unread = parsed.unread;
+    query.starred = parsed.starred;
+    query.after = parsed.after;
+    query.before = parsed.before;
+}
+
+/// The reader's spacing. Mail brings its own CSS; articles are bare paragraphs and headings,
+/// which the renderer otherwise sets edge to edge.
+const ARTICLE_CSS: &str = "<style>body{line-height:1.5}\
+p,ul,ol,blockquote,figure,pre,table{margin:0 0 0.9em}\
+h1,h2,h3,h4,h5,h6{margin:1.1em 0 0.45em}li{margin:0 0 0.3em}</style>";
+
+fn article_document(html: &str) -> snail_core::html::SanitizedDocument {
+    crate::html_view::prepare_document(&format!("{ARTICLE_CSS}{html}"))
+}
+
+/// A file name for a downloaded episode: the last part of its address, else "episode".
+fn enclosure_file_name(url: &str) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    let path = path.split_once("://").map_or(path, |(_, rest)| rest);
+    // The host is not a file name.
+    let path = path.split_once('/').map_or("", |(_, rest)| rest);
+    path.rsplit('/')
+        .find(|segment| !segment.is_empty())
+        .map(|segment| segment.replace("%20", " ").replace('\\', "_"))
+        .unwrap_or_else(|| "episode".into())
+}
+
 fn thumbnail(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     let decoded = image::load_from_memory(bytes).ok()?;
     let small = decoded.thumbnail(THUMB_PX, THUMB_PX);
@@ -2215,15 +2847,37 @@ impl FeedsWorkspace {
         let visible_top: f32 = (-self.reader_scroll.offset().y).into();
         let weak = cx.entity().downgrade();
 
+        let full_label = match reader.full {
+            FullStatus::Loading => Some("Loading…"),
+            FullStatus::Ready if reader.showing_full => Some("Feed version"),
+            FullStatus::Ready => Some("Full article"),
+            FullStatus::NotTried | FullStatus::Failed => Some("Full article"),
+            FullStatus::Teaser | FullStatus::Blocked => None,
+        }
+        .filter(|_| has_link && !reader.paywalled);
         let actions = div()
             .flex()
             .flex_wrap()
             .gap_2()
+            .when_some(reader.mail_message_id, |this, message| {
+                this.child(
+                    self.button("article-mail", "Open in Mail", true, cx)
+                        .on_click(cx.listener(move |_this, _, _, cx| {
+                            cx.emit(FeedsEvent::OpenMessage(message))
+                        })),
+                )
+            })
             .when(has_link, |this| {
                 this.child(
                     self.button("article-open", "Open in browser", true, cx)
                         .on_click(cx.listener(|this, _, _, cx| this.open_in_browser(cx))),
                 )
+                .when_some(full_label, |this, label| {
+                    this.child(
+                        self.button("article-full", label, false, cx)
+                            .on_click(cx.listener(|this, _, _, cx| this.load_full_article(cx))),
+                    )
+                })
                 .child(
                     self.button("article-copy", "Copy link", false, cx)
                         .on_click(cx.listener(|this, _, _, cx| this.copy_link(cx))),
@@ -2256,6 +2910,17 @@ impl FeedsWorkspace {
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_read(cx))),
             );
 
+        let artwork = reader.artwork.as_ref().and_then(|url| {
+            match self
+                .thumbs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(url)
+            {
+                Some(Thumb::Ready(image)) => Some(image.clone()),
+                _ => None,
+            }
+        });
         let enclosures = (!reader.enclosures.is_empty()).then(|| {
             div()
                 .flex()
@@ -2280,6 +2945,35 @@ impl FeedsWorkspace {
                                 .mime
                                 .as_deref()
                                 .is_some_and(|mime| mime.starts_with("video/"));
+                            if !is_video {
+                                detail.extend(self.episode_detail(enclosure));
+                            }
+                            let downloaded = self.episode_downloaded(&enclosure.url);
+                            let downloading = self.downloading.contains(&enclosure.url);
+                            let download = enclosure.url.clone();
+                            let feed_url = reader.feed_url.clone();
+                            let badge = match artwork.clone() {
+                                Some(image) => div()
+                                    .flex_none()
+                                    .size(px(48.0))
+                                    .rounded(px(palette.radii.control))
+                                    .overflow_hidden()
+                                    .child(
+                                        img(ImageSource::Render(image))
+                                            .size_full()
+                                            .object_fit(ObjectFit::Cover),
+                                    ),
+                                None => div()
+                                    .flex_none()
+                                    .size(px(48.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        icon(if is_video { Icon::Video } else { Icon::Audio })
+                                            .text_color(style::color(palette.colors.accent)),
+                                    ),
+                            };
                             div()
                                 .flex()
                                 .items_center()
@@ -2288,10 +2982,7 @@ impl FeedsWorkspace {
                                 .rounded(px(palette.radii.card))
                                 .border_1()
                                 .border_color(style::color(palette.colors.border_soft))
-                                .child(
-                                    icon(if is_video { Icon::Video } else { Icon::Audio })
-                                        .text_color(style::color(palette.colors.accent)),
-                                )
+                                .child(badge)
                                 .child(
                                     div()
                                         .flex_1()
@@ -2309,10 +3000,48 @@ impl FeedsWorkspace {
                                             cx,
                                         )),
                                 )
-                                .child(
-                                    self.button(("enclosure-play", index), "Play", true, cx)
-                                        .on_click(move |_, _, cx| cx.open_url(&url)),
-                                )
+                                .map(|card| {
+                                    if !is_video {
+                                        let actions = self.episode_actions(index, enclosure, cx);
+                                        return card.child(actions).when(downloaded, |card| {
+                                            card.child(
+                                                self.icon_button(
+                                                    ("enclosure-save", index),
+                                                    Icon::Download,
+                                                    cx,
+                                                )
+                                                .tooltip(tip("Save a copy…"))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.download_enclosure(
+                                                        &feed_url, &download, cx,
+                                                    )
+                                                })),
+                                            )
+                                        });
+                                    }
+                                    // Video plays in the system's player (R8.1).
+                                    card.child(
+                                        self.button(("enclosure-play", index), "Play", true, cx)
+                                            .on_click(move |_, _, cx| cx.open_url(&url)),
+                                    )
+                                    .child(
+                                        self.button(
+                                            ("enclosure-download", index),
+                                            if downloading {
+                                                "Downloading…"
+                                            } else {
+                                                "Download"
+                                            },
+                                            false,
+                                            cx,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.download_enclosure(&feed_url, &download, cx)
+                                            }),
+                                        ),
+                                    )
+                                })
                                 .child(
                                     self.button(("enclosure-copy", index), "Copy link", false, cx)
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -2334,7 +3063,20 @@ impl FeedsWorkspace {
                 cx,
             )
         });
-        let headline_only = reader.empty && !reader.paywalled;
+        let headline_only = reader.headline_only() && !reader.paywalled;
+        let full_note = match reader.full {
+            FullStatus::Teaser if !reader.paywalled => Some(
+                "The site shows only an excerpt of this article, so Snail shows the feed's version. Open it in your browser to read it all.",
+            ),
+            FullStatus::Blocked => Some(
+                "The article's link points at a private network address, so Snail didn't load it.",
+            ),
+            FullStatus::Failed => {
+                Some("Snail couldn't load the full article. Try again, or open it in your browser.")
+            }
+            FullStatus::Ready if reader.showing_full => Some("Full article from the site."),
+            _ => None,
+        };
 
         div()
             .flex_1()
@@ -2396,6 +3138,9 @@ impl FeedsWorkspace {
                             .gap_4()
                             .when_some(enclosures, |this, enclosures| this.child(enclosures))
                             .when_some(paywall_note, |this, note| this.child(note))
+                            .when_some(full_note, |this, note| {
+                                this.child(style::text(note, TextRole::ReadingMeta, cx))
+                            })
                             .when(headline_only, |this| {
                                 this.child(style::text(
                                     "This feed sends only a headline. Open it in your browser to read it.",
@@ -2660,7 +3405,12 @@ impl FeedsWorkspace {
         let sheet = self.settings.as_ref()?;
         let palette = style::palette(cx);
         let feed = &sheet.feed;
-        let mut facts = vec![feed.url.clone()];
+        let is_mail = feed.mail_list.is_some();
+        let mut facts = vec![if is_mail {
+            "A newsletter from your mail".to_string()
+        } else {
+            feed.url.clone()
+        }];
         if let Some(at) = feed.last_success_at {
             facts.push(format!("Last updated {}", ago(at)));
         }
@@ -2672,6 +3422,12 @@ impl FeedsWorkspace {
         let refresh_choice = sheet.refresh_minutes;
         let retention_choice = sheet.retention_days;
         let site = feed.site_url.clone();
+        let feed_mutes: Vec<FeedMute> = self
+            .mutes
+            .iter()
+            .filter(|mute| mute.feed_id == Some(feed.id))
+            .cloned()
+            .collect();
         let label = |text: &'static str, cx: &App| {
             div()
                 .w(px(110.0))
@@ -2760,7 +3516,9 @@ impl FeedsWorkspace {
                             .child(self.input_box(&sheet.new_folder, cx)),
                     ),
             )
-            .child(
+            // Mail arrives with mail; there is nothing to check.
+            .when(!is_mail, |this| {
+                this.child(
                 div()
                     .flex()
                     .items_center()
@@ -2791,6 +3549,7 @@ impl FeedsWorkspace {
                         ),
                     ),
             )
+            })
             .child(
                 div()
                     .flex()
@@ -2845,6 +3604,101 @@ impl FeedsWorkspace {
                                 }
                                 cx.notify();
                             })),
+                    )
+                    .when(is_mail, |this| {
+                        this.child(
+                            self.chip(
+                                "settings-mail-archive",
+                                "Archive from Inbox",
+                                sheet.mail_archive,
+                                cx,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(sheet) = this.settings.as_mut() {
+                                    sheet.mail_archive = !sheet.mail_archive;
+                                }
+                                cx.notify();
+                            })),
+                        )
+                    })
+                    .when(!sheet.paywalled && !is_mail, |this| {
+                        this.child(
+                            self.chip("settings-full", "Full articles", sheet.full_article, cx)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(sheet) = this.settings.as_mut() {
+                                        sheet.full_article = !sheet.full_article;
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child(
+                        self.chip("settings-notify", "Notifications", sheet.notify, cx)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(sheet) = this.settings.as_mut() {
+                                    sheet.notify = !sheet.notify;
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_3()
+                    .child(label("Muted", cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .when(!feed_mutes.is_empty(), |this| {
+                                this.child(div().flex().flex_wrap().gap_2().children(
+                                    feed_mutes.into_iter().map(|mute| {
+                                        let id = mute.id;
+                                        let text = match mute.action {
+                                            MuteAction::Hide => format!("{}  ×", mute.phrase),
+                                            MuteAction::MarkRead => {
+                                                format!("{} (mark read)  ×", mute.phrase)
+                                            }
+                                        };
+                                        self.chip(("settings-mute", id as u64), text, false, cx)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.change_mutes(None, Some(id), cx)
+                                            }))
+                                    }),
+                                ))
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(self.input_box(&sheet.mute_input, cx)),
+                                    )
+                                    .child(self.button("settings-mute-hide", "Hide", false, cx).on_click(
+                                        cx.listener(|this, _, window, cx| {
+                                            this.add_feed_mute(MuteAction::Hide, window, cx)
+                                        }),
+                                    ))
+                                    .child(
+                                        self.button("settings-mute-read", "Mark read", false, cx)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.add_feed_mute(MuteAction::MarkRead, window, cx)
+                                            })),
+                                    ),
+                            )
+                            .child(style::text(
+                                "Articles from this feed with the phrase in their title or text are hidden or arrive read. Phrases for every feed are in Settings → Feeds.",
+                                TextRole::ListHeaderMeta,
+                                cx,
+                            )),
                     ),
             )
             .child(
@@ -2859,10 +3713,11 @@ impl FeedsWorkspace {
                             .child(
                                 self.button(
                                     "settings-unsubscribe",
-                                    if sheet.confirm_unsubscribe {
-                                        "Confirm unsubscribe"
-                                    } else {
-                                        "Unsubscribe"
+                                    match (is_mail, sheet.confirm_unsubscribe) {
+                                        (false, true) => "Confirm unsubscribe",
+                                        (false, false) => "Unsubscribe",
+                                        (true, true) => "Confirm remove",
+                                        (true, false) => "Remove from Feeds",
                                     },
                                     false,
                                     cx,
@@ -3291,15 +4146,24 @@ impl Render for FeedsWorkspace {
             .or_else(|| self.folder_sheet_view(cx));
         let more = self.more_menu_view(cx);
         let undo = self.undo_view(cx);
+        let player_bar = self.player_bar(cx);
         div()
             .id("feeds-workspace")
             .relative()
             .size_full()
             .flex()
+            .flex_col()
             .track_focus(&self.focus)
-            .child(self.sources_column(cx))
-            .child(self.article_list(cx))
-            .child(self.reader_pane(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(self.sources_column(cx))
+                    .child(self.article_list(cx))
+                    .child(self.reader_pane(cx)),
+            )
+            .when_some(player_bar, |this, bar| this.child(bar))
             .when_some(more, |this, more| this.child(more))
             .when_some(undo, |this, undo| this.child(undo))
             .when_some(overlay, |this, overlay| this.child(overlay))

@@ -6,6 +6,7 @@
 
 use gpui_kit::{SharedString, SystemNotification};
 
+use crate::feeds_model::FeedItemRow;
 use crate::mail_model::MessageRow;
 
 /// One app-facing notification backend. GPUI selects the native macOS/Windows/Linux delivery
@@ -127,13 +128,77 @@ pub struct Note {
 
 impl From<Note> for SystemNotification {
     fn from(note: Note) -> Self {
+        // A single article can be opened or marked read from the notification itself (R7.1).
+        let actions = if feed_item_from_tag(&note.tag).is_some() {
+            vec![
+                gpui_kit::SystemNotificationAction {
+                    id: SharedString::from("open"),
+                    label: SharedString::from("Open"),
+                },
+                gpui_kit::SystemNotificationAction {
+                    id: SharedString::from(MARK_READ_ACTION),
+                    label: SharedString::from("Mark as read"),
+                },
+            ]
+        } else {
+            Vec::new()
+        };
         Self {
             tag: SharedString::from(note.tag),
             title: SharedString::from(note.title),
             body: SharedString::from(note.body),
-            actions: Vec::new(),
+            actions,
         }
     }
+}
+
+/// The action that marks a notified article read without opening it.
+pub const MARK_READ_ACTION: &str = "mark-read";
+/// The tag of the "N new articles" summary.
+pub const FEEDS_SUMMARY_TAG: &str = "new-articles";
+
+pub fn feed_item_tag(id: i64) -> String {
+    format!("feed-item:{id}")
+}
+
+pub fn feed_item_from_tag(tag: &str) -> Option<i64> {
+    tag.strip_prefix("feed-item:")?.parse().ok()
+}
+
+/// What to post for new articles in feeds that notify (R7.1): one note per article, or one
+/// summary naming the feeds when several arrive together.
+pub fn new_articles(fresh: &[FeedItemRow]) -> Vec<Note> {
+    if fresh.len() > MAX_INDIVIDUAL {
+        let mut feeds: Vec<String> = Vec::new();
+        for row in fresh {
+            if !feeds.contains(&row.feed_title) {
+                feeds.push(row.feed_title.clone());
+            }
+        }
+        let body = match feeds.as_slice() {
+            [one] => format!("From {one}"),
+            [one, two] => format!("From {one} and {two}"),
+            [one, two, rest @ ..] => format!(
+                "From {one}, {two} and {} other feed{}",
+                rest.len(),
+                if rest.len() == 1 { "" } else { "s" }
+            ),
+            [] => String::new(),
+        };
+        return vec![Note {
+            tag: FEEDS_SUMMARY_TAG.into(),
+            title: format!("{} new articles", fresh.len()),
+            body,
+        }];
+    }
+    fresh
+        .iter()
+        .map(|row| Note {
+            tag: feed_item_tag(row.id),
+            title: snail_ui::preview::single_line(&row.feed_title),
+            body: snail_ui::preview::single_line(row.title.as_deref().unwrap_or("New article")),
+        })
+        .collect()
 }
 
 fn sender(row: &MessageRow) -> String {
@@ -210,6 +275,52 @@ mod tests {
             unread: true,
             body_hash: None,
         }
+    }
+
+    fn article(id: i64, feed: &str, title: &str) -> FeedItemRow {
+        FeedItemRow {
+            id,
+            feed_id: 1,
+            feed_title: feed.into(),
+            title: Some(title.into()),
+            author: None,
+            link: None,
+            published: 0,
+            summary: None,
+            thumbnail_url: None,
+            read: false,
+            starred: false,
+            updated_after_read: false,
+            has_enclosures: false,
+        }
+    }
+
+    #[test]
+    fn new_articles_are_announced_singly_or_grouped_by_feed() {
+        let notes = new_articles(&[article(4, "BBC World", "Talks resume")]);
+        assert_eq!(notes[0].title, "BBC World");
+        assert_eq!(feed_item_from_tag(&notes[0].tag), Some(4));
+        let actions = SystemNotification::from(notes[0].clone()).actions;
+        assert_eq!(actions.len(), 2, "Open and Mark as read");
+
+        let burst: Vec<_> = (1..=5)
+            .map(|id| {
+                article(
+                    id,
+                    ["BBC World", "NYT World", "BBC World", "Ars", "Verge"][id as usize - 1],
+                    "t",
+                )
+            })
+            .collect();
+        let notes = new_articles(&burst);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].title, "5 new articles");
+        assert_eq!(notes[0].body, "From BBC World, NYT World and 2 other feeds");
+        assert!(
+            SystemNotification::from(notes[0].clone())
+                .actions
+                .is_empty()
+        );
     }
 
     #[test]

@@ -34,6 +34,7 @@ mod mail_model;
 mod notify;
 mod onboarding;
 mod pgp_keys;
+mod player;
 mod reminder_model;
 mod rss;
 mod settings;
@@ -149,7 +150,7 @@ fn main() {
             startup::mark("component_theme");
             let mail = mail_model::MailModel::new(store.clone());
             let calendar = calendar_model::CalendarModel::new(store.clone());
-            let feeds = feeds_model::FeedsModel::new(store.clone());
+            let feeds = feeds_model::FeedsModel::new(store.clone(), paths.cache.join("episodes"));
             let settings_model =
                 settings_model::SettingsModel::new(store.clone(), paths.clone(), mail.clone());
             // Fixture and benchmark stores hold made-up accounts; never sync those (E0.5).
@@ -161,6 +162,20 @@ fn main() {
             // A clicked new-mail notification opens its message (E16.8); the summary just
             // brings the app forward.
             cx.on_system_notification_response(|response, cx| {
+                let feed_item = notify::feed_item_from_tag(&response.tag);
+                if feed_item.is_some() || response.tag.as_ref() == notify::FEEDS_SUMMARY_TAG {
+                    let mark_read = response.action_id.as_deref() == Some(notify::MARK_READ_ACTION);
+                    // Marking read from the notification leaves the app where it is.
+                    if !mark_read {
+                        cx.activate(true);
+                    }
+                    if let Some(hub) = sync_model::SyncHub::global(cx) {
+                        hub.update(cx, |hub, cx| {
+                            hub.answer_feed_notification(feed_item, mark_read, cx)
+                        });
+                    }
+                    return;
+                }
                 cx.activate(true);
                 if let (Some(id), Some(hub)) = (
                     notify::message_from_tag(&response.tag),

@@ -8,6 +8,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::Read as _;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -48,25 +49,56 @@ pub struct Response {
     pub retry_after: Option<i64>,
 }
 
-/// The shared HTTP client for feeds.
+/// How far a download has got, shared with whoever shows it; `cancel` stops it.
+#[derive(Debug, Default)]
+pub struct DownloadProgress {
+    pub done: AtomicU64,
+    /// From `Content-Length`; 0 when the server did not say.
+    pub total: AtomicU64,
+    pub cancel: AtomicBool,
+}
+
+/// The shared HTTP clients for feeds.
 #[derive(Clone)]
 pub struct Fetcher {
     client: reqwest::blocking::Client,
+    /// For article pages (R5.3): the same, but its resolver never answers with a private,
+    /// loopback or link-local address.
+    public_client: reqwest::blocking::Client,
+}
+
+/// Refused because the address is on a private network (R5.3).
+#[derive(Debug)]
+pub struct PrivateAddress;
+
+impl std::fmt::Display for PrivateAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The link points at a private network address")
+    }
+}
+
+impl std::error::Error for PrivateAddress {}
+
+fn client_builder() -> reqwest::blocking::ClientBuilder {
+    reqwest::blocking::Client::builder()
+        .user_agent(user_agent())
+        .redirect(reqwest::redirect::Policy::none())
+        .referer(false)
+        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(10))
+        .gzip(true)
+        .brotli(true)
+        .deflate(true)
 }
 
 impl Fetcher {
     pub fn new() -> Result<Self> {
-        let client = reqwest::blocking::Client::builder()
-            .user_agent(user_agent())
-            .redirect(reqwest::redirect::Policy::none())
-            .referer(false)
-            .timeout(Duration::from_secs(30))
-            .connect_timeout(Duration::from_secs(10))
-            .gzip(true)
-            .brotli(true)
-            .deflate(true)
-            .build()?;
-        Ok(Self { client })
+        Ok(Self {
+            client: client_builder().build()?,
+            public_client: client_builder()
+                .dns_resolver(Arc::new(PublicOnly))
+                .build()?,
+        })
     }
 
     /// GET `url`, conditionally when validators are given, following redirects by hand.
@@ -77,20 +109,181 @@ impl Fetcher {
         last_modified: Option<&str>,
         accept: &str,
     ) -> Result<Response> {
+        self.get_on(&self.client, false, url, etag, last_modified, accept)
+    }
+
+    /// GET a web page that must be on the public internet, at every redirect hop (R5.3).
+    pub fn get_public(&self, url: &str, accept: &str) -> Result<Response> {
+        self.get_on(&self.public_client, true, url, None, None, accept)
+    }
+
+    /// RFC 8058 one-click unsubscribe (backlog-rss R9.3, backlog-prod D5.1): a POST of
+    /// `List-Unsubscribe=One-Click` to the list's `https:` target, on the public internet only,
+    /// with no cookies and no redirects followed.
+    pub fn unsubscribe_one_click(&self, url: &str) -> Result<()> {
+        if !url.to_ascii_lowercase().starts_with("https://") {
+            return Err(anyhow!("One-click unsubscribe needs an https address"));
+        }
+        if !is_public_url(url) {
+            return Err(PrivateAddress.into());
+        }
+        let response = self
+            .public_client
+            .post(url)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body("List-Unsubscribe=One-Click")
+            .send()
+            .map_err(|error| {
+                if is_private_name_error(&error) {
+                    PrivateAddress.into()
+                } else {
+                    describe_transport(error)
+                }
+            })?;
+        let status = response.status().as_u16();
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(anyhow!("The list answered {status}"))
+        }
+    }
+
+    /// Save an episode (R8.1) to `dest`, streaming, at most `max_bytes`. The file appears only
+    /// when the download is complete. Unless `public_only` is off, as for a feed on the user's
+    /// own network, the file must be on the public internet at every hop (R5.3).
+    pub fn download(
+        &self,
+        url: &str,
+        dest: &std::path::Path,
+        max_bytes: u64,
+        public_only: bool,
+        progress: Option<&DownloadProgress>,
+    ) -> Result<u64> {
+        let client = if public_only {
+            &self.public_client
+        } else {
+            &self.client
+        };
+        let mut current = url.to_string();
+        for _ in 0..=MAX_REDIRECTS {
+            if public_only && !is_public_url(&current) {
+                return Err(PrivateAddress.into());
+            }
+            let response = client
+                .get(&current)
+                // A long episode on a slow line takes a while; the client's 30 s is for feeds.
+                .timeout(Duration::from_secs(60 * 60))
+                .send()
+                .map_err(|error| {
+                    if public_only && is_private_name_error(&error) {
+                        PrivateAddress.into()
+                    } else {
+                        describe_transport(error)
+                    }
+                })?;
+            let status = response.status().as_u16();
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                let next = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|location| response.url().join(location).ok())
+                    .filter(|next| matches!(next.scheme(), "http" | "https"))
+                    .ok_or_else(|| anyhow!("The site redirected to an invalid address"))?;
+                current = next.to_string();
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                return Err(anyhow!("The site answered {status}"));
+            }
+            if response
+                .content_length()
+                .is_some_and(|length| length > max_bytes)
+            {
+                return Err(anyhow!("The file is larger than {} MB", max_bytes >> 20));
+            }
+            if let Some(progress) = progress {
+                progress
+                    .total
+                    .store(response.content_length().unwrap_or(0), Ordering::Relaxed);
+            }
+            let partial = dest.with_extension("part");
+            let result = (|| -> Result<u64> {
+                use std::io::Write as _;
+                let mut file = std::fs::File::create(&partial)?;
+                let mut body = response.take(max_bytes + 1);
+                let mut buffer = vec![0u8; 64 * 1024];
+                let mut written = 0u64;
+                loop {
+                    if progress.is_some_and(|progress| progress.cancel.load(Ordering::Relaxed)) {
+                        return Err(anyhow!("The download was cancelled"));
+                    }
+                    let read = body
+                        .read(&mut buffer)
+                        .map_err(|error| anyhow!("The download was interrupted: {error}"))?;
+                    if read == 0 {
+                        break;
+                    }
+                    file.write_all(&buffer[..read])?;
+                    written += read as u64;
+                    if let Some(progress) = progress {
+                        progress.done.store(written, Ordering::Relaxed);
+                    }
+                }
+                if written > max_bytes {
+                    return Err(anyhow!("The file is larger than {} MB", max_bytes >> 20));
+                }
+                file.sync_all()?;
+                Ok(written)
+            })();
+            match result {
+                Ok(written) => {
+                    std::fs::rename(&partial, dest)?;
+                    return Ok(written);
+                }
+                Err(error) => {
+                    let _ = std::fs::remove_file(&partial);
+                    return Err(error);
+                }
+            }
+        }
+        Err(anyhow!("The site redirected too many times"))
+    }
+
+    fn get_on(
+        &self,
+        client: &reqwest::blocking::Client,
+        public_only: bool,
+        url: &str,
+        etag: Option<&str>,
+        last_modified: Option<&str>,
+        accept: &str,
+    ) -> Result<Response> {
         let mut current = url.to_string();
         let mut all_permanent = true;
         for _ in 0..=MAX_REDIRECTS {
-            let mut request = self
-                .client
-                .get(&current)
-                .header(reqwest::header::ACCEPT, accept);
+            // The resolver keeps names off private addresses; an address written into the URL
+            // never reaches a resolver, so it is checked here, at every hop.
+            if public_only && !is_public_url(&current) {
+                return Err(PrivateAddress.into());
+            }
+            let mut request = client.get(&current).header(reqwest::header::ACCEPT, accept);
             if let Some(etag) = etag {
                 request = request.header(reqwest::header::IF_NONE_MATCH, etag);
             }
             if let Some(modified) = last_modified {
                 request = request.header(reqwest::header::IF_MODIFIED_SINCE, modified);
             }
-            let response = request.send().map_err(describe_transport)?;
+            let response = request.send().map_err(|error| {
+                if public_only && is_private_name_error(&error) {
+                    PrivateAddress.into()
+                } else {
+                    describe_transport(error)
+                }
+            })?;
             let status = response.status().as_u16();
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
                 let location = response
@@ -150,6 +343,195 @@ impl Fetcher {
         }
         Err(anyhow!("The site redirected too many times"))
     }
+}
+
+/// A resolver that answers only with public addresses (R5.3). Using it for the connection, not
+/// just a check beforehand, means a name cannot be re-pointed at a private address in between.
+struct PublicOnly;
+
+impl reqwest::dns::Resolve for PublicOnly {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let found = tokio::task::spawn_blocking(move || {
+                use std::net::ToSocketAddrs as _;
+                (host.as_str(), 0)
+                    .to_socket_addrs()
+                    .map(Iterator::collect::<Vec<_>>)
+            })
+            .await??;
+            let public: Vec<std::net::SocketAddr> = found
+                .into_iter()
+                .filter(|address| is_public_ip(address.ip()))
+                .collect();
+            if public.is_empty() {
+                return Err(Box::new(PrivateAddress) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            Ok(Box::new(public.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+fn is_private_name_error(error: &reqwest::Error) -> bool {
+    let mut source: Option<&dyn std::error::Error> = Some(error);
+    while let Some(current) = source {
+        if current.is::<PrivateAddress>() {
+            return true;
+        }
+        source = current.source();
+    }
+    false
+}
+
+/// Whether an address is on the public internet: not loopback, private, link-local, shared
+/// (CGNAT), unspecified, multicast or reserved, in IPv4 or IPv6 (including IPv4 inside IPv6).
+pub fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || a == 0
+                || (a == 100 && (64..128).contains(&b))
+                || a >= 240)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            let first = v6.segments()[0];
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (first & 0xfe00) == 0xfc00
+                || (first & 0xffc0) == 0xfe80)
+        }
+    }
+}
+
+/// Whether a URL may be fetched by the public-only client: a name (the resolver checks it) or a
+/// public address written into it.
+fn is_public_url(url: &str) -> bool {
+    let Ok(url) = url::Url::parse(url) else {
+        return false;
+    };
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => is_public_ip(ip.into()),
+        Some(url::Host::Ipv6(ip)) => is_public_ip(ip.into()),
+        Some(url::Host::Domain(name)) => {
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            name != "localhost" && !name.ends_with(".localhost")
+        }
+        None => false,
+    }
+}
+
+/// Whether a feed itself lives on a private network (an intranet, a home server): its articles
+/// may then be fetched from one too (R5.3).
+pub fn is_private_feed(feed_url: &str) -> bool {
+    let Ok(url) = url::Url::parse(feed_url) else {
+        return false;
+    };
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => !is_public_ip(ip.into()),
+        Some(url::Host::Ipv6(ip)) => !is_public_ip(ip.into()),
+        Some(url::Host::Domain(name)) => {
+            use std::net::ToSocketAddrs as _;
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            name == "localhost"
+                || name.ends_with(".localhost")
+                || name.ends_with(".local")
+                || (name.as_str(), 0)
+                    .to_socket_addrs()
+                    .is_ok_and(|mut found| found.any(|address| !is_public_ip(address.ip())))
+        }
+        None => false,
+    }
+}
+
+// ----- full articles (R5) ------------------------------------------------------------------
+
+/// Fetch an item's page and keep its article (R5.1-R5.4). Returns how it went; the result is
+/// stored with the item either way, so an item is tried once.
+pub fn fetch_full_article(
+    store: &Store,
+    fetcher: &Fetcher,
+    job: &snail_core::store::FullArticleJob,
+) -> snail_core::store::FullArticleState {
+    use snail_core::store::FullArticleState;
+    let response = if is_private_feed(&job.feed_url) {
+        fetcher.get(&job.link, None, None, PAGE_ACCEPT)
+    } else {
+        fetcher.get_public(&job.link, PAGE_ACCEPT)
+    };
+    let (state, html) = match response {
+        Err(error) if error.is::<PrivateAddress>() => (FullArticleState::Blocked, None),
+        Err(error) => {
+            log::info!("feeds: no full article for item {}: {error}", job.id);
+            (FullArticleState::Failed, None)
+        }
+        Ok(response) if !(200..300).contains(&response.status) => {
+            // A paywall often answers 401, 402 or 403: the summary stays, as for a teaser.
+            match response.status {
+                401..=403 => (FullArticleState::Teaser, None),
+                _ => (FullArticleState::Failed, None),
+            }
+        }
+        Ok(response) => {
+            let page =
+                feeds::extract::decode_page(&response.body, response.content_type.as_deref());
+            let summary_words = store
+                .feed_item(job.id)
+                .ok()
+                .flatten()
+                .and_then(|detail| detail.body_html)
+                .map(|html| feeds::content::plain_text(&html).split_whitespace().count())
+                .unwrap_or(0);
+            match feeds::extract::extract(&page, &response.final_url) {
+                Some(found) if !feeds::extract::is_teaser(found.words, summary_words) => {
+                    (FullArticleState::Ok, Some(found.html))
+                }
+                Some(_) => (FullArticleState::Teaser, None),
+                None => (FullArticleState::Failed, None),
+            }
+        }
+    };
+    if let Err(error) = store.set_feed_item_full(job.id, html.as_deref(), state) {
+        log::warn!(
+            "feeds: could not keep the full article for {}: {error}",
+            job.id
+        );
+    }
+    state
+}
+
+/// Fetch full articles for new items in feeds set to always load them (R5.2), a few at a time.
+/// Paywalled sites are skipped and marked as teasers without a request (R5.4).
+pub fn fetch_pending_full_articles(
+    store: &Store,
+    fetcher: &Fetcher,
+    directory: &Directory,
+    limit: u32,
+) -> usize {
+    let jobs = store.pending_full_articles(limit).unwrap_or_default();
+    let mut done = 0;
+    for job in &jobs {
+        if is_paywalled(directory, &job.feed_url) {
+            let _ =
+                store.set_feed_item_full(job.id, None, snail_core::store::FullArticleState::Teaser);
+            continue;
+        }
+        if fetch_full_article(store, fetcher, job) == snail_core::store::FullArticleState::Ok {
+            done += 1;
+        }
+    }
+    done
 }
 
 const FEED_ACCEPT: &str = "application/rss+xml, application/atom+xml, application/feed+json, \
@@ -565,6 +947,8 @@ pub fn export_opml(store: &Store, folder_id: Option<i64>) -> Result<String> {
         .feeds()?
         .into_iter()
         .filter(|feed| folder_id.is_none() || feed.folder_id == folder_id)
+        // A newsletter read from Mail has no feed address another reader could use.
+        .filter(|feed| feed.mail_list.is_none())
         .map(|feed| opml::OpmlFeed {
             title: Some(feed.title),
             xml_url: feed.url,
@@ -573,6 +957,15 @@ pub fn export_opml(store: &Store, folder_id: Option<i64>) -> Result<String> {
         })
         .collect();
     Ok(opml::write("Snail feeds", &entries))
+}
+
+/// The feed a newsletter's own site publishes (R9.3), trying each likely site in turn. Only
+/// public addresses are asked: the sites come from the message's headers.
+pub fn newsletter_feed(fetcher: &Fetcher, sites: &[String], now: i64) -> Option<Candidate> {
+    sites
+        .iter()
+        .filter(|site| is_public_url(site))
+        .find_map(|site| discover(fetcher, site, now).ok()?.into_iter().next())
 }
 
 /// Fetch an image for an article, from the cache when it has been seen. Feeds load images by
@@ -906,5 +1299,211 @@ mod tests {
         assert_eq!(parse_retry_after("120"), Some(120));
         assert_eq!(parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT"), Some(0));
         assert_eq!(parse_retry_after("soon"), None);
+    }
+
+    #[test]
+    fn only_public_addresses_count_as_public() {
+        for private in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "100.64.0.1",
+            "::1",
+            "fe80::1",
+            "fd00::1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(!is_public_ip(private.parse().unwrap()), "{private}");
+        }
+        for public in ["93.184.216.34", "1.1.1.1", "2606:4700:4700::1111"] {
+            assert!(is_public_ip(public.parse().unwrap()), "{public}");
+        }
+        assert!(!is_public_url("http://localhost:8080/x"));
+        assert!(!is_public_url("http://[::1]/x"));
+        assert!(is_public_url("https://www.bbc.co.uk/news"));
+    }
+
+    fn article_page() -> String {
+        let body: String = (0..15)
+            .map(|n| format!("<p>Paragraph {n} tells the story in full, with every detail the summary left out of it.</p>"))
+            .collect();
+        format!(
+            "<html><head><title>Story</title></head><body><nav>Menu</nav><article><h1>Story</h1>{body}</article></body></html>"
+        )
+    }
+
+    fn html(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[test]
+    fn one_click_unsubscribe_is_https_and_public_only() {
+        let fetcher = Fetcher::new().unwrap();
+        assert!(fetcher.unsubscribe_one_click("http://list.test/u").is_err());
+        let refused = fetcher
+            .unsubscribe_one_click("https://127.0.0.1:9/u")
+            .unwrap_err();
+        assert!(refused.downcast_ref::<PrivateAddress>().is_some());
+        assert!(newsletter_feed(&fetcher, &["http://10.0.0.1/".into()], NOW).is_none());
+    }
+
+    #[test]
+    fn an_episode_downloads_to_its_file_after_a_redirect_and_respects_the_cap() {
+        let dir = std::env::temp_dir().join(format!("snail-download-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("ep1.mp3");
+        let body = "ID3 not really audio";
+        let (base, _) = serve(vec![
+            status(302, "Location: /files/ep1.mp3\r\n"),
+            ok(body, ""),
+            ok(body, ""),
+        ]);
+        let fetcher = Fetcher::new().unwrap();
+        let url = format!("{base}/ep1");
+        // From a public feed, a file on this machine is refused before any request.
+        let refused = fetcher.download(&url, &dest, 1024, true, None).unwrap_err();
+        assert!(refused.downcast_ref::<PrivateAddress>().is_some());
+        // From a feed on the same network, it downloads, following the redirect, and says how
+        // far it has got.
+        let progress = DownloadProgress::default();
+        assert_eq!(
+            fetcher.download(&url, &dest, 1024, false, Some(&progress)).unwrap(),
+            body.len() as u64
+        );
+        assert_eq!(progress.done.load(Ordering::Relaxed), body.len() as u64);
+        assert_eq!(progress.total.load(Ordering::Relaxed), body.len() as u64);
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), body);
+        // Over the cap: an error, and no file left behind, not even a partial one.
+        let small = dir.join("small.mp3");
+        assert!(
+            fetcher
+                .download(&format!("{base}/x"), &small, 4, false, None)
+                .is_err()
+        );
+        assert!(!small.exists() && !small.with_extension("part").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_public_feed_never_fetches_an_article_from_a_private_address() {
+        let store = store();
+        let (base, seen) = serve(vec![html(&article_page())]);
+        let (feed, _) = store
+            .insert_feed(
+                &NewFeed {
+                    url: "https://public.example/feed".into(),
+                    ..Default::default()
+                },
+                1,
+            )
+            .unwrap();
+        store
+            .apply_feed_items(
+                feed,
+                &[NewFeedItem {
+                    key: "a".into(),
+                    link: Some(format!("{base}/story")),
+                    ..Default::default()
+                }],
+                1,
+            )
+            .unwrap();
+        let id = store
+            .feed_items(
+                &snail_core::store::FeedItemQuery::new(snail_core::store::FeedScope::All),
+                1,
+            )
+            .unwrap()[0]
+            .id;
+        let job = store.full_article_job(id).unwrap().unwrap();
+        let state = fetch_full_article(&store, &Fetcher::new().unwrap(), &job);
+        assert_eq!(state, snail_core::store::FullArticleState::Blocked);
+        assert!(seen.lock().unwrap().is_empty(), "no request was made");
+    }
+
+    #[test]
+    fn a_feed_on_a_private_network_may_load_its_own_articles() {
+        let store = store();
+        let (base, _) = serve(vec![html(&article_page())]);
+        let (feed, _) = store
+            .insert_feed(
+                &NewFeed {
+                    url: format!("{base}/feed"),
+                    ..Default::default()
+                },
+                1,
+            )
+            .unwrap();
+        store
+            .apply_feed_items(
+                feed,
+                &[NewFeedItem {
+                    key: "a".into(),
+                    link: Some(format!("{base}/story")),
+                    body_html: Some("<p>Just the summary.</p>".into()),
+                    ..Default::default()
+                }],
+                1,
+            )
+            .unwrap();
+        let id = store
+            .feed_items(
+                &snail_core::store::FeedItemQuery::new(snail_core::store::FeedScope::All),
+                1,
+            )
+            .unwrap()[0]
+            .id;
+        let job = store.full_article_job(id).unwrap().unwrap();
+        let state = fetch_full_article(&store, &Fetcher::new().unwrap(), &job);
+        assert_eq!(state, snail_core::store::FullArticleState::Ok);
+        let detail = store.feed_item(id).unwrap().unwrap();
+        assert!(detail.full_html.unwrap().contains("Paragraph 14"));
+    }
+
+    #[test]
+    fn a_sign_in_wall_is_kept_as_a_teaser() {
+        let store = store();
+        let (base, _) = serve(vec![html(
+            "<html><body><p>Please log in to continue reading.</p></body></html>",
+        )]);
+        let (feed, _) = store
+            .insert_feed(
+                &NewFeed {
+                    url: format!("{base}/feed"),
+                    ..Default::default()
+                },
+                1,
+            )
+            .unwrap();
+        store
+            .apply_feed_items(
+                feed,
+                &[NewFeedItem {
+                    key: "a".into(),
+                    link: Some(format!("{base}/story")),
+                    ..Default::default()
+                }],
+                1,
+            )
+            .unwrap();
+        let id = store
+            .feed_items(
+                &snail_core::store::FeedItemQuery::new(snail_core::store::FeedScope::All),
+                1,
+            )
+            .unwrap()[0]
+            .id;
+        let job = store.full_article_job(id).unwrap().unwrap();
+        assert_eq!(
+            fetch_full_article(&store, &Fetcher::new().unwrap(), &job),
+            snail_core::store::FullArticleState::Teaser
+        );
+        assert!(store.feed_item(id).unwrap().unwrap().full_html.is_none());
     }
 }

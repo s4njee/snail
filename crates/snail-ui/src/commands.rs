@@ -35,14 +35,18 @@ pub enum CommandId {
     GoToMonth,
     PreviousMonth,
     NextMonth,
-    /// backlog-rss (experimental): the Feeds workspace and its commands.
+    /// backlog-rss: the Feeds workspace and its commands.
     ShowFeeds,
     FeedsPreviousArticle,
     FeedsNextArticle,
     FeedsNextUnread,
+    FeedsPreviousUnread,
+    FeedsScrollOrNextUnread,
+    FeedsGoToFeed,
     FeedsToggleRead,
     FeedsToggleStar,
     FeedsOpenInBrowser,
+    FeedsFullArticle,
     FeedsRefresh,
     FeedsMarkAllRead,
     FeedsAddFeed,
@@ -104,7 +108,7 @@ pub enum EnableGuard {
     EventEditorOpen,
     /// Only while an experimental feature is switched on (E21: browse mail by month).
     Experimental,
-    /// Only while the experimental Feeds workspace is switched on (backlog-rss).
+    /// Only while the Feeds workspace is shown (Settings → Feeds, backlog-rss).
     FeedsEnabled,
 }
 
@@ -503,7 +507,7 @@ pub const COMMANDS: &[Command] = &[
         FeedsPreviousArticle,
         "feeds.previous",
         "Previous article",
-        "up",
+        "k",
         None,
         Feeds,
         Block,
@@ -513,7 +517,7 @@ pub const COMMANDS: &[Command] = &[
         FeedsNextArticle,
         "feeds.next",
         "Next article",
-        "down",
+        "j",
         None,
         Feeds,
         Block,
@@ -530,10 +534,40 @@ pub const COMMANDS: &[Command] = &[
         FeedsEnabled
     ),
     command!(
+        FeedsPreviousUnread,
+        "feeds.previous_unread",
+        "Previous unread article",
+        "p",
+        None,
+        Feeds,
+        Block,
+        FeedsEnabled
+    ),
+    command!(
+        FeedsScrollOrNextUnread,
+        "feeds.scroll_or_next_unread",
+        "Scroll down, then next unread",
+        "space",
+        None,
+        Feeds,
+        Block,
+        FeedsEnabled
+    ),
+    command!(
+        FeedsGoToFeed,
+        "feeds.go_to_feed",
+        "Go to feed…",
+        "g",
+        None,
+        Feeds,
+        Block,
+        FeedsEnabled
+    ),
+    command!(
         FeedsToggleRead,
         "feeds.toggle_read",
         "Mark article read or unread",
-        "u",
+        "m",
         None,
         Feeds,
         Block,
@@ -554,6 +588,16 @@ pub const COMMANDS: &[Command] = &[
         "feeds.open_in_browser",
         "Open article in browser",
         "o",
+        None,
+        Feeds,
+        Block,
+        FeedsEnabled
+    ),
+    command!(
+        FeedsFullArticle,
+        "feeds.full_article",
+        "Load full article",
+        "f",
         None,
         Feeds,
         Block,
@@ -591,6 +635,32 @@ pub const COMMANDS: &[Command] = &[
     ),
 ];
 
+/// Further keys for a command, beside its default binding (backlog-rss R6.3: arrows and `j`/`k`
+/// both move through articles, as in other feed readers).
+pub const ALIASES: &[(CommandId, &str)] = &[
+    (CommandId::FeedsPreviousArticle, "up"),
+    (CommandId::FeedsNextArticle, "down"),
+    (CommandId::FeedsToggleRead, "u"),
+    (CommandId::FeedsOpenInBrowser, "enter"),
+];
+
+/// A command's other keys.
+pub fn aliases(id: CommandId) -> impl Iterator<Item = &'static str> {
+    ALIASES
+        .iter()
+        .filter(move |(alias_id, _)| *alias_id == id)
+        .map(|(_, binding)| *binding)
+}
+
+/// Every key for a command, as Settings → Keyboard and the palette show it: `j or ↓`.
+pub fn bindings_label(command: &Command, platform: ShortcutPlatform) -> String {
+    std::iter::once(command.default_binding)
+        .chain(aliases(command.id))
+        .map(|binding| display_binding(binding, platform))
+        .collect::<Vec<_>>()
+        .join(" or ")
+}
+
 pub fn commands() -> &'static [Command] {
     COMMANDS
 }
@@ -625,11 +695,15 @@ pub fn display_binding(binding: &str, platform: ShortcutPlatform) -> String {
             .replace("enter", "↵")
             .replace("escape", "Esc")
             .replace("up", "↑")
-            .replace("down", "↓"),
+            .replace("down", "↓")
+            .replace("space", "Space"),
         ShortcutPlatform::Other => binding
             .replace("cmd-", "Ctrl+")
             .replace("shift-", "Shift+")
-            .replace('-', "+"),
+            .replace('-', "+")
+            .replace("space", "Space")
+            .replace("up", "↑")
+            .replace("down", "↓"),
     }
 }
 
@@ -683,6 +757,24 @@ mod tests {
             assert!(context_predicate(command(id)).ends_with("&& !Input"));
         }
         assert_eq!(context_predicate(command(CommandId::OpenPalette)), "Global");
+    }
+
+    #[test]
+    fn feeds_keys_follow_feed_reader_conventions() {
+        let binding = |id| command(id).default_binding;
+        assert_eq!(binding(CommandId::FeedsNextArticle), "j");
+        assert_eq!(binding(CommandId::FeedsPreviousArticle), "k");
+        assert_eq!(binding(CommandId::FeedsNextUnread), "n");
+        assert_eq!(binding(CommandId::FeedsPreviousUnread), "p");
+        assert_eq!(binding(CommandId::FeedsToggleRead), "m");
+        assert_eq!(binding(CommandId::FeedsFullArticle), "f");
+        assert_eq!(
+            bindings_label(command(CommandId::FeedsNextArticle), ShortcutPlatform::Mac),
+            "j or ↓"
+        );
+        for (id, _) in ALIASES {
+            assert!(context_predicate(command(*id)).ends_with("&& !Input"));
+        }
     }
 
     #[test]

@@ -7,10 +7,11 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use snail_ui::commands::{ShortcutPlatform, commands, display_binding};
+use snail_ui::commands::{ShortcutPlatform, bindings_label, commands};
 use snail_ui::text::{Family, TextRole};
 
-use crate::settings::{self, GeneralSettings, PassphrasePolicy, PgpSettings};
+use crate::feeds_model::{FeedMute, FeedsModel, MuteAction};
+use crate::settings::{self, FeedsSettings, GeneralSettings, PassphrasePolicy, PgpSettings};
 use crate::settings_model::{
     CollectionKind, SettingsAccount, SettingsCollection, SettingsModel, StorageSnapshot,
 };
@@ -24,17 +25,19 @@ enum Pane {
     Signature,
     Pgp,
     Appearance,
+    Feeds,
     Keyboard,
     Advanced,
 }
 
 impl Pane {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Accounts,
         Self::General,
         Self::Signature,
         Self::Pgp,
         Self::Appearance,
+        Self::Feeds,
         Self::Keyboard,
         Self::Advanced,
     ];
@@ -46,6 +49,7 @@ impl Pane {
             Self::Signature => "Signature",
             Self::Pgp => "PGP",
             Self::Appearance => "Appearance",
+            Self::Feeds => "Feeds",
             Self::Keyboard => "Keyboard",
             Self::Advanced => "Advanced",
         }
@@ -58,6 +62,7 @@ impl Pane {
             Self::Signature => "A separate signature for each sending identity.",
             Self::Pgp => "Keys, passphrases and defaults for OpenPGP mail.",
             Self::Appearance => "Choose how Snail follows the desktop appearance.",
+            Self::Feeds => "News, blogs and podcasts, read like mail.",
             Self::Keyboard => "Every binding comes from Snail’s command catalogue.",
             Self::Advanced => "Storage, recovery and diagnostics.",
         }
@@ -67,6 +72,8 @@ impl Pane {
 pub enum SettingsEvent {
     AddGoogle,
     OpenPgpManager,
+    /// Settings → Feeds changed: the badge, pictures or muted phrases.
+    FeedsChanged,
 }
 
 pub struct SettingsWorkspace {
@@ -84,6 +91,14 @@ pub struct SettingsWorkspace {
     icloud_username: Entity<InputState>,
     fallback_passphrase: Entity<InputState>,
     fallback_unlocked: bool,
+    feeds_model: FeedsModel,
+    /// Muted phrases for every feed (R6.2), with the titles of the feeds that have their own.
+    mutes: Vec<FeedMute>,
+    feed_titles: Vec<(i64, String)>,
+    mute_input: Entity<InputState>,
+    /// Downloaded episodes and their bytes (R8.3), for Advanced.
+    episode_usage: (usize, u64),
+    remove_episodes_confirm: bool,
     add_provider: bool,
     add_icloud: bool,
     remove_confirm: Option<i64>,
@@ -100,6 +115,7 @@ impl SettingsWorkspace {
     pub fn new(
         model: SettingsModel,
         sync: Entity<SyncHub>,
+        feeds_model: FeedsModel,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -133,6 +149,11 @@ impl SettingsWorkspace {
                 .masked(true)
         });
         let fallback_unlocked = model.encrypted_secret_fallback_unlocked();
+        let mute_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("A word or phrase")
+                .clean_on_escape()
+        });
         let subscriptions = vec![cx.subscribe(&signature, |this, _, event, cx| {
             if matches!(event, InputEvent::Change) {
                 this.notice = None;
@@ -154,6 +175,12 @@ impl SettingsWorkspace {
             icloud_username: username,
             fallback_passphrase,
             fallback_unlocked,
+            feeds_model,
+            mutes: Vec::new(),
+            feed_titles: Vec::new(),
+            mute_input,
+            episode_usage: (0, 0),
+            remove_episodes_confirm: false,
             add_provider: false,
             add_icloud: false,
             remove_confirm: None,
@@ -434,6 +461,12 @@ impl SettingsWorkspace {
                         this.pane = pane;
                         this.notice = None;
                         this.error = None;
+                        if pane == Pane::Feeds {
+                            this.load_feed_mutes(cx);
+                        }
+                        if pane == Pane::Advanced {
+                            this.load_episode_usage(cx);
+                        }
                         cx.notify();
                     }))
                     .child(style::text(
@@ -481,6 +514,7 @@ impl SettingsWorkspace {
             Pane::Signature => self.signature_pane(cx),
             Pane::Pgp => self.pgp_pane(cx),
             Pane::Appearance => self.appearance_pane(cx),
+            Pane::Feeds => self.feeds_pane(cx),
             Pane::Keyboard => self.keyboard_pane(cx),
             Pane::Advanced => self.advanced_pane(cx),
         };
@@ -1057,6 +1091,302 @@ impl SettingsWorkspace {
             .into_any_element()
     }
 
+    /// Development (`SNAIL_OPEN_FEEDS=settings`): open on the Feeds pane.
+    pub fn dev_show_feeds(&mut self, cx: &mut Context<Self>) {
+        self.pane = Pane::Feeds;
+        self.load_feed_mutes(cx);
+    }
+
+    /// Development (`SNAIL_OPEN_FEEDS=advanced`): open on the Advanced pane.
+    pub fn dev_show_advanced(&mut self, cx: &mut Context<Self>) {
+        self.pane = Pane::Advanced;
+        self.load_episode_usage(cx);
+    }
+
+    /// Load what the Feeds pane lists: muted phrases and the feeds they belong to.
+    fn load_feed_mutes(&mut self, cx: &mut Context<Self>) {
+        let model = self.feeds_model.clone();
+        let task = cx.background_executor().spawn(async move {
+            let titles = model
+                .sources()
+                .feeds
+                .into_iter()
+                .map(|feed| (feed.id, feed.title))
+                .collect::<Vec<_>>();
+            (model.mutes(), titles)
+        });
+        cx.spawn(async move |this, cx| {
+            let (mutes, titles) = task.await;
+            this.update(cx, |this, cx| {
+                this.mutes = mutes;
+                this.feed_titles = titles;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// How many episodes are downloaded and how much they take (R8.3).
+    fn load_episode_usage(&mut self, cx: &mut Context<Self>) {
+        let model = self.feeds_model.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { model.episode_usage() });
+        cx.spawn(async move |this, cx| {
+            let usage = task.await;
+            this.update(cx, |this, cx| {
+                this.episode_usage = usage;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// A new episode limit: apply it now, removing the first episodes to go.
+    fn set_episode_limit(&mut self, gigabytes: u32, cx: &mut Context<Self>) {
+        self.set_feeds(|feeds| feeds.episode_limit_gb = gigabytes, cx);
+        let Some(limit) = settings::feeds(cx).episode_limit_bytes() else {
+            return;
+        };
+        let model = self.feeds_model.clone();
+        let task = cx.background_executor().spawn(async move {
+            // The episode playing may be among them; the player keeps its open file.
+            let removed = model.enforce_episode_limit(limit, &[]);
+            (removed, model.episode_usage())
+        });
+        cx.spawn(async move |this, cx| {
+            let (removed, usage) = task.await;
+            this.update(cx, |this, cx| {
+                this.episode_usage = usage;
+                if removed > 0 {
+                    this.notice = Some(format!(
+                        "Removed {removed} episode{} to fit the new limit",
+                        if removed == 1 { "" } else { "s" }
+                    ));
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn remove_all_episodes(&mut self, cx: &mut Context<Self>) {
+        if !self.remove_episodes_confirm {
+            self.remove_episodes_confirm = true;
+            self.notice = Some("Press Confirm remove to delete every downloaded episode.".into());
+            cx.notify();
+            return;
+        }
+        self.remove_episodes_confirm = false;
+        let model = self.feeds_model.clone();
+        let task = cx.background_executor().spawn(async move {
+            let removed = model.remove_all_episode_downloads();
+            (removed, model.episode_usage())
+        });
+        cx.spawn(async move |this, cx| {
+            let (removed, usage) = task.await;
+            this.update(cx, |this, cx| {
+                this.episode_usage = usage;
+                this.notice = Some(format!(
+                    "Removed {removed} downloaded episode{}",
+                    if removed == 1 { "" } else { "s" }
+                ));
+                cx.emit(SettingsEvent::FeedsChanged);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn set_feeds(&mut self, change: impl FnOnce(&mut FeedsSettings), cx: &mut Context<Self>) {
+        let mut value = settings::feeds(cx);
+        change(&mut value);
+        settings::set_feeds(value, cx);
+        cx.emit(SettingsEvent::FeedsChanged);
+        cx.notify();
+    }
+
+    /// Add the phrase box's text as a mute for every feed, or remove one.
+    fn change_feed_mute(
+        &mut self,
+        add: Option<MuteAction>,
+        remove: Option<i64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let phrase = self.mute_input.read(cx).value().trim().to_string();
+        if add.is_some() {
+            if phrase.is_empty() {
+                return;
+            }
+            self.mute_input
+                .update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        let model = self.feeds_model.clone();
+        let task = cx.background_executor().spawn(async move {
+            let mut error = None;
+            if let Some(action) = add
+                && let Err(failed) = model.add_mute(None, &phrase, action)
+            {
+                error = Some(failed.to_string());
+            }
+            if let Some(id) = remove {
+                model.remove_mute(id);
+            }
+            (model.mutes(), error)
+        });
+        cx.spawn(async move |this, cx| {
+            let (mutes, error) = task.await;
+            this.update(cx, |this, cx| {
+                this.mutes = mutes;
+                this.error = error;
+                cx.emit(SettingsEvent::FeedsChanged);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn feeds_pane(&self, cx: &mut Context<Self>) -> AnyElement {
+        let palette = style::palette(cx);
+        let feeds = settings::feeds(cx);
+        let row = |id: &'static str, title: &'static str, helper: &'static str, on: bool| {
+            div()
+                .id(id)
+                .p_4()
+                .flex()
+                .items_center()
+                .gap_4()
+                .rounded(px(palette.radii.card))
+                .border_1()
+                .border_color(style::color(palette.colors.border_soft))
+                .cursor_pointer()
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(style::text(title, TextRole::EventTitle, cx))
+                        .child(style::text(helper, TextRole::ReadingMeta, cx)),
+                )
+                .child(toggle(on, palette))
+        };
+        let mutes = div()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .rounded(px(palette.radii.card))
+            .border_1()
+            .border_color(style::color(palette.colors.border_soft))
+            .child(style::text("Muted phrases", TextRole::EventTitle, cx))
+            .child(style::text(
+                "Articles with a muted phrase in their title or text are hidden, or arrive already read. Whole words only, and capitals don’t matter. A feed’s own phrases are in its settings.",
+                TextRole::ReadingMeta,
+                cx,
+            ))
+            .when(self.mutes.is_empty(), |this| {
+                this.child(style::text("Nothing is muted.", TextRole::ReadingMeta, cx))
+            })
+            .when(!self.mutes.is_empty(), |this| {
+                this.child(div().flex().flex_wrap().gap_2().children(self.mutes.iter().map(
+                    |mute| {
+                        let id = mute.id;
+                        let mut text = mute.phrase.clone();
+                        if let Some(feed_id) = mute.feed_id {
+                            let title = self
+                                .feed_titles
+                                .iter()
+                                .find(|(id, _)| *id == feed_id)
+                                .map(|(_, title)| title.as_str())
+                                .unwrap_or("one feed");
+                            text.push_str(&format!(" · {title}"));
+                        }
+                        if mute.action == MuteAction::MarkRead {
+                            text.push_str(" · mark read");
+                        }
+                        text.push_str("  ×");
+                        div()
+                            .id(("feeds-mute", id as u64))
+                            .h(px(26.0))
+                            .px_3()
+                            .flex()
+                            .items_center()
+                            .rounded(px(13.0))
+                            .border_1()
+                            .border_color(style::color(palette.colors.border_soft))
+                            .cursor_pointer()
+                            .child(style::text(text, TextRole::ReadingMeta, cx))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.change_feed_mute(None, Some(id), window, cx)
+                            }))
+                    },
+                )))
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&self.mute_input)))
+                    .child(button("Hide", palette, cx).on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.change_feed_mute(Some(MuteAction::Hide), None, window, cx)
+                        },
+                    )))
+                    .child(button("Mark read", palette, cx).on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.change_feed_mute(Some(MuteAction::MarkRead), None, window, cx)
+                        },
+                    ))),
+            );
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                row(
+                    "feeds-show",
+                    "Show Feeds",
+                    "The Feeds workspace and its titlebar button. Nothing is fetched until you open it.",
+                    feeds.show,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_feeds(|feeds| feeds.show = !feeds.show, cx)
+                })),
+            )
+            .child(
+                row(
+                    "feeds-badge",
+                    "Count articles in the app badge",
+                    "Unread articles join unread mail in the Dock or taskbar badge.",
+                    feeds.in_badge,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_feeds(|feeds| feeds.in_badge = !feeds.in_badge, cx)
+                })),
+            )
+            .child(
+                row(
+                    "feeds-images",
+                    "Load pictures in articles",
+                    "Off: articles show text only, and pictures load when you ask. Each feed can also turn its own off.",
+                    feeds.load_images,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_feeds(|feeds| feeds.load_images = !feeds.load_images, cx)
+                })),
+            )
+            .child(mutes)
+            .into_any_element()
+    }
+
     fn keyboard_pane(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = style::palette(cx);
         let mut table = div()
@@ -1088,8 +1418,8 @@ impl SettingsWorkspace {
                             .rounded(px(palette.radii.label))
                             .bg(style::color(palette.colors.sunken))
                             .child(style::text(
-                                display_binding(
-                                    command.default_binding,
+                                bindings_label(
+                                    command,
                                     if cfg!(target_os = "macos") {
                                         ShortcutPlatform::Mac
                                     } else {
@@ -1103,6 +1433,122 @@ impl SettingsWorkspace {
             );
         }
         table.into_any_element()
+    }
+
+    /// Downloaded podcast episodes (R8.3): how much they take, the limit, and clean-up.
+    fn episodes_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let palette = style::palette(cx);
+        let feeds = settings::feeds(cx);
+        let (count, bytes) = self.episode_usage;
+        let summary = match count {
+            0 => "No episodes downloaded".to_string(),
+            1 => format!("1 episode · {}", bytes_label(bytes)),
+            count => format!("{count} episodes · {}", bytes_label(bytes)),
+        };
+        let limit_chip = |gigabytes: u32, label: &'static str| {
+            let selected = feeds.episode_limit_gb == gigabytes;
+            div()
+                .id(("episode-limit", gigabytes as usize))
+                .h(px(28.0))
+                .px_3()
+                .flex()
+                .items_center()
+                .rounded(px(palette.radii.button))
+                .border_1()
+                .border_color(style::color(if selected {
+                    palette.colors.accent
+                } else {
+                    palette.colors.border_soft
+                }))
+                .when(selected, |this| {
+                    this.bg(style::color(palette.colors.accent_tint))
+                })
+                .cursor_pointer()
+                .child(style::text(label, TextRole::ButtonLabel, cx))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_episode_limit(gigabytes, cx)))
+        };
+        let remove_played = feeds.remove_played;
+        div()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .rounded(px(palette.radii.card))
+            .border_1()
+            .border_color(style::color(palette.colors.border_soft))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(style::text("Podcast episodes", TextRole::EventTitle, cx))
+                            .child(style::text(summary, TextRole::ReadingMeta, cx)),
+                    )
+                    .when(count > 0, |this| {
+                        this.child(
+                            button(
+                                if self.remove_episodes_confirm {
+                                    "Confirm remove"
+                                } else {
+                                    "Remove all"
+                                },
+                                palette,
+                                cx,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.remove_all_episodes(cx))),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(style::text("Keep at most", TextRole::ReadingMeta, cx)),
+                    )
+                    .child(limit_chip(1, "1 GB"))
+                    .child(limit_chip(5, "5 GB"))
+                    .child(limit_chip(20, "20 GB"))
+                    .child(limit_chip(0, "No limit")),
+            )
+            .child(
+                div()
+                    .id("episodes-remove-played")
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_feeds(|feeds| feeds.remove_played = !remove_played, cx)
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .child(style::text(
+                                "Remove episodes after playing",
+                                TextRole::ReadingMeta,
+                                cx,
+                            )),
+                    )
+                    .child(toggle(remove_played, palette)),
+            )
+            .child(style::text(
+                "Over the limit, finished episodes go first, then the ones played longest ago. They live beside the cache, so Clear cache leaves them.",
+                TextRole::ReadingMeta,
+                cx,
+            ))
+            .into_any_element()
     }
 
     fn advanced_pane(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1177,6 +1623,7 @@ impl SettingsWorkspace {
                     ))
                 }),
         );
+        content = content.child(self.episodes_card(cx));
         let mail_by_month = settings::mail_by_month(cx);
         content = content.child(
             div()
@@ -1211,41 +1658,6 @@ impl SettingsWorkspace {
                         )),
                 )
                 .child(toggle(mail_by_month, palette)),
-        );
-        let feeds = settings::feeds_enabled(cx);
-        content = content.child(
-            div()
-                .id("experimental-feeds")
-                .p_4()
-                .flex()
-                .items_center()
-                .gap_4()
-                .rounded(px(palette.radii.card))
-                .border_1()
-                .border_color(style::color(palette.colors.border_soft))
-                .cursor_pointer()
-                .on_click(cx.listener(move |_this, _, _, cx| {
-                    settings::set_feeds_enabled(!feeds, cx);
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(style::text(
-                            "Feeds (experimental)",
-                            TextRole::EventTitle,
-                            cx,
-                        ))
-                        .child(style::text(
-                            "Adds a Feeds workspace for RSS and Atom: news, blogs and podcasts, read like mail. Nothing is fetched until you open it.",
-                            TextRole::ReadingMeta,
-                            cx,
-                        )),
-                )
-                .child(toggle(feeds, palette)),
         );
         content = content
             .child(advanced_action(

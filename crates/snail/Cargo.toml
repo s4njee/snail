@@ -40,6 +40,17 @@ reqwest = { version = "0.12", default-features = false, features = [
     "gzip",
 ] }
 rfd = "0.17"
+# The episode player (backlog-rss R8.2): rodio decodes and plays; wsola changes speed without
+# changing pitch (it measured cleaner than libsonic on speech, and has no unsafe code).
+rodio = { version = "0.23", default-features = false, features = [
+    "playback",
+    "mp3",
+    "mp4",
+    "wav",
+    "vorbis",
+    "flac",
+] }
+wsola = "0.3"
 dirs = "6"
 rand = "0.8"
 # Only for the local UTC offset at an instant (the row timestamp); the date rules are snail-ui's.

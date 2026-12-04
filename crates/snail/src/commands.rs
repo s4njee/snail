@@ -3,7 +3,7 @@
 use gpui::Action;
 use gpui_kit::{App, KeyBinding, Menu, MenuItem};
 use snail_ui::commands::{
-    Command, CommandContext, CommandId, InputGuard, MenuGroup, commands, context_predicate,
+    Command, CommandContext, CommandId, InputGuard, MenuGroup, aliases, commands, context_predicate,
 };
 
 /// Every shortcut, native menu item and palette command dispatches this one action type.
@@ -40,11 +40,13 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     let mut bindings = Vec::new();
     for command in commands() {
         for predicate in binding_predicates(command) {
-            bindings.push(KeyBinding::new(
-                command.default_binding,
-                RunCommand(command.id),
-                Some(&predicate),
-            ));
+            for binding in std::iter::once(command.default_binding).chain(aliases(command.id)) {
+                bindings.push(KeyBinding::new(
+                    binding,
+                    RunCommand(command.id),
+                    Some(&predicate),
+                ));
+            }
         }
     }
     bindings
@@ -100,8 +102,8 @@ mod tests {
             bindings.len(),
             commands()
                 .iter()
-                .map(binding_predicates)
-                .map(|p| p.len())
+                .map(|command| binding_predicates(command).len()
+                    * (1 + aliases(command.id).count()))
                 .sum::<usize>()
         );
         assert!(

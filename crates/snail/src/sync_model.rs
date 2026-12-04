@@ -126,6 +126,14 @@ pub struct OpenCalendarAt {
 }
 
 impl EventEmitter<OpenMessage> for SyncHub {}
+impl EventEmitter<FeedItemNotification> for SyncHub {}
+
+/// A feed article's notification was answered (backlog-rss R7.1): open it, or only mark it read.
+pub struct FeedItemNotification {
+    /// `None` for the "N new articles" summary: just show Feeds.
+    pub id: Option<i64>,
+    pub mark_read: bool,
+}
 impl EventEmitter<OpenCalendarAt> for SyncHub {}
 
 impl EventEmitter<SyncChanged> for SyncHub {}
@@ -962,6 +970,16 @@ impl SyncHub {
     /// Ask the shell to open a message (a notification was clicked).
     pub fn open_message(&mut self, id: i64, cx: &mut Context<Self>) {
         cx.emit(OpenMessage(id));
+    }
+
+    /// Pass a feed article's notification response to the shell.
+    pub fn answer_feed_notification(
+        &mut self,
+        id: Option<i64>,
+        mark_read: bool,
+        cx: &mut Context<Self>,
+    ) {
+        cx.emit(FeedItemNotification { id, mark_read });
     }
 
     pub fn open_calendar_event(

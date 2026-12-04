@@ -146,9 +146,13 @@ The things people do without thinking in Apple Mail and Thunderbird, and stop at
 Apple Mail added these over its last few releases; they are how people keep a busy inbox
 manageable without writing rules.
 
-- [ ] **D5.1 — Unsubscribe (Adopt).** Show Apple Mail's *Unsubscribe* banner when a message has
+- [x] **D5.1 — Unsubscribe (Adopt).** Show Apple Mail's *Unsubscribe* banner when a message has
       `List-Unsubscribe`. Use RFC 8058 one-click POST where offered, else the `mailto:`, and only
       ever open a web link with confirmation.
+      *(Done with backlog-rss R9: the newsletter banner. One-click POSTs only to a public
+      `https:` address; `mailto:` opens a draft with the list's subject and body for you to send;
+      a web link opens only after you confirm. `http:` targets are ignored. Unit-tested, not yet
+      clicked through.)*
 - [ ] **D5.2 — Block sender (Adapt).** Apple Mail moves mail from blocked senders to Trash. Snail
       keeps a local block list applied as mail arrives, and for Gmail can offer to create a
       server filter so other devices agree.

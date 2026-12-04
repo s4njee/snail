@@ -8,6 +8,7 @@
 
 pub mod content;
 pub mod discover;
+pub mod extract;
 pub mod opml;
 pub mod schedule;
 
@@ -188,6 +189,22 @@ pub fn parse(bytes: &[u8], feed_url: &str, now: i64) -> Result<ParsedFeed> {
                 duration_secs: None,
             });
         }
+        // An episode's length sits on another media object than its file (`itunes:duration`
+        // beside `<enclosure>`): a lone episode takes it (R8.1). feed-rs drops an iTunes object
+        // with no title or summary, and its duration with it.
+        if let [only] = enclosures.as_mut_slice()
+            && only.duration_secs.is_none()
+        {
+            only.duration_secs = entry
+                .media
+                .iter()
+                .find_map(|media| {
+                    media
+                        .duration
+                        .or_else(|| media.content.iter().find_map(|content| content.duration))
+                })
+                .map(|duration| duration.as_secs());
+        }
         items.push(ParsedItem {
             key: entry.id,
             title: entry
@@ -348,6 +365,29 @@ mod tests {
     use super::*;
 
     const NOW: i64 = 1_764_800_000; // 2025-12-03
+
+    #[test]
+    fn an_episode_takes_its_itunes_duration() {
+        let xml = br#"<?xml version="1.0"?>
+<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"><channel>
+  <title>Pod</title><link>https://pod.example/</link>
+  <item><title>Ep 1</title><guid>ep-1</guid>
+    <enclosure url="https://cdn.example.com/ep1.mp3" type="audio/mpeg" length="1234"/>
+    <itunes:title>Ep 1</itunes:title>
+    <itunes:duration>1:02:03</itunes:duration>
+    <itunes:image href="https://pod.example/ep1.jpg"/>
+  </item>
+</channel></rss>"#;
+        let feed = parse(xml, "https://pod.example/feed.xml", NOW).unwrap();
+        let item = &feed.items[0];
+        assert_eq!(item.enclosures.len(), 1);
+        assert_eq!(item.enclosures[0].duration_secs, Some(3723));
+        // The episode's artwork is its thumbnail.
+        assert_eq!(
+            item.thumbnail_url.as_deref(),
+            Some("https://pod.example/ep1.jpg")
+        );
+    }
 
     #[test]
     fn rss2_items_keep_guid_and_resolve_relative_links() {

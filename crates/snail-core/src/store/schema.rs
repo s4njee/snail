@@ -22,6 +22,8 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("v10", V10),
     ("v11", V11),
     ("v12", V12),
+    ("v13", V13),
+    ("v14", V14),
 ];
 
 /// Migrations that rebuild a table other tables reference. SQLite cannot change a table
@@ -585,6 +587,69 @@ END;
 CREATE TABLE IF NOT EXISTS feed_tombstone (
     url        TEXT    PRIMARY KEY,
     removed_at INTEGER NOT NULL
+);
+"#;
+
+/// backlog-rss M2: full articles (R5), muted phrases (R6.2) and per-feed notifications (R7.1).
+const V13: &str = r#"
+ALTER TABLE feed ADD COLUMN full_article INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE feed ADD COLUMN notify INTEGER NOT NULL DEFAULT 0;
+
+-- The extracted article, in the content cache, and how extraction went: 'ok', 'teaser' (only an
+-- excerpt came back), 'failed' or 'blocked' (the link points at a private address).
+ALTER TABLE feed_item ADD COLUMN full_hash TEXT;
+ALTER TABLE feed_item ADD COLUMN full_state TEXT;
+-- Hidden by a muted phrase. Lists and counts leave these out.
+ALTER TABLE feed_item ADD COLUMN muted INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS feed_item_by_full ON feed_item (full_hash);
+
+-- Muted phrases (R6.2): for every feed when `feed_id` is NULL. `action` is 'hide' or 'read'.
+CREATE TABLE IF NOT EXISTS feed_mute (
+    id         INTEGER PRIMARY KEY,
+    feed_id    INTEGER REFERENCES feed(id) ON DELETE CASCADE,
+    phrase     TEXT    NOT NULL,
+    action     TEXT    NOT NULL DEFAULT 'hide',
+    created_at INTEGER NOT NULL
+);
+"#;
+
+const V14: &str = r#"
+-- Newsletters in Mail (backlog-rss R9.1), read from each message's cached headers. One row per
+-- message once looked at; `list_key` is NULL for mail that is not from a list.
+CREATE TABLE IF NOT EXISTS message_list (
+    message_id  INTEGER PRIMARY KEY REFERENCES message(id) ON DELETE CASCADE,
+    list_key    TEXT,
+    list_name   TEXT,
+    -- `List-Unsubscribe` targets as JSON, and whether RFC 8058 one-click POST is offered.
+    unsubscribe TEXT,
+    one_click   INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS message_list_by_key ON message_list (list_key)
+    WHERE list_key IS NOT NULL;
+
+-- A Feeds source backed by a newsletter's mail (R9.2): `url` is `mail:` and the list key.
+-- `mail_through` is the newest message mirrored, so pruned items do not come back.
+ALTER TABLE feed ADD COLUMN mail_list TEXT;
+ALTER TABLE feed ADD COLUMN mail_archive INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE feed ADD COLUMN mail_through INTEGER NOT NULL DEFAULT 0;
+CREATE UNIQUE INDEX IF NOT EXISTS feed_by_mail_list ON feed (mail_list)
+    WHERE mail_list IS NOT NULL;
+-- The message an item mirrors, and the triage op that archived it, so undo can put it back.
+ALTER TABLE feed_item ADD COLUMN mail_message_id INTEGER;
+ALTER TABLE feed_item ADD COLUMN mail_op INTEGER;
+
+-- Podcast episodes (R8.2, R8.3), by enclosure URL: where playback stopped, and the downloaded
+-- file in Snail's episode folder, if any.
+CREATE TABLE IF NOT EXISTS episode (
+    url           TEXT    PRIMARY KEY,
+    item_id       INTEGER REFERENCES feed_item(id) ON DELETE SET NULL,
+    file_name     TEXT,
+    bytes         INTEGER NOT NULL DEFAULT 0,
+    downloaded_at INTEGER,
+    position_secs REAL    NOT NULL DEFAULT 0,
+    duration_secs REAL,
+    played_at     INTEGER,
+    finished      INTEGER NOT NULL DEFAULT 0
 );
 "#;
 

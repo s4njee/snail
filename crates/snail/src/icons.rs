@@ -39,6 +39,10 @@ pub enum Icon {
     Overflow,
     Lock,
     Shield,
+    Play,
+    Pause,
+    SkipBack,
+    SkipForward,
 }
 
 /// The icon element, 16×16, tinted by the caller's text colour.
@@ -78,5 +82,9 @@ fn bytes(name: Icon) -> &'static [u8] {
         Icon::Overflow => include_bytes!("../assets/icons/ellipsis.svg"),
         Icon::Lock => include_bytes!("../assets/icons/lock.svg"),
         Icon::Shield => include_bytes!("../assets/icons/shield.svg"),
+        Icon::Play => include_bytes!("../assets/icons/play.svg"),
+        Icon::Pause => include_bytes!("../assets/icons/pause.svg"),
+        Icon::SkipBack => include_bytes!("../assets/icons/rotate-ccw.svg"),
+        Icon::SkipForward => include_bytes!("../assets/icons/rotate-cw.svg"),
     }
 }
