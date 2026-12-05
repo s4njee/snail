@@ -24,7 +24,7 @@
   <a href="docs/SCREENSHOTS.md">Screenshot gallery</a>
 </p>
 
-[![Snail Mail showing two accounts, the inbox, and an open message in the reading pane](docs/screenshots/mail-inbox.png)](docs/screenshots/mail-inbox.png)
+[![Snail Mail in the Blackbird theme, showing the inbox and an open message in the reading pane](docs/screenshots/mail-blackbird.png)](docs/screenshots/mail-blackbird.png)
 
 Snail is an offline-first desktop app for reading mail, planning your day, and following the sites you care about. Search the messages you’ve already downloaded without sending your query to a mail provider, see what’s due alongside your appointments, and catch up on RSS when you’re ready. Snail is built in Rust with GPUI and SQLite for macOS, Linux, and Windows.
 
