@@ -13,35 +13,67 @@
 </p>
 
 <p align="center">
-  <a href="docs/SCREENSHOTS.md">Screenshot gallery</a>
+  <a href="#what-you-can-do">Features</a>
+  &nbsp;·&nbsp;
+  <a href="#themes">Themes</a>
   &nbsp;·&nbsp;
   <a href="#build-from-source">Build from source</a>
   &nbsp;·&nbsp;
-  <a href="docs/MAIL_ACCOUNTS.md">Connect a mail account</a>
+  <a href="docs/SCREENSHOTS.md">Screenshot gallery</a>
 </p>
 
 [![Snail Mail showing two accounts, the inbox, and an open message in the reading pane](docs/screenshots/mail-inbox.png)](docs/screenshots/mail-inbox.png)
 
-Snail is an offline-first desktop app. Search messages you’ve already synced, review appointments alongside reminders, and catch up on RSS without leaving the app. Built in Rust with GPUI and SQLite, it stores your synced mail and search index locally.
+Snail is an offline-first desktop app for reading mail, planning your day, and following the sites you care about. Search the messages you’ve already downloaded without sending your query to a mail provider, see what’s due alongside your appointments, and catch up on RSS when you’re ready. Snail is built in Rust with GPUI and SQLite for macOS, Linux, and Windows.
+
+## Themes
+
+The same calendar week in **Light**, **Dark**, and **Blackbird**. Click any screenshot to open it at full size. Switch themes under **Settings → Appearance**, where **System** and **Blackbird Light** are also available.
+
+| Light | Dark | Blackbird |
+| --- | --- | --- |
+| [![Calendar Week view in Light, with a white background and color-coded events](docs/screenshots/calendar-week.png)](docs/screenshots/calendar-week.png) | [![The same Calendar Week view in the standard Dark theme](docs/screenshots/calendar-dark.png)](docs/screenshots/calendar-dark.png) | [![The same Calendar Week view in Blackbird](docs/screenshots/calendar-blackbird.png)](docs/screenshots/calendar-blackbird.png) |
+
+See the [full Dark and Blackbird comparison](docs/SCREENSHOTS.md#dark-themes) for Mail, Calendar, Feeds, and Settings.
 
 ## What you can do
 
-| Workspace | Highlights |
-| --- | --- |
-| [Mail](docs/SCREENSHOTS.md#mail) | Browse multiple accounts, search downloaded mail, compose and schedule messages, and control remote images. Supports Gmail, iCloud, and other compatible IMAP/SMTP accounts. |
-| [Calendar and reminders](docs/SCREENSHOTS.md#calendar-and-reminders) | Switch between Month, Week, 3-day, Day, Agenda, and Timeline. Connect Google Calendar or CalDAV, subscribe to ICS calendars, or keep a local calendar. Organize reminders into projects or capture them with Quick Add. |
-| [Feeds](docs/SCREENSHOTS.md#feeds) | Read RSS and Atom feeds, follow podcasts, and import or export subscriptions with OPML. No mail account required. |
-| [Settings](docs/SCREENSHOTS.md#settings) | Manage accounts, appearance, signatures, keyboard shortcuts, and local storage. Configure OpenPGP and other mail preferences. |
+### Mail
+
+- **Manage multiple inboxes.** Use individual mailboxes or All Inboxes. Connect Gmail, iCloud, or another compatible IMAP/SMTP provider, then choose which folders to keep offline.
+- **Find messages on your terms.** Local search suggests people, subjects, and mailboxes as you type. Use **Search Gmail** or **Search iCloud** when you want to look beyond what’s on the device.
+- **Write now, send later.** Compose with formatting, signatures, and attachments. Schedule a message, use Undo Send, or snooze a conversation until you’re ready to return to it.
+
+### Calendar and reminders
+
+- **Choose the right scale.** Month gives you the overview, Week and 3-day show time blocks, and Day puts events and reminders side by side. Agenda lists what’s coming. Timeline shows the gaps in your day and tasks that aren’t scheduled yet.
+- **Bring your own calendars.** Connect Google Calendar or CalDAV, subscribe to an ICS feed, or keep a calendar entirely local.
+- **Capture work quickly.** Type a reminder such as `Review printer proofs tomorrow at 10:30am` in Quick Add, then organize it with projects, labels, or a due date. Reminders stay local unless you link a project to a supported task list.
+
+### Feeds
+
+- **Read on your schedule.** Follow RSS and Atom subscriptions, group sources into folders, and star articles for later. Use Today to catch up or All Unread to work through the backlog.
+- **Bring your subscriptions with you.** Import or export an OPML file, or start with the bundled BBC and New York Times feeds. Podcast episodes can be played in Snail. Feeds works without a mail account.
+
+### Settings
+
+Manage accounts, offline history, signatures, appearance, keyboard shortcuts, and storage. OpenPGP has its own settings pane, and the Mail sidebar has an S/MIME certificate manager.
 
 | Calendar and reminders | Feeds | Settings |
 | --- | --- | --- |
-| [![Week view with color-coded events and reminders](docs/screenshots/calendar-week.png)](docs/screenshots/calendar-week.png) | [![An article from the bundled BBC Top Stories feed](docs/screenshots/feeds-reader.png)](docs/screenshots/feeds-reader.png) | [![Account settings with sync and offline-history controls](docs/screenshots/settings-accounts.png)](docs/screenshots/settings-accounts.png) |
+| [![Timeline showing time blocks and unscheduled reminders](docs/screenshots/calendar-timeline.png)](docs/screenshots/calendar-timeline.png) | [![An article from the bundled BBC Top Stories feed](docs/screenshots/feeds-reader.png)](docs/screenshots/feeds-reader.png) | [![Account settings with sync and offline-history controls](docs/screenshots/settings-accounts.png)](docs/screenshots/settings-accounts.png) |
 
-The [screenshot gallery](docs/SCREENSHOTS.md) shows a running development build with demo mail, calendar events, and reminders. The Feeds captures use articles fetched from the bundled BBC and New York Times subscriptions. [Compare Dark and Blackbird](docs/SCREENSHOTS.md#dark-themes) across all four workspaces.
+The [full screenshot gallery](docs/SCREENSHOTS.md) shows a running development build. Mail, calendar, and reminders use fictional demo data. The Feeds screenshots use items fetched from public subscriptions.
+
+## Offline data and privacy
+
+Downloaded mail is available offline. Snail keeps its SQLite search index on the device and stores compressed copies of original messages. The offline copy is a synced replica, not a backup. For Gmail, you can keep the recent history or download all mail from selected mailboxes.
+
+Mail blocks remote images by default and removes known tracking pixels and link parameters. Searches stay local until you explicitly search a provider. See the [offline history guide](docs/OFFLINE_HISTORY.md) and [mail privacy guide](docs/MAIL_PRIVACY.md) for details.
 
 ## Build from source
 
-Snail is in active development. Get the [platform prerequisites](BUILDING.md) first, then run:
+Snail is in active development. Install the [platform prerequisites](BUILDING.md) first. macOS requires full Xcode, Linux needs a working Vulkan driver, and Windows uses the MSVC toolchain.
 
 ```sh
 git clone https://github.com/s4njee/snail.git
@@ -50,7 +82,7 @@ cargo build --workspace --locked
 cargo run --locked -p snail
 ```
 
-Use **Settings → Accounts** to connect your provider. Some providers require an app password or OAuth client configuration. See the [account setup guide](docs/MAIL_ACCOUNTS.md) and [Windows guide](docs/WINDOWS.md).
+Connect a mail provider during setup or later in **Settings → Accounts**, then choose the folders you want to sync. Some providers require an app password or OAuth client configuration. To try Snail without signing in, skip account setup and start with a local calendar or Feeds. See the [account setup guide](docs/MAIL_ACCOUNTS.md) and [Windows guide](docs/WINDOWS.md).
 
 To run the workspace tests:
 
@@ -60,7 +92,7 @@ cargo test --workspace --locked
 
 ## Documentation
 
-- [Offline mail and local history](docs/OFFLINE_HISTORY.md)
-- [Mail search](docs/MAIL_SEARCH.md) and [mail privacy](docs/MAIL_PRIVACY.md)
+- [Platform build prerequisites](BUILDING.md) and [Windows setup](docs/WINDOWS.md)
+- [Mail account setup](docs/MAIL_ACCOUNTS.md) and [local and server search](docs/MAIL_SEARCH.md)
 - [Reminder sync and provider support](docs/REMINDER_SYNC.md)
 - [Packaging and distribution](docs/DISTRIBUTION.md)
