@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/s4njee/snail/releases">Download Snail</a>
+  <a href="#downloads">Download Snail</a>
   &nbsp;·&nbsp;
   <a href="#what-you-can-do">Features</a>
   &nbsp;·&nbsp;
@@ -27,6 +27,17 @@
 [![Snail Mail in the Blackbird theme, showing the inbox and an open message in the reading pane](docs/screenshots/mail-blackbird.png)](docs/screenshots/mail-blackbird.png)
 
 Snail is an offline-first desktop app for reading mail, planning your day, and following the sites you care about. Search the messages you’ve already downloaded without sending your query to a mail provider, see what’s due alongside your appointments, and catch up on RSS when you’re ready. Snail is built in Rust with GPUI and SQLite for macOS, Linux, and Windows.
+
+## Downloads
+
+| Platform | Snail 0.1.0 Preview 1 |
+| --- | --- |
+| macOS · Apple Silicon | [Download ZIP](https://github.com/s4njee/snail/releases/download/v0.1.0-preview.1/snail-0.1.0-preview.1-macos-arm64.zip) |
+| macOS · Intel | [Download ZIP](https://github.com/s4njee/snail/releases/download/v0.1.0-preview.1/snail-0.1.0-preview.1-macos-x86_64.zip) |
+| Linux · x86-64 | [Download tar.gz](https://github.com/s4njee/snail/releases/download/v0.1.0-preview.1/snail-0.1.0-preview.1-linux-x86_64.tar.gz) |
+| Windows · x86-64 | [Download portable ZIP](https://github.com/s4njee/snail/releases/download/v0.1.0-preview.1/snail-0.1.0-preview.1-windows-x86_64.zip) |
+
+The macOS app isn’t notarized, and the Windows build is unsigned. Linux requires a working Vulkan driver. See the [release notes](https://github.com/s4njee/snail/releases/tag/v0.1.0-preview.1), [SHA-256 checksums](https://github.com/s4njee/snail/releases/download/v0.1.0-preview.1/SHA256SUMS), or [all releases](https://github.com/s4njee/snail/releases).
 
 ## Themes
 
@@ -75,7 +86,7 @@ Mail blocks remote images by default and removes known tracking pixels and link 
 
 ## Build from source
 
-Snail is in active development. For a prebuilt package, open [GitHub Releases](https://github.com/s4njee/snail/releases) and choose the asset for your operating system and processor. Release assets include SHA-256 checksums.
+Snail is in active development. If you don’t need a source build, use the [prebuilt downloads](#downloads).
 
 To build locally, install the [platform prerequisites](BUILDING.md) first. macOS requires full Xcode, Linux needs a working Vulkan driver, and Windows uses the MSVC toolchain.
 
