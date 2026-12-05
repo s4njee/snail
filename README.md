@@ -13,6 +13,8 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/s4njee/snail/releases">Download Snail</a>
+  &nbsp;·&nbsp;
   <a href="#what-you-can-do">Features</a>
   &nbsp;·&nbsp;
   <a href="#themes">Themes</a>
@@ -73,13 +75,15 @@ Mail blocks remote images by default and removes known tracking pixels and link 
 
 ## Build from source
 
-Snail is in active development. Install the [platform prerequisites](BUILDING.md) first. macOS requires full Xcode, Linux needs a working Vulkan driver, and Windows uses the MSVC toolchain.
+Snail is in active development. For a prebuilt package, open [GitHub Releases](https://github.com/s4njee/snail/releases) and choose the asset for your operating system and processor. Release assets include SHA-256 checksums.
+
+To build locally, install the [platform prerequisites](BUILDING.md) first. macOS requires full Xcode, Linux needs a working Vulkan driver, and Windows uses the MSVC toolchain.
 
 ```sh
 git clone https://github.com/s4njee/snail.git
 cd snail
 cargo build --workspace --locked
-cargo run --locked -p snail
+cargo run --locked -p snail --bin snail
 ```
 
 Connect a mail provider during setup or later in **Settings → Accounts**, then choose the folders you want to sync. Some providers require an app password or OAuth client configuration. To try Snail without signing in, skip account setup and start with a local calendar or Feeds. See the [account setup guide](docs/MAIL_ACCOUNTS.md) and [Windows guide](docs/WINDOWS.md).

@@ -1,0 +1,215 @@
+name: Release binaries
+run-name: Release ${{ github.ref_name }}
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+env:
+  RELEASE_TAG: ${{ github.ref_name }}
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  validate-tag:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Match the tag to the workspace version
+        shell: bash
+        run: |
+          version=$(awk -F'"' '/^\[workspace\.package\]/{section=1} section && /^version /{print $2; exit}' Cargo.toml)
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9]+([.-][A-Za-z0-9]+)*)?$ ]]; then
+            echo "::error::Expected a tag like v0.1.0 or v0.1.0-preview.1."
+            exit 1
+          fi
+          base_version=${RELEASE_TAG%%-*}
+          if [[ "${base_version#v}" != "$version" ]]; then
+            echo "::error::Release tag does not match the workspace version ($version)."
+            exit 1
+          fi
+
+  build:
+    name: Build and test ${{ matrix.package }}
+    needs: validate-tag
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            package: linux-x86_64
+          - runner: macos-15
+            package: macos-arm64
+          - runner: macos-15-intel
+            package: macos-x86_64
+          - runner: windows-2025
+            package: windows-x86_64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: |
+          rustup show
+          rustc --version
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libvulkan1 libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev \
+            libxcb-randr0-dev libxcb-shm0-dev libxcb-xfixes0-dev libxcb-xkb-dev \
+            libxcb-composite0-dev libxcb-damage0-dev libxcb-present-dev \
+            libxrandr-dev libxi-dev libxcursor-dev libxext-dev \
+            libfontconfig1-dev libfreetype6-dev libasound2-dev libssl-dev \
+            libsqlite3-dev libzstd-dev libdbus-1-dev pkg-config cmake clang libclang-dev
+      - name: Build, package and unpack Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cargo build --release --locked --package snail --bin snail --bin snail-cli
+          package="snail-${RELEASE_TAG#v}-${{ matrix.package }}"
+          stage="$RUNNER_TEMP/linux-stage/$package"
+          mkdir -p release-assets "$stage" "$RUNNER_TEMP/unpacked"
+          install -m 755 target/release/snail target/release/snail-cli "$stage/"
+          install -D -m 755 scripts/install-linux.sh "$stage/scripts/install-linux.sh"
+          install -D -m 644 packaging/linux/dev.snail.app.desktop "$stage/packaging/linux/dev.snail.app.desktop"
+          install -D -m 644 packaging/linux/dev.snail.app.png "$stage/packaging/linux/dev.snail.app.png"
+          cp BUILDING.md "$stage/README-LINUX.md"
+          tar -C "$RUNNER_TEMP/linux-stage" -czf "release-assets/$package.tar.gz" "$package"
+          tar -xzf "release-assets/$package.tar.gz" -C "$RUNNER_TEMP/unpacked"
+          executable="$RUNNER_TEMP/unpacked/$package/snail"
+          ldd "$executable" | tee "$RUNNER_TEMP/snail-libraries.txt"
+          if grep -q 'not found' "$RUNNER_TEMP/snail-libraries.txt"; then exit 1; fi
+          echo "SMOKE_EXECUTABLE=$RUNNER_TEMP/unpacked/$package/snail-cli" >> "$GITHUB_ENV"
+      - name: Build, package and unpack macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          ./scripts/bundle.sh
+          archive="release-assets/snail-${RELEASE_TAG#v}-${{ matrix.package }}.zip"
+          mkdir -p release-assets "$RUNNER_TEMP/unpacked"
+          ditto -c -k --sequesterRsrc --keepParent dist/Snail.app "$archive"
+          ditto -x -k "$archive" "$RUNNER_TEMP/unpacked"
+          app="$RUNNER_TEMP/unpacked/Snail.app"
+          codesign --verify --deep --strict "$app"
+          test "$(lipo -archs "$app/Contents/MacOS/snail")" = "$(uname -m)"
+          echo "SMOKE_EXECUTABLE=$app/Contents/MacOS/snail" >> "$GITHUB_ENV"
+      - name: Smoke-test the Linux or macOS package
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          root=$(mktemp -d "$RUNNER_TEMP/snail smoke.XXXXXXXX")
+          export SNAIL_CONFIG_DIR="$root/config" SNAIL_CACHE_DIR="$root/cache" SNAIL_LOG_DIR="$root/logs"
+          "$SMOKE_EXECUTABLE" --generate-fixture --messages 100 --events 10
+          "$SMOKE_EXECUTABLE" --bench-store | tee "$root/bench.log"
+          grep -Fx 'store bench (100 messages):' "$root/bench.log"
+      - name: Build, package and smoke-test Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./scripts/package-windows.ps1
+          $zips = @(Get-ChildItem -Path 'dist/snail-*-windows-x86_64.zip' -File)
+          if ($zips.Count -ne 1) { throw 'Expected exactly one Windows package.' }
+          $zip = $zips[0]
+          $root = Join-Path $env:RUNNER_TEMP "Snail smoke $([guid]::NewGuid())"
+          $extracted = Join-Path $root 'unpacked'
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath $extracted
+          $package = Join-Path $extracted $zip.BaseName
+          $expected = @('README-WINDOWS.md', 'snail-cli.exe', 'snail.exe')
+          if (Compare-Object $expected @(Get-ChildItem -LiteralPath $package -Name | Sort-Object)) {
+              throw 'The extracted package did not contain the expected files.'
+          }
+          $env:SNAIL_CONFIG_DIR = Join-Path $root 'profile café/config'
+          $env:SNAIL_CACHE_DIR = Join-Path $root 'profile café/cache'
+          $env:SNAIL_LOG_DIR = Join-Path $root 'profile café/logs'
+          $cli = Join-Path $package 'snail-cli.exe'
+          & $cli --generate-fixture --messages 100 --events 10
+          if ($LASTEXITCODE -ne 0) { throw 'Windows fixture generation failed.' }
+          $bench = & $cli --bench-store
+          $bench | Write-Output
+          if ($LASTEXITCODE -ne 0 -or $bench -notcontains 'store bench (100 messages):') {
+              throw 'The packaged Windows CLI did not reopen the fixture.'
+          }
+          New-Item -ItemType Directory -Path release-assets | Out-Null
+          $version = $env:RELEASE_TAG.Substring(1)
+          Copy-Item -LiteralPath $zip.FullName -Destination "release-assets/snail-$version-windows-x86_64.zip"
+      - name: Upload the tested package
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ matrix.package }}
+          path: release-assets/*
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: package-*
+          path: release-assets
+          merge-multiple: true
+      - name: Publish the release after all packages pass
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        working-directory: release-assets
+        run: |
+          version=${RELEASE_TAG#v}
+          packages=(
+            "snail-$version-linux-x86_64.tar.gz"
+            "snail-$version-macos-arm64.zip"
+            "snail-$version-macos-x86_64.zip"
+            "snail-$version-windows-x86_64.zip"
+          )
+          for package in "${packages[@]}"; do test -s "$package"; done
+          sha256sum "${packages[@]}" > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          cat > "$RUNNER_TEMP/snail-release-notes.md" <<NOTES
+          Download the package for your operating system from **Assets** below.
+
+          | Platform | Package |
+          | --- | --- |
+          | macOS (Apple Silicon) | \`${packages[1]}\` |
+          | macOS (Intel) | \`${packages[2]}\` |
+          | Linux (x86-64) | \`${packages[0]}\` |
+          | Windows (x86-64) | \`${packages[3]}\` |
+
+          Unzip the macOS download and move \`Snail.app\` to Applications. The bundle is ad-hoc signed, not notarized.
+          Extract the Linux archive and run \`./snail\`. A Vulkan driver and compatible desktop libraries are required. The build uses Ubuntu 24.04.
+          Extract the Windows ZIP and open \`snail.exe\`. It is an unsigned portable build, not an installer.
+
+          SHA-256 checksums for all four packages are in \`SHA256SUMS\`.
+          These packages come from commit \`$GITHUB_SHA\`.
+          NOTES
+
+          flags=()
+          if [[ "$version" == *-* ]]; then flags=(--prerelease --latest=false); fi
+          if gh release view "$RELEASE_TAG" --json isDraft > "$RUNNER_TEMP/release.json" 2>/dev/null; then
+            test "$(jq -r .isDraft "$RUNNER_TEMP/release.json")" = true
+            gh release upload "$RELEASE_TAG" "${packages[@]}" SHA256SUMS --clobber
+          else
+            gh release create "$RELEASE_TAG" "${packages[@]}" SHA256SUMS \
+              --verify-tag --draft "${flags[@]}" --title "Snail $version" \
+              --notes-file "$RUNNER_TEMP/snail-release-notes.md"
+          fi
+          gh release view "$RELEASE_TAG" --json assets --jq '.assets[] | select(.size > 0) | .name' | sort > "$RUNNER_TEMP/uploaded.txt"
+          printf '%s\n' "${packages[@]}" SHA256SUMS | sort | diff - "$RUNNER_TEMP/uploaded.txt"
+          gh release edit "$RELEASE_TAG" --draft=false "${flags[@]}"
