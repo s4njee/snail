@@ -88,8 +88,13 @@ jobs:
           install -D -m 644 packaging/linux/dev.snail.app.desktop "$stage/packaging/linux/dev.snail.app.desktop"
           install -D -m 644 packaging/linux/dev.snail.app.png "$stage/packaging/linux/dev.snail.app.png"
           cp BUILDING.md "$stage/README-LINUX.md"
+          install -m 644 LICENSE-MIT LICENSE-APACHE "$stage/"
+          install -Dm 644 -t "$stage/font-licenses" crates/snail/assets/fonts/*.txt
           tar -C "$RUNNER_TEMP/linux-stage" -czf "release-assets/$package.tar.gz" "$package"
           tar -xzf "release-assets/$package.tar.gz" -C "$RUNNER_TEMP/unpacked"
+          for license in LICENSE-MIT LICENSE-APACHE; do
+            cmp "$license" "$RUNNER_TEMP/unpacked/$package/$license"
+          done
           executable="$RUNNER_TEMP/unpacked/$package/snail"
           ldd "$executable" | tee "$RUNNER_TEMP/snail-libraries.txt"
           if grep -q 'not found' "$RUNNER_TEMP/snail-libraries.txt"; then exit 1; fi
@@ -104,6 +109,9 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent dist/Snail.app "$archive"
           ditto -x -k "$archive" "$RUNNER_TEMP/unpacked"
           app="$RUNNER_TEMP/unpacked/Snail.app"
+          for license in LICENSE-MIT LICENSE-APACHE; do
+            cmp "$license" "$app/Contents/Resources/$license"
+          done
           codesign --verify --deep --strict "$app"
           test "$(lipo -archs "$app/Contents/MacOS/snail")" = "$(uname -m)"
           echo "SMOKE_EXECUTABLE=$app/Contents/MacOS/snail" >> "$GITHUB_ENV"
@@ -128,7 +136,7 @@ jobs:
           $extracted = Join-Path $root 'unpacked'
           Expand-Archive -LiteralPath $zip.FullName -DestinationPath $extracted
           $package = Join-Path $extracted $zip.BaseName
-          $expected = @('README-WINDOWS.md', 'snail-cli.exe', 'snail.exe')
+          $expected = @('font-licenses', 'LICENSE-APACHE', 'LICENSE-MIT', 'README-WINDOWS.md', 'snail-cli.exe', 'snail.exe')
           if (Compare-Object $expected @(Get-ChildItem -LiteralPath $package -Name | Sort-Object)) {
               throw 'The extracted package did not contain the expected files.'
           }

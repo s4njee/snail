@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.snail.app</id>
+  <name>Snail</name>
+  <summary>Mail, calendar and feeds in one desktop app</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <description>
+    <p>Snail is a local-first mail, calendar and feeds client for desktop computers.</p>
+  </description>
+  <launchable type="desktop-id">dev.snail.app.desktop</launchable>
+  <url type="homepage">https://github.com/s4njee/snail</url>
+  <content_rating type="oars-1.1" />
+</component>

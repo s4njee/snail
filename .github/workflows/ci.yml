@@ -43,7 +43,7 @@ jobs:
       # fails the job and uploads its reproducer.
       - name: Fuzz pack_read for 2 minutes
         working-directory: fuzz
-        run: cargo fuzz run pack_read -- -max_total_time=120 -rss_limit_mb=2048
+        run: cargo +nightly fuzz run pack_read -- -max_total_time=120 -rss_limit_mb=2048
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
@@ -77,10 +77,22 @@ jobs:
             libasound2-dev libssl-dev libsqlite3-dev libzstd-dev libdbus-1-dev \
             pkg-config cmake clang libclang-dev
 
-      - name: Install Rust (pinned to what built on macOS)
+      - name: Check distribution metadata and update signing
+        if: runner.os == 'Linux'
+        run: ./scripts/test-distribution.sh
+
+      - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.97.1"
+
+      # The Windows runner also builds the release package. Keep debug/test artifacts small.
+      - name: Limit Windows build disk usage
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          'CARGO_PROFILE_DEV_DEBUG=0' >> $env:GITHUB_ENV
+          'CARGO_INCREMENTAL=0' >> $env:GITHUB_ENV
 
       - uses: Swatinem/rust-cache@v2
 
@@ -90,6 +102,55 @@ jobs:
 
       - name: cargo test --workspace
         run: cargo test --workspace --locked
+
+      - name: Build Windows x64 portable ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/package-windows.ps1
+
+      - name: Smoke-test the unpacked Windows build
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $zip = Get-Item -Path 'dist/snail-*-windows-x86_64.zip'
+          if (@($zip).Count -ne 1) { throw 'Expected exactly one Windows package.' }
+          $hash = (Get-FileHash -LiteralPath $zip.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $checksum = (Get-Content -LiteralPath "$($zip.FullName).sha256" -Raw).Trim()
+          if ($checksum -cne "$hash  $($zip.Name)") { throw 'Windows package checksum mismatch.' }
+
+          $root = Join-Path $env:RUNNER_TEMP "Snail smoke $([guid]::NewGuid())"
+          $extracted = Join-Path $root 'unpacked'
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath $extracted
+          $package = Join-Path $extracted $zip.BaseName
+          $cli = Join-Path $package 'snail-cli.exe'
+          $env:SNAIL_CONFIG_DIR = Join-Path $root 'profile café/config'
+          $env:SNAIL_CACHE_DIR = Join-Path $root 'profile café/cache'
+          $env:SNAIL_LOG_DIR = Join-Path $root 'profile café/logs'
+
+          & $cli --generate-fixture --messages 100 --events 10
+          if ($LASTEXITCODE -ne 0) { throw 'Windows fixture generation failed.' }
+          $bench = & $cli --bench-store
+          $bench | Write-Output
+          if ($LASTEXITCODE -ne 0 -or $bench -notcontains 'store bench (100 messages):') {
+            throw 'The packaged CLI did not reopen the expected 100-message fixture.'
+          }
+
+          $expected = @('font-licenses', 'LICENSE-APACHE', 'LICENSE-MIT', 'README-WINDOWS.md', 'snail-cli.exe', 'snail.exe')
+          $actual = @(Get-ChildItem -LiteralPath $package -Force -Name | Sort-Object)
+          if (Compare-Object -ReferenceObject $expected -DifferenceObject $actual) {
+            throw 'Unexpected files in the unpacked Windows package after running the CLI.'
+          }
+
+      - name: Upload Windows portable build
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: snail-windows-x86_64
+          path: |
+            dist/snail-*-windows-x86_64.zip
+            dist/snail-*-windows-x86_64.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
 
   # E4: iCloud-shaped IMAP sync against a real server (Dovecot in Docker with iCloud's folder
   # names), including the kill-mid-sync convergence test E4.23 asks for. Linux only: it needs
@@ -117,6 +178,9 @@ jobs:
 
       - name: cargo test --test imap_dovecot
         run: cargo test -p snail-services --test imap_dovecot --locked -- --ignored --test-threads 4
+
+      - name: Check IMAP and SMTP setup and reconnect over STARTTLS
+        run: scripts/imap-test/run-d2.sh
 
   # The spikes are separate workspaces with their own lockfiles, so they get their own build. They
   # only need to compile here; the interactive verdicts are recorded in spikes/RESULTS.md.

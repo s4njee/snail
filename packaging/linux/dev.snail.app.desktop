@@ -6,6 +6,7 @@ Comment=Mail, calendar and feeds on your own computer
 Icon=dev.snail.app
 Exec=snail %U
 Terminal=false
+MimeType=x-scheme-handler/mailto;message/rfc822;
 Categories=Office;Email;Calendar;
 Keywords=mail;email;calendar;rss;feeds;
 StartupNotify=true

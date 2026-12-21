@@ -30,14 +30,10 @@ Snail is an offline-first desktop app for reading mail, planning your day, and f
 
 ## Downloads
 
-| Platform | Snail 0.1.0 Preview 1 |
-| --- | --- |
-| macOS · Apple Silicon | [Download ZIP](https://github.com/s4njee/snail/releases/download/v0.1.0-preview.1/snail-0.1.0-preview.1-macos-arm64.zip) |
-| macOS · Intel | [Download ZIP](https://github.com/s4njee/snail/releases/download/v0.1.0-preview.1/snail-0.1.0-preview.1-macos-x86_64.zip) |
-| Linux · x86-64 | [Download tar.gz](https://github.com/s4njee/snail/releases/download/v0.1.0-preview.1/snail-0.1.0-preview.1-linux-x86_64.tar.gz) |
-| Windows · x86-64 | [Download portable ZIP](https://github.com/s4njee/snail/releases/download/v0.1.0-preview.1/snail-0.1.0-preview.1-windows-x86_64.zip) |
-
-The macOS app isn’t notarized, and the Windows build is unsigned. Linux requires a working Vulkan driver. See the [release notes](https://github.com/s4njee/snail/releases/tag/v0.1.0-preview.1), [SHA-256 checksums](https://github.com/s4njee/snail/releases/download/v0.1.0-preview.1/SHA256SUMS), or [all releases](https://github.com/s4njee/snail/releases).
+Download a portable preview from [GitHub Releases](https://github.com/s4njee/snail/releases).
+Each release has ZIPs for Apple Silicon, Intel Macs and x86-64 Windows, a tar.gz for x86-64
+Linux, and a SHA-256 checksum file. The macOS bundle is ad-hoc signed and requires manual
+approval on some systems. The Windows ZIP is unsigned. Linux requires a working Vulkan driver.
 
 ## Themes
 
@@ -51,17 +47,31 @@ See the [full Dark and Blackbird comparison](docs/SCREENSHOTS.md#dark-themes) fo
 
 ## What you can do
 
+These features describe Snail 0.1.0 Preview 2.
+
 ### Mail
 
-- **Manage multiple inboxes.** Use individual mailboxes or All Inboxes. Connect Gmail, iCloud, or another compatible IMAP/SMTP provider, then choose which folders to keep offline.
+- **Manage multiple inboxes.** Connect iCloud or a compatible IMAP/SMTP provider with discovery or
+  manual settings. Outlook.com and Microsoft 365 support IMAP and SMTP with a configured Microsoft
+  OAuth client. Gmail in the public preview requires your own Google Desktop OAuth client. Use
+  All Inboxes, manage server folders and choose which folders to keep offline.
 - **Find messages on your terms.** Local search suggests people, subjects, and mailboxes as you type. Use **Search Gmail** or **Search iCloud** when you want to look beyond what’s on the device.
-- **Write now, send later.** Compose with formatting, signatures, and attachments. Schedule a message, use Undo Send, or snooze a conversation until you’re ready to return to it.
+- **Write now, send later.** Compose with formatting, inline images, signatures and attachments.
+  Resume server drafts, use Undo Send, or schedule a message for when Snail is running and online.
+- **Triage and share.** Filter unread, flagged or attached mail. Snooze messages, mute threads,
+  block senders, unsubscribe, or find messages that need a follow-up. Save original messages as
+  EML, print them or export the reader view as PDF.
+- **See who's writing.** Sync Google or iCloud contacts for sender cards and address completion.
+  Choose which incoming folders can notify you and act on supported desktop notifications.
 
 ### Calendar and reminders
 
 - **Choose the right scale.** Month gives you the overview, Week and 3-day show time blocks, and Day puts events and reminders side by side. Agenda lists what’s coming. Timeline shows the gaps in your day and tasks that aren’t scheduled yet.
-- **Bring your own calendars.** Connect Google Calendar or CalDAV, subscribe to an ICS feed, or keep a calendar entirely local.
-- **Capture work quickly.** Type a reminder such as `Review printer proofs tomorrow at 10:30am` in Quick Add, then organize it with projects, labels, or a due date. Reminders stay local unless you link a project to a supported task list.
+- **Bring your own calendars.** Connect Google Calendar or CalDAV, subscribe to an ICS feed, or
+  keep a calendar entirely local. Reply to supported meeting invitations from Mail.
+- **Capture work quickly.** Type a reminder such as `Review printer proofs tomorrow at 10:30am`
+  in Quick Add, then organize it with projects, labels, or a due date. Link a project to Google
+  Tasks or a CalDAV task list, or import reminders from Todoist or a VTODO file.
 
 ### Feeds
 
@@ -109,5 +119,11 @@ cargo test --workspace --locked
 
 - [Platform build prerequisites](BUILDING.md) and [Windows setup](docs/WINDOWS.md)
 - [Mail account setup](docs/MAIL_ACCOUNTS.md) and [local and server search](docs/MAIL_SEARCH.md)
+- [Mail actions](docs/MAIL_ACTIONS.md), [Compose](docs/COMPOSE.md), and [contacts](docs/CONTACTS.md)
 - [Reminder sync and provider support](docs/REMINDER_SYNC.md)
 - [Packaging and distribution](docs/DISTRIBUTION.md)
+
+## Licence
+
+Snail is available under the [MIT licence](LICENSE-MIT) or the
+[Apache License 2.0](LICENSE-APACHE).
