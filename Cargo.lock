@@ -8752,7 +8752,6 @@ dependencies = [
  "roxmltree 0.21.1",
  "rusqlite",
  "rustls-native-certs",
- "rustls-pemfile",
  "serde",
  "serde_json",
  "sha2 0.10.9",

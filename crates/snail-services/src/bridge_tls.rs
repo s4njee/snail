@@ -9,7 +9,10 @@ use tokio_rustls::{
         self, DigitallySignedStruct, Error, SignatureScheme,
         client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
         crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature},
-        pki_types::{CertificateDer, ServerName, UnixTime},
+        pki_types::{
+            CertificateDer, ServerName, UnixTime,
+            pem::{PemObject, SectionKind},
+        },
     },
 };
 
@@ -20,12 +23,11 @@ pub fn certificate(pem: &str) -> Result<CertificateDer<'static>> {
         pem.len() <= 32 * 1024,
         "The Bridge certificate is too large."
     );
-    let mut reader = std::io::Cursor::new(pem);
-    match (
-        rustls_pemfile::read_one(&mut reader)?,
-        rustls_pemfile::read_one(&mut reader)?,
-    ) {
-        (Some(rustls_pemfile::Item::X509Certificate(cert)), None) => Ok(cert),
+    let mut sections = <(SectionKind, Vec<u8>)>::pem_slice_iter(pem.as_bytes());
+    match sections.next().transpose()? {
+        Some((SectionKind::Certificate, cert)) if sections.next().transpose()?.is_none() => {
+            Ok(CertificateDer::from(cert))
+        }
         _ => anyhow::bail!("Export a single public TLS certificate from Proton Mail Bridge."),
     }
 }
@@ -127,5 +129,8 @@ mod tests {
         assert!(
             certificate("-----BEGIN PRIVATE KEY-----\nAQID\n-----END PRIVATE KEY-----").is_err()
         );
+        let pem = "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n";
+        assert_eq!(certificate(pem).unwrap().as_ref(), &[1, 2, 3]);
+        assert!(certificate(&pem.repeat(2)).is_err());
     }
 }
