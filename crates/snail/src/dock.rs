@@ -26,8 +26,8 @@ pub fn combined_count(mail: i64, feeds: Option<i64>, reminders: Option<i64>) -> 
 pub fn attach(window: &gpui_kit::Window) {
     #[cfg(target_os = "windows")]
     {
-        use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
-        if let Ok(handle) = window.window_handle()
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(handle) = HasWindowHandle::window_handle(window)
             && let RawWindowHandle::Win32(handle) = handle.as_raw()
         {
             platform::attach(handle.hwnd.get());
