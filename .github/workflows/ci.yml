@@ -43,7 +43,7 @@ jobs:
       # fails the job and uploads its reproducer.
       - name: Fuzz pack_read for 2 minutes
         working-directory: fuzz
-        run: cargo +nightly fuzz run pack_read -- -max_total_time=120 -rss_limit_mb=2048
+        run: cargo +nightly fuzz run --target x86_64-unknown-linux-gnu pack_read -- -max_total_time=120 -rss_limit_mb=2048
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

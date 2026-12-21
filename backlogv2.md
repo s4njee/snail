@@ -113,6 +113,18 @@ which is most of `backlog-prod.md`, exists only as uncommitted files on one mach
 - [ ] **S0.5 — Cut Preview 2** from the landed tree, and bring the README's feature list in line
       with what that build does.
 
+### Preview 2 test record
+
+`cargo test --workspace --locked` on 2026-12-21, with Rust 1.97.1.
+
+| Platform | Passed | Failed | Ignored |
+|---|---:|---:|---:|
+| Linux x86-64 (CachyOS) | 729 | 0 | 32 |
+
+On Linux, the opt-in Dovecot suite passed all 25 tests, and the disposable IMAP/SMTP setup
+test and live feed check each passed. See [test commands](BUILDING.md#tests) for those suites,
+the live CalDAV probe, audio playback and large-store benchmarks.
+
 ## S1 — Install and run · **P0**
 
 - [ ] **S1.1 — Signed packages (D1.1).** The scripts exist. Outstanding: the first Developer ID
