@@ -133,10 +133,31 @@ impl Store {
                 lookup(self)?.flatten()
             }
         };
-        match key {
-            Some(key) => self.newsletter(&key),
-            None => Ok(None),
-        }
+        let Some(key) = key else {
+            return Ok(None);
+        };
+        let Some(mut summary) = self.newsletter(&key)? else {
+            return Ok(None);
+        };
+        // The issue being read supplies the unsubscribe address/token. Another issue with the
+        // same List-ID might have been delivered to a different account.
+        let headers = self.with_db(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT unsubscribe,one_click FROM message_list WHERE message_id=?1",
+                    [message_id],
+                    |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, bool>(1)?)),
+                )
+                .optional()?)
+        })?;
+        let Some((targets, one_click)) = headers else {
+            return Ok(None);
+        };
+        summary.unsubscribe = targets
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+        summary.one_click = one_click;
+        Ok(Some(summary))
     }
 
     /// A newsletter by its list key.
@@ -242,7 +263,8 @@ impl Store {
                     break;
                 };
                 let done = (batch.len() as u32) < MIRROR_BATCH;
-                let items: Vec<NewFeedItem> = batch.iter().map(|issue| self.issue_item(issue)).collect();
+                let items: Vec<NewFeedItem> =
+                    batch.iter().map(|issue| self.issue_item(issue)).collect();
                 let applied = self.apply_feed_items(feed_id, &items, now)?;
                 total.new_items += applied.new_items;
                 self.transaction(|tx| {
@@ -324,7 +346,10 @@ impl Store {
                 restored += 1;
             }
             self.with_db(|conn| {
-                conn.execute("UPDATE feed_item SET mail_op = NULL WHERE id = ?1", [item_id])?;
+                conn.execute(
+                    "UPDATE feed_item SET mail_op = NULL WHERE id = ?1",
+                    [item_id],
+                )?;
                 Ok(())
             })?;
         }
@@ -402,7 +427,10 @@ impl Store {
             .or_else(|| issue.preview.as_deref().map(text_to_html));
         NewFeedItem {
             key: issue_key(issue.id),
-            title: issue.subject.clone().filter(|subject| !subject.trim().is_empty()),
+            title: issue
+                .subject
+                .clone()
+                .filter(|subject| !subject.trim().is_empty()),
             author: issue.from_name.clone(),
             link: None,
             published: issue.date,
@@ -494,9 +522,38 @@ mod tests {
     }
 
     #[test]
+    fn unsubscribe_targets_are_from_the_issue_being_read() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .insert_account("gmail", "first@example.com", None, 0)
+            .unwrap();
+        let other = store
+            .insert_account("imap", "second@example.com", None, 0)
+            .unwrap();
+        let first = store.ensure_mailbox(1, "Inbox", "inbox").unwrap();
+        let second = store.ensure_mailbox(other, "Inbox", "inbox").unwrap();
+        let old = issue(&store, first, 1, false);
+        let newer = store.insert_message(&NewMessage {
+            account_id: other, mailbox_id: Some(second), date: Some(NOW),
+            raw_hash: Some(store.cache().put(b"From: Jane <jane@notes.test>\r\nList-Id: Jane's Notes <notes.test>\r\nList-Unsubscribe: <mailto:leave-second@notes.test>\r\n\r\nHi").unwrap()),
+            ..Default::default()
+        }).unwrap();
+        store.index_mail_lists(100).unwrap();
+        let old = store.newsletter_for_message(old).unwrap().unwrap();
+        let newer = store.newsletter_for_message(newer).unwrap().unwrap();
+        assert_eq!(old.unsubscribe, ["https://notes.test/u"]);
+        assert!(old.one_click);
+        assert_eq!(newer.unsubscribe, ["mailto:leave-second@notes.test"]);
+        assert!(!newer.one_click);
+        assert_eq!(newer.messages, 2);
+    }
+
+    #[test]
     fn a_newsletter_reads_in_feeds_archives_from_the_inbox_and_undo_puts_it_back() {
         let store = Store::open_in_memory().unwrap();
-        store.insert_account("gmail", "me@example.com", None, 0).unwrap();
+        store
+            .insert_account("gmail", "me@example.com", None, 0)
+            .unwrap();
         let inbox = store.ensure_mailbox(1, "Inbox", "inbox").unwrap();
         store.ensure_mailbox(1, "Archive", "archive").unwrap();
         let first = issue(&store, inbox, 1, false);
@@ -512,7 +569,11 @@ mod tests {
         // Opening a message classifies it ahead of the background pass.
         assert!(store.newsletter_for_message(first).unwrap().is_some());
         assert_eq!(store.index_mail_lists(100).unwrap(), 1);
-        assert_eq!(store.index_mail_lists(100).unwrap(), 0, "each message is looked at once");
+        assert_eq!(
+            store.index_mail_lists(100).unwrap(),
+            0,
+            "each message is looked at once"
+        );
         assert!(store.newsletter_for_message(personal).unwrap().is_none());
         let letter = store.newsletter_for_message(first).unwrap().unwrap();
         assert_eq!(letter.name, "Jane's Notes");
@@ -520,13 +581,28 @@ mod tests {
         assert!(letter.one_click);
         assert_eq!(letter.feed_id, None);
 
-        let feed = store.create_mail_feed(&letter.key, &letter.name, None, NOW).unwrap();
-        assert_eq!(store.create_mail_feed(&letter.key, "again", None, NOW).unwrap(), feed);
+        let feed = store
+            .create_mail_feed(&letter.key, &letter.name, None, NOW)
+            .unwrap();
+        assert_eq!(
+            store
+                .create_mail_feed(&letter.key, "again", None, NOW)
+                .unwrap(),
+            feed
+        );
         // Never fetched over HTTP.
         assert!(store.due_feeds(NOW + 1, 10).unwrap().is_empty());
         let sync = store.sync_mail_feeds(NOW).unwrap();
-        assert_eq!(sync, MailFeedSync { new_items: 1, archived: 0 });
-        let items = store.feed_items(&FeedItemQuery::new(FeedScope::Feed(feed)), 10).unwrap();
+        assert_eq!(
+            sync,
+            MailFeedSync {
+                new_items: 1,
+                archived: 0
+            }
+        );
+        let items = store
+            .feed_items(&FeedItemQuery::new(FeedScope::Feed(feed)), 10)
+            .unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].title.as_deref(), Some("Issue 1"));
         assert!(items[0].read, "read in Mail, read in Feeds");
@@ -539,10 +615,19 @@ mod tests {
         let second = issue(&store, inbox, 2, true);
         store.index_mail_lists(100).unwrap();
         let sync = store.sync_mail_feeds(NOW + 1).unwrap();
-        assert_eq!(sync, MailFeedSync { new_items: 1, archived: 1 });
+        assert_eq!(
+            sync,
+            MailFeedSync {
+                new_items: 1,
+                archived: 1
+            }
+        );
         assert_eq!(kind_of(&store, second), "archive");
         assert_eq!(kind_of(&store, personal), "inbox");
-        assert_eq!(store.sync_mail_feeds(NOW + 2).unwrap(), MailFeedSync::default());
+        assert_eq!(
+            store.sync_mail_feeds(NOW + 2).unwrap(),
+            MailFeedSync::default()
+        );
 
         // Undo puts both back.
         assert_eq!(store.restore_mail_archives(feed, NOW + 3).unwrap(), 2);

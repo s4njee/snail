@@ -111,10 +111,13 @@ pub fn connect(
             error.context("Snail couldn't find calendars at that address")
         }
     })?;
-    ensure!(
-        !batch.calendars.is_empty(),
-        "The server answered, but has no calendars for this user."
-    );
+    if batch.calendars.is_empty() {
+        use snail_core::reminder_sync::TaskProvider;
+        ensure!(
+            !client.lists()?.is_empty(),
+            "The server answered, but has no calendars or writable task lists for this user."
+        );
+    }
 
     let address = account_address(&server, username)?;
     let store = accounts.store();

@@ -9,18 +9,98 @@ use snail_core::archive::pack::PackCodec;
 use snail_core::paths::Paths;
 use snail_core::settings::SettingsStore;
 use snail_core::store::OfflineHistory;
+use snail_ui::theme::Tint;
 
-use crate::style::{self, ThemePref};
+use crate::style::{self, ThemePref, XcaliburLook};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Section {
     #[serde(default)]
     mode: ThemePref,
+    /// Xcalibur's accent (E27), written `"#rrggbb"` as xxplorer writes it; absent for its own blue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    accent: Option<String>,
+    /// Xcalibur's background tint, by xxplorer's token; absent for the theme's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tint: Option<String>,
+}
+
+impl Section {
+    fn new(mode: ThemePref, look: XcaliburLook) -> Self {
+        Self {
+            mode,
+            accent: look
+                .accent
+                .map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}")),
+            tint: (look.tint != Tint::Theme).then(|| look.tint.token().to_string()),
+        }
+    }
+
+    fn look(&self) -> XcaliburLook {
+        XcaliburLook {
+            accent: self.accent.as_deref().and_then(parse_hex),
+            tint: self
+                .tint
+                .as_deref()
+                .and_then(Tint::from_token)
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// `#rrggbb` (or `rrggbb`) as a colour.
+fn parse_hex(text: &str) -> Option<[u8; 3]> {
+    let hex = text.trim().trim_start_matches('#');
+    if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let byte = |at: usize| u8::from_str_radix(&hex[at..at + 2], 16).ok();
+    Some([byte(0)?, byte(2)?, byte(4)?])
 }
 
 /// The settings store, remembered so a later save needs no plumbing.
 struct ThemeSettings(SettingsStore);
 impl Global for ThemeSettings {}
+
+/// A small set of unassigned chords avoids shadowing other app commands or text editing.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickAddShortcut {
+    #[default]
+    T,
+    J,
+    Y,
+}
+
+impl QuickAddShortcut {
+    pub const ALL: [Self; 3] = [Self::T, Self::J, Self::Y];
+
+    pub fn binding(self) -> &'static str {
+        match self {
+            Self::T => "cmd-shift-t",
+            Self::J => "cmd-shift-j",
+            Self::Y => "cmd-shift-y",
+        }
+    }
+}
+
+impl Global for QuickAddShortcut {}
+
+pub fn quick_add_shortcut(cx: &App) -> QuickAddShortcut {
+    *cx.global::<QuickAddShortcut>()
+}
+
+pub fn set_quick_add_shortcut(value: QuickAddShortcut, cx: &mut App) {
+    if value == quick_add_shortcut(cx) {
+        return;
+    }
+    let store = cx.global::<ThemeSettings>().0.clone();
+    if let Err(error) = store.save("quick_add_shortcut", &value) {
+        log::warn!("could not save quick add shortcut: {error:#}");
+    }
+    cx.set_global(value);
+    crate::commands::rebind_quick_add(cx);
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct ReaderSection {
@@ -94,6 +174,167 @@ impl Default for FeedsSettings {
     }
 }
 
+/// The first day of the week (backlog-calendar C2.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WeekStart {
+    #[default]
+    Sunday,
+    Monday,
+    Saturday,
+}
+
+impl WeekStart {
+    pub const ALL: [Self; 3] = [Self::Sunday, Self::Monday, Self::Saturday];
+
+    pub fn weekday(self) -> chrono::Weekday {
+        match self {
+            Self::Sunday => chrono::Weekday::Sun,
+            Self::Monday => chrono::Weekday::Mon,
+            Self::Saturday => chrono::Weekday::Sat,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sunday => "Sunday",
+            Self::Monday => "Monday",
+            Self::Saturday => "Saturday",
+        }
+    }
+}
+
+/// Calendar settings (C2.4, C2.5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CalendarSettings {
+    pub week_start: WeekStart,
+    pub week_numbers: bool,
+    /// Working hours, minutes after midnight; Week, 3-day and Day shade outside them.
+    pub work_start: u16,
+    pub work_end: u16,
+    /// A new event's length, in minutes.
+    pub default_minutes: u32,
+    /// The alert a new timed event starts with, in minutes before; `None` is no alert.
+    pub timed_alert: Option<i64>,
+    /// The alert a new all-day event starts with: minutes after midnight on the day when
+    /// zero or more, or minutes before midnight (the evening before) when negative.
+    pub all_day_alert: Option<i64>,
+    pub show_declined: bool,
+    /// A pinned time zone; `None` follows the system.
+    pub timezone: Option<String>,
+    /// A second time column in Week, 3-day and Day (C2.5).
+    pub second_timezone: Option<String>,
+    pub reminders_in_month: bool,
+    pub reminders_in_week: bool,
+    pub reminders_in_day: bool,
+    /// Keep every completed occurrence unless the user chooses a one-year history.
+    pub prune_reminder_history: bool,
+    pub timeline_start: u16,
+    pub timeline_end: u16,
+    pub timeline_anchors: bool,
+    pub today_opens_timeline: bool,
+    pub plan_my_day: bool,
+    pub plan_day_notification: bool,
+    pub timeline_mail: bool,
+    pub morning_summary: bool,
+    pub morning_summary_minute: u16,
+    pub next_up: bool,
+    pub reminders_in_badge: bool,
+}
+
+impl Default for CalendarSettings {
+    fn default() -> Self {
+        Self {
+            week_start: WeekStart::Sunday,
+            week_numbers: false,
+            work_start: 9 * 60,
+            work_end: 17 * 60,
+            default_minutes: 60,
+            timed_alert: Some(10),
+            all_day_alert: None,
+            show_declined: true,
+            timezone: None,
+            second_timezone: None,
+            reminders_in_month: true,
+            reminders_in_week: true,
+            reminders_in_day: true,
+            prune_reminder_history: false,
+            timeline_start: 7 * 60,
+            timeline_end: 22 * 60 + 30,
+            timeline_anchors: true,
+            today_opens_timeline: false,
+            plan_my_day: false,
+            plan_day_notification: false,
+            timeline_mail: false,
+            morning_summary: false,
+            morning_summary_minute: 8 * 60,
+            next_up: false,
+            reminders_in_badge: false,
+        }
+    }
+}
+
+impl CalendarSettings {
+    /// The alerts a new event starts with.
+    pub fn default_alerts(&self, all_day: bool) -> Vec<snail_core::store::ReminderKind> {
+        use snail_core::store::ReminderKind;
+        if all_day {
+            match self.all_day_alert {
+                Some(minute) if minute >= 0 => vec![ReminderKind::SameDayMinute(minute as u16)],
+                Some(before) => vec![ReminderKind::MinutesBefore(-before)],
+                None => Vec::new(),
+            }
+        } else {
+            self.timed_alert
+                .map(|minutes| vec![ReminderKind::MinutesBefore(minutes)])
+                .unwrap_or_default()
+        }
+    }
+}
+
+/// The Calendar settings, kept live: the calendar observes this to redraw and reload.
+pub struct CalendarPrefs(pub CalendarSettings);
+impl Global for CalendarPrefs {}
+
+pub fn calendar(cx: &App) -> CalendarSettings {
+    cx.global::<CalendarPrefs>().0.clone()
+}
+
+/// Save and apply at once.
+pub fn set_calendar(value: CalendarSettings, cx: &mut App) {
+    let store = cx.global::<ThemeSettings>().0.clone();
+    if let Err(error) = store.save("calendar", &value) {
+        log::warn!("could not save calendar settings: {error}");
+    }
+    snail_ui::calendar::set_week_start(value.week_start.weekday());
+    cx.set_global(CalendarPrefs(value));
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct SystemIntegration {
+    default_mail_offered: bool,
+}
+
+pub fn default_mail_offer(cx: &App) -> bool {
+    !cx.global::<ThemeSettings>()
+        .0
+        .load::<SystemIntegration>("system-integration")
+        .default_mail_offered
+}
+
+pub fn dismiss_default_mail_offer(cx: &App) {
+    let store = &cx.global::<ThemeSettings>().0;
+    if let Err(error) = store.save(
+        "system-integration",
+        &SystemIntegration {
+            default_mail_offered: true,
+        },
+    ) {
+        log::warn!("Could not save the default mail choice: {error:#}");
+    }
+}
+
 /// The Feeds settings, read once and kept live, since views ask on every render.
 struct FeedsState(FeedsSettings);
 impl Global for FeedsState {}
@@ -113,8 +354,13 @@ pub fn load(paths: &Paths) -> ThemePref {
 }
 
 pub fn install(store: SettingsStore, pref: ThemePref, cx: &mut App) {
+    cx.set_global(store.load::<QuickAddShortcut>("quick_add_shortcut"));
+    let calendar: CalendarSettings = store.load("calendar");
+    snail_ui::calendar::set_week_start(calendar.week_start.weekday());
+    cx.set_global(CalendarPrefs(calendar));
     cx.set_global(ExperimentalState(store.load("experimental")));
     cx.set_global(FeedsState(store.load("feeds")));
+    style::set_xcalibur_look(store.load::<Section>("theme").look(), cx);
     cx.set_global(ThemeSettings(store));
     cx.set_global(ThemeState { pref });
     style::apply(pref, cx);
@@ -127,11 +373,23 @@ pub fn pref(cx: &App) -> ThemePref {
 /// Change the preference: persist it, then apply it live.
 pub fn set(pref: ThemePref, cx: &mut App) {
     cx.global_mut::<ThemeState>().pref = pref;
+    save_theme(cx);
+    style::apply(pref, cx);
+}
+
+/// Change Xcalibur's accent or tint: persist it, then repaint if Xcalibur is showing.
+pub fn set_xcalibur_look(look: XcaliburLook, cx: &mut App) {
+    style::set_xcalibur_look(look, cx);
+    save_theme(cx);
+    style::apply(pref(cx), cx);
+}
+
+fn save_theme(cx: &App) {
+    let section = Section::new(pref(cx), style::xcalibur_look(cx));
     let store = cx.global::<ThemeSettings>().0.clone();
-    if let Err(error) = store.save("theme", &Section { mode: pref }) {
+    if let Err(error) = store.save("theme", &section) {
         log::warn!("could not save the theme preference: {error}");
     }
-    style::apply(pref, cx);
 }
 
 /// Whether "browse mail by month" (E21, experimental) is switched on. Off by default.
@@ -615,9 +873,34 @@ pub fn allow_images_from(sender: &str, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::{
-        OfflineHistory, OfflineHistorySection, ReaderSection, StorageCodec, StorageSettings,
-        offline_history_in, sender_key,
+        OfflineHistory, OfflineHistorySection, ReaderSection, Section, StorageCodec,
+        StorageSettings, offline_history_in, sender_key,
     };
+    use crate::style::{ThemePref, XcaliburLook};
+    use snail_ui::theme::Tint;
+
+    #[test]
+    fn xcaliburs_accent_and_tint_round_trip_as_xxplorer_writes_them() {
+        let look = XcaliburLook {
+            accent: Some([0xe5, 0x48, 0x4d]),
+            tint: Tint::Teal,
+        };
+        let json = serde_json::to_string(&Section::new(ThemePref::Xcalibur, look)).unwrap();
+        assert_eq!(
+            json,
+            r##"{"mode":"xcalibur","accent":"#e5484d","tint":"teal"}"##
+        );
+        let section: Section = serde_json::from_str(&json).unwrap();
+        assert_eq!((section.mode, section.look()), (ThemePref::Xcalibur, look));
+        // Files from before E27, and the theme's own look, carry neither.
+        let old: Section = serde_json::from_str(r#"{"mode":"dark"}"#).unwrap();
+        assert_eq!(old.look(), XcaliburLook::default());
+        let own = Section::new(ThemePref::Dark, XcaliburLook::default());
+        assert_eq!(serde_json::to_string(&own).unwrap(), r#"{"mode":"dark"}"#);
+        // A colour that is not one is the theme's own.
+        let bad: Section = serde_json::from_str(r##"{"accent":"#e548","tint":"plaid"}"##).unwrap();
+        assert_eq!(bad.look(), XcaliburLook::default());
+    }
 
     #[test]
     fn sender_keys_are_case_insensitive_and_trimmed() {

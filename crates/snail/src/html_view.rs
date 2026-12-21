@@ -107,7 +107,10 @@ pub fn register_web_font(bytes: Vec<u8>, cx: &App) -> bool {
     if registered.contains(&key) {
         return true;
     }
-    match cx.text_system().add_fonts(vec![std::borrow::Cow::Owned(bytes)]) {
+    match cx
+        .text_system()
+        .add_fonts(vec![std::borrow::Cow::Owned(bytes)])
+    {
         Ok(()) => {
             registered.insert(key);
             true
@@ -239,6 +242,10 @@ impl HtmlView {
         self.selection.clone()
     }
 
+    pub fn fragments(&self) -> &[Fragment] {
+        &self.fragments
+    }
+
     /// The width this view was laid out at, so a relayout can be skipped when it is unchanged.
     pub fn width(&self) -> f32 {
         self.width
@@ -360,7 +367,9 @@ pub fn has_quoted_content(document: &SanitizedDocument) -> bool {
 /// Write only the already-sanitized, network-inert document for the browser escape hatch.
 pub fn browser_file(document: &SanitizedDocument) -> std::io::Result<PathBuf> {
     let body = format!(
-        "<!doctype html><meta charset=\"utf-8\"><style>{}</style>{}",
+        "<!doctype html><meta charset=\"utf-8\"><meta name=\"referrer\" content=\"no-referrer\">\
+         <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">\
+         <style>{}</style>{}",
         document.stylesheet, document.html
     );
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -372,22 +381,137 @@ pub fn browser_file(document: &SanitizedDocument) -> std::io::Result<PathBuf> {
 
 /// Paint only fragments intersecting the viewport (plus overscan) while retaining a full-height
 /// document box so the native scroll container keeps correct geometry (E6.7).
-pub fn paint(
+/// The reading pane keeps the destination outside the scrollable message so it is not obscured
+/// by the link itself or clipped when the message scrolls.
+pub fn paint_mail(
     view: &HtmlView,
     images: &Images,
     visible_top: f32,
     visible_height: f32,
+    status: &Entity<LinkStatus>,
+    plain: Option<&snail_ui::theme::Theme>,
 ) -> AnyElement {
-    // Email is authored for white paper; give the document its own ground so a dark app theme
-    // does not turn every message black.
+    let ink = plain
+        .map(|palette| crate::style::color(palette.colors.ink))
+        .unwrap_or_else(|| rgb(0x202020).into());
+    let colors = plain.map(|palette| (ink, crate::style::color(palette.colors.accent_text)));
     paint_on(
         view,
         images,
         visible_top,
         visible_height,
-        Some(rgb(0xffffff).into()),
-        rgb(0x202020).into(),
+        plain.is_none().then(|| rgb(0xffffff).into()),
+        ink,
+        Some(status),
+        colors,
     )
+}
+
+#[derive(Default)]
+pub struct LinkStatus {
+    hovered: Option<(usize, SharedString)>,
+}
+
+impl LinkStatus {
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        if self.hovered.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn hover(&mut self, index: usize, target: &str, inside: bool, cx: &mut Context<Self>) {
+        if inside {
+            let Ok(url) = url::Url::parse(target) else {
+                self.clear(cx);
+                return;
+            };
+            if !matches!(url.scheme(), "http" | "https" | "mailto") {
+                self.clear(cx);
+                return;
+            }
+            let display = SharedString::from(url.to_string());
+            if self.hovered.as_ref() != Some(&(index, display.clone())) {
+                self.hovered = Some((index, display));
+                cx.notify();
+            }
+        } else if self
+            .hovered
+            .as_ref()
+            .is_some_and(|(hovered, _)| *hovered == index)
+        {
+            self.clear(cx);
+        }
+    }
+}
+
+impl Render for LinkStatus {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = crate::style::palette(cx);
+        div()
+            .absolute()
+            .bottom(px(6.))
+            .left(px(8.))
+            .right(px(8.))
+            .when_some(self.hovered.as_ref(), |this, (_, target)| {
+                this.px_2()
+                    .py_1()
+                    .rounded(px(palette.radii.control))
+                    .border_1()
+                    .border_color(crate::style::color(palette.colors.border_strong))
+                    .bg(crate::style::color(palette.colors.chrome))
+                    .child(
+                        crate::style::text(
+                            target.clone(),
+                            snail_ui::text::TextRole::ReadingMeta,
+                            cx,
+                        )
+                        .truncate(),
+                    )
+            })
+    }
+}
+
+pub fn privacy_notes(
+    document: Option<&SanitizedDocument>,
+    warning: Option<&snail_core::privacy::SenderWarning>,
+    cx: &App,
+) -> Div {
+    let palette = crate::style::palette(cx);
+    let tracking = document.and_then(|doc| {
+        let mut notes = Vec::new();
+        if doc.blocked_trackers > 0 {
+            let count = doc.blocked_trackers;
+            notes.push(format!(
+                "{count} {} blocked",
+                if count == 1 { "tracker" } else { "trackers" }
+            ));
+        }
+        if doc.removed_link_parameters > 0 {
+            let count = doc.removed_link_parameters;
+            notes.push(format!(
+                "{count} tracking {} removed",
+                if count == 1 {
+                    "parameter"
+                } else {
+                    "parameters"
+                }
+            ));
+        }
+        (!notes.is_empty()).then(|| notes.join(" · "))
+    });
+    div().flex().flex_col().gap_1()
+        .when_some(tracking,|this,label|this.child(
+            crate::style::text(label,snail_ui::text::TextRole::ReadingMeta,cx)))
+        .when_some(warning,|this,report| {
+            let spf=report.spf.unwrap_or("not reported");
+            let dkim=if report.dkim.is_empty() {"not reported".into()} else {report.dkim.join(", ")};
+            this.child(div().border_l(px(2.)).border_color(crate::style::color(palette.colors.danger))
+                .pl_2().py_1()
+                .child(crate::style::text(format!("Gmail reported a sender authentication failure for {}.",report.domain),
+                    snail_ui::text::TextRole::ButtonLabel,cx))
+                .child(crate::style::text(format!("DMARC failed · SPF {spf} · DKIM {dkim}. Forwarding can also cause a failure."),
+                    snail_ui::text::TextRole::ReadingMeta,cx)))
+        })
 }
 
 /// Paint on the app's own ground, after `HtmlView::adopt_colors`: for documents written without
@@ -402,7 +526,16 @@ pub fn paint_themed(
         .adopted
         .map(|colors| rgba(to_u32(colors.text)).into())
         .unwrap_or_else(|| rgb(0x202020).into());
-    paint_on(view, images, visible_top, visible_height, None, text)
+    paint_on(
+        view,
+        images,
+        visible_top,
+        visible_height,
+        None,
+        text,
+        None,
+        None,
+    )
 }
 
 fn paint_on(
@@ -412,6 +545,8 @@ fn paint_on(
     visible_height: f32,
     ground: Option<gpui::Hsla>,
     text: gpui::Hsla,
+    status: Option<&Entity<LinkStatus>>,
+    text_colors: Option<(Hsla, Hsla)>,
 ) -> AnyElement {
     let overscan = 320.0;
     let min_y = (visible_top - overscan).max(0.0);
@@ -427,8 +562,16 @@ fn paint_on(
                 .iter()
                 .enumerate()
                 .filter_map(|(index, fragment)| {
-                    fragment_intersects(fragment, min_y, max_y)
-                        .then(|| paint_fragment(index, fragment, images, &view.selection))
+                    fragment_intersects(fragment, min_y, max_y).then(|| {
+                        paint_fragment(
+                            index,
+                            fragment,
+                            images,
+                            &view.selection,
+                            status,
+                            text_colors,
+                        )
+                    })
                 }),
         )
         .into_any_element()
@@ -449,6 +592,8 @@ fn paint_fragment(
     fragment: &Fragment,
     images: &Images,
     selection: &gpui_kit::base::TextSelectionHandle,
+    status: Option<&Entity<LinkStatus>>,
+    text_colors: Option<(Hsla, Hsla)>,
 ) -> AnyElement {
     match fragment {
         Fragment::Rect {
@@ -516,6 +661,9 @@ fn paint_fragment(
                 .family
                 .clone()
                 .unwrap_or_else(|| DEFAULT_FONT_FAMILY.into());
+            let color = text_colors
+                .map(|(ink, link)| if href.is_some() { link } else { ink })
+                .unwrap_or_else(|| rgba(to_u32(*color)).into());
             if let Some(href) = href {
                 let target = href.clone();
                 let tooltip = target.clone();
@@ -526,13 +674,22 @@ fn paint_fragment(
                     .top(px(*y))
                     .font_family(family)
                     .text_size(px(font.size))
-                    .text_color(rgba(to_u32(*color)))
+                    .text_color(color)
                     .font_weight(weight)
                     .line_height(px(line))
                     .when(*strike, |this| this.line_through())
                     .when(font.italic, |this| this.italic())
                     .href(target.clone())
-                    .tooltip(move |window, cx| link_tooltip(&tooltip, window, cx))
+                    .when_some(status.cloned(), |this, status| {
+                        let target = target.clone();
+                        this.on_hover(move |inside, _, cx| {
+                            status
+                                .update(cx, |status, cx| status.hover(index, &target, *inside, cx))
+                        })
+                    })
+                    .when(status.is_none(), |this| {
+                        this.tooltip(move |window, cx| link_tooltip(&tooltip, window, cx))
+                    })
                     .open_with(move |href, _, window, cx| {
                         open_link(visible.clone(), href.to_string(), window, cx)
                     })
@@ -545,7 +702,7 @@ fn paint_fragment(
                     .top(px(*y))
                     .font_family(family)
                     .text_size(px(font.size))
-                    .text_color(rgba(to_u32(*color)))
+                    .text_color(color)
                     .font_weight(weight)
                     .line_height(px(line))
                     .when(*strike, |this| this.line_through())
@@ -622,7 +779,17 @@ fn paint_fragment(
                     let target = target.clone();
                     frame
                         .cursor_pointer()
-                        .tooltip(move |window, cx| link_tooltip(&tooltip, window, cx))
+                        .when_some(status.cloned(), |this, status| {
+                            let target = target.clone();
+                            this.on_hover(move |inside, _, cx| {
+                                status.update(cx, |status, cx| {
+                                    status.hover(index, &target, *inside, cx)
+                                })
+                            })
+                        })
+                        .when(status.is_none(), |this| {
+                            this.tooltip(move |window, cx| link_tooltip(&tooltip, window, cx))
+                        })
                         .on_click(move |_, window, cx| {
                             // No visible text to disagree with the target, so nothing to confirm.
                             open_link(String::new(), target.clone(), window, cx)
@@ -648,7 +815,8 @@ fn link_tooltip(target: &str, window: &mut Window, cx: &mut App) -> AnyView {
 /// About Apple Mail's link-tooltip width.
 const LINK_TOOLTIP_WIDTH: f32 = 420.0;
 
-fn open_link(visible: String, target: String, window: &mut Window, cx: &mut App) {
+pub fn open_link(visible: String, target: String, window: &mut Window, cx: &mut App) {
+    let (target, _) = snail_core::privacy::clean_link(&target);
     if !matches!(
         target.to_ascii_lowercase().split(':').next(),
         Some("http" | "https" | "mailto")
@@ -679,24 +847,7 @@ fn open_link(visible: String, target: String, window: &mut Window, cx: &mut App)
 }
 
 fn link_needs_confirmation(visible: &str, target: &str) -> bool {
-    fn host(value: &str) -> Option<String> {
-        let lower = value.trim().to_ascii_lowercase();
-        let rest = lower
-            .strip_prefix("https://")
-            .or_else(|| lower.strip_prefix("http://"))
-            .or_else(|| lower.strip_prefix("www."))?;
-        Some(
-            rest.split(['/', ':', '?', '#'])
-                .next()
-                .unwrap_or("")
-                .trim_start_matches("www.")
-                .to_string(),
-        )
-    }
-    match (host(visible), host(target)) {
-        (Some(visible), Some(target)) => !visible.is_empty() && visible != target,
-        _ => false,
-    }
+    snail_core::privacy::link_needs_confirmation(visible, target)
 }
 
 fn to_u32(color: [u8; 4]) -> u32 {
@@ -1566,7 +1717,11 @@ mod tests {
     fn klaviyo_sections_render_with_their_images() {
         let html = include_str!("../tests/fixtures/e6-regressions/klaviyo-product-grid.html");
         let document = prepare_document(html);
-        assert_eq!(document.remote_resources.len(), 3, "three images, no stylesheet");
+        assert_eq!(
+            document.remote_resources.len(),
+            3,
+            "three images, no stylesheet"
+        );
         let nodes = parse_to_dom(&document, &Images::default(), true);
         let out = layout::layout(&nodes, 640.0, &FakeMeasure);
         let images: Vec<layout::Rect> = out
@@ -1678,7 +1833,10 @@ mod tests {
         assert!((dot_x - (us_x + FakeMeasure.width("us", &us_font))).abs() < 0.01);
         let (_, label_y, label_font, _) = word("CONFIRM").expect("label");
         let label_middle = label_y + layout::line_height(&label_font) / 2.0;
-        assert!((label_middle - (button.y + 24.0)).abs() < 0.5, "label centred");
+        assert!(
+            (label_middle - (button.y + 24.0)).abs() < 0.5,
+            "label centred"
+        );
         let (_, _, body_font, _) = word("If").expect("body text");
         assert!(
             body_font

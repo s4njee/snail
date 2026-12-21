@@ -7,7 +7,9 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use snail_ui::text::{self, Family, TextColor, TextRole};
-use snail_ui::theme::{self, Color, Mode, ThemeId};
+use std::sync::{Mutex, PoisonError};
+
+use snail_ui::theme::{self, Color, Mode, ThemeId, Tint};
 
 /// The user's theme choice (plan.md E1.12). `System` follows the OS; Blackbird (E22) is a dark
 /// theme of its own, so it does not follow the OS.
@@ -20,16 +22,19 @@ pub enum ThemePref {
     Blackbird,
     #[serde(rename = "blackbird-light")]
     BlackbirdLight,
+    /// The xcalibur suite's Dark, as xxplorer paints it (E27).
+    Xcalibur,
 }
 
 impl ThemePref {
     /// The order Settings lists them in and Cycle appearance steps through them.
-    pub const ALL: [ThemePref; 5] = [
+    pub const ALL: [ThemePref; 6] = [
         ThemePref::System,
         ThemePref::Light,
         ThemePref::Dark,
         ThemePref::Blackbird,
         ThemePref::BlackbirdLight,
+        ThemePref::Xcalibur,
     ];
 
     pub fn label(self) -> &'static str {
@@ -39,6 +44,7 @@ impl ThemePref {
             ThemePref::Dark => "Dark",
             ThemePref::Blackbird => "Blackbird",
             ThemePref::BlackbirdLight => "Blackbird Light",
+            ThemePref::Xcalibur => "Xcalibur",
         }
     }
 
@@ -62,6 +68,7 @@ pub fn apply(pref: ThemePref, cx: &mut App) {
         ThemePref::Dark => ThemeId::Dark,
         ThemePref::Blackbird => ThemeId::Blackbird,
         ThemePref::BlackbirdLight => ThemeId::BlackbirdLight,
+        ThemePref::Xcalibur => ThemeId::Xcalibur,
         ThemePref::System => {
             // Clear any override first so the OS answer is actually the OS answer.
             cx.set_window_appearance(None);
@@ -76,7 +83,9 @@ pub fn apply(pref: ThemePref, cx: &mut App) {
         ThemePref::System => None,
         // The Blackbird themes pick their own side: the native chrome follows them, not the OS.
         ThemePref::Light | ThemePref::BlackbirdLight => Some(WindowAppearance::Light),
-        ThemePref::Dark | ThemePref::Blackbird => Some(WindowAppearance::Dark),
+        ThemePref::Dark | ThemePref::Blackbird | ThemePref::Xcalibur => {
+            Some(WindowAppearance::Dark)
+        }
     });
     cx.refresh_windows();
 }
@@ -86,11 +95,91 @@ struct ActivePalette(&'static theme::Theme);
 
 impl Global for ActivePalette {}
 
+/// Xcalibur's accent swatch (`None`: its own blue) and background tint, as Settings has them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct XcaliburLook {
+    pub accent: Option<[u8; 3]>,
+    pub tint: Tint,
+}
+
+impl Global for XcaliburLook {}
+
+/// Remember Xcalibur's accent and tint; the next `apply` paints with them.
+pub fn set_xcalibur_look(look: XcaliburLook, cx: &mut App) {
+    cx.set_global(look);
+}
+
+pub fn xcalibur_look(cx: &App) -> XcaliburLook {
+    cx.try_global::<XcaliburLook>().copied().unwrap_or_default()
+}
+
+/// Xcalibur in `look`, made once and kept for the app's life, as the palette is `&'static`. Only
+/// the swatches and tints Settings offers (and one colour a settings file names) are ever made,
+/// so this stays small.
+fn xcalibur_theme(look: XcaliburLook) -> &'static theme::Theme {
+    static MADE: Mutex<Vec<(XcaliburLook, &'static theme::Theme)>> = Mutex::new(Vec::new());
+    let mut made = MADE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, theme)) = made.iter().find(|(made, _)| *made == look) {
+        return theme;
+    }
+    let theme: &'static theme::Theme = Box::leak(Box::new(theme::xcalibur(look.accent, look.tint)));
+    made.push((look, theme));
+    theme
+}
+
 /// Install both the Snail palette and the mapped gpui-kit `Theme`, before the window opens.
 pub fn install(id: ThemeId, cx: &mut App) {
-    cx.set_global(ActivePalette(theme::Theme::by_id(id)));
-    map_component_theme(theme::Theme::by_id(id), cx);
+    let palette = match id {
+        ThemeId::Xcalibur => xcalibur_theme(xcalibur_look(cx)),
+        id => theme::Theme::by_id(id),
+    };
+    cx.set_global(ActivePalette(palette));
+    map_component_theme(palette, cx);
 }
+
+/// What stands beside a sidebar: in Xcalibur, a rounded `canvas` panel set into the window
+/// (xxplorer's `content_panel`); elsewhere, a plain box filling the rest of the row. Callers add
+/// their own `flex` and children.
+pub fn content_panel(palette: &theme::Theme) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .when(!palette.panels, |main| main.h_full())
+        .when(palette.panels, |panel| {
+            panel
+                .m(px(PANEL_GAP))
+                .rounded(px(palette.radii.panel))
+                .border_1()
+                .border_color(color(palette.colors.border))
+                .bg(color(palette.colors.canvas))
+                .overflow_hidden()
+        })
+}
+
+/// What a workspace paints behind its sidebar and content: the window's near-black in Xcalibur,
+/// whose content sits in a panel, or `usual`.
+pub fn ground(palette: &theme::Theme, usual: Color) -> Hsla {
+    color(if palette.panels {
+        palette.colors.chrome
+    } else {
+        usual
+    })
+}
+
+/// The line down a sidebar's right edge: none in Xcalibur, where a gap of window sets the content
+/// panel apart.
+pub fn sidebar_edge(palette: &theme::Theme) -> Hsla {
+    if palette.panels {
+        transparent_black()
+    } else {
+        color(palette.colors.border_soft)
+    }
+}
+
+/// The gap between the window's edge, the sidebar and the content panel (xxplorer's
+/// `PANEL_GAP`).
+pub const PANEL_GAP: f32 = 8.0;
 
 pub fn palette(cx: &App) -> &'static theme::Theme {
     cx.global::<ActivePalette>().0
@@ -227,7 +316,12 @@ fn map_component_theme(palette: &'static theme::Theme, cx: &mut App) {
     colors.ring = color(c.accent);
 
     colors.list = color(c.canvas);
-    colors.list_hover = color([0x00, 0x00, 0x00, 0x08]);
+    colors.list_hover = color(if palette.panels {
+        // OpenCode's: white at 6% under the pointer.
+        [0xff, 0xff, 0xff, 15]
+    } else {
+        [0x00, 0x00, 0x00, 0x08]
+    });
     colors.list_active = color(c.accent_tint);
     colors.list_active_border = color(c.accent);
     colors.list_even = color(c.canvas);
@@ -285,6 +379,10 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&ThemePref::BlackbirdLight).unwrap(),
             "\"blackbird-light\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ThemePref::Xcalibur).unwrap(),
+            "\"xcalibur\""
         );
         for pref in ThemePref::ALL {
             let json = serde_json::to_string(&pref).unwrap();

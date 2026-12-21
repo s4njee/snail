@@ -200,111 +200,120 @@ Calendar.
 
 ## C2 — Everyday calendar polish · **M1**
 
-**Today:** the views and editor are complete, but the calendar has two commands (Show Calendar,
-Save Event), no event search and no calendar settings.
+The Calendar has its own keyboard commands, event search and settings. Timeline is the single-day
+planning view described in C5.
 
-- [ ] **C2.1 — Keyboard.** `N` new event, `R` new reminder, `T` today, `J`/`K` or `←`/`→` previous
+- [x] **C2.1 — Keyboard.** `N` new event, `R` new reminder, `T` today, `J`/`K` or `←`/`→` previous
       and next range, `1`–`6` or `D`/`W`/`M`/`A`/`L` for the views (L for Timeline), `G` go to
       date, `/` search, `Enter` open, `Delete` delete with undo, `E` edit, `Ctrl/Cmd+D`
       duplicate. Scoped to the Calendar workspace, as Feeds' single-letter keys are scoped to
-      Feeds, so they never fire while typing. All in the palette and Settings → Keyboard, with a
-      `?` cheat sheet.
-- [ ] **C2.2 — Event search.** Events get an FTS index (title, location, notes, attendees) and the
+      Feeds, so they never fire while typing. Use `↑`/`↓` to select an event. All in the
+      palette and Settings → Keyboard, with a `?` cheat sheet.
+- [x] **C2.2 — Event search.** Events get an FTS index (title, location, notes, attendees) and the
       search box finds past and future events, opening them at their date. The palette finds
       events by title too.
-- [ ] **C2.3 — Quick add for events.** The same parser as reminders (C3.3) makes events from
+- [x] **C2.3 — Quick add for events.** The same parser as reminders (C3.3) makes events from
       "Lunch with Sam fri 12:30 for 1h at Dishoom", with the parsed parts highlighted and a
       preview of the date before saving.
-- [ ] **C2.4 — Calendar settings.** First day of the week, week numbers, working hours (shaded
+- [x] **C2.4 — Calendar settings.** First day of the week, week numbers, working hours (shaded
       outside them in Week and Day), default event length, default alerts for timed and all-day
       events, show or hide declined events, and the time zone (follow the system, or pin one).
-- [ ] **C2.5 — A second time zone.** An optional second time column in Week, 3-day and Day, and a
+- [x] **C2.5 — A second time zone.** An optional second time column in Week, 3-day and Day, and a
       zone picker in the editor that shows the event's time in both zones as you type.
-- [ ] **C2.6 — Meeting links.** Detect Google Meet, Zoom, Microsoft Teams, Webex and Jitsi links
+- [x] **C2.6 — Meeting links.** Detect Google Meet, Zoom, Microsoft Teams, Webex and Jitsi links
       in the location, notes and conference data, and show a **Join** button on the event, in the
       alert notification and on the Timeline. Only `https:` links to those hosts count.
-- [ ] **C2.7 — Duplicate, copy and paste events**, keeping alerts and attendees (attendees only
+- [x] **C2.7 — Duplicate, copy and paste events**, keeping alerts and attendees (attendees only
       after asking, so invitations are not sent twice).
-- [ ] **C2.8 — Event colours.** Per-event colour where the provider supports it (Google's colour
+- [x] **C2.8 — Event colours.** Per-event colour where the provider supports it (Google's colour
       ids; a local override otherwise), on top of the calendar colour.
-- [ ] **C2.9 — Conflicts.** A small marker when a new or moved event overlaps an accepted one,
+- [x] **C2.9 — Conflicts.** A small marker when a new or moved event overlaps an accepted one,
       and a one-line "Overlaps Standup" note in the editor. Never blocks saving.
-- [ ] **C2.10 — Birthdays.** A read-only *Birthdays* calendar from contacts once `backlog-prod.md`
-      D7 syncs them; until then, from the provider's own birthday calendar where Google exposes
-      it.
+- [x] **C2.10 — Birthdays.** Use Google's birthday events for a read-only *Birthdays* calendar
+      where the provider exposes them. Verified discovery, recurrence, and incremental deletion
+      against a local Google API fixture. Live Google sync has not been verified.
+      Building this calendar from Snail's own contacts remains follow-up work once
+      `backlog-prod.md` D7.1 lands.
 
 ## C3 — Reminders: capture and organise · **M2**
 
-**Today:** the `task` table has a title, notes, a due time and done. Tasks show in the sidebar,
-the Day rail and Agenda's events-and-tasks mode (E13.9).
+Reminders are stored locally and work without a mail account. Existing tasks migrate into
+Reminders. C4 covers saved query filters and C5 covers Timeline planning.
 
-- [ ] **C3.1 — The reminder model.** A migration moves `task` rows into a new `reminder_item`
+- [x] **C3.1 — The reminder model.** A migration moves `task` rows into a new `reminder_item`
       table (the old `reminder` name is taken by event alerts) with: title, notes, project,
       section, parent (sub-reminders), order, priority (p1–p4, p4 = none), labels, due date,
       optional due time and zone, optional duration, optional deadline, recurrence (RRULE plus
       *from completion*), alerts, completed at, created at, and an optional link to a message or
       event. No account needed; `account_id` goes.
-- [ ] **C3.2 — Inbox.** Anything added without a project lands in the Inbox, the place to triage
+- [x] **C3.2 — Inbox.** Anything added without a project lands in the Inbox, the place to triage
       from. The sidebar shows its count.
-- [ ] **C3.3 — Quick add from anywhere.** `Ctrl/Cmd+Shift+T` (configurable; `Ctrl/Cmd+Shift+A` is
+- [x] **C3.3 — Quick add from anywhere.** `Ctrl/Cmd+Shift+T` (configurable; `Ctrl/Cmd+Shift+A` is
       already Archive) opens a small quick-add field over any workspace, and `Q` does the same
       inside Calendar. Typing "Expense report tomorrow 4pm #Work p2 @admin for 30m"
       highlights each recognised part as it is typed. `Tab` accepts the suggestion under the
       cursor; `Backspace` on a highlighted part turns it back into text. `Enter` saves and keeps
-      the field open for the next one; `Esc` closes it.
-- [ ] **C3.4 — Projects and sections.** Projects with a colour, an optional parent (one level of
+      the field open for the next one; `Esc` closes it. Choose T, J or Y for the global
+      shortcut in Settings → Keyboard.
+- [x] **C3.4 — Projects and sections.** Projects with a colour, an optional parent (one level of
       nesting), sections inside a project, and drag or `Ctrl/Cmd+Shift+↑/↓` to reorder. Archive a
-      project instead of deleting it.
-- [ ] **C3.5 — Sub-reminders.** Indent with `Tab` and outdent with `Shift+Tab`, collapse and
+      project instead of deleting it. Use *Edit* for a project's parent and colour, and restore
+      projects from the sidebar's *Archived projects* list.
+- [x] **C3.5 — Sub-reminders.** Indent with `Tab` and outdent with `Shift+Tab`, collapse and
       expand, and "2/5" progress on the parent. Completing a parent asks before completing open
-      children.
-- [ ] **C3.6 — Priorities and labels.** p1–p4 with colour (red, orange, blue, none), and any
+      children. The confirmation can complete the parent alone or the whole group.
+- [x] **C3.6 — Priorities and labels.** p1–p4 with colour (red, orange, blue, none), and any
       number of labels. Both are filterable (C4.4) and shown compactly on rows.
-- [ ] **C3.7 — Due date, time, duration and deadline.** A due date is when you plan to do it; a
+- [x] **C3.7 — Due date, time, duration and deadline.** A due date is when you plan to do it; a
       deadline is when it must be done. Both show on rows and the deadline turns red when near.
       Duration feeds the Timeline (C5).
-- [ ] **C3.8 — Notes and links.** Multi-line notes with links that open in the browser. Comments
+- [x] **C3.8 — Notes and links.** Multi-line notes with links that open in the browser. Comments
       as a running log are not needed for one person; notes cover it.
-- [ ] **C3.9 — From Mail.** *Add to Reminders* on a message (and `Shift+R` in Mail) makes a
+- [x] **C3.9 — From Mail.** *Add to Reminders* on a message (and `Shift+R` in Mail) makes a
       reminder titled from the subject, linked to the message, in the Inbox, with quick add
       open to set a date. The reminder shows `✉` and opens the message. This replaces
       `backlog-prod.md` D5.4's *Remind Me* idea with something sturdier: the message can be
-      archived and the reminder still finds it.
-- [ ] **C3.10 — From events.** *Add a follow-up* on an event makes a linked reminder due after
+      archived and the reminder still finds it. It is saved before quick add opens, so closing
+      the panel without setting a date still leaves it in the Inbox.
+- [x] **C3.10 — From events.** *Add a follow-up* on an event makes a linked reminder due after
       the event ends ("Send notes from Standup").
-- [ ] **C3.11 — Undo everywhere.** Complete, delete, move and reschedule all have the app's
+- [x] **C3.11 — Undo everywhere.** Complete, delete, move and reschedule all have the app's
       six-second undo bar, like mail triage.
 
 ## C4 — Reminders: views, recurrence and alerts · **M2**
 
-- [ ] **C4.1 — Today.** Overdue, then today's reminders by time then priority, then today's
+Today, Upcoming, and the calendar grids use the viewing time zone. Postponing changes just the
+current occurrence. The repeating schedule stays anchored, and completion history is kept unless
+the one-year retention setting is enabled.
+
+- [x] **C4.1 — Today.** Overdue, then today's reminders by time then priority, then today's
       events in a compact strip. *Reschedule* moves all overdue reminders to today, or to a day
       picked from a small calendar. Completed ones fold away under "Done today".
-- [ ] **C4.2 — Upcoming.** A scrolling list by day for the next weeks, with a week strip at the
+- [x] **C4.2 — Upcoming.** A scrolling list by day for the next weeks, with a week strip at the
       top to jump. Drag a reminder onto another day to move it. Events show alongside, dimmed, so
       the user sees how full each day is.
-- [ ] **C4.3 — Projects and labels as lists.** Each project shows its sections; each label shows
+- [x] **C4.3 — Projects and labels as lists.** Each project shows its sections; each label shows
       everything tagged with it. Board view (sections as columns) is a later idea, not M2.
-- [ ] **C4.4 — Filters.** Saved filters with Todoist's query style: `today & p1`, `overdue |
+- [x] **C4.4 — Filters.** Saved filters with Todoist's query style: `today & p1`, `overdue |
       no date`, `#Work & @deep`, `due before: next week`, `assigned to: me` is declined (no
       teams). Parsed in `snail-core`, unit-tested, and listed in the sidebar.
-- [ ] **C4.5 — Recurring reminders.** "every day", "every weekday", "every 2 weeks on mon, thu",
+- [x] **C4.5 — Recurring reminders.** "every day", "every weekday", "every 2 weeks on mon, thu",
       "every last fri", "every 3 months on the 15th", with an end date or count. "every!" counts
       from completion: completing "water plants every! 3 days" on Monday makes it due Thursday.
       Completing a recurring reminder logs the occurrence and moves the due date; it never
       piles up copies. Uses the RRULE engine (E13.4).
-- [ ] **C4.6 — Alerts on reminders.** At the due time by default for timed reminders, plus any
+- [x] **C4.6 — Alerts on reminders.** At the due time by default for timed reminders, plus any
       number of relative or absolute alerts, through the same durable scheduler as events
       (E13.7). Notifications have **Done**, **Snooze** (10 min, 1 h, tomorrow morning) and
       **Open**.
-- [ ] **C4.7 — Postpone.** On any row: *Tomorrow*, *This weekend*, *Next week*, *Pick a date*, and
+- [x] **C4.7 — Postpone.** On any row: *Tomorrow*, *This weekend*, *Next week*, *Pick a date*, and
       `Shift+T`/`Shift+W` shortcuts. Postponing a recurring reminder moves this occurrence only.
-- [ ] **C4.8 — Completed history.** A *Completed* list by day, searchable, with *Uncomplete*.
+- [x] **C4.8 — Completed history.** A *Completed* list by day, searchable, with *Uncomplete*.
       Kept forever by default (it is small), with a setting to clear history older than a year.
-- [ ] **C4.9 — Reminders on the calendar.** Reminders with a date show in Month, Week and Day: as
+- [x] **C4.9 — Reminders on the calendar.** Reminders with a date show in Month, Week and Day: as
       chips in the all-day band when they have no time, and as small blocks when they do. A
       setting hides them per view. The Day rail's REMINDERS section becomes this list.
-- [ ] **C4.10 — Search.** Reminders join the app's search and the palette ("Go to reminder…").
+- [x] **C4.10 — Search.** Reminders join the app's search and the palette ("Go to reminder…").
 
 ## C5 — Timeline: plan the day · **M3**
 
@@ -312,68 +321,77 @@ The view that makes the day feel planned: one vertical line with the day's start
 reminders and end, the gaps between them labelled as free time, and a tray of things still to
 place.
 
-- [ ] **C5.1 — The line.** A single column for one day. Each item is a node on the line with its
+- [x] **C5.1 — The line.** A single column for one day. Each item is a node on the line with its
       calendar or project colour, an icon, the start time, the title and the duration. Its length
       on the line follows its duration, with a minimum height so short items stay readable and a
       maximum so long ones do not push the day off screen. Overlapping items sit side by side
       using the existing column-packing (E12.2).
-- [ ] **C5.2 — Free time.** Gaps of 15 minutes or more show as "1 h 45 free" between items. A gap
+- [x] **C5.2 — Free time.** Gaps of 15 minutes or more show as "1 h 45 free" between items. A gap
       is a drop target and has a *+* to add a reminder or event straight into it with that start
       time.
-- [ ] **C5.3 — Now.** A now marker on the line (the same clock as the other views, E12.6). The
+- [x] **C5.3 — Now.** A now marker on the line (the same clock as the other views, E12.6). The
       current item shows progress and time left; finished timed reminders not ticked off get a
       soft "Did you do this?" check.
-- [ ] **C5.4 — The tray.** Beside the line: *Unscheduled* (due today, no time), *Overdue*, and
+- [x] **C5.4 — The tray.** Beside the line: *Unscheduled* (due today, no time), *Overdue*, and
       the Inbox, each collapsible. Drag one onto the line to give it a start time (snapping to 5
       minutes), or select it and press `S` to place it in the next free gap that fits its
       duration. Dragging it back to the tray removes the time.
-- [ ] **C5.5 — Day anchors.** Optional *Start of day* and *End of day* nodes (default 07:00 and
+- [x] **C5.5 — Day anchors.** Optional *Start of day* and *End of day* nodes (default 07:00 and
       22:30, set in Settings) frame the line, so free time is counted inside the waking day, not
       across the night. A short summary at the top: "4 events · 6 reminders · 3 h 20 free".
-- [ ] **C5.6 — Time blocking to the calendar.** *Block time* on a placed reminder creates a real
+- [x] **C5.6 — Time blocking to the calendar.** *Block time* on a placed reminder creates a real
       event on a chosen calendar, linked to the reminder, so other people see the time as busy.
       Off by default; never done silently.
-- [ ] **C5.7 — Edit on the line.** Drag a node to move it, drag its end to change the duration,
+- [x] **C5.7 — Edit on the line.** Drag a node to move it, drag its end to change the duration,
       `Space` to complete a reminder, `Enter` to open its editor. Events move with the same scope
       question as the grid (this / this and future / all, E13.5).
-- [ ] **C5.8 — Plan my day.** An optional morning step (from a notification or the Today button):
+- [x] **C5.8 — Plan my day.** An optional morning step (from a notification or the Today button):
       review overdue and Inbox, pick what goes on today, place it, and start. Skippable, and never
       shown twice in a day.
-- [ ] **C5.9 — Other days.** `‹`/`›` step through days; tomorrow's Timeline can be planned the
+- [x] **C5.9 — Other days.** `‹`/`›` step through days; tomorrow's Timeline can be planned the
       evening before. A 3-day Timeline is a later idea, not M3.
-- [ ] **C5.10 — Mail on the day (later).** With E21's month scope, an optional tray section lists
+- [x] **C5.10 — Mail on the day.** With E21's month scope, an optional tray section lists
       today's messages flagged or marked for reply, so the Timeline can hold "answer these".
+      Enable it in Calendar settings alongside the experimental Mail by Month setting. Use
+      *Plan reply…* to create a reminder linked to a message.
 
 ## C6 — Sync for reminders · **M4**
 
 Local reminders keep working next to any of these. Each sync shows, before it is turned on, which
-fields it cannot hold.
+fields it cannot hold. Use **Settings → Calendar → Reminder sync and import** to link lists or
+preview an import. See [Reminder sync and imports](docs/REMINDER_SYNC.md) for setup and migration.
 
-- [ ] **C6.1 — CalDAV VTODO.** For CalDAV accounts whose calendars support `VTODO` (Fastmail,
+- [x] **C6.1 — CalDAV VTODO.** For CalDAV accounts whose calendars support `VTODO` (Fastmail,
       Nextcloud, Radicale), projects map to task lists. RFC 5545 holds title, notes, due, start,
       priority, categories (labels), RRULE, alarms, `RELATED-TO` (sub-reminders) and completion.
       Same etag and conflict rules as events (E11.14, E11.15, E11.21). iCloud is excluded: its
       Reminders no longer use CalDAV (E13.9).
-- [ ] **C6.2 — Google Tasks.** Task lists ↔ projects. Google Tasks holds title, notes, a due
+- [x] **C6.2 — Google Tasks.** Task lists ↔ projects. Google Tasks holds title, notes, a due
       *date* (no time), completion and one level of sub-tasks. Priority, labels, durations,
       deadlines, recurrence and alerts stay local and are marked as such.
-- [ ] **C6.3 — Import from Todoist.** A one-time import through Todoist's API with a personal
+- [x] **C6.3 — Import from Todoist.** A one-time import through Todoist's API with a personal
       token the user pastes (kept in the keychain, then forgotten), or from its CSV export:
       projects, sections, sub-tasks, priorities, labels, due dates and recurrence strings run
       through Snail's own parser. Two-way Todoist sync is declined for now (decision 7).
-- [ ] **C6.4 — Import from Apple Reminders.** Apple's own export is not available to other apps;
+- [x] **C6.4 — Import from Apple Reminders.** Apple's own export is not available to other apps;
       document how to move them via a CalDAV-capable service, and accept `.ics` VTODO files.
 
 ## C7 — Notifications and the day at a glance · **M3**
 
-- [ ] **C7.1 — Snooze event alerts.** *Snooze* on an event notification: 5 min, 10 min, until it
-      starts. Stored in the same delivery table, so a snooze survives a restart.
-- [ ] **C7.2 — Morning summary.** An optional notification at a set time: "Today: 4 events, 6
-      reminders, first at 09:00", opening the Timeline.
-- [ ] **C7.3 — Next up.** An optional line in the titlebar with the next event and a countdown in
-      its last 15 minutes, with *Join* when it has a link.
-- [ ] **C7.4 — Badge.** An option to count due-today reminders in the app badge, next to mail's
-      and Feeds' (R7.2).
+The morning summary, titlebar preview and reminder badge count are opt-in under
+**Settings → Calendar → Notifications and the day at a glance**.
+
+- [x] **C7.1 — Snooze event alerts.** *Snooze* on an event notification: 5 min, 10 min, or until
+      it starts if the start is still in the future. The choice is stored with that occurrence's
+      delivery and survives restarting Snail or refreshing an unchanged alarm from the server.
+- [x] **C7.2 — Morning summary.** An optional notification at a set time: "Today: 4 events, 6
+      reminders, first at 09:00", opening the Timeline. Posted once per local day, with up to
+      two hours of catch-up after a short sleep. Independent of *Plan my day*.
+- [x] **C7.3 — Next up.** An optional titlebar preview with the next timed event and a countdown
+      in its last 15 minutes, with *Join* when it has a link.
+- [x] **C7.4 — Badge.** Count open reminders due today, excluding overdue and completed items,
+      alongside existing mail and optional Feeds counts (R7.2). Uses the native app badge
+      on platforms supported by D1.5.
 
 ## C8 — Quality, performance and safety · **ongoing**
 

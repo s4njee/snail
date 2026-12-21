@@ -8,8 +8,8 @@
 
 use std::time::Duration;
 
-use mail_send::SmtpClientBuilder;
 use mail_send::smtp::message::{Address, Message, Parameters};
+use mail_send::{Credentials, SmtpClientBuilder};
 use serde::{Deserialize, Serialize};
 
 use snail_core::mime;
@@ -33,6 +33,8 @@ pub struct SmtpConfig {
     pub security: SmtpSecurity,
     pub username: String,
     pub password: String,
+    pub oauth: Option<std::sync::Arc<dyn crate::microsoft::AccessToken>>,
+    pub bridge_cert: Option<tokio_rustls::rustls::pki_types::CertificateDer<'static>>,
     pub timeout: Duration,
 }
 
@@ -61,6 +63,8 @@ impl SmtpConfig {
             },
             username: username.to_string(),
             password: password.to_string(),
+            oauth: None,
+            bridge_cert: None,
             timeout: Duration::from_secs(60),
         }
     }
@@ -140,14 +144,14 @@ pub fn check_limits(
     }
     if bytes > limits.max_message_bytes {
         return Err(TerminalSendError(format!(
-            "The message is {:.1} MB; iCloud accepts at most {} MB. Remove or shrink an attachment.",
+            "The message is {:.1} MB; this account accepts at most {} MB. Remove or shrink an attachment.",
             bytes as f64 / (1024.0 * 1024.0),
             limits.max_message_bytes / (1024 * 1024)
         )));
     }
     if recipients > limits.max_recipients_per_message {
         return Err(TerminalSendError(format!(
-            "The message has {recipients} recipients; iCloud allows {} per message.",
+            "The message has {recipients} recipients; this account allows {} per message.",
             limits.max_recipients_per_message
         )));
     }
@@ -155,7 +159,7 @@ pub fn check_limits(
         || usage.recipients() + recipients > limits.max_recipients_per_day
     {
         return Err(TerminalSendError(format!(
-            "iCloud's daily sending limit ({} messages or {} recipients) would be exceeded. \
+            "This account’s daily sending limit ({} messages or {} recipients) would be exceeded. \
              Try again tomorrow.",
             limits.max_messages_per_day, limits.max_recipients_per_day
         )));
@@ -208,7 +212,15 @@ pub fn classify_reply(code: u16, text: &str) -> SmtpErrorKind {
 fn from_mail_send(error: mail_send::Error) -> SmtpError {
     use mail_send::Error;
     match error {
-        Error::UnexpectedReply(reply) | Error::AuthenticationFailed(reply) => {
+        Error::AuthenticationFailed(reply) => SmtpError {
+            kind: if (400..500).contains(&reply.code) {
+                SmtpErrorKind::Temporary
+            } else {
+                SmtpErrorKind::Auth
+            },
+            message: "The sending server refused the sign-in.".into(),
+        },
+        Error::UnexpectedReply(reply) => {
             let code = reply.code;
             let text = reply.message.clone();
             SmtpError {
@@ -216,6 +228,10 @@ fn from_mail_send(error: mail_send::Error) -> SmtpError {
                 message: format!("{code} {text}"),
             }
         }
+        Error::Tls(_) | Error::InvalidTLSName | Error::MissingStartTls => SmtpError {
+            kind: SmtpErrorKind::Temporary,
+            message: "Could not verify the sending server’s TLS connection.".into(),
+        },
         Error::MissingRcptTo | Error::MissingMailFrom => SmtpError {
             kind: SmtpErrorKind::Rejected,
             message: error.to_string(),
@@ -229,6 +245,68 @@ fn from_mail_send(error: mail_send::Error) -> SmtpError {
             message: other.to_string(),
         },
     }
+}
+
+async fn builder(config: &SmtpConfig) -> Result<SmtpClientBuilder<String>, SmtpError> {
+    let configuration = |message| SmtpError {
+        kind: SmtpErrorKind::Rejected,
+        message,
+    };
+    let builder = if let Some(cert) = &config.bridge_cert {
+        if config.host != crate::bridge_tls::HOST || config.security == SmtpSecurity::Plain {
+            return Err(configuration(
+                "Bridge sending must use TLS on the local loopback address.".into(),
+            ));
+        }
+        let connector = crate::bridge_tls::connector(cert.clone())
+            .map_err(|_| configuration("Could not use the saved Bridge certificate.".into()))?;
+        SmtpClientBuilder::new_with_tls_connector(config.host.clone(), config.port, connector)
+    } else {
+        SmtpClientBuilder::new(config.host.clone(), config.port).map_err(configuration)?
+    };
+    let credentials = if let Some(source) = config.oauth.clone() {
+        let token = tokio::task::spawn_blocking(move || source.token())
+            .await
+            .map_err(|_| SmtpError {
+                kind: SmtpErrorKind::Temporary,
+                message: "Could not refresh Microsoft sign-in.".into(),
+            })?
+            .map_err(|error| SmtpError {
+                kind: if error.downcast_ref::<crate::auth::AuthError>().is_some() {
+                    SmtpErrorKind::Auth
+                } else {
+                    SmtpErrorKind::Temporary
+                },
+                message: "Could not refresh Microsoft sign-in.".into(),
+            })?;
+        Credentials::XOauth2 {
+            username: config.username.clone(),
+            secret: token,
+        }
+    } else {
+        Credentials::Plain {
+            username: config.username.clone(),
+            secret: config.password.clone(),
+        }
+    };
+    Ok(builder.credentials(credentials).timeout(config.timeout))
+}
+
+/// Check SMTP authentication without submitting any messages.
+pub async fn probe(config: &SmtpConfig) -> Result<(), SmtpError> {
+    let builder = builder(config).await?;
+    if config.security == SmtpSecurity::Plain {
+        let client = builder.connect_plain().await.map_err(from_mail_send)?;
+        let _ = client.quit().await;
+    } else {
+        let client = builder
+            .implicit_tls(config.security == SmtpSecurity::ImplicitTls)
+            .connect()
+            .await
+            .map_err(from_mail_send)?;
+        let _ = client.quit().await;
+    }
+    Ok(())
 }
 
 /// Send raw RFC 822 bytes. The envelope comes from the headers; `Bcc:` is stripped from what goes
@@ -248,13 +326,7 @@ pub async fn send(config: &SmtpConfig, raw: &[u8]) -> Result<mime::SmtpEnvelope,
             .collect(),
         body: wire.into(),
     };
-    let builder = SmtpClientBuilder::new(config.host.as_str(), config.port)
-        .map_err(|message| SmtpError {
-            kind: SmtpErrorKind::Rejected,
-            message,
-        })?
-        .credentials((config.username.as_str(), config.password.as_str()))
-        .timeout(config.timeout);
+    let builder = builder(config).await?;
     match config.security {
         SmtpSecurity::Plain => {
             let mut client = builder.connect_plain().await.map_err(from_mail_send)?;

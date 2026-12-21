@@ -8,6 +8,9 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+mod motion;
+pub use motion::scoped_event_motion;
+
 /// One subscribed calendar. Removing a subscription does not imply deleting its events (E11.1).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalendarInfo {
@@ -25,6 +28,9 @@ pub struct CalendarInfo {
     /// CalDAV RFC 6638 schedule inbox/outbox are both present. iCloud RSVP stays disabled unless
     /// this capability was observed during discovery.
     pub supports_scheduling: bool,
+    /// Whether the provider identifies this as the account's primary calendar.
+    #[serde(default)]
+    pub primary: bool,
 }
 
 /// The stable identity of an event or recurrence override (E11.8).
@@ -75,6 +81,13 @@ pub struct CalendarEvent {
     pub exdate: Option<String>,
     pub status: Option<String>,
     pub sequence: Option<i64>,
+    /// A provider's event colour ID, distinct from a local display override. An empty string
+    /// in a pending write explicitly restores the calendar colour.
+    #[serde(default)]
+    pub provider_color: Option<String>,
+    /// Join URI supplied separately from the location and description by a provider.
+    #[serde(default)]
+    pub conference_url: Option<String>,
     #[serde(default)]
     pub attendees: Vec<CalendarAttendee>,
     #[serde(default)]

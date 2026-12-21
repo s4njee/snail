@@ -419,3 +419,196 @@ mod tests {
         assert!(parse("", NOW).is_empty());
     }
 }
+
+/// A suggestion replaces only the fragment currently being written. Existing filters survive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SuggestionContext {
+    pub fragment: String,
+    prefix: String,
+    filter: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Suggestion {
+    pub label: String,
+    pub kind: &'static str,
+    pub detail: Option<String>,
+    pub query: String,
+}
+
+pub fn suggestion_context(input: &str) -> Option<SuggestionContext> {
+    if input.is_empty() || input.chars().last().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let mut quoted = false;
+    let mut token_start = 0;
+    for (index, ch) in input.char_indices() {
+        match ch {
+            '"' => quoted = !quoted,
+            ch if !quoted && ch.is_whitespace() => token_start = index + ch.len_utf8(),
+            _ => {}
+        }
+    }
+    let (prefix, token) = input.split_at(token_start);
+    let (filter, value) = match token.split_once(':') {
+        Some((field, value)) if !field.contains('"') => (
+            Some(match field.to_ascii_lowercase().as_str() {
+                "from" => "from",
+                "to" => "to",
+                "subject" => "subject",
+                "in" => "in",
+                _ => return None,
+            }),
+            value,
+        ),
+        _ => (
+            None,
+            if !prefix.contains(':') && !input.contains('"') {
+                input.trim_start()
+            } else {
+                token
+            },
+        ),
+    };
+    let prefix = if value == input.trim_start() {
+        ""
+    } else {
+        prefix
+    };
+    let fragment = value.trim_matches('"').trim().to_owned();
+    (fragment.chars().count() >= 2 && fragment.chars().count() <= 100).then_some(
+        SuggestionContext {
+            fragment,
+            prefix: prefix.into(),
+            filter,
+        },
+    )
+}
+
+pub fn suggestions(
+    context: &SuggestionContext,
+    people: &[(String, String)],
+    subjects: &[String],
+    mailboxes: &[String],
+) -> Vec<Suggestion> {
+    let needle = context.fragment.to_lowercase();
+    let mut hits = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut consider = |field: &'static str,
+                        kind: &'static str,
+                        title: &str,
+                        alternate: &str,
+                        value: &str,
+                        detail: Option<String>| {
+        if context.filter.is_some_and(|only| only != field) {
+            return;
+        }
+        let Some(score) = crate::palette::match_score(&needle, title, alternate) else {
+            return;
+        };
+        // The public grammar has no nested quote syntax. Preserve a usable field filter.
+        let value = value
+            .replace('"', " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if value.is_empty() {
+            return;
+        }
+        let literal = if value.chars().any(char::is_whitespace) {
+            format!("\"{value}\"")
+        } else {
+            value
+        };
+        let query = format!("{}{field}:{literal}", context.prefix);
+        if seen.insert(query.to_lowercase()) {
+            hits.push((
+                score,
+                Suggestion {
+                    label: title.to_owned(),
+                    kind,
+                    detail,
+                    query,
+                },
+            ));
+        }
+    };
+    let people_field = if context.filter == Some("to") {
+        "to"
+    } else {
+        "from"
+    };
+    for (name, address) in people {
+        consider(
+            people_field,
+            "Person",
+            name,
+            address,
+            address,
+            (name != address).then(|| address.clone()),
+        );
+    }
+    for subject in subjects {
+        consider("subject", "Subject", subject, "", subject, None);
+    }
+    for folder in mailboxes {
+        consider("in", "Mailbox", folder, "", folder, None);
+    }
+    hits.sort_by(|(a, left), (b, right)| a.cmp(b).then_with(|| left.label.cmp(&right.label)));
+    // Leave room for each kind so many correspondents can't hide a matching mailbox/subject.
+    let mut counts = std::collections::HashMap::new();
+    hits.into_iter()
+        .filter_map(|(_, item)| {
+            let count = counts.entry(item.kind).or_insert(0);
+            *count += 1;
+            (*count <= 2 || context.filter.is_some()).then_some(item)
+        })
+        .take(6)
+        .collect()
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::*;
+
+    #[test]
+    fn filters_are_preserved_and_palette_order_is_used() {
+        let context = suggestion_context("is:unread to:\"ad").unwrap();
+        let people = vec![
+            ("Cora Adams".to_owned(), "cora@example.test".to_owned()),
+            ("Ada Example".to_owned(), "ada@example.test".to_owned()),
+        ];
+        let suggestions = suggestions(
+            &context,
+            &people,
+            &["Address book".into()],
+            &["Admin".into()],
+        );
+        assert_eq!(suggestions[0].query, "is:unread to:ada@example.test");
+        assert!(suggestions.iter().all(|hit| hit.kind == "Person"));
+        assert!(suggestion_context("before:20").is_none());
+        assert!(suggestion_context("is:unread ").is_none());
+    }
+
+    #[test]
+    fn suggestions_span_people_subjects_and_mailboxes() {
+        let context = suggestion_context("work").unwrap();
+        let suggestions = suggestions(
+            &context,
+            &[("Work Team".into(), "team@work.test".into())],
+            &["Work proposal".into()],
+            &["Work".into()],
+        );
+        assert_eq!(suggestions[0].query, "in:Work");
+        assert!(
+            suggestions
+                .iter()
+                .any(|hit| hit.query == "subject:\"Work proposal\"")
+        );
+        assert!(
+            suggestions
+                .iter()
+                .any(|hit| hit.query == "from:team@work.test")
+        );
+    }
+}

@@ -10,22 +10,27 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use snail_core::mime::{BodyPreference, ParsedMessage};
+use snail_core::months::{self, Coverage, YearMonth};
 use snail_core::pgp::{KeyRing, KeySummary, VerificationState};
 use snail_core::pgp_mime::CryptoEnvelope;
-use snail_core::months::{self, Coverage, YearMonth};
 use snail_core::store::Store;
 use snail_services::pgp::PassphraseManager;
 use snail_services::pgp::{DiscoveryResult, WkdClient};
 use snail_services::secrets::KeyringStore;
 
 // The shell sees these through the model, so it never names the store.
-pub use snail_core::store::{Correspondent, CountScope, MailboxRow, MessageRow, SearchHit};
+pub use snail_core::store::{
+    AccountRow, AlertAction, BlockedSender, ContactAccess, ContactSyncState, Correspondent,
+    CountScope, DraftEncryption, MailSort, MailboxRow, MessageHygiene, MessageRow, SearchHit,
+    SearchQuery, SmartMailbox,
+};
 
 #[derive(Clone)]
 pub struct MailModel {
     store: Arc<Store>,
     pgp: Arc<Mutex<KeyRing>>,
     pgp_passphrases: Arc<PassphraseManager>,
+    smime: Arc<Mutex<snail_services::smime::IdentityStore>>,
 }
 
 pub struct CryptoReading {
@@ -37,11 +42,13 @@ pub struct CryptoReading {
 
 pub struct MailListSnapshot {
     pub mailboxes: Vec<MailboxRow>,
+    pub account_names: std::collections::HashMap<i64, String>,
     pub selected_mailbox: usize,
     pub rows: Vec<MessageRow>,
     pub rolled_back: usize,
     pub send_failed: i64,
     pub send_pending: i64,
+    pub followup_enabled: bool,
 }
 
 pub struct MailReadingSource {
@@ -49,6 +56,27 @@ pub struct MailReadingSource {
     pub raw: Vec<u8>,
     pub parsed: ParsedMessage,
     pub thread: Vec<MessageRow>,
+    pub sender_warning: Option<snail_core::privacy::SenderWarning>,
+    pub sender_contact: Option<SenderContact>,
+    pub smime: snail_services::smime::Status,
+}
+
+pub struct SenderContact {
+    pub address: String,
+    pub header_name: Option<String>,
+    pub account: Option<AccountRow>,
+    pub access: Option<ContactAccess>,
+    pub saved: Option<snail_core::contacts::Contact>,
+    pub photo: Option<(f32, f32, Vec<u8>)>,
+}
+
+impl SenderContact {
+    pub fn name(&self) -> Option<&str> {
+        self.saved
+            .as_ref()
+            .and_then(|saved| saved.name.as_deref())
+            .or(self.header_name.as_deref())
+    }
 }
 
 impl MailModel {
@@ -59,7 +87,47 @@ impl MailModel {
             pgp_passphrases: Arc::new(PassphraseManager::with_keychain(Arc::new(
                 KeyringStore::new(),
             ))),
+            smime: Arc::default(),
         }
+    }
+
+    pub fn import_smime(
+        &self,
+        path: &Path,
+        password: Option<String>,
+    ) -> anyhow::Result<snail_services::smime::Certificate> {
+        self.smime.lock().unwrap().import_file(path, password)
+    }
+
+    pub fn smime_certificates(&self) -> Vec<snail_services::smime::Certificate> {
+        self.smime.lock().unwrap().list()
+    }
+
+    pub fn clear_smime(&self) {
+        self.smime.lock().unwrap().clear();
+    }
+
+    pub fn protect_smime(
+        &self,
+        raw: &[u8],
+        from: &str,
+        recipients: &[String],
+        sign: bool,
+        encrypt: bool,
+    ) -> anyhow::Result<Vec<u8>> {
+        self.smime
+            .lock()
+            .unwrap()
+            .protect(raw, from, recipients, sign, encrypt)
+    }
+
+    pub fn display_smime(
+        &self,
+        raw: &[u8],
+        parsed: &mut ParsedMessage,
+    ) -> snail_services::smime::Status {
+        let reading = self.smime.lock().unwrap().read(raw);
+        set_smime_body(reading, parsed)
     }
 
     pub fn import_pgp_key(&self, path: &Path) -> anyhow::Result<KeySummary> {
@@ -259,6 +327,19 @@ impl MailModel {
             plaintext: None,
         }
     }
+    pub fn server_mailboxes(&self) -> Vec<MailboxRow> {
+        self.store.mailboxes().unwrap_or_default()
+    }
+
+    pub fn change_server_mailbox(
+        &self,
+        accounts: Arc<snail_services::auth::AccountStore>,
+        account: &snail_core::store::AccountRow,
+        edit: snail_services::mailboxes::Edit,
+    ) -> anyhow::Result<()> {
+        snail_services::mailboxes::apply(self.store.clone(), accounts, account, edit)
+    }
+
     pub fn mailboxes(&self) -> Vec<MailboxRow> {
         self.store.enabled_mailboxes().unwrap_or_default()
     }
@@ -273,12 +354,22 @@ impl MailModel {
     pub fn list_snapshot(
         &self,
         selected_mailbox: usize,
+        selected_id: Option<i64>,
         group_threads: bool,
         limit: u32,
     ) -> MailListSnapshot {
         let rolled_back = self.rollback_failed_triage();
         let mailboxes = self.mailboxes();
-        let selected_mailbox = selected_mailbox.min(mailboxes.len().saturating_sub(1));
+        let selected_mailbox = selected_id
+            .and_then(|id| mailboxes.iter().position(|row| row.id == id))
+            .unwrap_or_else(|| selected_mailbox.min(mailboxes.len().saturating_sub(1)));
+        let account_names = self
+            .store
+            .accounts()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|row| (row.id, row.address))
+            .collect();
         let rows = match mailboxes.get(selected_mailbox) {
             Some(mailbox) if group_threads => self
                 .thread_page(mailbox.id, limit)
@@ -291,12 +382,59 @@ impl MailModel {
         let (send_failed, send_pending) = self.send_queue();
         MailListSnapshot {
             mailboxes,
+            account_names,
             selected_mailbox,
             rows,
             rolled_back,
             send_failed,
             send_pending,
+            followup_enabled: self.followup_enabled(),
         }
+    }
+
+    pub fn blocked_senders(&self) -> anyhow::Result<Vec<BlockedSender>> {
+        self.store.blocked_senders()
+    }
+
+    pub fn message_hygiene(&self, id: i64) -> Option<MessageHygiene> {
+        self.store.message_hygiene(id).ok().flatten()
+    }
+
+    pub fn block_sender(&self, account: i64, sender: &str, blocked: bool) -> anyhow::Result<()> {
+        self.store.set_blocked_sender(account, sender, blocked)
+    }
+
+    pub fn mute_thread(&self, id: i64, muted: bool) -> anyhow::Result<()> {
+        self.store.set_thread_muted(id, muted)
+    }
+
+    pub fn snooze(&self, id: i64, until: i64) -> anyhow::Result<()> {
+        self.store.snooze_message(id, until, now_epoch())
+    }
+
+    pub fn cancel_snooze(&self, id: i64) -> anyhow::Result<()> {
+        self.store.cancel_mail_snooze(id)
+    }
+
+    pub fn followup_enabled(&self) -> bool {
+        self.store.followup_enabled().unwrap_or_default()
+    }
+
+    pub fn set_followup_enabled(&self, enabled: bool) -> anyhow::Result<()> {
+        self.store.set_followup_enabled(enabled)
+    }
+
+    pub fn dismiss_followup(&self, id: i64) -> anyhow::Result<()> {
+        self.store.dismiss_followup(id)
+    }
+
+    pub fn edit_gmail_block_filter(
+        &self,
+        accounts: &snail_services::auth::AccountStore,
+        sender: &BlockedSender,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> anyhow::Result<()> {
+        snail_services::hygiene::edit_gmail_filter(&self.store, accounts, sender, cancel)
     }
 
     pub fn message(&self, id: i64) -> Option<MessageRow> {
@@ -308,17 +446,96 @@ impl MailModel {
     pub fn reading_source(&self, id: i64, preference: BodyPreference) -> Option<MailReadingSource> {
         let row = self.message(id)?;
         let raw = self.raw(id)?;
-        let parsed = snail_core::mime::parse_raw_with_preference(&raw, preference).ok()?;
+        let mut parsed = snail_core::mime::parse_raw_with_preference(&raw, preference).ok()?;
+        let sender_warning = self.sender_warning(id, &raw);
+        let sender_contact = row
+            .from_addr
+            .as_deref()
+            .and_then(|address| self.sender_contact(id, address, row.from_name.clone()));
+        let smime = self.display_smime(&raw, &mut parsed);
         let thread = self
             .thread_id_of(id)
-            .map(|thread_id| self.thread_messages(thread_id))
+            .and_then(|thread| self.store.visible_thread_messages(thread, id).ok())
             .unwrap_or_default();
         Some(MailReadingSource {
             row,
             raw,
             parsed,
             thread,
+            sender_warning,
+            sender_contact,
+            smime,
         })
+    }
+
+    pub fn sender_warning(
+        &self,
+        id: i64,
+        raw: &[u8],
+    ) -> Option<snail_core::privacy::SenderWarning> {
+        self.store
+            .is_received_gmail(id)
+            .ok()
+            .filter(|trusted| *trusted)?;
+        snail_core::privacy::gmail_sender_warning(raw)
+    }
+
+    pub fn sender_contact(
+        &self,
+        id: i64,
+        address: &str,
+        header_name: Option<String>,
+    ) -> Option<SenderContact> {
+        snail_core::contacts::email_key(address)?;
+        let account = self
+            .store
+            .message_account(id)
+            .ok()
+            .flatten()
+            .and_then(|account| {
+                self.store
+                    .accounts()
+                    .ok()?
+                    .into_iter()
+                    .find(|row| row.id == account)
+            });
+        let access = account.as_ref().and_then(|account| {
+            self.store
+                .contact_sync_state(account.id)
+                .ok()?
+                .google_access
+        });
+        let mut saved = account
+            .as_ref()
+            .and_then(|account| self.store.saved_contact(account.id, address).ok().flatten());
+        let photo = saved
+            .as_mut()
+            .and_then(|saved| saved.photo.take())
+            .and_then(|bytes| contact_photo(&bytes));
+        let header_name = header_name
+            .as_deref()
+            .and_then(snail_core::contacts::field_text);
+        Some(SenderContact {
+            address: address.trim().into(),
+            header_name,
+            account,
+            access,
+            saved,
+            photo,
+        })
+    }
+
+    pub fn add_sender_contact(
+        &self,
+        account: &AccountRow,
+        address: &str,
+        name: Option<&str>,
+    ) -> anyhow::Result<snail_core::contacts::Contact> {
+        let accounts = snail_services::auth::AccountStore::new(
+            self.store.clone(),
+            Arc::new(KeyringStore::new()),
+        );
+        snail_services::contacts::add_contact(&accounts, account, address, name)
     }
 
     /// Parse a message's cached raw MIME. `None` means the cache file is gone (re-fetch is E2.3).
@@ -332,6 +549,10 @@ impl MailModel {
     }
 
     /// The cached raw MIME bytes, for resolving inline `cid:` images (E6.8).
+    pub fn indexed_message(&self, token: &str) -> anyhow::Result<Option<i64>> {
+        self.store.desktop_search_message(token)
+    }
+
     pub fn raw(&self, id: i64) -> Option<Vec<u8>> {
         self.store.raw_bytes(id).ok().flatten()
     }
@@ -352,6 +573,39 @@ impl MailModel {
             .map(|account| account.address)
     }
 
+    pub fn respond_mail_alert(
+        &self,
+        token: &str,
+        action: snail_core::store::AlertAction,
+    ) -> anyhow::Result<Option<snail_core::store::AlertResponse>> {
+        self.store.respond_to_mail_alert(token, action, now_epoch())
+    }
+
+    pub fn reply_to_mail_alert(
+        &self,
+        sender: &str,
+        raw_hash: &str,
+    ) -> anyhow::Result<snail_core::compose::Draft> {
+        use anyhow::Context as _;
+        let raw = self
+            .store
+            .cache()
+            .get(raw_hash)?
+            .context("The original message is no longer downloaded.")?;
+        let parsed = snail_core::mime::parse_raw(&raw)?;
+        let mut draft = snail_core::compose::reply(&parsed, Some(sender), false);
+        anyhow::ensure!(
+            !draft.to.is_empty(),
+            "This message doesn’t have a reply address."
+        );
+        draft.from_addr = Some(sender.into());
+        Ok(draft)
+    }
+
+    pub fn mail_alert_token(&self, message: i64) -> Option<String> {
+        self.store.mail_alert_token(message).ok().flatten()
+    }
+
     /// Apply a triage action optimistically and queue it (E8.4). Returns the op id for undo.
     pub fn triage(
         &self,
@@ -359,13 +613,34 @@ impl MailModel {
         action: &snail_core::triage::TriageAction,
     ) -> Option<i64> {
         let now = now_epoch();
-        let key = format!("{}:{}:{now}", action.operation(), message_id);
+        let key = format!(
+            "{}:{}:{:032x}",
+            action.operation(),
+            message_id,
+            rand::random::<u128>()
+        );
         self.store.apply_triage(message_id, action, &key, now).ok()
+    }
+
+    pub fn mark_matching_read(
+        &self,
+        criteria: &snail_core::store::SearchQuery,
+    ) -> anyhow::Result<Vec<i64>> {
+        let ids = self.store.unread_matching(criteria)?;
+        self.store.mark_read_many(
+            &ids,
+            &format!("mark-all:{:032x}", rand::random::<u128>()),
+            now_epoch(),
+        )
     }
 
     /// Undo a triage op (E8.5): restore the row and cancel or invert the queued op.
     pub fn undo_triage(&self, op_id: i64) -> bool {
         self.store.undo_triage(op_id, now_epoch()).unwrap_or(false)
+    }
+
+    pub fn undo_ops(&self, operations: &[i64]) -> anyhow::Result<()> {
+        self.store.undo_mail_operations(operations, now_epoch())
     }
 
     /// Put back any triage op the provider rejected (E8.4); returns how many were rolled back.
@@ -382,16 +657,71 @@ impl MailModel {
     }
 
     /// The mailbox a message is filed in, to open it from a notification.
+    pub fn account_of(&self, id: i64) -> Option<i64> {
+        self.store.message_account(id).ok().flatten()
+    }
+
+    pub fn is_flagged(&self, id: i64) -> bool {
+        self.store.message_flagged(id).unwrap_or(false)
+    }
+
+    pub fn move_to_folder(
+        &self,
+        ids: &[i64],
+        folder: MailboxRow,
+        source: Option<i64>,
+    ) -> anyhow::Result<Vec<i64>> {
+        if source == Some(folder.id) {
+            return Ok(Vec::new());
+        }
+        let mut ops = Vec::new();
+        for &id in ids {
+            if self.account_of(id) == Some(folder.account_id)
+                && self.mailbox_of(id) != Some(folder.id)
+            {
+                if let Some(op) = self.triage(
+                    id,
+                    &snail_core::triage::TriageAction::MoveTo {
+                        target: folder.id,
+                        source,
+                    },
+                ) {
+                    ops.push(op);
+                }
+            }
+        }
+        Ok(ops)
+    }
+
     pub fn mailbox_of(&self, message_id: i64) -> Option<i64> {
         self.store.message_mailbox(message_id).ok().flatten()
     }
 
-    pub fn thread_id_of(&self, message_id: i64) -> Option<i64> {
-        self.store.thread_id_of(message_id).ok().flatten()
+    pub fn draft_to_resume(
+        &self,
+        id: i64,
+    ) -> Option<(snail_core::compose::Draft, String, Option<DraftEncryption>)> {
+        let folder = self.mailbox_of(id)?;
+        let account = self
+            .mailboxes()
+            .into_iter()
+            .find(|row| row.id == folder && row.kind == "drafts")?
+            .account_id;
+        let sender = self
+            .senders()
+            .into_iter()
+            .find(|row| row.id == account)?
+            .address;
+        let raw = self.raw(id)?;
+        let parsed = snail_core::mime::parse_raw(&raw).ok()?;
+        let mut draft = snail_core::compose::resume(&parsed, &raw);
+        draft.from_addr = Some(sender);
+        let private = self.store.draft_encryption(id).ok()?;
+        Some((draft, snail_core::cache::hash_bytes(&raw), private))
     }
 
-    pub fn thread_messages(&self, thread_id: i64) -> Vec<MessageRow> {
-        self.store.messages_in_thread(thread_id).unwrap_or_default()
+    pub fn thread_id_of(&self, message_id: i64) -> Option<i64> {
+        self.store.thread_id_of(message_id).ok().flatten()
     }
 
     /// One row per thread, for the "group by thread" list (E8.3).
@@ -401,9 +731,14 @@ impl MailModel {
             .unwrap_or_default()
     }
 
-    /// Address autocomplete from the harvested contacts (E7.3).
-    pub fn suggest_contacts(&self, prefix: &str, limit: u32) -> Vec<snail_core::store::ContactRow> {
-        let Some(account_id) = self.first_account_id() else {
+    /// Provider contacts and harvested addresses for the active compose account.
+    pub fn suggest_contacts(
+        &self,
+        sender: Option<&str>,
+        prefix: &str,
+        limit: u32,
+    ) -> Vec<snail_core::store::ContactRow> {
+        let Some(account_id) = self.sender_id(sender).or_else(|| self.first_account_id()) else {
             return Vec::new();
         };
         self.store
@@ -452,7 +787,12 @@ impl MailModel {
 
     /// Everything the month rail shows (E21.5): mail per day, the top correspondents, and the
     /// month's calendar events with who was at them. Runs on the background executor.
-    pub fn month_detail(&self, month: YearMonth, scope: CountScope, tz: chrono_tz::Tz) -> MonthDetail {
+    pub fn month_detail(
+        &self,
+        month: YearMonth,
+        scope: CountScope,
+        tz: chrono_tz::Tz,
+    ) -> MonthDetail {
         let days = self
             .store
             .mail_counts(&months::day_boundaries(month, tz), &scope)
@@ -472,13 +812,19 @@ impl MailModel {
     }
 
     /// The month's event occurrences, expanded the same way the calendar expands them.
-    fn month_events(&self, month: YearMonth, start: i64, end: i64, tz: chrono_tz::Tz) -> Vec<MonthEvent> {
+    fn month_events(
+        &self,
+        month: YearMonth,
+        start: i64,
+        end: i64,
+        tz: chrono_tz::Tz,
+    ) -> Vec<MonthEvent> {
         let Some(first) = snail_ui::calendar::CivilDate::new(month.year, month.month, 1) else {
             return Vec::new();
         };
         let plan = snail_ui::calendar::range_plan(snail_ui::calendar::CalendarView::Month, first);
         let calendar = crate::calendar_model::CalendarModel::new(self.store.clone());
-        let Ok(load) = calendar.load(plan, tz.name()) else {
+        let Ok(load) = calendar.load(plan, tz.name(), true) else {
             return Vec::new();
         };
         let mut events: Vec<MonthEvent> = load
@@ -530,6 +876,9 @@ impl MailModel {
 
     /// Full-text search, local only (E9.1/E9.5). Runs on the background executor in the shell.
     pub fn search(&self, query: &snail_core::store::SearchQuery, limit: u32) -> Vec<SearchHit> {
+        if query.sort == snail_core::store::MailSort::Size {
+            let _ = self.store.index_message_sizes();
+        }
         self.store.search(query, limit).unwrap_or_default()
     }
 
@@ -544,12 +893,27 @@ impl MailModel {
             subject: query.subject.clone(),
             mailbox: query.mailbox.clone(),
             unread: query.unread,
+            starred: query.starred,
             has_attachment: query.has_attachment,
             after: query.after,
             before: query.before,
             mailbox_id: None,
-            participants: Vec::new(),
+            ..Default::default()
         }
+    }
+
+    pub fn search_suggestions(
+        &self,
+        context: &snail_ui::search::SuggestionContext,
+        account: Option<i64>,
+    ) -> Vec<snail_ui::search::Suggestion> {
+        let Ok(pool) = self
+            .store
+            .search_suggestion_pool(&context.fragment, account)
+        else {
+            return Vec::new();
+        };
+        snail_ui::search::suggestions(context, &pool.people, &pool.subjects, &pool.mailboxes)
     }
 
     /// Rebuild the contacts table from the messages already on disk (E7.3).
@@ -590,37 +954,82 @@ impl MailModel {
     /// Returns the message id to reuse on the next autosave.
     pub fn save_draft(
         &self,
-        draft_id: Option<i64>,
-        subject: &str,
-        body_text: &str,
-        to_json: &str,
+        previous: Option<(i64, &str)>,
+        sender: Option<&str>,
         raw: &[u8],
-    ) -> Option<i64> {
-        let account_id = self.first_account_id()?;
-        let raw_hash = self.store.cache().put(raw).ok();
-        let now = now_epoch();
+        private: Option<DraftEncryption>,
+    ) -> anyhow::Result<(i64, String)> {
+        let account = self
+            .sender_id(sender)
+            .ok_or_else(|| anyhow::anyhow!("No sending account."))?;
         self.store
-            .save_draft(
-                draft_id,
-                account_id,
-                subject,
-                body_text,
-                to_json,
-                raw_hash.as_deref(),
-                now,
-            )
-            .ok()
+            .save_draft_encrypted(account, previous, raw, private, now_epoch())
     }
 
     /// Discard a draft (a sent message, or an explicit delete).
-    pub fn delete_message(&self, id: i64) -> bool {
-        self.store.delete_message(id).is_ok()
+    pub fn discard_draft(&self, id: i64) -> bool {
+        self.store.discard_editable_draft(id).unwrap_or(false)
     }
 
     /// Queue an outbound message (E7.10): the raw bytes go to the cache, and the `pending_op` holds
     /// the hash so nothing large sits in SQLite. Blocked by default (after the undo window).
+    pub fn senders(&self) -> Vec<snail_core::store::AccountRow> {
+        self.store
+            .accounts()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|a| matches!(a.kind.as_str(), "gmail" | "icloud" | "imap" | "microsoft"))
+            .collect()
+    }
+
     pub fn enqueue_send(&self, raw: &[u8]) -> Option<String> {
-        let account_id = self.first_account_id()?;
+        self.enqueue_send_as(raw, None)
+    }
+
+    fn sender_id(&self, sender: Option<&str>) -> Option<i64> {
+        if let Some(sender) = sender {
+            Some(
+                self.senders()
+                    .into_iter()
+                    .find(|a| a.address.eq_ignore_ascii_case(sender))?
+                    .id,
+            )
+        } else {
+            self.first_account_id()
+        }
+    }
+
+    pub fn enqueue_send_as(&self, raw: &[u8], sender: Option<&str>) -> Option<String> {
+        self.enqueue_send_for(raw, self.sender_id(sender)?)
+    }
+
+    pub fn queue_compose_delivery(
+        &self,
+        raw: &[u8],
+        sender: Option<&str>,
+        draft: Option<(i64, &str)>,
+        at: Option<i64>,
+        subject: &str,
+    ) -> anyhow::Result<()> {
+        let id = self
+            .sender_id(sender)
+            .ok_or_else(|| anyhow::anyhow!("No sending account."))?;
+        let hash = self.store.cache().put(raw)?;
+        self.store
+            .enqueue_delivery(id, &hash, draft, at, subject, now_epoch())
+    }
+
+    pub fn scheduled_sends(&self) -> Vec<snail_core::store::ScheduledSend> {
+        self.store.scheduled_sends().unwrap_or_default()
+    }
+
+    pub fn cancel_scheduled_send(&self, id: i64) -> bool {
+        self.store
+            .cancel_scheduled_send(id, now_epoch())
+            .unwrap_or(false)
+    }
+
+    pub fn enqueue_send_for(&self, raw: &[u8], account_id: i64) -> Option<String> {
         let hash = self.store.cache().put(raw).ok()?;
         self.store
             .enqueue_op(&snail_core::store::NewOp {
@@ -639,17 +1048,12 @@ impl MailModel {
     /// Fetch a remote image, served from the content-addressed cache when it has been seen (E6.8).
     /// Runs on whatever thread calls it — the shell calls it from the background executor.
     pub fn fetch_remote_image(&self, url: &str) -> Option<Vec<u8>> {
-        use std::io::Read as _;
-        const MAX_BYTES: u64 = 10 * 1024 * 1024;
-        // One client for every fetch, so the parallel fetches of a message's images reuse
-        // connections to the hosts they share instead of handshaking once per image.
-        static CLIENT: std::sync::LazyLock<Option<reqwest::blocking::Client>> =
-            std::sync::LazyLock::new(|| {
-                reqwest::blocking::Client::builder()
-                    .timeout(std::time::Duration::from_secs(15))
-                    .build()
-                    .ok()
-            });
+        use snail_services::feeds::MailResourceFetcher;
+        static CLIENT: std::sync::LazyLock<Option<MailResourceFetcher>> =
+            std::sync::LazyLock::new(|| MailResourceFetcher::new().ok());
+        if !MailResourceFetcher::allows_url(url) || snail_core::privacy::known_open_tracker(url) {
+            return None;
+        }
         if let Ok(Some(cached)) = self.store.cache().get_alias(url) {
             return Some(cached);
         }
@@ -657,35 +1061,30 @@ impl MailModel {
         // `Accept-Language`, so every one of their images failed. Send the language only — no
         // region — and accept only formats `decode_to_bgra` can read, so a CDN that negotiates
         // never answers with one it cannot (AVIF).
-        let response = CLIENT
-            .as_ref()?
-            .get(url)
-            .header(
-                reqwest::header::ACCEPT,
-                "image/webp,image/png,image/jpeg,image/gif,image/*;q=0.8,*/*;q=0.5",
-            )
-            .header(reqwest::header::ACCEPT_LANGUAGE, accept_language())
-            .header(reqwest::header::ACCEPT_ENCODING, "gzip")
-            .header(reqwest::header::USER_AGENT, "snail/0.1 (gzip)")
-            .send()
-            .ok()?;
-        if !response.status().is_success()
-            || response.content_length().is_some_and(|length| length > MAX_BYTES)
-        {
-            return None;
-        }
-        // Stop reading at the limit rather than downloading an oversized body first.
-        let mut bytes = Vec::new();
-        response
-            .take(MAX_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        if bytes.len() as u64 > MAX_BYTES {
-            return None;
-        }
+        let bytes = CLIENT.as_ref()?.fetch(url, &accept_language()).ok()?;
         let _ = self.store.cache().put_alias(url, &bytes);
         Some(bytes)
     }
+}
+
+/// For protected mail, display the authenticated/decrypted textual part in memory only. No
+/// remote images, active HTML or decrypted attachments enter the ordinary reading/cache paths.
+pub fn set_smime_body(
+    reading: snail_services::smime::Reading,
+    parsed: &mut ParsedMessage,
+) -> snail_services::smime::Status {
+    if reading.status != snail_services::smime::Status::None {
+        let text = reading.content.as_deref().and_then(|data| {
+            snail_core::mime::parse_raw(data)
+                .ok()
+                .and_then(|part| part.plain)
+        });
+        parsed.body = text
+            .clone()
+            .map_or(snail_core::mime::Body::None, snail_core::mime::Body::Text);
+        parsed.plain = text;
+    }
+    reading.status
 }
 
 /// The `Accept-Language` sent with remote content: the user's language from the POSIX locale
@@ -768,6 +1167,27 @@ mod tests {
 /// is only local if something else put it there, so months before it are "not downloaded".
 pub const LOCAL_WINDOW_SECS: i64 =
     snail_services::sync::SyncOptions::DEFAULT_BACKFILL_DAYS as i64 * 86_400;
+
+fn contact_photo(bytes: &[u8]) -> Option<(f32, f32, Vec<u8>)> {
+    use std::io::Cursor;
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(2048);
+    limits.max_image_height = Some(2048);
+    limits.max_alloc = Some(20 * 1024 * 1024);
+    reader.limits(limits);
+    let mut thumb = reader.decode().ok()?.thumbnail(96, 96).to_rgba8();
+    for pixel in thumb.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Some((
+        thumb.width() as f32,
+        thumb.height() as f32,
+        thumb.into_raw(),
+    ))
+}
 
 /// The user's time zone, for local month and day boundaries (E21.1). UTC if the system will not
 /// say.

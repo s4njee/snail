@@ -564,68 +564,59 @@ its own workspace so the app's lockfile is untouched, and each writes its result
       on macOS, Ubuntu and Windows, and all three spikes build on all three. The Ubuntu runner
       installs the Vulkan loader and the X11/Wayland/font build deps; BUILDING.md's package list is
       E18.4.
-- [ ] 0.11 — Test hardware available: a Linux machine **with a working Vulkan driver** (§1.2 — this
-      is not optional) and a Windows machine. Both with a checkout that builds. *(The Pi 5 at
-      `neo.local` builds `cargo build --workspace` in 30m50s, verified 2026-09-21, with V3D hardware
-      Vulkan; it has no display attached, so the GUI/IME pass is deferred by the owner. Windows
-      still pending.)*
+- [x] 0.11 — Test hardware available. The Linux Pi 5 builds the workspace with V3D Vulkan, and
+      the physical Windows 11 x64 reference machine builds it with MSVC. See [BUILDING.md](BUILDING.md)
+      and [docs/WINDOWS.md](docs/WINDOWS.md). The interactive passes are in E18.5 and E19.13.
 
 ### E1 — App shell, window chrome and the design system
 
-- [ ] 1.1 — `gpui_kit::application().with_assets(gpui_kit::assets::Assets)`, `gpui_kit::init`,
+- [x] 1.1 — `gpui_kit::application().with_assets(gpui_kit::assets::Assets)`, `gpui_kit::init`,
       fonts registered from `include_bytes!` before the window opens, `Root::new(...)` as the root
       element so popovers, dialogs and context menus have somewhere to render.
-- [ ] 1.2 — Frameless window: 1240×820 default, 900×600 minimum, 12px radius, mail's window shadow.
-      52px titlebar as the OS drag region. macOS gets transparent titlebar + real traffic lights at
-      the handoff's position; Windows and Linux get drawn min/max/close plus Snap Layouts regions
-      on Windows. `WindowDecorations::Client` set explicitly.
-- [ ] 1.3 — `theme.rs`: every colour, size, radius and shadow from §1.3's restated table as named
-      tokens, in **two palettes** (§1.3b) behind one token set. **Views never write a raw hex or a
-      raw text size** — enforced by keeping `Rgba` out of view modules and routing all text through
-      1.4. A `#[test]` asserts both palettes define every token, so a dark value can never be
-      silently missing.
+- [x] 1.2 — Client-decorated window with a 1240×820 default and 680×600 minimum. The shell owns
+      titlebar dragging. macOS uses a transparent titlebar and native traffic lights. Windows
+      and Linux draw the window controls. Windows Snap Layouts acceptance is tracked in E19.7.
+- [x] 1.3 — Named theme tokens in `snail-ui/src/theme.rs` share a typed schema across Light, Dark,
+      Blackbird, Blackbird Light and Xcalibur. The schema requires each palette to define every
+      token. Views use shared tokens and text roles for standard component styling.
 - [ ] 1.3b — Contrast guard: a test computing WCAG contrast for every (text token, surface token)
       pair actually used, failing below 4.5:1 for body text and 3:1 for large text and UI
       boundaries — **in both themes**. This is how a dark theme stops rotting the first time
       somebody nudges a grey.
-- [ ] 1.4 — `TextRole` enum in `snail-ui` (family / size / weight / line-height / tracking /
-      uppercase / optional colour) covering every role in both handoffs — the ~30 mail roles and
-      ~40 calendar roles, deduplicated. `style::text(content, role, palette) -> Div` is the only
-      way a view produces text. Unit-tested: every role resolves, no role is unused.
-- [ ] 1.5 — Letter-spacing element (§1.2): shape once via `window.text_system().shape_line`, then
+- [x] 1.4 — `TextRole` in `snail-ui` defines the shared typography. `style::text(content, role, cx)`
+      applies it to UI text. Unit tests cover complete role registration and valid specs.
+- [x] 1.5 — Letter-spacing element (§1.2): shape once via `window.text_system().shape_line`, then
       position each glyph at `line.x_for_index(byte) + spacing * position`. Needed for DM Mono
       section labels at 0.09–0.12em and display type at -0.015 to -0.045em. **Hard-scoped to short
       single-line non-editable labels** — one element per glyph is correct for `MAILBOXES` and
       catastrophic for a message list.
-- [ ] 1.6 — Icon set as raw SVG byte consts via `svg().data(...)`, not gpui-kit `Icon` (§1.2), so
+- [x] 1.6 — Icon set as raw SVG byte consts via `svg().data(...)`, not gpui-kit `Icon` (§1.2), so
       hover can re-tint them. The handoffs need: envelope, archive, trash, reply, forward, back
       chevron, download, search, document, link, list, bold, italic, disclosure chevron, inbox,
       paper-plane, file, plus calendar, clock, repeat, bell, plus, x, chevrons, three-dot overflow,
       lock/shield (PGP). 16×16 grid, 1.4–1.5 stroke.
-- [ ] 1.7 — Map the palette onto gpui-kit's `Theme` (background, border, list_hover, title_bar,
+- [x] 1.7 — Map the palette onto gpui-kit's `Theme` (background, border, list_hover, title_bar,
       scrollbar_thumb, drop_target, popover, input, …) **and set `ThemeMode::Dark` handling
       correctly from startup** — §1.2. gpui-kit sizes in rems off `theme.font_size`; set it so
       their components land on our scale.
-- [ ] 1.8 — Shell layout: titlebar → `[ sidebar 206 | content ]`, where content is the mail
-      three-pane or a calendar view. Sidebar unifies the mail handoff's (mailboxes + accounts) and
-      the calendar handoff's (mini-month + calendars + tasks + sync footer) into one 206–264px
-      column whose contents switch with the active surface. **Width: 232px**, splitting the
-      difference; the mini-month's 7×27px grid is the binding constraint.
-- [ ] 1.9 — **The states matrix.** The single biggest undesigned surface in both bundles: neither
+- [x] 1.8 — The shell switches between Mail, Calendar and Feeds with a sidebar for each workspace.
+      Mail shows mailboxes and accounts beside the list and reader. Calendar shows a mini-month,
+      calendar sources and reminder lists in a 232px sidebar.
+- [x] 1.9 — **The states matrix.** The single biggest undesigned surface in both bundles: neither
       mockup draws hover, focus, empty, loading, error or disabled. Produce one table covering every
       interactive component × every state, using the mail README's specified values (`rgba(0,0,0,.03)`
       row hover; filled button darkens to `#234e99`; outlined border to `rgba(0,0,0,.2)`; focus ring
       2px `#2c5fb8` at 40% alpha, offset 2) extended to the calendar's components — **and with a
       dark column**, where the hover tint becomes `rgba(255,255,255,.04)` and every "darkens to"
       becomes "lightens to" (§1.3b). This is a design
-      artifact, reviewed before E5 builds against it.
+      artifact in [docs/states.md](docs/states.md).
 - [ ] 1.10 — Empty, loading and error states drawn for: no accounts yet, mailbox syncing for the
       first time, empty mailbox, no search results, message body failed to parse, offline, sync
       error, and calendar range with no events. Also undesigned in both handoffs.
 - [ ] 1.11 — Motion: 120–180 ms ease-out for view changes and sheet entry (the calendar README's
       prescription), and **nothing else anywhere**. No row transitions, no hover fades — hover is
       the one thing that must be instant.
-- [ ] 1.12 — Theme selection `System` / `Light` / `Dark`, persisted in settings, following the OS
+- [x] 1.12 — Theme selection `System` / `Light` / `Dark`, persisted in settings, following the OS
       via `cx.observe_window_appearance` when set to System. Switching re-maps the gpui-kit `Theme`
       (1.7), pins native chrome with `cx.set_window_appearance`, and calls `cx.refresh_windows()`.
       Must be **live** — no relaunch — because the OS can flip it under us at sunset.
@@ -1094,9 +1085,9 @@ dispatches for real (7.12). Outstanding: iCloud's SMTP send — the other half o
       a visible countdown and Undo, dispatched only when it expires. Nothing leaves the machine
       during the window.
 - [ ] 7.11 — Send path per provider behind the `MailProvider` trait, with the sent copy landing in
-      the right mailbox for each (the two providers differ here — see §6). *(Partial: the Gmail path
-      sends and records a local Sent copy, and `snail --drain-sends` dispatches the queue for real;
-      iCloud's SMTP send and its APPEND-to-Sent behaviour are outstanding.)*
+      the right mailbox for each (the two providers differ here — see §6). Gmail sends over REST.
+      iCloud sends over SMTP and looks for a server-filed copy before appending to Sent. Live
+      confirmation of iCloud's Sent behavior is still tracked in backlog-prod.md D11.3.
 - [x] 7.12 — Send failure handling: the message stays in the queue, the row shows a failed state,
       and retry is explicit. Never silently drop a send. *(Done: capped attempts with a dead-letter
       state, an explicit retry that requeues failed/dead ops back to pending, and a sidebar footer
@@ -1630,11 +1621,11 @@ passes.
 
 ### E18 — Packaging and cross-platform hardening
 
-- [ ] 18.1 — macOS `.app` bundle with `Info.plist`, icon, and ad-hoc signing (no notarization
+- [x] 18.1 — macOS `.app` bundle with `Info.plist`, icon, and ad-hoc signing (no notarization
       needed for personal use; document what changes if that stops being true).
 - [ ] 18.2 — Windows release gate: E19 is complete and its portable ZIP launches on a clean
       Windows account with no developer tools installed. No installer for a personal tool.
-- [ ] 18.3 — Linux: build from source, documented in `BUILDING.md`, with the **Vulkan driver** and
+- [x] 18.3 — Linux: build from source, documented in `BUILDING.md`, with the **Vulkan driver** and
       `xdg-desktop-portal` requirements stated up front as hard prerequisites (§1.2).
 - [ ] 18.4 — `BUILDING.md` with per-platform system dependencies — cribbed from Zed's own
       `script/linux`, which is the real source of truth (note it needs the `libvulkan1` **loader**,

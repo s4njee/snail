@@ -1,19 +1,26 @@
 //! In-window Settings workspace (plan.md E14): a 236px navigation rail and card-and-row panes.
 
+mod calendar_pane;
+mod reminders_exchange;
 mod storage;
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use snail_ui::commands::{ShortcutPlatform, bindings_label, commands};
+use snail_ui::commands::{CommandId, ShortcutPlatform, commands, display_binding};
 use snail_ui::text::{Family, TextRole};
+use snail_ui::theme::{self, Tint};
 
 use crate::feeds_model::{FeedMute, FeedsModel, MuteAction};
+use crate::mail_model::ContactAccess;
 use crate::settings::{self, FeedsSettings, GeneralSettings, PassphrasePolicy, PgpSettings};
 use crate::settings_model::{
     CollectionKind, ObjectSnapshot, OfflineSnapshot, SettingsAccount, SettingsCollection,
@@ -32,6 +39,7 @@ enum Pane {
     Signature,
     Pgp,
     Appearance,
+    Calendar,
     Feeds,
     Keyboard,
     Storage,
@@ -39,12 +47,13 @@ enum Pane {
 }
 
 impl Pane {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Accounts,
         Self::General,
         Self::Signature,
         Self::Pgp,
         Self::Appearance,
+        Self::Calendar,
         Self::Feeds,
         Self::Keyboard,
         Self::Storage,
@@ -58,6 +67,7 @@ impl Pane {
             Self::Signature => "Signature",
             Self::Pgp => "PGP",
             Self::Appearance => "Appearance",
+            Self::Calendar => "Calendar",
             Self::Feeds => "Feeds",
             Self::Keyboard => "Keyboard",
             Self::Storage => "Storage",
@@ -72,6 +82,7 @@ impl Pane {
             Self::Signature => "A separate signature for each sending identity.",
             Self::Pgp => "Keys, passphrases and defaults for OpenPGP mail.",
             Self::Appearance => "Choose how Snail follows the desktop appearance.",
+            Self::Calendar => "Weeks, working hours, new-event defaults and time zones.",
             Self::Feeds => "News, blogs and podcasts, read like mail.",
             Self::Keyboard => "Every binding comes from Snail’s command catalogue.",
             Self::Storage => "Your mail, compressed on this computer, for as long as you keep it.",
@@ -98,6 +109,8 @@ pub struct SettingsWorkspace {
     accounts: Arc<Vec<SettingsAccount>>,
     storage: StorageSnapshot,
     general: GeneralSettings,
+    system_search_folder: Option<std::path::PathBuf>,
+    system_search_busy: bool,
     pgp: PgpSettings,
     selected_identity: Option<i64>,
     signature: Entity<TextareaState>,
@@ -111,11 +124,23 @@ pub struct SettingsWorkspace {
     mutes: Vec<FeedMute>,
     feed_titles: Vec<(i64, String)>,
     mute_input: Entity<InputState>,
+    /// Settings → Calendar's time zone fields, made when the pane first opens.
+    zone_inputs: Option<calendar_pane::ZoneInputs>,
+    reminder_exchange: Option<reminders_exchange::ExchangePane>,
     /// Downloaded episodes and their bytes (R8.3), for Advanced.
     episode_usage: (usize, u64),
     remove_episodes_confirm: bool,
     add_provider: bool,
     add_icloud: bool,
+    mail_form: Option<Entity<crate::account_form::AccountForm>>,
+    mail_form_sub: Option<Subscription>,
+    mail_form_account: Option<i64>,
+    reconnect_password: Entity<InputState>,
+    password_account: Option<SettingsAccount>,
+    reconnect_cancel: Option<Arc<AtomicBool>>,
+    contact_job: Option<(i64, Arc<AtomicBool>, bool)>,
+    notification_mailboxes: Option<i64>,
+    notification_setting_busy: bool,
     remove_confirm: Option<i64>,
     clear_confirm: bool,
     /// Each Gmail account's offline history (backlog E20.2), loaded off the UI thread.
@@ -196,12 +221,29 @@ impl SettingsWorkspace {
             cx.subscribe(&sync, |this, _, _: &crate::sync_model::SyncChanged, cx| {
                 if this.pane == Pane::Accounts {
                     this.refresh_offline(false, cx);
+                    cx.notify();
+                } else if this.pane == Pane::Calendar {
+                    this.load_reminder_exchange(cx);
                 }
             }),
+            cx.subscribe(
+                &sync,
+                |this, _, _: &crate::sync_model::ContactsChanged, cx| {
+                    if this.pane == Pane::Accounts {
+                        this.refresh_contact_states(cx);
+                    }
+                },
+            ),
         ];
+        let mut subscriptions = subscriptions;
+        if let Some(updates) = crate::updates::UpdateHub::global(cx) {
+            subscriptions.push(cx.observe(&updates, |_, _, cx| cx.notify()));
+        }
         let mut workspace = Self {
             storage: model.storage().unwrap_or_default(),
             general: settings::general(cx),
+            system_search_folder: model.system_search_folder().ok().flatten(),
+            system_search_busy: false,
             pgp: settings::pgp(cx),
             model,
             sync,
@@ -218,10 +260,25 @@ impl SettingsWorkspace {
             mutes: Vec::new(),
             feed_titles: Vec::new(),
             mute_input,
+            zone_inputs: None,
+            reminder_exchange: None,
             episode_usage: (0, 0),
             remove_episodes_confirm: false,
             add_provider: false,
             add_icloud: false,
+            mail_form: None,
+            mail_form_sub: None,
+            mail_form_account: None,
+            reconnect_password: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("New password")
+                    .masked(true)
+            }),
+            password_account: None,
+            reconnect_cancel: None,
+            contact_job: None,
+            notification_mailboxes: None,
+            notification_setting_busy: false,
             remove_confirm: None,
             clear_confirm: false,
             offline: HashMap::new(),
@@ -720,6 +777,526 @@ impl SettingsWorkspace {
         cx.notify();
     }
 
+    pub fn show_accounts(&mut self, cx: &mut Context<Self>) {
+        self.pane = Pane::Accounts;
+        self.reload();
+        cx.notify();
+    }
+
+    fn refresh_account_contacts(
+        &mut self,
+        id: i64,
+        access: Option<ContactAccess>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.contact_job.is_some() {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.contact_job = Some((id, cancel.clone(), access.is_some()));
+        self.error = None;
+        self.notice = None;
+        let model = self.model.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { model.refresh_contacts(id, access, &cancel) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.contact_job = None;
+                this.reload();
+                match result {
+                    Ok(()) => this.notice = Some("Contacts synced.".into()),
+                    Err(error) => this.error = Some(format!("Contacts: {error}")),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn refresh_contact_states(&mut self, cx: &mut Context<Self>) {
+        let model = self.model.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { model.contact_states() });
+        cx.spawn(async move |this, cx| {
+            if let Ok(states) = task.await {
+                this.update(cx, |this, cx| {
+                    for account in Arc::make_mut(&mut this.accounts) {
+                        if let Some((_, state)) = states.iter().find(|(id, _)| *id == account.id) {
+                            account.contacts = state.clone();
+                        }
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn change_mail_notifications(
+        &mut self,
+        account: i64,
+        mailbox: Option<i64>,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.notification_setting_busy {
+            return;
+        }
+        self.notification_setting_busy = true;
+        self.error = None;
+        let model = self.model.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { model.set_mail_notifications(account, mailbox, enabled) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.notification_setting_busy = false;
+                match result {
+                    Ok(()) => {
+                        if let Some(row) = Arc::make_mut(&mut this.accounts)
+                            .iter_mut()
+                            .find(|row| row.id == account)
+                        {
+                            match mailbox {
+                                Some(id) => {
+                                    if let Some(folder) =
+                                        row.collections.iter_mut().find(|folder| {
+                                            folder.id == id
+                                                && folder.kind == CollectionKind::Mailbox
+                                        })
+                                    {
+                                        folder.mail_notifications = Some(enabled);
+                                    }
+                                }
+                                None => row.mail_notifications = Some(enabled),
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        this.error = Some(format!("Couldn’t change mail notifications. {error}"))
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn mail_notification_settings(
+        &self,
+        account: &SettingsAccount,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = style::palette(cx);
+        let id = account.id;
+        let expanded = self.notification_mailboxes == Some(id);
+        let busy = self.notification_setting_busy;
+        let watching = account
+            .collections
+            .iter()
+            .filter(|folder| folder.mail_notifications == Some(true) && folder.enabled)
+            .count();
+        div()
+            .px_4()
+            .py_3()
+            .border_t_1()
+            .border_color(style::color(palette.colors.border_soft))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .flex_col()
+                            .child(style::text(
+                                "New mail notifications",
+                                TextRole::ButtonLabel,
+                                cx,
+                            ))
+                            .child(style::text(
+                                if !enabled {
+                                    "Off for this account".into()
+                                } else {
+                                    format!(
+                                        "{watching} {} selected · quiet hours follow your system",
+                                        if watching == 1 {
+                                            "mailbox"
+                                        } else {
+                                            "mailboxes"
+                                        }
+                                    )
+                                },
+                                TextRole::ReadingMeta,
+                                cx,
+                            )),
+                    )
+                    .child(clickable_toggle(
+                        ("account-mail-notifications", id as u64),
+                        enabled,
+                        cx.listener(move |this, _, _, cx| {
+                            this.change_mail_notifications(id, None, !enabled, cx)
+                        }),
+                        palette,
+                    )),
+            )
+            .child(
+                button(
+                    if expanded {
+                        "Hide notification mailboxes"
+                    } else {
+                        "Choose notification mailboxes"
+                    },
+                    palette,
+                    cx,
+                )
+                .id(("show-mail-notification-folders", id as u64))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.notification_mailboxes = if expanded { None } else { Some(id) };
+                    cx.notify();
+                })),
+            )
+            .when(expanded, |view| {
+                view.child(
+                    div()
+                        .id(("mail-notification-folders", id as u64))
+                        .max_h(px(232.))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .pr_2()
+                        .children(account.collections.iter().filter_map(|folder| {
+                            let notify = folder.mail_notifications?;
+                            let mailbox = folder.id;
+                            let available = enabled && folder.enabled && !busy;
+                            let helper = if !folder.enabled {
+                                Some("Sync is off")
+                            } else if !enabled {
+                                Some("Account notifications are off")
+                            } else {
+                                None
+                            };
+                            Some(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .py_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(
+                                                style::text(
+                                                    folder.name.clone(),
+                                                    TextRole::ReadingMeta,
+                                                    cx,
+                                                )
+                                                .truncate(),
+                                            )
+                                            .when_some(helper, |row, text| {
+                                                row.child(style::text(
+                                                    text,
+                                                    TextRole::SidebarCount,
+                                                    cx,
+                                                ))
+                                            }),
+                                    )
+                                    .when(available, |row| {
+                                        row.child(clickable_toggle(
+                                            ("mailbox-notifications", mailbox as u64),
+                                            notify,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.change_mail_notifications(
+                                                    id,
+                                                    Some(mailbox),
+                                                    !notify,
+                                                    cx,
+                                                )
+                                            }),
+                                            palette,
+                                        ))
+                                    })
+                                    .when(!available, |row| {
+                                        row.child(
+                                            div().opacity(0.45).child(toggle(notify, palette)),
+                                        )
+                                    }),
+                            )
+                        })),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn contacts_settings(&self, account: &SettingsAccount, cx: &mut Context<Self>) -> AnyElement {
+        let palette = style::palette(cx);
+        let id = account.id;
+        let state = &account.contacts;
+        let google = account.kind == "gmail";
+        let selected_job = self.contact_job.as_ref().filter(|job| job.0 == id);
+        let status = if let Some((_, _, grants)) = selected_job {
+            if *grants {
+                "Waiting for Google permission…".into()
+            } else {
+                "Syncing contacts…".into()
+            }
+        } else if google && state.google_access.is_none() {
+            "Off until you grant Google Contacts access.".into()
+        } else if let Some(error) = &state.last_error {
+            error.clone()
+        } else if let Some(last) = state.last_success {
+            format!("Last synced {}", relative_time(last))
+        } else {
+            "Not synced yet".into()
+        };
+        div()
+            .px_4()
+            .py_3()
+            .border_t_1()
+            .border_color(style::color(palette.colors.border_soft))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(style::text("Contacts", TextRole::ButtonLabel, cx))
+            .child(style::text(status, TextRole::ReadingMeta, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .when(
+                        self.contact_job.is_none() && google && state.google_access.is_none(),
+                        |row| {
+                            row.child(button("Enable read-only contacts", palette, cx).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.refresh_account_contacts(id, Some(ContactAccess::Read), cx)
+                                }),
+                            ))
+                        },
+                    )
+                    .when(
+                        self.contact_job.is_none()
+                            && google
+                            && state.google_access != Some(ContactAccess::Create),
+                        |row| {
+                            row.child(button("Allow adding contacts", palette, cx).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.refresh_account_contacts(
+                                        id,
+                                        Some(ContactAccess::Create),
+                                        cx,
+                                    )
+                                }),
+                            ))
+                        },
+                    )
+                    .when_some(
+                        state.google_access.filter(|_| {
+                            self.contact_job.is_none() && google && state.last_error.is_some()
+                        }),
+                        |row, access| {
+                            row.child(button("Reconnect Contacts", palette, cx).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.refresh_account_contacts(id, Some(access), cx)
+                                }),
+                            ))
+                        },
+                    )
+                    .when(
+                        self.contact_job.is_none() && (!google || state.google_access.is_some()),
+                        |row| {
+                            row.child(button("Sync contacts now", palette, cx).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.refresh_account_contacts(id, None, cx)
+                                }),
+                            ))
+                        },
+                    )
+                    .when_some(selected_job.filter(|job| job.2), |row, (_, cancel, _)| {
+                        let cancel = cancel.clone();
+                        row.child(
+                            button("Cancel sign-in", palette, cx).on_click(move |_, _, _| {
+                                cancel.store(true, Ordering::Relaxed);
+                            }),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn close_mail_form(&mut self) {
+        self.mail_form = None;
+        self.mail_form_sub = None;
+        self.mail_form_account = None;
+    }
+
+    fn open_mail_form(
+        &mut self,
+        account: Option<SettingsAccount>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.error = None;
+        self.notice = None;
+        self.add_icloud = false;
+        self.password_account = None;
+        let hub = self.sync.clone();
+        let reconnect = account.map(|account| (account.id, account.address));
+        self.mail_form_account = reconnect.as_ref().map(|(id, _)| *id);
+        let form =
+            cx.new(|cx| crate::account_form::AccountForm::new(hub, false, reconnect, window, cx));
+        self.mail_form_sub = Some(cx.subscribe(
+            &form,
+            |this, _, event: &crate::account_form::MailConnected, cx| {
+                this.close_mail_form();
+                this.add_provider = false;
+                this.reload();
+                this.notice = Some(if event.0.existing {
+                    "Account reconnected. Snail will sync again now.".into()
+                } else {
+                    "Mail connected. Choose mailboxes, then press Sync now.".into()
+                });
+                cx.notify();
+            },
+        ));
+        self.mail_form = Some(form);
+        cx.notify();
+    }
+
+    fn reconnect_account(
+        &mut self,
+        account: SettingsAccount,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        self.error = None;
+        self.notice = None;
+        match account.kind.as_str() {
+            "imap" | "microsoft" => self.open_mail_form(Some(account), window, cx),
+            "icloud" | "caldav" => {
+                self.close_mail_form();
+                self.add_icloud = false;
+                self.password_account = Some(account);
+                self.reconnect_password
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                cx.notify();
+            }
+            "gmail" | "google" => {
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.reconnect_cancel = Some(cancel.clone());
+                self.busy = true;
+                self.notice =
+                    Some("Finish signing in to this Gmail account in your browser.".into());
+                let task = self.sync.update(cx, |hub, cx| {
+                    hub.reconnect_google(account.id, account.address, cancel, cx)
+                });
+                cx.spawn(async move |this, cx| {
+                    let result = task.await;
+                    this.update(cx, |this, cx| {
+                        this.busy = false;
+                        this.reconnect_cancel = None;
+                        this.notice = None;
+                        match result {
+                            Ok(()) => {
+                                this.reload();
+                                this.notice =
+                                    Some("Gmail reconnected. Snail will sync again now.".into());
+                            }
+                            Err(error) if error != "Sign-in was cancelled." => {
+                                this.error = Some(error)
+                            }
+                            Err(_) => {}
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    fn save_reconnect_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(account) = self.password_account.clone() else {
+            return;
+        };
+        if self.busy {
+            return;
+        }
+        let accounts = self.sync.read(cx).reminder_accounts();
+        let password = self.reconnect_password.read(cx).value().to_string();
+        self.busy = true;
+        self.error = None;
+        let task = cx.background_executor().spawn(async move {
+            let now = chrono::Utc::now().timestamp();
+            if account.kind == "icloud" {
+                let username = accounts.icloud_imap_username(&account.address)?;
+                let connected = snail_services::icloud_account::connect(
+                    &accounts,
+                    &account.address,
+                    &password,
+                    username.as_deref(),
+                    now,
+                )?;
+                anyhow::Ok(connected.account_id)
+            } else {
+                let (server, username) =
+                    snail_services::caldav_account::split_address(&account.address)?;
+                let connected = snail_services::caldav_account::connect(
+                    &accounts, &server, &username, &password, now,
+                )?;
+                anyhow::Ok(connected.account_id)
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                match result {
+                    Ok(id) => {
+                        this.password_account = None;
+                        this.reconnect_password
+                            .update(cx, |state, cx| state.set_value("", window, cx));
+                        this.sync
+                            .update(cx, |hub, cx| hub.replace_connection(id, cx));
+                        this.reload();
+                        this.notice =
+                            Some("Account reconnected. Snail will sync again now.".into());
+                    }
+                    Err(error) => this.error = Some(format!("Could not reconnect: {error:#}")),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn connect_icloud(&mut self, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -887,7 +1464,7 @@ impl SettingsWorkspace {
             .flex_col()
             .gap_1()
             .border_r_1()
-            .border_color(style::color(palette.colors.border_soft))
+            .border_color(style::sidebar_edge(palette))
             .bg(style::color(palette.colors.chrome))
             .child(
                 div()
@@ -906,10 +1483,13 @@ impl SettingsWorkspace {
                     .rounded(px(palette.radii.button))
                     .cursor_pointer()
                     .when(selected, |this| this.bg(style::color(palette.colors.card)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.pane = pane;
                         this.notice = None;
                         this.error = None;
+                        if pane == Pane::Calendar {
+                            this.ensure_zone_inputs(window, cx);
+                        }
                         if pane == Pane::Feeds {
                             this.load_feed_mutes(cx);
                         }
@@ -971,6 +1551,7 @@ impl SettingsWorkspace {
             Pane::Signature => self.signature_pane(cx),
             Pane::Pgp => self.pgp_pane(cx),
             Pane::Appearance => self.appearance_pane(cx),
+            Pane::Calendar => self.calendar_pane(cx),
             Pane::Feeds => self.feeds_pane(cx),
             Pane::Keyboard => self.keyboard_pane(cx),
             Pane::Storage => self.storage_pane(cx),
@@ -998,20 +1579,31 @@ impl SettingsWorkspace {
                         "gmail" | "google" => "Google".into(),
                         "icloud" => "iCloud".into(),
                         "caldav" => "Calendar server".into(),
+                        "imap" | "microsoft" => {
+                            self.sync.read(cx).mail_provider_name(account.id).into()
+                        }
                         _ => "Account".into(),
                     });
             let initial = match account.kind.as_str() {
                 "icloud" => "iC",
                 "caldav" => "Cal",
+                "imap" => "IM",
+                "microsoft" => "MS",
                 _ => "G",
             };
-            let status = self
+            let (status, last_sync, last_error) = self
                 .sync
                 .read(cx)
-                .account_status(account.id)
-                .cloned()
-                .unwrap_or_else(|| self.sync.read(cx).status().clone());
-            let (status_text, status_color) = account_status(&status, account.last_sync);
+                .connection_summary(account.id, &account.address);
+            let (status_text, status_color) = account_status(&status, last_sync);
+            let reconnect_account = account.clone();
+            let reconnect_form = (self.mail_form_account == Some(account.id))
+                .then(|| self.mail_form.clone())
+                .flatten();
+            let password_form = self
+                .password_account
+                .as_ref()
+                .filter(|row| row.id == account.id);
             let mut collections = div().px_4().py_3().flex().flex_wrap().gap_2();
             for collection in account.collections.clone() {
                 let enabled = collection.enabled;
@@ -1079,7 +1671,7 @@ impl SettingsWorkspace {
                                     .flex_col()
                                     .child(style::text(title, TextRole::EventTitle, cx))
                                     .child(style::text(
-                                        format!("{} · {}", account.kind, account.address),
+                                        account.address.clone(),
                                         TextRole::SidebarCount,
                                         cx,
                                     )),
@@ -1099,6 +1691,93 @@ impl SettingsWorkspace {
                                 });
                             })),
                     )
+                    .child(
+                        div()
+                            .px_4()
+                            .py_2()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(style::text(
+                                        last_sync
+                                            .map(|at| format!("Last sync {}", relative_time(at)))
+                                            .unwrap_or_else(|| "Not synced yet".into()),
+                                        TextRole::ReadingMeta,
+                                        cx,
+                                    ))
+                                    .when(
+                                        reconnect_form.is_none() && password_form.is_none(),
+                                        |row| {
+                                            row.child(button("Reconnect", palette, cx).on_click(
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.reconnect_account(
+                                                        reconnect_account.clone(),
+                                                        window,
+                                                        cx,
+                                                    )
+                                                }),
+                                            ))
+                                        },
+                                    ),
+                            )
+                            .when_some(last_error, |this, error| {
+                                this.child(style::text(error, TextRole::ReadingMeta, cx))
+                            }),
+                    )
+                    .when_some(account.mail_notifications, |this, enabled| {
+                        this.child(self.mail_notification_settings(&account, enabled, cx))
+                    })
+                    .when_some(reconnect_form, |this, form| {
+                        this.child(self.mail_form_panel(form, cx))
+                    })
+                    .when(
+                        matches!(account.kind.as_str(), "gmail" | "icloud"),
+                        |this| this.child(self.contacts_settings(&account, cx)),
+                    )
+                    .when_some(password_form, |this, row| {
+                        this.child(
+                            div()
+                                .px_4()
+                                .py_3()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(style::text(
+                                    if row.kind == "icloud" {
+                                        "Generate a new Apple app-specific password."
+                                    } else {
+                                        "Enter the current password for this calendar server."
+                                    },
+                                    TextRole::ReadingMeta,
+                                    cx,
+                                ))
+                                .child(Input::new(&self.reconnect_password))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap_2()
+                                        .child(button("Save and reconnect", palette, cx).on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.save_reconnect_password(window, cx)
+                                            }),
+                                        ))
+                                        .child(button("Cancel", palette, cx).on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                if !this.busy {
+                                                    this.password_account = None;
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        )),
+                                ),
+                        )
+                    })
                     .child(collections)
                     .child(
                         div()
@@ -1181,40 +1860,80 @@ impl SettingsWorkspace {
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.add_provider = !this.add_provider;
                     this.add_icloud = false;
+                    this.close_mail_form();
                     cx.notify();
                 }))
-                .child(style::text(
-                    "+  Add Google or iCloud",
-                    TextRole::ButtonLabel,
-                    cx,
-                )),
+                .child(style::text("+  Add account", TextRole::ButtonLabel, cx)),
         );
         if self.add_provider {
-            content =
-                content.child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(button("Google", palette, cx).on_click(
+            content = content.child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        button("Google", palette, cx).on_click(
                             cx.listener(|_this, _, _, cx| cx.emit(SettingsEvent::AddGoogle)),
-                        ))
-                        .child(button("iCloud", palette, cx).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.add_icloud = true;
-                                cx.notify();
-                            },
-                        )))
-                        .child(
-                            button("Other calendar server (CalDAV)", palette, cx).on_click(
-                                cx.listener(|_this, _, _, cx| cx.emit(SettingsEvent::AddCalDav)),
-                            ),
                         ),
-                );
+                    )
+                    .child(
+                        button("iCloud", palette, cx).on_click(cx.listener(|this, _, _, cx| {
+                            this.close_mail_form();
+                            this.add_icloud = true;
+                            cx.notify();
+                        })),
+                    )
+                    .child(button("Other mail provider", palette, cx).on_click(
+                        cx.listener(|this, _, window, cx| this.open_mail_form(None, window, cx)),
+                    ))
+                    .child(
+                        button("Other calendar server (CalDAV)", palette, cx).on_click(
+                            cx.listener(|_this, _, _, cx| cx.emit(SettingsEvent::AddCalDav)),
+                        ),
+                    ),
+            );
+        }
+        if let Some(form) = &self.mail_form
+            && self.mail_form_account.is_none()
+        {
+            content = content.child(self.mail_form_panel(form.clone(), cx));
+        }
+        if self.reconnect_cancel.is_some() {
+            content = content.child(button("Cancel Gmail sign-in", palette, cx).on_click(
+                cx.listener(|this, _, _, _| {
+                    if let Some(cancel) = &this.reconnect_cancel {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                }),
+            ));
         }
         if self.add_icloud {
             content = content.child(self.icloud_form(cx));
         }
         content.into_any_element()
+    }
+
+    fn mail_form_panel(
+        &self,
+        form: Entity<crate::account_form::AccountForm>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = style::palette(cx);
+        div()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .rounded(px(palette.radii.card))
+            .border_1()
+            .border_color(style::color(palette.colors.border_soft))
+            .child(form)
+            .child(
+                button("Close form", palette, cx).on_click(cx.listener(|this, _, _, cx| {
+                    this.close_mail_form();
+                    cx.notify();
+                })),
+            )
+            .into_any_element()
     }
 
     fn icloud_form(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1354,7 +2073,92 @@ impl SettingsWorkspace {
                         cx,
                     )),
             )
+            .when(snail_services::system_search::supported(), |this| {
+                this.child(self.system_search_settings(cx))
+            })
             .into_any_element()
+    }
+
+    fn system_search_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let palette = style::palette(cx);
+        let platform = if cfg!(target_os = "macos") {
+            "Spotlight"
+        } else {
+            "Windows Search"
+        };
+        div().px_4().py_3().flex().flex_col().gap_2()
+            .border_t_1().border_color(style::color(palette.colors.border_soft))
+            .child(style::text(format!("Search with {platform}"), TextRole::EventTitle, cx))
+            .child(style::text(
+                "Opt in to make subjects and senders searchable in a local folder. Bodies and attachments stay in Snail.",
+                TextRole::ReadingMeta,cx,
+            ))
+            .when_some(self.system_search_folder.as_ref(), |view, folder| {
+                view.child(style::text(folder.display().to_string(),TextRole::ReadingMeta,cx).truncate())
+            })
+            .when(self.system_search_busy, |view| view.child(style::text("Updating search cards…",TextRole::ReadingMeta,cx)))
+            .when(!self.system_search_busy, |view| {
+                if self.system_search_folder.is_some() {
+                    view.child(div().flex().flex_wrap().gap_2()
+                        .child(button("Refresh search cards",palette,cx).on_click(cx.listener(|this,_,_,cx| {
+                            this.run_system_search(None,false,cx);
+                        })))
+                        .child(button("Turn off and remove cards",palette,cx).on_click(cx.listener(|this,_,_,cx| {
+                            this.run_system_search(None,true,cx);
+                        }))))
+                } else {
+                    view.child(button("Choose local index folder…",palette,cx).on_click(cx.listener(|this,_,_,cx|{
+                        if let Some(path)=rfd::FileDialog::new()
+                            .set_title("Choose a local, indexed folder for subject and sender cards").pick_folder() {
+                            this.run_system_search(Some(path),false,cx);
+                        }
+                    })))
+                }
+            }).into_any_element()
+    }
+
+    fn run_system_search(
+        &mut self,
+        folder: Option<std::path::PathBuf>,
+        disable: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let model = self.model.clone();
+        self.system_search_busy = true;
+        self.error = None;
+        self.notice = None;
+        let task = cx.background_executor().spawn(async move {
+            let status = if disable {
+                model.disable_system_search()?;
+                "System search is off. Snail removed its search cards.".to_owned()
+            } else if let Some(folder) = folder {
+                let (_, count) = model.enable_system_search(&folder)?;
+                format!("{count} search cards ready for the system index.")
+            } else {
+                let count = model.refresh_system_search()?.unwrap_or_default();
+                format!("{count} search cards ready for the system index.")
+            };
+            anyhow::Ok((model.system_search_folder()?, status))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.system_search_busy = false;
+                match result {
+                    Ok((folder, status)) => {
+                        this.system_search_folder = folder;
+                        this.notice = Some(status);
+                    }
+                    Err(error) => {
+                        this.error = Some(format!("System search couldn’t finish. {error}"))
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
     }
 
     fn signature_pane(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1528,7 +2332,7 @@ impl SettingsWorkspace {
 
     fn appearance_pane(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = style::palette(cx);
-        div()
+        let themes = div()
             .flex()
             .flex_wrap()
             .gap_3()
@@ -1558,14 +2362,144 @@ impl SettingsWorkspace {
                         TextRole::ReadingMeta,
                         cx,
                     ))
-            }))
+            }));
+        div()
+            .flex()
+            .flex_col()
+            .gap_6()
+            .child(themes)
+            .when(settings::pref(cx) == ThemePref::Xcalibur, |pane| {
+                pane.child(self.xcalibur_accents(cx))
+                    .child(self.xcalibur_tints(cx))
+            })
             .into_any_element()
+    }
+
+    /// Xcalibur's accent (E27): its own blue, then the suite's swatches, as xxplorer offers them.
+    fn xcalibur_accents(&self, cx: &mut Context<Self>) -> AnyElement {
+        let palette = style::palette(cx);
+        let look = style::xcalibur_look(cx);
+        let choices = std::iter::once(("Xcalibur blue", None)).chain(
+            theme::ACCENT_PRESETS
+                .iter()
+                .map(|&(name, colour)| (name, Some(colour))),
+        );
+        let swatches = choices.enumerate().map(|(index, (name, accent))| {
+            let chosen = look.accent == accent;
+            let fill = accent
+                .map(|[r, g, b]| [r, g, b, 0xff])
+                .unwrap_or(theme::XCALIBUR.accent_fill);
+            div()
+                .id(("xcalibur-accent", index))
+                .debug_selector(move || format!("xcalibur-accent-{index}"))
+                .size(px(24.0))
+                .flex_none()
+                .rounded_full()
+                .cursor_pointer()
+                .bg(style::color(fill))
+                .border_2()
+                .border_color(style::color(if chosen {
+                    palette.colors.ink
+                } else {
+                    palette.colors.canvas
+                }))
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(name).build(window, cx)
+                })
+                .on_click(cx.listener(move |_this, _, _, cx| {
+                    settings::set_xcalibur_look(style::XcaliburLook { accent, ..look }, cx);
+                    cx.notify();
+                }))
+        });
+        let chosen = theme::ACCENT_PRESETS
+            .iter()
+            .find(|(_, colour)| look.accent == Some(*colour))
+            .map_or("Xcalibur blue", |(name, _)| name);
+        appearance_section(
+            "Accent",
+            "Links, buttons and focus take the suite's accent colours.",
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .children(swatches)
+                .child(div().ml_2().child(style::text(chosen, TextRole::ReadingMeta, cx)))
+                .into_any_element(),
+            cx,
+        )
+    }
+
+    /// Xcalibur's background tint (E27): the grounds much darker, leaned toward a hue by a hair.
+    fn xcalibur_tints(&self, cx: &mut Context<Self>) -> AnyElement {
+        let palette = style::palette(cx);
+        let look = style::xcalibur_look(cx);
+        let chips = Tint::ALL.map(|tint| {
+            let chosen = look.tint == tint;
+            // The dot names the hue; the grounds themselves differ by a level or two.
+            let dot = match tint.hue() {
+                Some(hue) => hsla(hue / 360.0, 0.55, 0.55, 1.0),
+                None if tint == Tint::Neutral => style::color([0x80, 0x80, 0x80, 0xff]),
+                None => style::color(theme::XCALIBUR.canvas),
+            };
+            div()
+                .id(("xcalibur-tint", tint as usize))
+                .debug_selector(move || format!("xcalibur-tint-{}", tint.token()))
+                .h(px(30.0))
+                .px_3()
+                .flex()
+                .items_center()
+                .gap_2()
+                .rounded(px(palette.radii.control))
+                .border_1()
+                .border_color(style::color(if chosen {
+                    palette.colors.accent
+                } else {
+                    palette.colors.border_soft
+                }))
+                .when(chosen, |chip| chip.bg(style::color(palette.colors.accent_tint)))
+                .cursor_pointer()
+                .on_click(cx.listener(move |_this, _, _, cx| {
+                    settings::set_xcalibur_look(style::XcaliburLook { tint, ..look }, cx);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .size(px(10.0))
+                        .rounded_full()
+                        .bg(dot)
+                        .border_1()
+                        .border_color(style::color(palette.colors.border_strong)),
+                )
+                .child(style::text(tint.label(), TextRole::ButtonLabel, cx))
+        });
+        appearance_section(
+            "Background",
+            "Take the window and panels near-black, with a hint of colour.",
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .children(chips)
+                .into_any_element(),
+            cx,
+        )
     }
 
     /// Development (`SNAIL_OPEN_FEEDS=settings`): open on the Feeds pane.
     pub fn dev_show_feeds(&mut self, cx: &mut Context<Self>) {
         self.pane = Pane::Feeds;
         self.load_feed_mutes(cx);
+    }
+
+    /// Development (`SNAIL_OPEN_FEEDS=calendar-settings`): open on the Calendar pane.
+    pub fn dev_show_calendar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pane = Pane::Calendar;
+        self.ensure_zone_inputs(window, cx);
+    }
+
+    /// Development (`SNAIL_OPEN_FEEDS=appearance`): open on the Appearance pane.
+    pub fn dev_show_appearance(&mut self) {
+        self.pane = Pane::Appearance;
     }
 
     /// Development (`SNAIL_OPEN_FEEDS=storage`): open on the Storage pane.
@@ -1873,6 +2807,11 @@ impl SettingsWorkspace {
             .border_1()
             .border_color(style::color(palette.colors.border_soft))
             .overflow_hidden();
+        let platform = if cfg!(target_os = "macos") {
+            ShortcutPlatform::Mac
+        } else {
+            ShortcutPlatform::Other
+        };
         for command in commands() {
             table = table.child(
                 div()
@@ -1889,26 +2828,50 @@ impl SettingsWorkspace {
                         TextRole::SidebarCount,
                         cx,
                     ))
-                    .child(
-                        div()
-                            .ml_4()
-                            .px_2()
-                            .py_1()
-                            .rounded(px(palette.radii.label))
-                            .bg(style::color(palette.colors.sunken))
-                            .child(style::text(
-                                bindings_label(
-                                    command,
-                                    if cfg!(target_os = "macos") {
-                                        ShortcutPlatform::Mac
-                                    } else {
-                                        ShortcutPlatform::Other
-                                    },
-                                ),
-                                TextRole::EventTime,
-                                cx,
-                            )),
-                    ),
+                    .when(command.id != CommandId::QuickAddReminder, |this| {
+                        this.child(
+                            div()
+                                .ml_4()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(palette.radii.label))
+                                .bg(style::color(palette.colors.sunken))
+                                .child(style::text(
+                                    crate::commands::binding_label(command, platform, cx),
+                                    TextRole::EventTime,
+                                    cx,
+                                )),
+                        )
+                    })
+                    .when(command.id == CommandId::QuickAddReminder, |this| {
+                        let selected = settings::quick_add_shortcut(cx);
+                        this.child(div().ml_4().flex().gap_1().children(
+                            settings::QuickAddShortcut::ALL.into_iter().enumerate().map(
+                                |(index, choice)| {
+                                    div()
+                                        .id(("quick-add-shortcut", index))
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(palette.radii.label))
+                                        .cursor_pointer()
+                                        .bg(style::color(if selected == choice {
+                                            palette.colors.accent_tint
+                                        } else {
+                                            palette.colors.sunken
+                                        }))
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            settings::set_quick_add_shortcut(choice, cx);
+                                            cx.notify();
+                                        }))
+                                        .child(style::text(
+                                            display_binding(choice.binding(), platform),
+                                            TextRole::EventTime,
+                                            cx,
+                                        ))
+                                },
+                            ),
+                        ))
+                    }),
             );
         }
         table.into_any_element()
@@ -2030,8 +2993,107 @@ impl SettingsWorkspace {
             .into_any_element()
     }
 
+    fn update_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        use crate::updates::{State, UpdateHub};
+        let palette = style::palette(cx);
+        let Some(updates) = UpdateHub::global(cx) else {
+            return div().into_any_element();
+        };
+        let info = updates.read(cx);
+        let message = match &info.state {
+            State::Disabled => {
+                "This build does not have automatic release checks configured.".into()
+            }
+            State::Checking => "Checking the signed release feed…".into(),
+            State::Current => format!(
+                "Snail {} · no newer verified release",
+                env!("CARGO_PKG_VERSION")
+            ),
+            State::Available(release) => {
+                format!("Snail {} is available", release.manifest().version)
+            }
+            State::Downloading => "Downloading and verifying the installer…".into(),
+            State::Ready(staged) => format!(
+                "Snail {} is verified and will install when you quit.",
+                staged.version
+            ),
+            State::Failed(error) => format!("Couldn’t check or prepare an update. {error}"),
+        };
+        let mut card = div()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .rounded(px(palette.radii.card))
+            .border_1()
+            .border_color(style::color(palette.colors.border_soft))
+            .child(style::text("Updates", TextRole::ListHeaderTitle, cx))
+            .child(style::text(message, TextRole::ReadingMeta, cx));
+        match &info.state {
+            State::Available(release) => {
+                let notes = release.manifest().notes.clone();
+                let url = release.manifest().release_url.clone();
+                let can_install = info.can_install(release);
+                let hub = updates.clone();
+                card = card
+                    .when(!notes.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .id("update-release-notes")
+                                .max_h(px(160.))
+                                .overflow_y_scroll()
+                                .child(style::text(notes, TextRole::ReadingMeta, cx)),
+                        )
+                    })
+                    .when(!can_install, |row| {
+                        row.child(style::text(
+                            info.manual_update_help(),
+                            TextRole::ReadingMeta,
+                            cx,
+                        ))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .when(can_install, |row| {
+                                row.child(
+                                    primary_button("Install on next quit", palette, cx).on_click(
+                                        move |_, _, cx| hub.update(cx, |hub, cx| hub.stage(cx)),
+                                    ),
+                                )
+                            })
+                            .child(
+                                button("Release page", palette, cx)
+                                    .on_click(move |_, _, cx| cx.open_url(&url)),
+                            ),
+                    );
+            }
+            State::Ready(_) => {
+                card = card.child(
+                    div()
+                        .flex()
+                        .child(button("Cancel scheduled update", palette, cx).on_click(
+                            move |_, _, cx| updates.update(cx, |hub, cx| hub.cancel(cx)),
+                        )),
+                );
+            }
+            State::Current | State::Failed(_) => {
+                card = card.child(
+                    div().flex().child(
+                        button("Check for updates", palette, cx)
+                            .on_click(move |_, _, cx| updates.update(cx, |hub, cx| hub.check(cx))),
+                    ),
+                );
+            }
+            _ => {}
+        }
+        card.into_any_element()
+    }
+
     fn advanced_pane(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = style::palette(cx);
+        let update_card = self.update_card(cx);
         let mut content = div().flex().flex_col().gap_4().child(
             div()
                 .p_4()
@@ -2063,6 +3125,7 @@ impl SettingsWorkspace {
                     cx,
                 )),
         );
+        content = content.child(update_card);
         content = content.child(
             div()
                 .p_4()
@@ -2246,14 +3309,11 @@ impl Render for SettingsWorkspace {
         div()
             .size_full()
             .flex()
-            .bg(style::color(palette.colors.page_ground))
+            .bg(style::ground(palette, palette.colors.page_ground))
             .child(self.nav(cx))
             .child(
-                div()
+                style::content_panel(palette)
                     .relative()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
                     .flex()
                     .flex_col()
                     .child(self.heading(cx))
@@ -2345,7 +3405,7 @@ fn toggle(on: bool, palette: &snail_ui::theme::Theme) -> Div {
 }
 
 fn clickable_toggle(
-    id: &'static str,
+    id: impl Into<ElementId>,
     on: bool,
     listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     palette: &snail_ui::theme::Theme,
@@ -2376,6 +3436,23 @@ fn cycle_button(
         .cursor_pointer()
         .on_click(listener)
         .child(style::text(label, TextRole::ButtonLabel, cx))
+}
+
+/// A titled group under the theme cards: a label, a line of help, then its controls.
+fn appearance_section(
+    title: &'static str,
+    helper: &'static str,
+    controls: AnyElement,
+    cx: &App,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(style::text(title, TextRole::EventTitle, cx))
+        .child(style::text(helper, TextRole::ReadingMeta, cx))
+        .child(div().mt_2().child(controls))
+        .into_any_element()
 }
 
 fn settings_row(
@@ -2431,13 +3508,17 @@ fn account_status(status: &SyncStatus, last_sync: Option<i64>) -> (String, Hsla)
         SyncStatus::Syncing { .. } => ("syncing".into(), rgb(0xa16207).into()),
         SyncStatus::Offline(_) => ("offline".into(), rgb(0x8a837b).into()),
         SyncStatus::Retrying(_) => ("retrying".into(), rgb(0xa16207).into()),
-        SyncStatus::Attention(_) | SyncStatus::NeedsSignIn { .. } | SyncStatus::NoClient => {
+        SyncStatus::NeedsSignIn { .. } => ("sign-in needed".into(), rgb(0xc2410c).into()),
+        SyncStatus::Attention(_) | SyncStatus::NoClient => {
             ("needs attention".into(), rgb(0xc2410c).into())
         }
         _ => {
-            let text = last_sync
-                .map(|at| format!("synced {}", relative_time(at)))
-                .unwrap_or_else(|| "ready".into());
+            let text = if last_sync.is_some() {
+                "connected"
+            } else {
+                "ready"
+            }
+            .into();
             (text, rgb(0x0f766e).into())
         }
     }
@@ -2536,7 +3617,7 @@ fn confirm_block(
 
 /// Accounts whose mail can be kept offline in full (E20, E23.9).
 fn has_offline_history(kind: &str) -> bool {
-    matches!(kind, "gmail" | "icloud")
+    matches!(kind, "gmail" | "icloud" | "imap" | "microsoft")
 }
 
 /// An IMAP account's folder walk (E23.9).

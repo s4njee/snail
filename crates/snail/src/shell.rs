@@ -3,7 +3,11 @@
 //! mailbox changes (cheap local queries); the background-executor move and the paint budget are
 //! E5.12's job.
 
+mod everyday;
+mod hygiene;
 mod newsletter;
+mod search_panel;
+mod sender_card;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -25,27 +29,27 @@ use snail_ui::selection::Selection;
 use snail_ui::text::{Family, TextRole};
 
 use crate::calendar_model::{CalendarModel, RsvpDelivery};
-use crate::calendar_view::{CalendarWorkspace, ShowMailFor};
+use crate::calendar_view::{CalendarRequest, CalendarWorkspace, ShowMailFor};
 use crate::commands::RunCommand;
 use crate::dev_overlay::DevOverlay;
 use crate::feeds_model::FeedsModel;
 use crate::feeds_view::{FeedsEvent, FeedsWorkspace};
-use newsletter::NewsletterBanner;
 use crate::icons::{Icon, icon};
 use crate::mail_model::{
     CountScope, MailModel, MailReadingSource, MailboxRow, MessageRow, MonthDetail, SearchHit,
-    YearStats,
+    SenderContact, YearStats,
 };
-use snail_core::months::{Coverage, YearMonth};
 use crate::onboarding::{Onboarding, UseWithoutAccount};
 use crate::settings;
 use crate::settings_model::SettingsModel;
 use crate::settings_view::{SettingsEvent, SettingsWorkspace};
 use crate::style::{self, ThemePref};
 use crate::sync_model::{
-    AccountSyncSummary, FeedItemNotification, OpenCalendarAt, OpenMessage, SyncChanged, SyncHub,
-    SyncStatus,
+    AccountSyncSummary, FeedItemNotification, OpenCalendarAt, OpenMessage, ReminderNotice,
+    SyncChanged, SyncHub, SyncStatus,
 };
+use newsletter::NewsletterBanner;
+use snail_core::months::{Coverage, YearMonth};
 
 /// A full mailbox's lightweight row metadata. 200k rows is the explicit E5.12 fixture ceiling;
 /// `uniform_list` still constructs only the visible elements.
@@ -55,8 +59,12 @@ struct Reading {
     subject: String,
     from: String,
     sender_addr: Option<String>,
+    sender_warning: Option<snail_core::privacy::SenderWarning>,
+    sender_contact: Option<SenderContact>,
+    sender_photo: Option<Arc<RenderImage>>,
     meta: String,
     crypto: VerificationState,
+    smime: snail_services::smime::Status,
     invite: Option<snail_core::calendar::CalendarEvent>,
     unread: bool,
     raw: Arc<Vec<u8>>,
@@ -78,6 +86,7 @@ enum BodyKind {
         images: crate::html_view::Images,
         quotes_collapsed: bool,
         has_quotes: bool,
+        linked_plain: bool,
     },
 }
 
@@ -158,12 +167,18 @@ fn run_remote_job(mail: &MailModel, job: RemoteJob, generation: u64) -> RemoteOu
             if bytes.is_none() {
                 log::info!("remote: font for {:?} did not load", font.family);
             }
-            RemoteOutcome::Font(bytes.map(|bytes| RemoteFont {
-                generation,
-                tokens: font.sources.iter().map(|(token, _)| token.clone()).collect(),
-                family: font.family,
-                alias: font.alias,
-                bytes,
+            RemoteOutcome::Font(bytes.map(|bytes| {
+                RemoteFont {
+                    generation,
+                    tokens: font
+                        .sources
+                        .iter()
+                        .map(|(token, _)| token.clone())
+                        .collect(),
+                    family: font.family,
+                    alias: font.alias,
+                    bytes,
+                }
             }))
         }
     }
@@ -185,6 +200,7 @@ struct MovePicker {
 /// Search state (E9.3): the results and whether the background query is still running.
 struct SearchResults {
     hits: Vec<SearchHit>,
+    criteria: crate::mail_model::SearchQuery,
     running: bool,
     /// The parsed query, for the header line (e.g. `unread · from:alice`).
     describe: String,
@@ -195,19 +211,10 @@ struct SearchResults {
     limit: u32,
     /// A month scope with no text query: these are the month's messages, not search results.
     browsing: bool,
-    /// The scope's local-time range and how much of it is stored (E21.4), once known.
-    range: Option<(i64, i64)>,
+    /// Local coverage of the scope (E21.4), once known.
     coverage: Option<Coverage>,
-    /// A one-off listing of the range from the server, never stored (E21.4).
-    remote: RemoteState,
-}
-
-/// The one-off server listing for a month older than local mail (E21.4).
-enum RemoteState {
-    Idle,
-    Loading,
-    Loaded(snail_core::providers::gmail::RemoteListing),
-    Failed(String),
+    remote: search_panel::RemoteSearch,
+    remote_eligible: bool,
 }
 
 /// The month — or one day of it — the list is narrowed to (backlog E21.3, experimental). It is a
@@ -294,7 +301,11 @@ pub struct Shell {
     _settings_sub: Subscription,
     workspace: WorkspaceMode,
     mailboxes: Vec<MailboxRow>,
+    mailbox_accounts: std::collections::HashMap<i64, String>,
     selected_mailbox: usize,
+    smart_mailbox: Option<crate::mail_model::SmartMailbox>,
+    quick: everyday::Quick,
+    action_menu: bool,
     rows: Arc<Vec<MessageRow>>,
     row_ids: Arc<Vec<i64>>,
     list_scroll: UniformListScrollHandle,
@@ -305,6 +316,9 @@ pub struct Shell {
     reading: Option<Reading>,
     pending_reading: Option<(u64, MailReadingSource)>,
     reading_loading: bool,
+    sender_card_open: bool,
+    sender_card_busy: bool,
+    sender_card_status: Option<String>,
     /// Remote images are blocked by default (E6.2); F4 or `SNAIL_REMOTE_IMAGES=1` unblocks.
     remote_enabled: bool,
     pending_remote: Vec<RemoteImage>,
@@ -315,6 +329,7 @@ pub struct Shell {
     remote_layout_scheduled: bool,
     generation: u64,
     reading_scroll: ScrollHandle,
+    link_status: Entity<crate::html_view::LinkStatus>,
     /// The inline reply box (E7.5).
     inline_reply: Entity<TextareaState>,
     inline_open: bool,
@@ -335,16 +350,21 @@ pub struct Shell {
     month_detail: Option<MonthDetail>,
     detail_generation: u64,
     event_narrow: Option<EventNarrow>,
+    person_narrow: Option<sender_card::PersonScope>,
     /// The search box and its state (E9.3/E9.6). `search` is `Some` exactly when the box is
     /// non-empty, and the list then shows results regardless of the selected mailbox (E9.6).
     search_input: Entity<InputState>,
     search_query: String,
+    search_suggestions: Option<(String, Vec<snail_ui::search::Suggestion>)>,
+    suggestion_generation: u64,
     search: Option<SearchResults>,
     search_generation: u64,
+    remote_search_generation: u64,
     palette_input: Entity<InputState>,
     palette_query: String,
     palette_results: Vec<PaletteCandidate>,
     palette_selected: usize,
+    palette_generation: u64,
     palette_open: bool,
     _palette_sub: Subscription,
     app_menu_open: bool,
@@ -353,6 +373,8 @@ pub struct Shell {
     /// The message whose reading is loaded, so render can reload it when the cursor moves without a
     /// handler (a search result arriving on the background executor sets the cursor).
     reading_id: Option<i64>,
+    reading_selection: String,
+    reading_reply_marked: bool,
     /// Set when the user clicks "Load images" for the current message (E6.2), independent of the
     /// global switch and the per-sender allowance.
     forced_message: Option<i64>,
@@ -369,7 +391,13 @@ pub struct Shell {
     sync: Entity<SyncHub>,
     _sync_sub: Subscription,
     _open_sub: Subscription,
+    _notification_triage_sub: Subscription,
     _open_calendar_sub: Subscription,
+    _reminder_notice_sub: Subscription,
+    _day_plan_notice_sub: Subscription,
+    _timeline_notice_sub: Subscription,
+    _glance_sub: Option<Subscription>,
+    _badge_prefs_sub: Subscription,
     _show_mail_sub: Subscription,
     _feed_note_sub: Subscription,
     /// Newsletters in Mail (backlog-rss R9): the model, and the open message's banner.
@@ -382,7 +410,14 @@ pub struct Shell {
     sync_details_open: bool,
     /// The archiver icon in the sync footer, and the Compression window when open (E26).
     archiver: Entity<crate::compression_view::ArchiverIcon>,
-    compression: Option<(Entity<crate::compression_view::CompressionPanel>, Subscription)>,
+    compression: Option<(
+        Entity<crate::compression_view::CompressionPanel>,
+        Subscription,
+    )>,
+    /// Quick add over any workspace (backlog-calendar C3.3).
+    quick_add: Option<(Entity<crate::quick_add::QuickAddPanel>, Vec<Subscription>)>,
+    _calendar_request_sub: Subscription,
+    _calendar_undo_sub: Subscription,
     /// The connect-an-account flow, alive only while it is on screen (E14.3).
     onboarding: Option<Entity<Onboarding>>,
     _onboarding_sub: Option<Subscription>,
@@ -390,6 +425,9 @@ pub struct Shell {
     mark_read: Option<Task<()>>,
     send_failed: i64,
     send_pending: i64,
+    scheduled_open: bool,
+    followup_enabled: bool,
+    hygiene_error: Option<String>,
     mail_scroll_bench: bool,
     mail_scroll_bench_started: Option<Instant>,
     mail_scroll_bench_reported: bool,
@@ -403,14 +441,13 @@ const READ_DWELL: Duration = Duration::from_millis(1000);
 /// to span the frames of a window-edge drag, short enough to feel like a response to letting go.
 const HTML_RELAYOUT_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(120);
 
-
 /// Below this content width Mail switches to its single-pane layout.
 const COMPACT_BELOW: f32 = 900.0;
 
 /// The width the shell actually lays out in. With client-side decorations (Linux) the window's
 /// bounds include the invisible shadow inset on each untiled side, so comparing the raw bounds
 /// against `COMPACT_BELOW` left the full layout on in a window 40px too narrow for it.
-fn content_width(window: &Window) -> f32 {
+pub(crate) fn content_width(window: &Window) -> f32 {
     let mut width: f32 = window.bounds().size.width.into();
     if let (Some(inset), Decorations::Client { tiling }) =
         (window.client_inset(), window.window_decorations())
@@ -468,14 +505,14 @@ impl Shell {
                 .placeholder("Search mail")
                 .clean_on_escape()
         });
-        let search_sub = cx.subscribe(&search_input, |this, _state, event, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.on_search_changed(cx);
-            }
+        let search_sub = cx.subscribe(&search_input, |this, _state, event, cx| match event {
+            InputEvent::Change => this.on_search_changed(cx),
+            InputEvent::PressEnter { .. } => this.dismiss_search_suggestions(cx),
+            _ => {}
         });
         let palette_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Type a command, mailbox, calendar or date…")
+                .placeholder("Type a command, reminder, event or date…")
                 .clean_on_escape()
         });
         let palette_sub = cx.subscribe(&palette_input, |this, state, event, cx| {
@@ -493,6 +530,29 @@ impl Shell {
                 this.open_message(open.0, window, cx);
             },
         );
+        let notification_triage_sub = cx.subscribe(
+            &sync,
+            |this, _, acted: &crate::sync_model::NotificationTriage, cx| {
+                let label = match acted.action {
+                    crate::mail_model::AlertAction::Archive => "Archived",
+                    _ => "Marked read",
+                };
+                if acted.action == crate::mail_model::AlertAction::MarkRead
+                    && this.reading_id == Some(acted.message)
+                {
+                    this.mark_read = None;
+                    if let Some(reading) = &mut this.reading {
+                        reading.unread = false;
+                    }
+                }
+                this.undo = Some(UndoBar {
+                    ops: vec![acted.operation],
+                    label: label.into(),
+                    at: Instant::now(),
+                });
+                cx.notify();
+            },
+        );
         let open_calendar_sub = cx.subscribe_in(
             &sync,
             window,
@@ -504,6 +564,58 @@ impl Shell {
                 cx.notify();
             },
         );
+        let reminder_notice_sub = cx.subscribe_in(
+            &sync,
+            window,
+            |this, _, notice: &ReminderNotice, window, cx| {
+                if notice.open {
+                    this.workspace = WorkspaceMode::Calendar;
+                }
+                this.calendar.update(cx, |calendar, cx| {
+                    if let Some(before) = notice.undo.clone() {
+                        calendar.offer_linked_reminder_undo(before, cx);
+                    }
+                    if notice.open {
+                        calendar.open_reminder_from_search(notice.id, window, cx);
+                    } else {
+                        calendar.reload(cx);
+                    }
+                });
+                cx.notify();
+            },
+        );
+        let day_plan_notice_sub = cx.subscribe_in(
+            &sync,
+            window,
+            |this, _, notice: &crate::sync_model::OpenDayPlan, window, cx| {
+                this.workspace = WorkspaceMode::Calendar;
+                this.calendar.update(cx, |calendar, cx| {
+                    calendar.open_notified_day_plan(notice.0, window, cx);
+                });
+                cx.notify();
+            },
+        );
+        let timeline_notice_sub = cx.subscribe(
+            &sync,
+            |this, _, notice: &crate::sync_model::OpenTimelineDay, cx| {
+                this.workspace = WorkspaceMode::Calendar;
+                this.calendar.update(cx, |calendar, cx| {
+                    calendar.set_view(CalendarView::Timeline, cx);
+                    calendar.go_to_date(snail_ui::calendar::CivilDate::from_naive(notice.0), cx);
+                });
+                cx.notify();
+            },
+        );
+        let glance_sub = crate::reminder_model::ReminderHub::global(cx).map(|hub| {
+            cx.observe(&hub, |this, _, cx| {
+                this.update_badge(cx);
+                cx.notify();
+            })
+        });
+        let badge_prefs_sub = cx.observe_global::<settings::CalendarPrefs>(|this, cx| {
+            this.update_badge(cx);
+            cx.notify();
+        });
         let sync_sub = cx.subscribe_in(&sync, window, |this, _hub, _: &SyncChanged, window, cx| {
             this.sync_refresh(window, cx);
             cx.notify();
@@ -529,33 +641,59 @@ impl Shell {
                 cx,
             );
         });
-        let feeds = cx.new(|cx| FeedsWorkspace::new(feeds_model.clone(), window, cx));
-        let newsletters = feeds_model.clone();
-        // "Email this article" (backlog-rss R4.3) opens Compose, which the shell owns.
-        let feeds_sub = cx.subscribe_in(&feeds, window, |this, _feeds, event: &FeedsEvent, window, cx| match event {
-            FeedsEvent::EmailArticle { subject, body } => {
-                let draft = snail_core::compose::Draft {
-                    subject: subject.clone(),
-                    body_text: body.clone(),
-                    ..Default::default()
-                };
-                crate::compose::open(this.mail.clone(), draft, cx);
-            }
-            FeedsEvent::UnreadChanged(unread) => {
-                this.feeds_unread = *unread;
-                this.update_badge(cx);
-            }
-            // Feeds archived a newsletter's issues or put them back (R9.2).
-            FeedsEvent::MailMoved => {
-                this.reload(cx);
-                this.load_newsletter(cx);
-            }
-            FeedsEvent::OpenMessage(id) => {
-                this.workspace = WorkspaceMode::Mail;
-                this.open_message(*id, window, cx);
+        // C3: quick add and "open the message" from the calendar's reminders.
+        let calendar_request_sub = cx.subscribe_in(
+            &calendar,
+            window,
+            |this, _calendar, request: &CalendarRequest, window, cx| match request {
+                CalendarRequest::QuickAdd(context) => {
+                    this.open_quick_add(context.clone(), window, cx)
+                }
+                CalendarRequest::OpenMessage(id) => {
+                    this.workspace = WorkspaceMode::Mail;
+                    this.open_message(*id, window, cx);
+                }
+            },
+        );
+        let undo_version = std::cell::Cell::new(None);
+        let calendar_undo_sub = cx.observe(&calendar, move |_, calendar, cx| {
+            let version = calendar.read(cx).reminder_undo().map(|(at, _)| at);
+            if undo_version.replace(version) != version {
+                crate::reminder_model::ReminderHub::refresh(cx);
                 cx.notify();
             }
         });
+        let feeds = cx.new(|cx| FeedsWorkspace::new(feeds_model.clone(), window, cx));
+        let newsletters = feeds_model.clone();
+        // "Email this article" (backlog-rss R4.3) opens Compose, which the shell owns.
+        let feeds_sub = cx.subscribe_in(
+            &feeds,
+            window,
+            |this, _feeds, event: &FeedsEvent, window, cx| match event {
+                FeedsEvent::EmailArticle { subject, body } => {
+                    let draft = snail_core::compose::Draft {
+                        subject: subject.clone(),
+                        body_text: body.clone(),
+                        ..Default::default()
+                    };
+                    crate::compose::open(this.mail.clone(), draft, cx);
+                }
+                FeedsEvent::UnreadChanged(unread) => {
+                    this.feeds_unread = *unread;
+                    this.update_badge(cx);
+                }
+                // Feeds archived a newsletter's issues or put them back (R9.2).
+                FeedsEvent::MailMoved => {
+                    this.reload(cx);
+                    this.load_newsletter(cx);
+                }
+                FeedsEvent::OpenMessage(id) => {
+                    this.workspace = WorkspaceMode::Mail;
+                    this.open_message(*id, window, cx);
+                    cx.notify();
+                }
+            },
+        );
         feeds.update(cx, |feeds, cx| feeds.load_sources(cx));
         // A new-article notification (R7.1): "Open" shows it in Feeds, "Mark as read" doesn't
         // need the window.
@@ -644,7 +782,11 @@ impl Shell {
                 WorkspaceMode::Mail
             },
             mailboxes: Vec::new(),
+            mailbox_accounts: Default::default(),
             selected_mailbox: 0,
+            smart_mailbox: None,
+            quick: Default::default(),
+            action_menu: false,
             rows: Arc::new(Vec::new()),
             row_ids: Arc::new(Vec::new()),
             list_scroll: UniformListScrollHandle::new(),
@@ -655,6 +797,9 @@ impl Shell {
             reading: None,
             pending_reading: None,
             reading_loading: false,
+            sender_card_open: false,
+            sender_card_busy: false,
+            sender_card_status: None,
             remote_enabled: general.load_remote_images
                 || std::env::var_os("SNAIL_REMOTE_IMAGES").is_some(),
             pending_remote: Vec::new(),
@@ -664,6 +809,7 @@ impl Shell {
             remote_layout_scheduled: false,
             generation: 0,
             reading_scroll: ScrollHandle::new(),
+            link_status: cx.new(|_| crate::html_view::LinkStatus::default()),
             inline_reply,
             inline_open: false,
             undo: None,
@@ -676,19 +822,26 @@ impl Shell {
             month_detail: None,
             detail_generation: 0,
             event_narrow: None,
+            person_narrow: None,
             search_input,
             search_query: String::new(),
+            search_suggestions: None,
+            suggestion_generation: 0,
             search: None,
             search_generation: 0,
+            remote_search_generation: 0,
             palette_input,
             palette_query: String::new(),
             palette_results: Vec::new(),
             palette_selected: 0,
+            palette_generation: 0,
             palette_open: false,
             _palette_sub: palette_sub,
             app_menu_open: false,
             app_menu_scroll: ScrollHandle::new(),
             reading_id: None,
+            reading_selection: String::new(),
+            reading_reply_marked: false,
             forced_message: None,
             html_width: None,
             html_relayout: None,
@@ -696,7 +849,13 @@ impl Shell {
             sync,
             _sync_sub: sync_sub,
             _open_sub: open_sub,
+            _notification_triage_sub: notification_triage_sub,
             _open_calendar_sub: open_calendar_sub,
+            _reminder_notice_sub: reminder_notice_sub,
+            _day_plan_notice_sub: day_plan_notice_sub,
+            _timeline_notice_sub: timeline_notice_sub,
+            _glance_sub: glance_sub,
+            _badge_prefs_sub: badge_prefs_sub,
             _show_mail_sub: show_mail_sub,
             _feed_note_sub: feed_note_sub,
             newsletters,
@@ -706,11 +865,17 @@ impl Shell {
             sync_details_open: false,
             archiver: cx.new(crate::compression_view::ArchiverIcon::new),
             compression: None,
+            quick_add: None,
+            _calendar_request_sub: calendar_request_sub,
+            _calendar_undo_sub: calendar_undo_sub,
             onboarding: None,
             _onboarding_sub: None,
             mark_read: None,
             send_failed: 0,
             send_pending: 0,
+            scheduled_open: false,
+            followup_enabled: false,
+            hygiene_error: None,
             mail_scroll_bench,
             mail_scroll_bench_started: None,
             mail_scroll_bench_reported: false,
@@ -754,6 +919,18 @@ impl Shell {
                         .settings_workspace
                         .update(cx, |settings, cx| settings.dev_show_advanced(cx));
                 }
+                "calendar-settings" => {
+                    shell.workspace = WorkspaceMode::Settings;
+                    shell
+                        .settings_workspace
+                        .update(cx, |settings, cx| settings.dev_show_calendar(window, cx));
+                }
+                "appearance" => {
+                    shell.workspace = WorkspaceMode::Settings;
+                    shell
+                        .settings_workspace
+                        .update(cx, |settings, _| settings.dev_show_appearance());
+                }
                 "storage" => {
                     shell.workspace = WorkspaceMode::Settings;
                     shell
@@ -765,6 +942,19 @@ impl Shell {
                 }
                 _ => {}
             }
+        }
+        // Development: quick add at launch with some text (`SNAIL_QUICK_ADD="..."`, C3.3).
+        if let Ok(text) = std::env::var("SNAIL_QUICK_ADD")
+            && !text.is_empty()
+        {
+            shell.open_quick_add(
+                crate::quick_add::QuickAddContext {
+                    prefill: text,
+                    ..Default::default()
+                },
+                window,
+                cx,
+            );
         }
         // Development: open the Compression window at launch (`SNAIL_OPEN_COMPRESSION=1`, E26).
         if std::env::var("SNAIL_OPEN_COMPRESSION").is_ok_and(|value| !value.is_empty()) {
@@ -785,7 +975,10 @@ impl Shell {
         if settings::mail_by_month(cx)
             && let Ok(value) = std::env::var("SNAIL_OPEN_MONTH")
         {
-            let parts: Vec<u32> = value.split('-').filter_map(|part| part.parse().ok()).collect();
+            let parts: Vec<u32> = value
+                .split('-')
+                .filter_map(|part| part.parse().ok())
+                .collect();
             if let [year, month, rest @ ..] = parts.as_slice()
                 && let Some(month) = YearMonth::new(*year as i32, *month)
             {
@@ -837,10 +1030,11 @@ impl Shell {
         self.list_loading = true;
         let mail = self.mail.clone();
         let selected = self.selected_mailbox;
+        let selected_id = self.mailboxes.get(selected).map(|row| row.id);
         let group_threads = self.group_threads;
-        let task = cx
-            .background_executor()
-            .spawn(async move { mail.list_snapshot(selected, group_threads, LIST_LIMIT) });
+        let task = cx.background_executor().spawn(async move {
+            mail.list_snapshot(selected, selected_id, group_threads, LIST_LIMIT)
+        });
         cx.spawn(async move |this, cx| {
             let snapshot = task.await;
             this.update(cx, |this, cx| {
@@ -860,9 +1054,17 @@ impl Shell {
                 }
                 let open = this.reading_id;
                 this.mailboxes = snapshot.mailboxes;
+                this.mailbox_accounts = snapshot.account_names;
                 this.selected_mailbox = snapshot.selected_mailbox;
                 this.send_failed = snapshot.send_failed;
                 this.send_pending = snapshot.send_pending;
+                this.followup_enabled = snapshot.followup_enabled;
+                if this.smart_mailbox == Some(crate::mail_model::SmartMailbox::FollowUp)
+                    && !this.followup_enabled
+                {
+                    this.smart_mailbox = None;
+                    this.search = None;
+                }
                 this.mail_unread = this
                     .mailboxes
                     .iter()
@@ -909,16 +1111,19 @@ impl Shell {
 
     /// Sync changed the store: refresh metadata in the background and keep the open reading pane
     /// unless reconciliation moves its stable id.
-    /// The app badge: inbox unread, plus unread feed articles when Settings → Feeds counts them
-    /// (backlog-rss R7.2).
+    /// Optional categories join the same native badge as inbox unread.
     fn update_badge(&self, cx: &App) {
         let feeds = settings::feeds(cx);
-        let extra = if feeds.show && feeds.in_badge {
-            self.feeds_unread
-        } else {
-            0
-        };
-        crate::dock::set_unread(self.mail_unread + extra);
+        let feed_count = (feeds.show && feeds.in_badge).then_some(self.feeds_unread);
+        let reminders = settings::calendar(cx).reminders_in_badge.then(|| {
+            crate::reminder_model::ReminderHub::global(cx)
+                .map_or(0, |hub| hub.read(cx).glance().due_today)
+        });
+        crate::dock::set_unread(crate::dock::combined_count(
+            self.mail_unread,
+            feed_count,
+            reminders,
+        ));
     }
 
     /// "Use Calendar on this computer" from the connect screen (backlog-calendar C1.2).
@@ -951,7 +1156,9 @@ impl Shell {
     }
 
     fn select_mailbox(&mut self, index: usize, _window: &mut Window, cx: &mut Context<Self>) {
+        self.person_narrow = None;
         self.selected_mailbox = index;
+        self.smart_mailbox = None;
         self.selection = Selection::new();
         self.list_scroll
             .scroll_to_item_strict(0, ScrollStrategy::Top);
@@ -961,6 +1168,8 @@ impl Shell {
             self.month_picker = None;
             self.event_narrow = None;
             self.load_month_detail(cx);
+        }
+        if self.time_scope.is_some() || self.search.is_some() || self.has_quick_scope() {
             self.run_search(cx);
         }
     }
@@ -968,6 +1177,7 @@ impl Shell {
     /// Select a message that may not be a row of the list — a collapsed row of the thread view
     /// (E8.2) — and open it.
     fn select_message(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.action_menu = false;
         self.selection.select(id);
         let _ = window;
         self.load_reading(cx);
@@ -1010,7 +1220,7 @@ impl Shell {
         }
     }
 
-    fn rebuild_palette(&mut self, cx: &App) {
+    fn rebuild_palette(&mut self, cx: &mut Context<Self>) {
         let mailboxes = self
             .mailboxes
             .iter()
@@ -1045,10 +1255,11 @@ impl Shell {
             today,
         );
         if !settings::feeds_enabled(cx) {
-            self.palette_results.retain(|candidate| match candidate.target {
-                PaletteTarget::Command(id) => command(id).enable != EnableGuard::FeedsEnabled,
-                _ => true,
-            });
+            self.palette_results
+                .retain(|candidate| match candidate.target {
+                    PaletteTarget::Command(id) => command(id).enable != EnableGuard::FeedsEnabled,
+                    _ => true,
+                });
         }
         if settings::mail_by_month(cx) {
             // E21.8: "mar 2021" goes straight to that month's mail.
@@ -1057,10 +1268,109 @@ impl Shell {
             }
         } else {
             // Experimental commands stay out of sight until switched on.
-            self.palette_results.retain(|candidate| match candidate.target {
-                PaletteTarget::Command(id) => command(id).enable != EnableGuard::Experimental,
-                _ => true,
-            });
+            self.palette_results
+                .retain(|candidate| match candidate.target {
+                    PaletteTarget::Command(id) => command(id).enable != EnableGuard::Experimental,
+                    _ => true,
+                });
+        }
+        // Event lookup includes recurrence expansion. Keep it off the UI thread and avoid
+        // showing hits from an earlier query if the user is still typing.
+        self.palette_generation += 1;
+        let query = self.palette_query.trim().to_string();
+        let lower = query.to_lowercase();
+        let search_only = lower.starts_with("go to reminder ");
+        let reminder_query = if search_only {
+            query["go to reminder ".len()..].trim().to_string()
+        } else {
+            query.clone()
+        };
+        if search_only {
+            self.palette_results = vec![snail_ui::palette::reminder_search_candidate(
+                &reminder_query,
+            )];
+        }
+        if self.palette_open && query.chars().count() >= 2 {
+            let generation = self.palette_generation;
+            let model = self.calendar_model.clone();
+            let executor = cx.background_executor().clone();
+            let timer = executor.timer(std::time::Duration::from_millis(100));
+            cx.spawn(async move |this, cx| {
+                timer.await;
+                let active = this
+                    .update(cx, |this, _| {
+                        this.palette_open && this.palette_generation == generation
+                    })
+                    .unwrap_or(false);
+                if !active {
+                    return;
+                }
+                let query_for_reminders = reminder_query.clone();
+                let (events, reminders) = executor
+                    .spawn(async move {
+                        let events = if search_only {
+                            Vec::new()
+                        } else {
+                            model
+                                .search_event_titles(&query, chrono::Utc::now().timestamp(), 5)
+                                .unwrap_or_else(|error| {
+                                    log::warn!("event search failed: {error:#}");
+                                    Vec::new()
+                                })
+                        };
+                        let reminders = model
+                            .search_reminders(&query_for_reminders, 5)
+                            .unwrap_or_else(|error| {
+                                log::warn!("reminder search failed: {error:#}");
+                                Vec::new()
+                            });
+                        (events, reminders)
+                    })
+                    .await;
+                this.update(cx, |this, cx| {
+                    if !this.palette_open || this.palette_generation != generation {
+                        return;
+                    }
+                    let at = this
+                        .palette_results
+                        .iter()
+                        .position(|candidate| candidate.detail == "Search")
+                        .unwrap_or(this.palette_results.len());
+                    let zone = crate::settings::calendar(cx)
+                        .timezone
+                        .unwrap_or_else(crate::calendar_model::CalendarModel::local_timezone);
+                    let mut found: Vec<_> = events
+                        .into_iter()
+                        .map(|hit| {
+                            snail_ui::palette::event_candidate(
+                                format!("{} · {}", hit.title, hit.when(&zone)),
+                                hit.event_id,
+                                hit.start_utc,
+                            )
+                        })
+                        .collect();
+                    found.extend(reminders.into_iter().map(|hit| {
+                        let mut title = hit.title;
+                        if let Some(due) = hit.due {
+                            let due = due.in_zone(&zone);
+                            title.push_str(&format!(" · {}", due.date.format("%b %-d")));
+                        }
+                        snail_ui::palette::reminder_candidate(title, hit.id)
+                    }));
+                    if !search_only && !reminder_query.is_empty() {
+                        found.push(snail_ui::palette::reminder_search_candidate(
+                            &reminder_query,
+                        ));
+                    }
+                    if this.palette_selected > at {
+                        this.palette_selected += found.len();
+                    }
+                    this.palette_results.splice(at..at, found);
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
         }
         if self.palette_selected >= self.palette_results.len() {
             self.palette_selected = self.palette_results.len().saturating_sub(1);
@@ -1126,6 +1436,24 @@ impl Shell {
                     .update(cx, |calendar, cx| calendar.show_calendar(id, cx));
                 window.focus(&self.focus, cx);
             }
+            PaletteTarget::Event(event_id, occurrence) => {
+                self.workspace = WorkspaceMode::Calendar;
+                self.calendar.update(cx, |calendar, cx| {
+                    calendar.open_event(event_id, occurrence, window, cx)
+                });
+            }
+            PaletteTarget::Reminder(id) => {
+                self.workspace = WorkspaceMode::Calendar;
+                self.calendar.update(cx, |calendar, cx| {
+                    calendar.open_reminder_from_search(id, window, cx)
+                });
+            }
+            PaletteTarget::SearchReminders(query) => {
+                self.workspace = WorkspaceMode::Calendar;
+                self.calendar.update(cx, |calendar, cx| {
+                    calendar.find_reminders(&query, window, cx)
+                });
+            }
             PaletteTarget::Date(date) => {
                 self.workspace = WorkspaceMode::Calendar;
                 self.calendar
@@ -1166,9 +1494,16 @@ impl Shell {
     }
 
     fn command_enabled(&self, id: CommandId, cx: &App) -> bool {
+        if id == CommandId::AddToReminders {
+            return self.workspace == WorkspaceMode::Mail
+                && (self.reading_id.is_some() || self.selection.cursor().is_some());
+        }
         match command(id).enable {
             EnableGuard::Always => true,
-            EnableGuard::HasMessages => !self.rows.is_empty(),
+            EnableGuard::HasMessages => self
+                .search
+                .as_ref()
+                .map_or(!self.rows.is_empty(), |search| !search.hits.is_empty()),
             EnableGuard::HasSelection => self.selection.cursor().is_some(),
             EnableGuard::HasReading => self.reading.is_some(),
             EnableGuard::ComposeOpen => false,
@@ -1189,6 +1524,14 @@ impl Shell {
         {
             self.close_compression(window, cx);
             return true;
+        }
+        if self.quick_add.is_some() {
+            if matches!(id, CommandId::Cancel | CommandId::QuickAddReminder) {
+                self.close_quick_add(window, cx);
+                return true;
+            }
+            // Typing in quick add; nothing else runs underneath it.
+            return false;
         }
         if self.palette_open {
             match id {
@@ -1218,9 +1561,7 @@ impl Shell {
         // In Feeds, Escape closes its sheets first and Cmd-F searches articles, not mail.
         if self.workspace == WorkspaceMode::Feeds
             && matches!(id, CommandId::Cancel | CommandId::FocusSearch)
-            && self
-                .feeds
-                .update(cx, |feeds, cx| feeds.run(id, window, cx))
+            && self.feeds.update(cx, |feeds, cx| feeds.run(id, window, cx))
         {
             return true;
         }
@@ -1240,8 +1581,26 @@ impl Shell {
             }
             CommandId::ConfirmSelection => return false,
             CommandId::Compose => crate::compose::open(self.mail.clone(), Default::default(), cx),
-            CommandId::Reply => self.compose_reply(false, cx),
-            CommandId::ReplyAll => self.compose_reply(true, cx),
+            CommandId::Reply => self.compose_reply(false, false, window, cx),
+            CommandId::ReplyAll => self.compose_reply(true, false, window, cx),
+            CommandId::SelectAllMail => self.selection.select_all(&ids),
+            CommandId::MarkAllMailRead => self.mark_all_mail_read(cx),
+            CommandId::ToggleFlagged => self.toggle_mail_flag(window, cx),
+            CommandId::OpenMessageWindow => {
+                if let Some(id) = self.selection.cursor() {
+                    self.show_message_window(id, cx);
+                }
+            }
+            CommandId::ViewSource
+            | CommandId::SaveEml
+            | CommandId::PrintMail
+            | CommandId::SaveMailPdf
+            | CommandId::ForwardAttached
+            | CommandId::EditAsNew
+            | CommandId::RedirectMessage => self.extra_message_action(id, window, cx),
+            CommandId::Junk => self.change_junk(true, window, cx),
+            CommandId::NotJunk => self.change_junk(false, window, cx),
+            CommandId::ManageMailboxes => self.show_folder_manager(cx),
             CommandId::Forward => self.compose_forward(cx),
             CommandId::Trash => self.triage_selection(
                 snail_core::triage::TriageAction::Trash,
@@ -1277,11 +1636,17 @@ impl Shell {
             CommandId::OpenPalette => self.open_palette(window, cx),
             CommandId::SaveEvent => self
                 .calendar
-                .update(cx, |calendar, cx| calendar.save_open_editor(cx)),
+                .update(cx, |calendar, cx| calendar.save_open_editor(window, cx)),
             CommandId::Cancel => {
                 if self.calendar.read(cx).has_editor() {
                     self.calendar
                         .update(cx, |calendar, cx| calendar.cancel_open_editor(cx));
+                    // Back to the calendar, so its keys work again (C2.1).
+                    let focus = self.calendar.read(cx).focus_handle();
+                    window.focus(&focus, cx);
+                } else if self.sender_card_open {
+                    self.sender_card_open = false;
+                    cx.notify();
                 } else if self.month_picker.is_some() {
                     self.month_picker = None;
                     cx.notify();
@@ -1315,6 +1680,50 @@ impl Shell {
             }
             CommandId::ToggleDiagnostics => self.overlay.toggle(),
             CommandId::ShowCompressionActivity => self.open_compression(window, cx),
+            CommandId::QuickAddReminder | CommandId::CalendarQuickAdd => {
+                let context = if id == CommandId::CalendarQuickAdd {
+                    self.calendar.read(cx).quick_add_context()
+                } else {
+                    Default::default()
+                };
+                self.open_quick_add(context, window, cx)
+            }
+            CommandId::GoToReminder => {
+                self.workspace = WorkspaceMode::Calendar;
+                self.calendar
+                    .update(cx, |calendar, cx| calendar.find_reminders("", window, cx));
+            }
+            CommandId::AddToReminders => self.add_message_to_reminders(window, cx),
+            // C2.1: the Calendar's own keys; from the palette elsewhere, go to Calendar first.
+            CommandId::CalendarNewEvent
+            | CommandId::CalendarQuickAddEvent
+            | CommandId::CalendarToday
+            | CommandId::CalendarPrevious
+            | CommandId::CalendarNext
+            | CommandId::CalendarMonthView
+            | CommandId::CalendarWeekView
+            | CommandId::CalendarThreeDayView
+            | CommandId::CalendarDayView
+            | CommandId::CalendarAgendaView
+            | CommandId::CalendarTimelineView
+            | CommandId::CalendarPreviousEvent
+            | CommandId::CalendarNextEvent
+            | CommandId::CalendarGoToDate
+            | CommandId::CalendarSearch
+            | CommandId::CalendarOpenEvent
+            | CommandId::CalendarDeleteEvent
+            | CommandId::CalendarDuplicateEvent
+            | CommandId::CalendarCopyEvent
+            | CommandId::CalendarPasteEvent
+            | CommandId::CalendarUndo
+            | CommandId::CalendarShortcuts => {
+                self.workspace = WorkspaceMode::Calendar;
+                let handled = self
+                    .calendar
+                    .update(cx, |calendar, cx| calendar.run(id, window, cx));
+                cx.notify();
+                return handled;
+            }
             CommandId::ShowMail => self.workspace = WorkspaceMode::Mail,
             CommandId::ShowCalendar => self.workspace = WorkspaceMode::Calendar,
             CommandId::ShowFeeds => {
@@ -1358,9 +1767,7 @@ impl Shell {
                     self.feeds
                         .update(cx, |feeds, cx| feeds.activate(window, cx));
                 }
-                return self
-                    .feeds
-                    .update(cx, |feeds, cx| feeds.run(id, window, cx));
+                return self.feeds.update(cx, |feeds, cx| feeds.run(id, window, cx));
             }
             CommandId::ShowSettings => self.workspace = WorkspaceMode::Settings,
             CommandId::Quit => cx.quit(),
@@ -1374,6 +1781,11 @@ impl Shell {
     }
 
     fn load_reading(&mut self, cx: &mut Context<Self>) {
+        self.sender_card_open = false;
+        self.sender_card_busy = false;
+        self.sender_card_status = None;
+        self.link_status.update(cx, |status, cx| status.clear(cx));
+        self.reading_selection.clear();
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         self.pending_remote.clear();
@@ -1384,6 +1796,7 @@ impl Shell {
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
         self.pending_reading = None;
+        self.reading_reply_marked = false;
         self.reading_scroll.set_offset(point(px(0.0), px(0.0)));
         let Some(id) = self.selection.cursor() else {
             self.reading = None;
@@ -1398,17 +1811,22 @@ impl Shell {
         self.reading_loading = true;
         self.load_newsletter(cx);
         let mail = self.mail.clone();
+        let timeline = settings::mail_by_month(cx).then(|| self.calendar_model.clone());
         let preference = settings::body_preference(cx);
-        let task = cx
-            .background_executor()
-            .spawn(async move { mail.reading_source(id, preference) });
+        let task = cx.background_executor().spawn(async move {
+            (
+                mail.reading_source(id, preference),
+                timeline.is_some_and(|model| model.timeline_reply_mark(id)),
+            )
+        });
         cx.spawn(async move |this, cx| {
-            let source = task.await;
+            let (source, reply_marked) = task.await;
             this.update(cx, |this, cx| {
                 if this.generation != generation || this.reading_id != Some(id) {
                     return;
                 }
                 this.reading_loading = false;
+                this.reading_reply_marked = reply_marked;
                 this.pending_reading = source.map(|source| (generation, source));
                 cx.notify();
             })
@@ -1493,6 +1911,13 @@ impl Shell {
     /// returns display-only memory; it never writes decrypted bytes through `MailModel`'s store.
     fn schedule_pgp_analysis(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.reading_id else { return };
+        if self
+            .reading
+            .as_ref()
+            .is_some_and(|reading| reading.smime != snail_services::smime::Status::None)
+        {
+            return;
+        }
         let Some(raw) = self.reading.as_ref().map(|reading| reading.raw.clone()) else {
             return;
         };
@@ -1578,7 +2003,11 @@ impl Shell {
                 this.mail
                     .triage(id, &snail_core::triage::TriageAction::MarkRead(true));
                 // Read here, so its notification is no longer news.
-                cx.dismiss_system_notification(&crate::notify::message_tag(id));
+                if let Some(token) = this.mail.mail_alert_token(id) {
+                    crate::notify::dismiss_mail_alert(&crate::notify::mail_alert_tag(&token), cx);
+                } else {
+                    cx.dismiss_system_notification(&crate::notify::message_tag(id));
+                }
                 this.mark_read = None;
                 // Refresh counts and the row's dot without touching the open message.
                 this.reload(cx);
@@ -1895,6 +2324,9 @@ impl Shell {
             raw,
             parsed,
             thread,
+            sender_warning,
+            mut sender_contact,
+            smime,
         } = source;
         let invite = snail_core::mime::calendar_invite(&raw);
         let attachments = parsed.attachments.clone();
@@ -1919,6 +2351,7 @@ impl Shell {
                         images,
                         quotes_collapsed: has_quotes,
                         has_quotes,
+                        linked_plain: false,
                     },
                     Err(error) => {
                         log::warn!("html layout fallback: {error:?}");
@@ -1930,14 +2363,21 @@ impl Shell {
                     }
                 }
             }
-            _ => plain_body(
+            _ => linked_plain_body(
                 parsed
                     .plain
                     .filter(|text| !text.trim().is_empty())
                     .unwrap_or_else(|| "(This message has no readable text part.)".to_string()),
+                self.html_layout_width(),
+                window,
+                cx,
             ),
         };
         let sender_addr = row.from_addr.clone();
+        let sender_photo = sender_contact
+            .as_mut()
+            .and_then(|contact| contact.photo.take())
+            .map(|(w, h, rgba)| crate::html_view::render_image(w, h, rgba));
         let mailbox = self
             .mailboxes
             .get(self.selected_mailbox)
@@ -1949,11 +2389,15 @@ impl Shell {
                 .or(row.from_addr)
                 .unwrap_or_else(|| "(unknown sender)".into()),
             sender_addr,
+            sender_warning,
+            sender_contact,
+            sender_photo,
             meta: row
                 .date
                 .map(|date| format!("to me · {}", reading_timestamp(date)))
                 .unwrap_or_else(|| "to me".into()),
             crypto: VerificationState::NotSigned,
+            smime,
             invite,
             unread: row.unread,
             raw: Arc::new(raw),
@@ -2096,13 +2540,14 @@ impl Shell {
                 PaletteTarget::Command(id) => format!(
                     "{}  ·  {}",
                     candidate.detail,
-                    snail_ui::commands::bindings_label(
+                    crate::commands::binding_label(
                         command(id),
                         if cfg!(target_os = "macos") {
                             ShortcutPlatform::Mac
                         } else {
                             ShortcutPlatform::Other
-                        }
+                        },
+                        cx,
                     )
                 ),
                 _ => candidate.detail.to_string(),
@@ -2305,7 +2750,22 @@ impl Shell {
         let compact = self.workspace == WorkspaceMode::Mail
             && (content_width(window) < COMPACT_BELOW || self.list_collapsed);
         let has_selection = self.selection.cursor().is_some();
-        div()
+        let next = settings::calendar(cx)
+            .next_up
+            .then(|| {
+                crate::reminder_model::ReminderHub::global(cx)
+                    .and_then(|hub| hub.read(cx).glance().next.clone())
+            })
+            .flatten();
+        // Mail has a full toolbar and inline search. Keep the event title readable rather
+        // than squeezing it down to a couple of letters.
+        let next_inline = content_width(window)
+            >= match self.workspace {
+                WorkspaceMode::Mail => 1350.0,
+                WorkspaceMode::Calendar => 1140.0,
+                _ => 900.0,
+            };
+        let toolbar = div()
             .h(px(palette.metrics.titlebar_h))
             .flex_none()
             .flex()
@@ -2462,39 +2922,9 @@ impl Shell {
                         .overflow_hidden()
                         .items_center()
                         .gap_1()
+                        // New message leads the sidebar; the titlebar keeps the message actions.
                         .when(!compact, |this| {
                             this.child(
-                                div()
-                                    .id("compose-toolbar")
-                                    .flex_none()
-                                    .h(px(30.0))
-                                    .px_3()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .rounded(px(palette.radii.button))
-                                    .bg(style::color(palette.colors.accent_fill))
-                                    .text_color(style::color(palette.colors.on_accent))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        crate::compose::open(
-                                            this.mail.clone(),
-                                            Default::default(),
-                                            cx,
-                                        )
-                                    }))
-                                    // An svg is painted with its own text colour, not the parent's.
-                                    .child(
-                                        icon(Icon::Plus)
-                                            .text_color(style::color(palette.colors.on_accent)),
-                                    )
-                                    .child(style::text(
-                                        "New message",
-                                        TextRole::ButtonLabelFilled,
-                                        cx,
-                                    )),
-                            )
-                            .child(
                                 div()
                                     .id("toggle-message-list")
                                     .flex_none()
@@ -2560,6 +2990,70 @@ impl Shell {
                                 ),
                         )
                         .child(
+                            // C3.9: Add to Reminders, linked to the message.
+                            div()
+                                .id("remind-toolbar")
+                                .flex_none()
+                                .size(px(30.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(palette.radii.button))
+                                .opacity(if has_selection { 1.0 } else { 0.35 })
+                                .when(has_selection, |this| {
+                                    this.cursor_pointer()
+                                        .hover(|this| this.bg(style::color(palette.colors.sunken)))
+                                        .tooltip(|window, cx| {
+                                            gpui_kit::component::tooltip::Tooltip::new(
+                                                "Add to Reminders (Shift+R)",
+                                            )
+                                            .build(window, cx)
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.execute_command(
+                                                CommandId::AddToReminders,
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                })
+                                .child(
+                                    icon(Icon::Clock)
+                                        .text_color(style::color(palette.colors.secondary)),
+                                ),
+                        )
+                        .when(has_selection && settings::mail_by_month(cx), |this| {
+                            let marked = self.reading_id == self.selection.cursor()
+                                && self.reading_reply_marked;
+                            this.child(
+                                div()
+                                    .id("timeline-reply-marker")
+                                    .px_2()
+                                    .h(px(30.0))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(palette.radii.button))
+                                    .cursor_pointer()
+                                    .when(marked, |this| {
+                                        this.bg(style::color(palette.colors.accent_tint))
+                                    })
+                                    .hover(|this| this.bg(style::color(palette.colors.sunken)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_timeline_reply_marker(cx)
+                                    }))
+                                    .child(style::text(
+                                        if marked {
+                                            "Clear reply marker"
+                                        } else {
+                                            "Mark for reply"
+                                        },
+                                        TextRole::SidebarCount,
+                                        cx,
+                                    )),
+                            )
+                        })
+                        .child(
                             div()
                                 .id("reply-toolbar")
                                 .flex_none()
@@ -2593,6 +3087,11 @@ impl Shell {
                         }),
                 )
             })
+            .when(next_inline, |this| {
+                this.when_some(next.as_ref(), |this, next| {
+                    this.child(self.next_up(next, cx))
+                })
+            })
             .child(
                 div()
                     .flex()
@@ -2601,6 +3100,101 @@ impl Shell {
                     .child(self.fallback_menu_button(cx))
                     .child(Self::window_controls(palette, cx)),
             )
+            .into_any_element();
+        div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .child(toolbar)
+            .when(!next_inline, |this| {
+                this.when_some(next.as_ref(), |this, next| {
+                    this.child(
+                        div()
+                            .px_4()
+                            .h(px(28.0))
+                            .flex()
+                            .items_center()
+                            .when(cfg!(target_os = "macos"), |this| this.pl(px(94.0)))
+                            .bg(style::color(palette.colors.chrome))
+                            .border_b_1()
+                            .border_color(style::color(palette.colors.border_hairline))
+                            .child(self.next_up(next, cx)),
+                    )
+                })
+            })
+            .into_any_element()
+    }
+
+    fn next_up(&self, next: &crate::calendar_model::NextUp, cx: &mut Context<Self>) -> AnyElement {
+        let palette = style::palette(cx);
+        let (event, start) = (next.event_id, next.starts_at);
+        let clock = next
+            .countdown
+            .map_or_else(|| next.when.clone(), |minutes| format!("in {minutes}m"));
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("titlebar-next-up")
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded(px(palette.radii.button))
+                    .px_2()
+                    .h(px(24.0))
+                    .cursor_pointer()
+                    .hover(|this| this.bg(style::color(palette.colors.sunken)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.workspace = WorkspaceMode::Calendar;
+                        this.calendar.update(cx, |calendar, cx| {
+                            calendar.open_event(event, start, window, cx)
+                        });
+                        cx.notify();
+                    }))
+                    .child(div().flex_none().child(style::text(
+                        "Next up",
+                        TextRole::ReadingMeta,
+                        cx,
+                    )))
+                    .child(
+                        style::text(next.title.clone(), TextRole::ButtonLabel, cx)
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .child(
+                        div().flex_none().child(
+                            style::text(clock, TextRole::EventTime, cx)
+                                .when(next.countdown.is_some(), |this| {
+                                    this.text_color(style::color(palette.colors.accent))
+                                }),
+                        ),
+                    ),
+            )
+            .when_some(next.join.as_ref(), |this, link| {
+                let url = link.url.clone();
+                this.child(
+                    div()
+                        .id("titlebar-next-join")
+                        .flex_none()
+                        .px_2()
+                        .h(px(24.0))
+                        .flex()
+                        .items_center()
+                        .rounded(px(palette.radii.button))
+                        .bg(style::color(palette.colors.accent_tint))
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| cx.open_url(&url))
+                        .child(
+                            style::text("Join", TextRole::ButtonLabel, cx)
+                                .text_color(style::color(palette.colors.accent)),
+                        ),
+                )
+            })
             .into_any_element()
     }
 
@@ -2685,7 +3279,18 @@ impl Shell {
     }
 
     fn sidebar(&self, palette: &snail_ui::theme::Theme, cx: &mut Context<Self>) -> AnyElement {
-        let mailboxes = self.mailboxes.clone();
+        let scheduled = if self.send_pending > 0 {
+            self.mail.scheduled_sends()
+        } else {
+            Vec::new()
+        };
+        let mut mailboxes: Vec<_> = self.mailboxes.iter().cloned().enumerate().collect();
+        mailboxes.sort_by_key(|(_, folder)| folder.account_id);
+        let many_accounts = mailboxes
+            .first()
+            .zip(mailboxes.last())
+            .is_some_and(|((_, first), (_, last))| first.account_id != last.account_id);
+        let mut previous_account = None;
         div()
             .flex_none()
             .w(px(palette.metrics.sidebar_w))
@@ -2697,26 +3302,9 @@ impl Shell {
             .py_3()
             .bg(style::color(palette.colors.chrome))
             .border_r_1()
-            .border_color(style::color(palette.colors.border_soft))
-            .child(
-                div()
-                    .id("open-calendar")
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .py_2()
-                    .mb_2()
-                    .rounded(px(palette.radii.button))
-                    .cursor_pointer()
-                    .hover(|this| this.bg(style::color(palette.colors.accent_tint)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.workspace = WorkspaceMode::Calendar;
-                        cx.notify();
-                    }))
-                    .child(icon(Icon::Calendar).text_color(style::color(palette.colors.accent)))
-                    .child(style::text("Calendar", TextRole::SidebarItem, cx)),
-            )
+            .border_color(style::sidebar_edge(palette))
+            // The titlebar switches to Calendar; the sidebar is mail's alone.
+            .child(self.compose_button(palette, cx))
             .child(
                 div()
                     .id("pgp-key-manager")
@@ -2735,25 +3323,80 @@ impl Shell {
                         cx,
                     )),
             )
-            .children(mailboxes.into_iter().enumerate().map(|(index, mailbox)| {
-                let selected = index == self.selected_mailbox;
-                Self::sidebar_item(palette, cx, index, mailbox, selected)
-            }))
-            .child(div().flex_1())
+            .child(
+                crate::message_actions::button("manage-server-folders", "Manage folders", cx)
+                    .on_click(cx.listener(|this, _, _, cx| this.show_folder_manager(cx))),
+            )
+            .child(
+                crate::message_actions::button("manage-inbox-hygiene", "Inbox hygiene", cx)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        crate::hygiene::open_manager(this.mail.clone(), cx)
+                    })),
+            )
+            .child(
+                crate::message_actions::button("manage-smime", "S/MIME certificates", cx).on_click(
+                    cx.listener(|this, _, _, cx| crate::smime_keys::open(this.mail.clone(), cx)),
+                ),
+            )
+            .child(self.smart_rows(palette, cx))
+            .child(
+                div()
+                    .id("mailbox-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .children(mailboxes.into_iter().map(|(index, mailbox)| {
+                                let selected =
+                                    self.smart_mailbox.is_none() && index == self.selected_mailbox;
+                                let heading = (many_accounts
+                                    && previous_account != Some(mailbox.account_id))
+                                .then(|| self.mailbox_accounts.get(&mailbox.account_id).cloned())
+                                .flatten();
+                                previous_account = Some(mailbox.account_id);
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .when_some(heading, |column, heading| {
+                                        column.child(
+                                            div().px_2().pt_2().child(
+                                                style::text(heading, TextRole::SectionLabel, cx)
+                                                    .truncate(),
+                                            ),
+                                        )
+                                    })
+                                    .child(Self::sidebar_item(
+                                        palette, cx, index, mailbox, selected,
+                                    ))
+                            })),
+                    ),
+            )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_1()
                     .pr_1()
-                    .child(div().flex_1().min_w_0().child(self.sync_footer(palette, cx)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.sync_footer(palette, cx)),
+                    )
                     .child(self.archiver.clone()),
             )
             .when(self.sync_details_open, |this| {
                 this.child(self.sync_details(palette, cx))
             })
             .when(self.send_failed + self.send_pending > 0, |this| {
-                let (failed, pending) = (self.send_failed, self.send_pending);
+                let (failed, pending) = (
+                    self.send_failed,
+                    self.send_pending.saturating_sub(scheduled.len() as i64),
+                );
                 this.child(
                     div()
                         .px_2()
@@ -2763,6 +3406,81 @@ impl Shell {
                         .gap_1()
                         .border_t_1()
                         .border_color(style::color(palette.colors.border_soft))
+                        .when(!scheduled.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.scheduled_open = !this.scheduled_open;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(style::text(
+                                        format!("{} scheduled", scheduled.len()),
+                                        TextRole::SidebarCount,
+                                        cx,
+                                    )),
+                            )
+                            .when(self.scheduled_open, |this| {
+                                this.child(
+                                    div()
+                                        .id("scheduled-outbox-items")
+                                        .max_h(px(200.))
+                                        .overflow_y_scroll()
+                                        .children(scheduled.into_iter().map(|item| {
+                                            let at = chrono::DateTime::from_timestamp(item.at, 0)
+                                                .map(|at| {
+                                                    at.with_timezone(&chrono::Local)
+                                                        .format("%b %e · %H:%M")
+                                                        .to_string()
+                                                })
+                                                .unwrap_or_default();
+                                            div()
+                                                .py_1()
+                                                .child(style::text(
+                                                    if item.subject.is_empty() {
+                                                        "(No subject)".to_owned()
+                                                    } else {
+                                                        item.subject
+                                                    },
+                                                    TextRole::SidebarCount,
+                                                    cx,
+                                                ))
+                                                .child(style::text(at, TextRole::ReadingMeta, cx))
+                                                .child(
+                                                    div()
+                                                        .cursor_pointer()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                if this
+                                                                    .mail
+                                                                    .cancel_scheduled_send(item.id)
+                                                                {
+                                                                    this.sync.update(
+                                                                        cx,
+                                                                        |hub, cx| {
+                                                                            hub.local_mail_changed(
+                                                                                cx,
+                                                                            )
+                                                                        },
+                                                                    );
+                                                                }
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                        .child(style::text(
+                                                            "Move back to Drafts",
+                                                            TextRole::ReadingMeta,
+                                                            cx,
+                                                        )),
+                                                )
+                                        })),
+                                )
+                            })
+                        })
                         .when(pending > 0, |this| {
                             this.child(style::text(
                                 format!("{pending} pending"),
@@ -2806,6 +3524,114 @@ impl Shell {
         cx.notify();
     }
 
+    /// Quick add over whatever is showing (C3.3).
+    fn open_quick_add(
+        &mut self,
+        mut context: crate::quick_add::QuickAddContext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if context.timezone.is_none() {
+            context.timezone = Some(self.calendar.read(cx).display_timezone().to_owned());
+        }
+        let store = self.sync.read(cx).store();
+        let calendar_model = self.calendar_model.clone();
+        let panel = cx.new(|cx| {
+            crate::quick_add::QuickAddPanel::new(store, calendar_model, context, window, cx)
+        });
+        let subscriptions = vec![
+            cx.subscribe_in(&panel, window, |this, _, _: &DismissEvent, window, cx| {
+                this.close_quick_add(window, cx)
+            }),
+            cx.subscribe(
+                &panel,
+                |this, _, saved: &crate::quick_add::QuickAddSaved, cx| {
+                    this.calendar.update(cx, |calendar, cx| {
+                        if let Some(before) = saved.0.clone() {
+                            calendar.offer_linked_reminder_undo(before, cx);
+                        }
+                        calendar.reload(cx);
+                    });
+                },
+            ),
+        ];
+        window.focus(&panel.read(cx).input_focus(cx), cx);
+        self.quick_add = Some((panel, subscriptions));
+        cx.notify();
+    }
+
+    fn close_quick_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quick_add.take().is_some() {
+            window.focus(&self.focus, cx);
+            cx.notify();
+        }
+    }
+
+    fn toggle_timeline_reply_marker(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selection.cursor() else {
+            return;
+        };
+        let model = self.calendar_model.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { model.toggle_timeline_reply_mark(id) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| match result {
+                Ok(marked) => {
+                    if this.reading_id == Some(id) {
+                        this.reading_reply_marked = marked;
+                    }
+                    this.calendar.update(cx, |calendar, cx| calendar.reload(cx));
+                    cx.notify();
+                }
+                Err(error) => log::warn!("could not change the reply marker: {error:#}"),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Add to Reminders (C3.9): quick add opens titled from the selected message's subject and
+    /// linked to it, so the reminder can find the message again even after it is archived.
+    fn add_message_to_reminders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace != WorkspaceMode::Mail {
+            return;
+        }
+        let Some(id) = self.reading_id.or_else(|| self.selection.cursor()) else {
+            return;
+        };
+        let model = self.calendar_model.clone();
+        let task = cx.background_executor().spawn(async move {
+            model.capture_message_reminder(id, chrono::Utc::now().timestamp())
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            this.update_in(cx, |this, window, cx| match result {
+                Ok((reminder_id, title, key)) => {
+                    this.calendar.update(cx, |calendar, cx| calendar.reload(cx));
+                    let label: String = title.chars().take(40).collect();
+                    this.open_quick_add(
+                        crate::quick_add::QuickAddContext {
+                            prefill: format!("{title} "),
+                            existing_reminder: Some(reminder_id),
+                            source_title: Some(title),
+                            message_id: Some(id),
+                            message_key: key,
+                            link_label: Some(format!("✉ {label} · saved to Inbox")),
+                            ..Default::default()
+                        },
+                        window,
+                        cx,
+                    );
+                }
+                Err(error) => log::warn!("could not make a reminder from mail: {error:#}"),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn close_compression(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.compression.take().is_some() {
             window.focus(&self.focus, cx);
@@ -2830,7 +3656,7 @@ impl Shell {
             SyncStatus::Offline(_) => ("Offline · will retry".into(), false),
             SyncStatus::Retrying(_) => ("Provider busy · retrying shortly".into(), false),
             SyncStatus::Attention(_) => ("Sync needs attention".into(), false),
-            SyncStatus::NeedsSignIn { .. } => ("Sign in to Gmail again ›".into(), true),
+            SyncStatus::NeedsSignIn { .. } => ("Reconnect account ›".into(), true),
             SyncStatus::NoClient => ("Set up Gmail ›".into(), true),
         };
         let account_word = if overview.accounts == 1 {
@@ -2868,7 +3694,10 @@ impl Shell {
                 this.cursor_pointer().on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
-                        this.sync.update(cx, |hub, cx| hub.begin_reconnect(cx));
+                        this.workspace = WorkspaceMode::Settings;
+                        this.settings_workspace
+                            .update(cx, |settings, cx| settings.show_accounts(cx));
+                        cx.notify();
                     }),
                 )
             })
@@ -2987,6 +3816,8 @@ impl Shell {
         mailbox: MailboxRow,
         selected: bool,
     ) -> AnyElement {
+        let target = mailbox.id;
+        let drag_color = style::color(palette.colors.accent_tint);
         let glyph = match mailbox.kind.as_str() {
             "inbox" => Icon::Inbox,
             "sent" => Icon::Send,
@@ -3011,6 +3842,7 @@ impl Shell {
             palette.colors.soft
         };
         div()
+            .id(("mailbox-drop", target as u64))
             .flex()
             .flex_row()
             .items_center()
@@ -3028,12 +3860,26 @@ impl Shell {
                     cx.notify();
                 }),
             )
+            .drag_over::<everyday::MailDrag>(move |style, _, _, _| style.bg(drag_color))
+            .on_drop(
+                cx.listener(move |this, drag: &everyday::MailDrag, window, cx| {
+                    this.drop_mail_on_folder(drag.row, target, window, cx);
+                }),
+            )
             .child(icon(glyph).text_color(style::color(icon_color)))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(style::text(mailbox.name, role, cx)),
+                div().flex_1().min_w_0().child(
+                    style::text(
+                        if mailbox.kind == "label" {
+                            mailbox.name
+                        } else {
+                            snail_services::mailboxes::display_imap_name(&mailbox.name)
+                        },
+                        role,
+                        cx,
+                    )
+                    .truncate(),
+                ),
             )
             .when(mailbox.unread > 0, |this| {
                 this.child(
@@ -3046,45 +3892,11 @@ impl Shell {
             .into_any_element()
     }
 
-    /// List the scope's range from the server, once, without storing it (E21.4).
-    fn search_remote_range(&mut self, cx: &mut Context<Self>) {
-        let account_id = self.count_scope().account_id;
-        let range = self.search.as_ref().and_then(|search| search.range);
-        let (Some((start, end)), Some(account_id)) = (range, account_id) else {
-            return;
-        };
-        let Some(task) = self.sync.read(cx).remote_range(account_id, start, end, cx) else {
-            return;
-        };
-        if let Some(search) = self.search.as_mut() {
-            search.remote = RemoteState::Loading;
-        }
-        let generation = self.search_generation;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            this.update(cx, |this, cx| {
-                if this.search_generation != generation {
-                    return;
-                }
-                if let Some(search) = this.search.as_mut() {
-                    search.remote = match result {
-                        Ok(listing) => RemoteState::Loaded(listing),
-                        Err(error) => RemoteState::Failed(error),
-                    };
-                    cx.notify();
-                }
-            })
-            .ok();
-        })
-        .detach();
-    }
-
     /// A month with no local mail (E21.4). If it is older than local coverage, say so — never a
     /// bare "0 messages" — and offer to look on the server.
     fn scope_empty_state(
         &self,
-        palette: &snail_ui::theme::Theme,
+        _palette: &snail_ui::theme::Theme,
         search: &SearchResults,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -3092,11 +3904,6 @@ impl Shell {
             .time_scope
             .map(TimeScope::label)
             .unwrap_or_else(|| "this month".into());
-        let gmail = self
-            .count_scope()
-            .account_id
-            .and_then(|id| self.mail.account_kind(id))
-            .is_some_and(|kind| kind == "gmail");
         let (title, body) = match search.coverage {
             Some(Coverage::NotDownloaded) => (
                 format!("Mail from {label} isn't downloaded"),
@@ -3111,9 +3918,7 @@ impl Shell {
                 "Nothing in this mailbox is dated in this month.",
             ),
         };
-        let offer_remote = gmail && search.coverage.is_some_and(|coverage| coverage != Coverage::Complete);
-
-        let mut column = div()
+        div()
             .flex_1()
             .min_h_0()
             .flex()
@@ -3121,103 +3926,8 @@ impl Shell {
             .gap_3()
             .p_4()
             .child(style::text(title, TextRole::SettingsRowTitle, cx))
-            .child(style::text(body, TextRole::SettingsRowHelper, cx));
-        match &search.remote {
-            RemoteState::Idle if offer_remote => {
-                column = column.child(
-                    div()
-                        .id("search-remote-range")
-                        .h(px(30.0))
-                        .px_3()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(palette.radii.button))
-                        .bg(style::color(palette.colors.accent_fill))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| this.search_remote_range(cx)))
-                        .child(style::text(
-                            "Search Gmail for this month",
-                            TextRole::ButtonLabelFilled,
-                            cx,
-                        )),
-                );
-            }
-            RemoteState::Idle => {}
-            RemoteState::Loading => {
-                column = column.child(style::text(
-                    "Asking Gmail…",
-                    TextRole::ListHeaderMeta,
-                    cx,
-                ));
-            }
-            RemoteState::Failed(error) => {
-                column = column.child(style::text(
-                    format!("Gmail did not answer: {error}"),
-                    TextRole::SettingsRowHelper,
-                    cx,
-                ));
-            }
-            RemoteState::Loaded(listing) => {
-                let shown = listing.messages.len();
-                let total = listing
-                    .estimate
-                    .map(|estimate| format!("about {estimate}"))
-                    .unwrap_or_else(|| shown.to_string());
-                column = column.child(style::text(
-                    format!("On Gmail · {total} messages · showing {shown}, not saved"),
-                    TextRole::SectionLabel,
-                    cx,
-                ));
-                let mut rows = div()
-                    .id("remote-range-rows")
-                    .flex()
-                    .flex_col()
-                    .overflow_y_scroll();
-                for (index, header) in listing.messages.iter().enumerate() {
-                    let url = format!("https://mail.google.com/mail/u/0/#all/{}", header.id);
-                    let date = header
-                        .date
-                        .map(|date| {
-                            snail_core::months::date_of(date, crate::mail_model::local_zone())
-                                .format("%b %-d")
-                                .to_string()
-                        })
-                        .unwrap_or_default();
-                    rows = rows.child(
-                        div()
-                            .id(("remote-row", index))
-                            .py_2()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .border_b_1()
-                            .border_color(style::color(palette.colors.border_hairline))
-                            .cursor_pointer()
-                            .on_click(move |_, _, cx| cx.open_url(&url))
-                            .child(
-                                div()
-                                    .flex()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(style::text(
-                                        header.from.clone().unwrap_or_default(),
-                                        TextRole::RowSenderRead,
-                                        cx,
-                                    ))
-                                    .child(style::text(date, TextRole::RowTimestamp, cx)),
-                            )
-                            .child(style::text(
-                                header.subject.clone().unwrap_or_default(),
-                                TextRole::RowSubjectRead,
-                                cx,
-                            )),
-                    );
-                }
-                column = column.child(rows);
-            }
-        }
-        column.into_any_element()
+            .child(style::text(body, TextRole::SettingsRowHelper, cx))
+            .into_any_element()
     }
 
     /// The month chip under the list title (E21.3): `Any time ▾`, or `‹ March 2021 › ✕`.
@@ -3253,7 +3963,9 @@ impl Shell {
             } else {
                 palette.colors.border_soft
             }))
-            .when(scoped, |this| this.bg(style::color(palette.colors.accent_tint)))
+            .when(scoped, |this| {
+                this.bg(style::color(palette.colors.accent_tint))
+            })
             .cursor_pointer()
             .hover(|this| this.bg(style::color(palette.colors.sunken)))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_month_picker(cx)))
@@ -3276,9 +3988,8 @@ impl Shell {
             .gap_1()
             .when(scoped, |this| {
                 this.child(
-                    small_button("time-scope-previous", Icon::Back).on_click(cx.listener(
-                        |this, _, _, cx| this.step_time_scope(-1, cx),
-                    )),
+                    small_button("time-scope-previous", Icon::Back)
+                        .on_click(cx.listener(|this, _, _, cx| this.step_time_scope(-1, cx))),
                 )
             })
             .child(chip)
@@ -3300,14 +4011,15 @@ impl Shell {
                             TextRole::ButtonLabel,
                             cx,
                         ))
-                        .child(icon(Icon::Close).text_color(style::color(palette.colors.secondary))),
+                        .child(
+                            icon(Icon::Close).text_color(style::color(palette.colors.secondary)),
+                        ),
                 )
             })
             .when(scoped, |this| {
                 this.child(
-                    small_button("time-scope-next", Icon::ChevronRight).on_click(cx.listener(
-                        |this, _, _, cx| this.step_time_scope(1, cx),
-                    )),
+                    small_button("time-scope-next", Icon::ChevronRight)
+                        .on_click(cx.listener(|this, _, _, cx| this.step_time_scope(1, cx))),
                 )
                 .child(div().flex_1())
                 .child(
@@ -3328,11 +4040,9 @@ impl Shell {
         let (first_year, last_year) = stats
             .and_then(|stats| stats.years)
             .map(|(oldest, newest)| {
-                let this_year = snail_core::months::month_of(
-                    current_epoch(),
-                    crate::mail_model::local_zone(),
-                )
-                .year;
+                let this_year =
+                    snail_core::months::month_of(current_epoch(), crate::mail_model::local_zone())
+                        .year;
                 (oldest.min(year), newest.max(this_year))
             })
             .unwrap_or((year, year));
@@ -3354,9 +4064,9 @@ impl Shell {
                 .when(enabled, |this| {
                     this.cursor_pointer()
                         .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.load_picker_year(target, cx)
-                        }))
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.load_picker_year(target, cx)),
+                        )
                 })
                 .child(icon(glyph).text_color(style::color(palette.colors.secondary)))
         };
@@ -3375,9 +4085,7 @@ impl Shell {
             // Heatmap: the busiest month is the deepest tint.
             let mut heat = style::color(palette.colors.accent);
             heat.a = match count {
-                Some(count) if count > 0 && !missing => {
-                    0.08 + 0.34 * (count as f32 / peak as f32)
-                }
+                Some(count) if count > 0 && !missing => 0.08 + 0.34 * (count as f32 / peak as f32),
                 _ => 0.0,
             };
             let detail = match (count, coverage) {
@@ -3429,7 +4137,11 @@ impl Shell {
             .id("month-picker")
             .absolute()
             .top(px(palette.metrics.titlebar_h + 84.0))
-            .left(px(if compact { 12.0 } else { palette.metrics.sidebar_w + 12.0 }))
+            .left(px(if compact {
+                12.0
+            } else {
+                palette.metrics.sidebar_w + 12.0
+            }))
             .w(px(298.0))
             .p_3()
             .flex()
@@ -3447,7 +4159,12 @@ impl Shell {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(stepper("picker-year-back", Icon::Back, year - 1, year > first_year))
+                    .child(stepper(
+                        "picker-year-back",
+                        Icon::Back,
+                        year - 1,
+                        year > first_year,
+                    ))
                     .child(style::text(year.to_string(), TextRole::ListHeaderTitle, cx))
                     .child(stepper(
                         "picker-year-next",
@@ -3517,10 +4234,9 @@ impl Shell {
                         Some(Coverage::NotDownloaded) if search.hits.is_empty() => {
                             "not downloaded".to_string()
                         }
-                        Some(Coverage::Partial | Coverage::NotDownloaded) => format!(
-                            "{}{more} {noun} · partly downloaded",
-                            search.hits.len()
-                        ),
+                        Some(Coverage::Partial | Coverage::NotDownloaded) => {
+                            format!("{}{more} {noun} · partly downloaded", search.hits.len())
+                        }
                         _ => format!("{}{more} {noun}", search.hits.len()),
                     }
                 },
@@ -3556,6 +4272,19 @@ impl Shell {
                     .child(style::text(title, TextRole::ListHeaderTitle, cx))
                     .child(style::text(meta, TextRole::ListHeaderMeta, cx)),
             )
+            .child(self.quick_mail_controls(palette, cx))
+            .when_some(
+                self.search_suggestions
+                    .as_ref()
+                    .filter(|(query, hits)| query == &self.search_query && !hits.is_empty()),
+                |this, (_, hits)| this.child(self.suggestions_panel(hits, cx)),
+            )
+            .when(self.person_narrow.is_some(), |this| {
+                this.child(
+                    crate::message_actions::button("clear-person-mail", "Clear contact filter", cx)
+                        .on_click(cx.listener(|this, _, window, cx| this.clear_search(window, cx))),
+                )
+            })
             .when(settings::mail_by_month(cx), |this| {
                 this.child(self.time_scope_bar(palette, cx))
             });
@@ -3624,6 +4353,11 @@ impl Shell {
             })
             .child(header)
             .child(body)
+            .when_some(self.search.as_ref(), |view, search| {
+                view.when(search.remote_eligible && !search.running, |view| {
+                    view.child(self.server_search_panel(palette, search, cx))
+                })
+            })
             .into_any_element()
     }
 
@@ -3771,7 +4505,15 @@ impl Shell {
         let unread = row.unread;
         let timestamp = row.date.map(row_timestamp).unwrap_or_default();
 
+        let click = weak.clone();
+        let drag_origin = weak.clone();
+        let export_origin = weak;
+        let payload = everyday::MailDrag {
+            row: id,
+            title: subject.clone(),
+        };
         let base = div()
+            .id(("mail-message-row", id as u64))
             .relative()
             .w_full()
             // Tall enough for its own text (derived from the text roles), so clipping it below can
@@ -3789,16 +4531,51 @@ impl Shell {
                 this.bg(style::color(palette.colors.accent_tint))
             })
             .when(!selected, |this| this.hover(|s| s.bg(rgba(0x00000008))))
-            .on_mouse_down(MouseButton::Left, move |_event, window, cx| {
-                weak.update(cx, |this, cx| {
-                    this.selection.select_in(&ids, id);
-                    let _ = window;
-                    this.load_reading(cx);
-                    cx.notify();
+            .on_click(move |event, _window, cx| {
+                click
+                    .update(cx, |this, cx| {
+                        if event.click_count() == 2 {
+                            this.show_message_window(id, cx);
+                            return;
+                        }
+                        let modifiers = event.modifiers();
+                        if modifiers.platform || modifiers.control {
+                            if this.selection.cursor().is_some() {
+                                this.selection.toggle(id);
+                            } else {
+                                this.selection.select_in(&ids, id);
+                            }
+                        } else if modifiers.shift {
+                            this.selection.extend_to(&ids, id);
+                        } else {
+                            this.selection.select_in(&ids, id);
+                        }
+                        this.action_menu = false;
+                        this.load_reading(cx);
+                        cx.notify();
+                    })
+                    .ok();
+            })
+            .on_drag(payload, move |payload, _, _, cx| {
+                let selected = drag_origin
+                    .read_with(cx, |shell, _| shell.dragged_messages(payload.row).len())
+                    .unwrap_or(1);
+                cx.new(|_| {
+                    everyday::DragLabel(if selected > 1 {
+                        format!("{selected} messages")
+                    } else {
+                        payload.title.clone()
+                    })
                 })
-                .ok();
+            })
+            .external_drag_payload(move |payload: &everyday::MailDrag, _, cx| {
+                export_origin
+                    .update(cx, |this, cx| this.drag_message_file(payload.row, cx))
+                    .ok()
+                    .flatten()
             });
-        base.when(selected, |this| {
+        // Xcalibur marks a selection with its neutral fill alone, as xxplorer does.
+        base.when(selected && !palette.panels, |this| {
             this.child(
                 div()
                     .absolute()
@@ -3884,9 +4661,15 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let ids = self.selection.selected_ids();
+        let is_trash = action == snail_core::triage::TriageAction::Trash;
         let ops: Vec<i64> = ids
             .iter()
-            .filter_map(|id| self.mail.triage(*id, &action))
+            .filter_map(|id| {
+                if is_trash && self.mail.discard_draft(*id) {
+                    return None;
+                }
+                self.mail.triage(*id, &action)
+            })
             .collect();
         if !ops.is_empty() {
             self.undo = Some(UndoBar {
@@ -3966,8 +4749,10 @@ impl Shell {
     }
 
     fn on_search_changed(&mut self, cx: &mut Context<Self>) {
+        self.person_narrow = None;
         self.search_query = self.search_input.read(cx).value().to_string();
         self.run_search(cx);
+        self.request_search_suggestions(cx);
     }
 
     /// Clear the box and restore the mailbox list (E9.6). `set_value` does not emit `Change`, so the
@@ -3983,7 +4768,9 @@ impl Shell {
 
     /// Narrow the list to a month or day, or (`None`) back to the whole mailbox (E21.3).
     fn set_time_scope(&mut self, scope: Option<TimeScope>, cx: &mut Context<Self>) {
-        let month_changed = self.time_scope.map(|scope| scope.month) != scope.map(|scope| scope.month);
+        self.person_narrow = None;
+        let month_changed =
+            self.time_scope.map(|scope| scope.month) != scope.map(|scope| scope.month);
         self.time_scope = scope;
         self.month_picker = None;
         self.event_narrow = None;
@@ -4007,8 +4794,11 @@ impl Shell {
         let next = match scope.day {
             None => TimeScope::month(scope.month.add(delta)),
             Some(day) => {
-                let date = chrono::NaiveDate::from_ymd_opt(scope.month.year, scope.month.month, day)
-                    .and_then(|date| date.checked_add_signed(chrono::Duration::days(delta as i64)));
+                let date =
+                    chrono::NaiveDate::from_ymd_opt(scope.month.year, scope.month.month, day)
+                        .and_then(|date| {
+                            date.checked_add_signed(chrono::Duration::days(delta as i64))
+                        });
                 match date {
                     Some(date) => TimeScope {
                         month: YearMonth {
@@ -4097,6 +4887,44 @@ impl Shell {
 
     /// The left rail while a month is in scope (E21.5): the month at a glance, its events and
     /// its people. Otherwise, the mailbox sidebar.
+    /// New message, at the head of the mail sidebar: a quiet full-width control in the
+    /// sidebar's own type, as the suite leads its sidebars with the primary action, with the
+    /// accent kept to its icon and the shortcut shown beside it.
+    fn compose_button(&self, palette: &snail_ui::theme::Theme, cx: &mut Context<Self>) -> Div {
+        let shortcut = crate::commands::binding_label(
+            command(CommandId::Compose),
+            if cfg!(target_os = "macos") {
+                ShortcutPlatform::Mac
+            } else {
+                ShortcutPlatform::Other
+            },
+            cx,
+        );
+        div().flex_none().mb_3().child(
+            div()
+                .id("compose-sidebar")
+                .h(px(32.0))
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_2()
+                .rounded(px(palette.radii.control))
+                .border_1()
+                .border_color(style::color(palette.colors.border_soft))
+                .bg(style::color(palette.colors.card))
+                .cursor_pointer()
+                .hover(|this| this.bg(style::color(palette.colors.accent_tint)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    crate::compose::open(this.mail.clone(), Default::default(), cx)
+                }))
+                // An svg is painted with its own text colour, not the parent's.
+                .child(icon(Icon::Plus).text_color(style::color(palette.colors.accent)))
+                .child(style::text("New message", TextRole::SidebarItemSelected, cx))
+                .child(div().flex_1())
+                .child(style::text(shortcut, TextRole::Kbd, cx)),
+        )
+    }
+
     fn left_rail(&self, palette: &snail_ui::theme::Theme, cx: &mut Context<Self>) -> AnyElement {
         match self.time_scope {
             Some(scope) if settings::mail_by_month(cx) => self.month_rail(palette, scope, cx),
@@ -4110,6 +4938,7 @@ impl Shell {
         scope: TimeScope,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let compose = self.compose_button(palette, cx);
         let detail = self
             .month_detail
             .as_ref()
@@ -4184,9 +5013,9 @@ impl Shell {
                                 cx,
                             )),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_scope_day(day as u32, cx)
-                    })),
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.toggle_scope_day(day as u32, cx)),
+                    ),
             );
         }
 
@@ -4219,19 +5048,25 @@ impl Shell {
                             .flex()
                             .gap_2()
                             .rounded(px(palette.radii.button))
-                            .when(active, |this| this.bg(style::color(palette.colors.accent_tint)))
+                            .when(active, |this| {
+                                this.bg(style::color(palette.colors.accent_tint))
+                            })
                             .cursor_pointer()
                             .hover(|this| this.bg(style::color(palette.colors.sunken)))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let next = if active { None } else { Some(narrow.clone()) };
                                 this.set_event_narrow(next, cx)
                             }))
-                            .child(div().w(px(46.0)).child(style::text(date, TextRole::EventTime, cx)))
+                            .child(div().w(px(46.0)).child(style::text(
+                                date,
+                                TextRole::EventTime,
+                                cx,
+                            )))
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(style::text(event.title.clone(), TextRole::SidebarItem, cx).truncate()),
+                                div().flex_1().min_w_0().child(
+                                    style::text(event.title.clone(), TextRole::SidebarItem, cx)
+                                        .truncate(),
+                                ),
                             ),
                     );
                 }
@@ -4271,14 +5106,21 @@ impl Shell {
                         .child(
                             div().flex_1().min_w_0().child(
                                 style::text(
-                                    person.name.clone().unwrap_or_else(|| person.address.clone()),
+                                    person
+                                        .name
+                                        .clone()
+                                        .unwrap_or_else(|| person.address.clone()),
                                     TextRole::SidebarItem,
                                     cx,
                                 )
                                 .truncate(),
                             ),
                         )
-                        .child(style::text(person.count.to_string(), TextRole::SidebarCount, cx)),
+                        .child(style::text(
+                            person.count.to_string(),
+                            TextRole::SidebarCount,
+                            cx,
+                        )),
                 );
             }
             if detail.people.is_empty() {
@@ -4301,8 +5143,9 @@ impl Shell {
             .py_3()
             .overflow_y_scroll()
             .bg(style::color(palette.colors.chrome))
+            .child(compose)
             .border_r_1()
-            .border_color(style::color(palette.colors.border_soft))
+            .border_color(style::sidebar_edge(palette))
             .child(
                 div()
                     .flex()
@@ -4312,7 +5155,11 @@ impl Shell {
                         div()
                             .flex()
                             .flex_col()
-                            .child(style::text(scope.month.label(), TextRole::ListHeaderTitle, cx))
+                            .child(style::text(
+                                scope.month.label(),
+                                TextRole::ListHeaderTitle,
+                                cx,
+                            ))
                             .child(style::text(mailbox, TextRole::ListHeaderMeta, cx)),
                     )
                     .child(
@@ -4326,7 +5173,10 @@ impl Shell {
                             .cursor_pointer()
                             .hover(|this| this.bg(style::color(palette.colors.sunken)))
                             .on_click(cx.listener(|this, _, _, cx| this.set_time_scope(None, cx)))
-                            .child(icon(Icon::Close).text_color(style::color(palette.colors.secondary))),
+                            .child(
+                                icon(Icon::Close)
+                                    .text_color(style::color(palette.colors.secondary)),
+                            ),
                     ),
             )
             .child(div().pt_3().child(grid))
@@ -4354,9 +5204,9 @@ impl Shell {
         self.month_picker = Some(MonthPicker { year, stats: None });
         cx.notify();
         let mail = self.mail.clone();
-        let task = cx.background_executor().spawn(async move {
-            mail.year_stats(year, scope, crate::mail_model::local_zone())
-        });
+        let task = cx
+            .background_executor()
+            .spawn(async move { mail.year_stats(year, scope, crate::mail_model::local_zone()) });
         cx.spawn(async move |this, cx| {
             let stats = task.await;
             this.update(cx, |this, cx| {
@@ -4375,6 +5225,8 @@ impl Shell {
     }
 
     fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.person_narrow = None;
+        self.dismiss_search_suggestions(cx);
         let input = self.search_input.clone();
         input.update(cx, |state, cx| state.set_value("", window, cx));
         self.search_query.clear();
@@ -4387,11 +5239,17 @@ impl Shell {
         self.search_generation += 1;
         let generation = self.search_generation;
         let scope = self.time_scope;
-        if self.search_query.trim().is_empty() && scope.is_none() {
-            self.search = None;
-            self.selection = Selection::new();
-            self.reading = None;
-            self.reading_id = None;
+        if self.search_query.trim().is_empty()
+            && scope.is_none()
+            && self.person_narrow.is_none()
+            && !self.has_quick_scope()
+        {
+            self.remote_search_generation = self.remote_search_generation.wrapping_add(1);
+            if self.search.take().is_some() {
+                self.selection = Selection::new();
+                self.reading = None;
+                self.reading_id = None;
+            }
             cx.notify();
             return;
         }
@@ -4429,22 +5287,51 @@ impl Shell {
                 };
             }
         }
+        self.apply_quick_scope(&mut criteria, scope.is_some());
+        if let Some(person) = &self.person_narrow {
+            criteria.participants = person.addresses.clone();
+            criteria.mailbox_id = None;
+            criteria.smart = None;
+            criteria.sort = crate::mail_model::MailSort::Date;
+            describe = format!("Mail with {}", person.name);
+        }
+        let is_browsing_all = self.person_narrow.is_none()
+            && self.search_query.trim().is_empty()
+            && self.has_quick_scope();
+        if describe.is_empty()
+            || self.person_narrow.is_none()
+                && self.smart_mailbox.is_some()
+                && self.search_query.trim().is_empty()
+        {
+            describe = self.current_mail_label();
+        }
         // A month is browsed, not searched: it can hold far more than a page of hits.
-        let limit = if scope.is_some() {
+        let limit = if is_browsing_all {
+            LIST_LIMIT
+        } else if scope.is_some() {
             Self::SCOPE_LIMIT
         } else {
             Self::SEARCH_LIMIT
         };
+        let remote = match self.search.as_mut() {
+            Some(active) if active.criteria == criteria => std::mem::take(&mut active.remote),
+            _ => {
+                self.remote_search_generation = self.remote_search_generation.wrapping_add(1);
+                search_panel::RemoteSearch::default()
+            }
+        };
         self.search = Some(SearchResults {
             hits: Vec::new(),
+            criteria: criteria.clone(),
             running: true,
             describe,
-            grouped: criteria.mailbox_id.is_none(),
+            grouped: criteria.mailbox_id.is_none()
+                && criteria.sort == crate::mail_model::MailSort::Grouped,
             limit,
             browsing: scope.is_some() && parsed.describe().is_empty(),
-            range,
             coverage: None,
-            remote: RemoteState::Idle,
+            remote,
+            remote_eligible: !parsed.is_empty() || scope.is_some() || self.person_narrow.is_some(),
         });
         let mail = self.mail.clone();
         let account_id = self.count_scope().account_id;
@@ -4519,16 +5406,13 @@ impl Shell {
         let Some(picker) = self.move_picker.take() else {
             return;
         };
-        let Some((_, name)) = picker.mailboxes.get(picker.selected).cloned() else {
+        let Some((target, _)) = picker.mailboxes.get(picker.selected) else {
             return;
         };
-        let label = format!("Moved to {name}");
-        self.triage_selection(
-            snail_core::triage::TriageAction::Move { mailbox: name },
-            &label,
-            window,
-            cx,
-        );
+        let Some(origin) = self.selection.cursor() else {
+            return;
+        };
+        self.drop_mail_on_folder(origin, *target, window, cx);
     }
 
     /// Highlight a clicked picker row and commit it (E8.4).
@@ -4546,25 +5430,51 @@ impl Shell {
     }
 
     fn undo_last(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(bar) = self.undo.take() {
-            for op in bar.ops {
-                self.mail.undo_triage(op);
-            }
-        }
+        let Some(bar) = self.undo.take() else {
+            return;
+        };
+        let mail = self.mail.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { mail.undo_ops(&bar.ops) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                if let Err(error) = result {
+                    this.mail_action_notice(format!("Couldn’t undo that change: {error}"), cx);
+                }
+                this.reload(cx);
+            })
+            .ok();
+        })
+        .detach();
         let _ = window;
-        self.reload(cx);
         cx.notify();
     }
 
-    fn compose_reply(&mut self, all: bool, cx: &mut Context<Self>) {
+    fn compose_reply(
+        &mut self,
+        all: bool,
+        mouse: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(id) = self.selection.cursor() else {
             return;
         };
         let Some(parsed) = self.mail.parsed(id) else {
             return;
         };
-        let self_addr = self.mail.first_account_address();
-        let mut draft = snail_core::compose::reply(&parsed, self_addr.as_deref(), all);
+        let self_addr = self.reply_sender(id);
+        let selected = gpui_kit::base::TextSelection::selected_text(window, cx);
+        let selected = if mouse && selected.is_empty() {
+            &self.reading_selection
+        } else {
+            &selected
+        };
+        let mut draft =
+            snail_core::compose::reply_selected(&parsed, self_addr.as_deref(), all, Some(selected));
+        draft.from_addr = self_addr.clone();
         if let Some(signature) = self
             .mail
             .signature_for(self_addr.as_deref())
@@ -4573,6 +5483,19 @@ impl Shell {
             draft.body_text = snail_core::compose::with_signature(&draft.body_text, &signature);
         }
         crate::compose::open(self.mail.clone(), draft, cx);
+    }
+
+    fn reply_sender(&self, id: i64) -> Option<String> {
+        self.mail
+            .account_of(id)
+            .and_then(|id| {
+                self.mail
+                    .senders()
+                    .into_iter()
+                    .find(|account| account.id == id)
+            })
+            .map(|account| account.address)
+            .or_else(|| self.mail.first_account_address())
     }
 
     fn compose_forward(&mut self, cx: &mut Context<Self>) {
@@ -4780,6 +5703,11 @@ impl Shell {
             .clone()
             .unwrap_or_else(|| format!("attachment-{}", index + 1));
         let open_name = filename.clone();
+        let drag = everyday::AttachmentDrag {
+            raw: self.reading.as_ref().map(|reading| reading.raw.clone()),
+            index,
+            name: filename.clone(),
+        };
         let save_name = filename.clone();
         let kind = attachment
             .content_type
@@ -4817,12 +5745,20 @@ impl Shell {
             .bg(style::color(palette.colors.card))
             .cursor_pointer()
             .hover(|this| this.bg(style::color(palette.colors.sunken)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _window, cx| {
-                    this.open_attachment(index, open_name.clone(), cx)
-                }),
-            )
+            .on_click(cx.listener(move |this, _, _window, cx| {
+                this.open_attachment(index, open_name.clone(), cx)
+            }))
+            .on_drag(drag, |item, _, _, cx| {
+                cx.new(|_| everyday::DragLabel(item.name.clone()))
+            })
+            .external_drag_payload(|item: &everyday::AttachmentDrag, _, cx| {
+                crate::message_actions::drag_attachment(
+                    item.raw.as_ref()?,
+                    item.index,
+                    &item.name,
+                    cx,
+                )
+            })
             .child(icon(attachment_icon).text_color(style::color(palette.colors.accent)))
             .child(
                 div()
@@ -4850,13 +5786,10 @@ impl Shell {
                     .p_1()
                     .rounded(px(palette.radii.button))
                     .hover(|this| this.bg(style::color(palette.colors.accent_tint)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _window, cx| {
-                            cx.stop_propagation();
-                            this.save_attachment(index, save_name.clone(), cx);
-                        }),
-                    )
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        cx.stop_propagation();
+                        this.save_attachment(index, save_name.clone(), cx);
+                    }))
                     .child(icon(Icon::Download).text_color(style::color(palette.colors.secondary))),
             )
             .into_any_element()
@@ -4866,7 +5799,21 @@ impl Shell {
         let Some(reading) = &self.reading else {
             return Self::empty_state(palette, cx, EmptyState::EmptyMailbox);
         };
-        let is_html = matches!(&reading.body, BodyKind::Html { .. });
+        let is_html = matches!(
+            &reading.body,
+            BodyKind::Html {
+                linked_plain: false,
+                ..
+            }
+        );
+        let privacy_document = match &reading.body {
+            BodyKind::Html { document, .. }
+                if document.blocked_trackers > 0 || document.removed_link_parameters > 0 =>
+            {
+                Some(document)
+            }
+            _ => None,
+        };
         let unloaded_remote = matches!(
             &reading.body,
             BodyKind::Html { document, images, .. }
@@ -4933,6 +5880,13 @@ impl Shell {
         let avatar_identity = reading.sender_addr.as_deref().unwrap_or(&reading.from);
         let remote_status = self.remote_status(palette);
         div()
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.reading_selection =
+                        gpui_kit::base::TextSelection::selected_text(window, cx);
+                }),
+            )
             .relative()
             .flex_1()
             .min_w_0()
@@ -4960,30 +5914,10 @@ impl Shell {
                         TextRole::ReadingSubject,
                         cx,
                     ))
-                    .child(
-                        div()
-                            .flex()
-                            .w_full()
-                            .items_center()
-                            .gap_3()
-                            .child(avatar(avatar_identity, &reading.from, 32.0, cx))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(style::text(
-                                        reading.from.clone(),
-                                        TextRole::ReadingSenderName,
-                                        cx,
-                                    ))
-                                    .child(style::text(
-                                        reading.meta.clone(),
-                                        TextRole::ReadingMeta,
-                                        cx,
-                                    )),
-                            )
-                            .child(div().flex_1()),
-                    )
+                    .child(self.sender_header(reading, avatar_identity, cx))
+                    .when(self.sender_card_open, |this| {
+                        this.child(self.sender_contact_card(reading, cx))
+                    })
                     .child(
                         div()
                             .flex()
@@ -5009,8 +5943,8 @@ impl Shell {
                             ))
                             .child(action("Reply").on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _window, cx| {
-                                    this.compose_reply(false, cx);
+                                cx.listener(|this, _, window, cx| {
+                                    this.compose_reply(false, true, window, cx);
                                 }),
                             ))
                             .child(action("Forward").on_mouse_down(
@@ -5019,6 +5953,13 @@ impl Shell {
                                     this.compose_forward(cx);
                                 }),
                             ))
+                            .child(
+                                crate::message_actions::button("message-actions-more", "More", cx)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.action_menu = !this.action_menu;
+                                        cx.notify();
+                                    })),
+                            )
                             .when(is_html, |this| {
                                 this.child(action("Open in browser").on_mouse_down(
                                     MouseButton::Left,
@@ -5048,7 +5989,60 @@ impl Shell {
                             }),
                     ),
             )
-            .when_some(self.newsletter_banner(palette, cx), |this, banner| this.child(banner))
+            .when(self.action_menu, |this| {
+                this.child(self.reader_actions(palette, cx))
+            })
+            .child(self.hygiene_strip(cx))
+            .when_some(reading.smime.label(), |this, label| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .px_6()
+                        .py_2()
+                        .child(style::text(label, TextRole::ReadingMeta, cx))
+                        .when(
+                            reading.smime == snail_services::smime::Status::Encrypted,
+                            |this| {
+                                this.child(
+                                    crate::message_actions::button(
+                                        "smime-open-certificates",
+                                        "S/MIME certificates",
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            crate::smime_keys::open(this.mail.clone(), cx)
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    crate::message_actions::button(
+                                        "smime-try-again",
+                                        "Retry decryption",
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| this.load_reading(cx))),
+                                )
+                            },
+                        ),
+                )
+            })
+            .when(
+                privacy_document.is_some() || reading.sender_warning.is_some(),
+                |this| {
+                    this.child(div().px_6().py_2().child(crate::html_view::privacy_notes(
+                        privacy_document,
+                        reading.sender_warning.as_ref(),
+                        cx,
+                    )))
+                },
+            )
+            .when_some(self.newsletter_banner(palette, cx), |this, banner| {
+                this.child(banner)
+            })
             .when_some(reading.invite.clone(), |this, invite| {
                 let starts = invite
                     .start_utc
@@ -5142,15 +6136,22 @@ impl Shell {
                             .flex_col()
                             .gap_3()
                             .child(match &reading.body {
-                                BodyKind::Html { view, images, .. } => {
+                                BodyKind::Html {
+                                    view,
+                                    images,
+                                    linked_plain,
+                                    ..
+                                } => {
                                     let visible_top: f32 = (-self.reading_scroll.offset().y).into();
                                     let visible_height: f32 =
                                         self.reading_scroll.bounds().size.height.into();
-                                    crate::html_view::paint(
+                                    crate::html_view::paint_mail(
                                         view,
                                         images,
                                         visible_top,
                                         visible_height,
+                                        &self.link_status,
+                                        linked_plain.then_some(palette),
                                     )
                                     .into_any_element()
                                 }
@@ -5167,9 +6168,9 @@ impl Shell {
                                     } else {
                                         visible.clone()
                                     };
-                                    gpui_kit::component::text::TextView::markdown(
+                                    gpui_kit::component::text::TextView::html(
                                         "plain-message-body",
-                                        text,
+                                        snail_core::html::literal_plain_html(&text),
                                     )
                                     .selectable(true)
                                     .scrollable(false)
@@ -5289,6 +6290,7 @@ impl Shell {
                 }
             })
             .when_some(remote_status, |this, status| this.child(status))
+            .child(self.link_status.clone())
             .into_any_element()
     }
 
@@ -5359,8 +6361,14 @@ impl Shell {
     fn inline_reply_draft(&self, cx: &App) -> Option<snail_core::compose::Draft> {
         let id = self.selection.cursor()?;
         let parsed = self.mail.parsed(id)?;
-        let self_addr = self.mail.first_account_address();
-        let mut draft = snail_core::compose::reply(&parsed, self_addr.as_deref(), false);
+        let self_addr = self.reply_sender(id);
+        let mut draft = snail_core::compose::reply_selected(
+            &parsed,
+            self_addr.as_deref(),
+            false,
+            Some(&self.reading_selection),
+        );
+        draft.from_addr = self_addr.clone();
         if let Some(signature) = self
             .mail
             .signature_for(self_addr.as_deref())
@@ -5387,8 +6395,16 @@ impl Shell {
 
     fn inline_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(draft) = self.inline_reply_draft(cx) {
+            if snail_core::compose::mentions_attachment(&draft.body_text) {
+                self.inline_pop_out(window, cx);
+                return;
+            }
             if let Ok(raw) = snail_core::compose::build_raw(&draft) {
-                if self.mail.enqueue_send(&raw).is_some() {
+                if self
+                    .mail
+                    .enqueue_send_as(&raw, draft.from_addr.as_deref())
+                    .is_some()
+                {
                     self.sync.update(cx, |hub, cx| hub.sync_now(cx));
                 }
             }
@@ -5430,6 +6446,39 @@ impl Shell {
 
 fn plain_body(text: String) -> BodyKind {
     let folded = snail_core::mime::fold_plain_quotes(&text);
+    BodyKind::Plain {
+        visible: folded.visible,
+        quoted: folded.quoted,
+        expanded: false,
+    }
+}
+
+fn linked_plain_body(text: String, width: f32, window: &Window, cx: &mut App) -> BodyKind {
+    let folded = snail_core::mime::fold_plain_quotes(&text);
+    if let Some(document) =
+        snail_core::html::linked_plain_document(&folded.visible, folded.quoted.as_deref())
+    {
+        let images = crate::html_view::Images::default();
+        let has_quotes = folded.quoted.is_some();
+        if let Ok(view) = crate::html_view::layout_document(
+            &document,
+            width,
+            window,
+            &images,
+            None,
+            !has_quotes,
+            cx,
+        ) {
+            return BodyKind::Html {
+                document,
+                view,
+                images,
+                quotes_collapsed: has_quotes,
+                has_quotes,
+                linked_plain: true,
+            };
+        }
+    }
     BodyKind::Plain {
         visible: folded.visible,
         quoted: folded.quoted,
@@ -5539,7 +6588,7 @@ fn human_bytes(bytes: usize) -> String {
     }
 }
 
-fn safe_attachment_name(name: &str) -> String {
+pub(crate) fn safe_attachment_name(name: &str) -> String {
     let basename = std::path::Path::new(name)
         .file_name()
         .and_then(|name| name.to_str())
@@ -5732,6 +6781,11 @@ impl Render for Shell {
         } else {
             None
         };
+        let detached_reminder_undo = (self.workspace != WorkspaceMode::Calendar
+            || self.quick_add.is_some())
+        .then(|| self.calendar.read(cx).reminder_undo())
+        .flatten()
+        .map(|(_, label)| label);
         let root_context = match self.workspace {
             WorkspaceMode::Mail => "Global List Reading",
             WorkspaceMode::Calendar if self.calendar.read(cx).has_editor() => {
@@ -5746,7 +6800,7 @@ impl Render for Shell {
             .size_full()
             .flex()
             .flex_col()
-            .bg(style::color(palette.colors.canvas))
+            .bg(style::ground(palette, palette.colors.canvas))
             .text_color(style::color(palette.colors.ink))
             .key_context(root_context)
             .track_focus(&self.focus)
@@ -5754,7 +6808,8 @@ impl Render for Shell {
             // nothing internal to dismiss. Bridge that third-party action back into Snail's
             // single generic command so palettes, searches and editors close while typing.
             .on_action(cx.listener(move |this, _: &InputEscape, window, cx| {
-                if this.palette_open
+                if this.quick_add.is_some()
+                    || this.palette_open
                     || this.move_picker.is_some()
                     || this.calendar.read(cx).has_editor()
                     || this.search.is_some()
@@ -5779,6 +6834,8 @@ impl Render for Shell {
                             | CommandId::ShowCalendar
                             | CommandId::ShowFeeds
                             | CommandId::ShowSettings
+                            | CommandId::QuickAddReminder
+                            | CommandId::GoToReminder
                             | CommandId::Quit
                     )
                 {
@@ -5805,20 +6862,33 @@ impl Render for Shell {
                         .flex()
                         .flex_1()
                         .min_h_0()
-                        .child(self.reading_pane(palette, cx)),
+                        .child(
+                            style::content_panel(palette)
+                                .flex()
+                                .child(self.reading_pane(palette, cx)),
+                        ),
                     None if compact_mail => div()
                         .flex()
                         .flex_1()
                         .min_h_0()
                         .child(self.left_rail(palette, cx))
-                        .child(self.list(palette, cx)),
+                        .child(
+                            style::content_panel(palette)
+                                .flex()
+                                .child(self.list(palette, cx)),
+                        ),
+                    // Xcalibur sets the list and the message in one panel beside the rail.
                     None => div()
                         .flex()
                         .flex_1()
                         .min_h_0()
                         .child(self.left_rail(palette, cx))
-                        .child(self.list(palette, cx))
-                        .child(self.reading_pane(palette, cx)),
+                        .child(
+                            style::content_panel(palette)
+                                .flex()
+                                .child(self.list(palette, cx))
+                                .child(self.reading_pane(palette, cx)),
+                        ),
                 },
             })
             .when_some(overlay, |this, overlay| this.child(overlay))
@@ -5866,7 +6936,47 @@ impl Render for Shell {
             .when_some(
                 self.compression.as_ref().map(|(panel, _)| panel.clone()),
                 |this, panel| this.child(panel),
-            );
+            )
+            .when_some(
+                self.quick_add.as_ref().map(|(panel, _)| panel.clone()),
+                |this, panel| this.child(panel),
+            )
+            .when_some(detached_reminder_undo, |this, label| {
+                this.child(
+                    div()
+                        .absolute()
+                        .bottom(px(48.0))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .px_4()
+                                .py_2()
+                                .rounded(px(palette.radii.card))
+                                .bg(style::color(palette.colors.ink))
+                                .text_color(style::color(palette.colors.canvas))
+                                .text_size(px(12.0))
+                                .child(label)
+                                .child(
+                                    div()
+                                        .id("linked-reminder-undo")
+                                        .cursor_pointer()
+                                        .text_color(style::color(palette.colors.accent))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.calendar.update(cx, |calendar, cx| {
+                                                calendar.try_undo_reminder(cx)
+                                            });
+                                        }))
+                                        .child("Undo"),
+                                ),
+                        ),
+                )
+            });
         self.mail_draws.push(draw_started.elapsed());
         root
     }

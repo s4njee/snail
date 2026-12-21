@@ -1,32 +1,182 @@
 {
-  "attachment-0-1a0b9a74.eml": { "nodes": 1550, "fragments": 481, "height_tenths": 40385, "fingerprint": "aa1dc598963b19e0" },
-  "attachment-1-1a0b47f4.eml": { "nodes": 1155, "fragments": 387, "height_tenths": 27551, "fingerprint": "1feea9a0db874071" },
-  "attachment-2-1a0af591.eml": { "nodes": 1605, "fragments": 465, "height_tenths": 39112, "fingerprint": "52150608e711d986" },
-  "calendar-invite-0-1a0ac6db.eml": { "nodes": 249, "fragments": 634, "height_tenths": 32982, "fingerprint": "4fa664ced502e47e" },
-  "calendar-invite-1-1a0a53b7.eml": { "nodes": 477, "fragments": 495, "height_tenths": 26506, "fingerprint": "de757ba88d8c74f2" },
-  "calendar-invite-2-1a08196d.eml": { "nodes": 477, "fragments": 495, "height_tenths": 26506, "fingerprint": "763ae1c658960180" },
-  "github-0-1a0be445.eml": { "nodes": 333, "fragments": 63, "height_tenths": 6137, "fingerprint": "0bd293db9a313041" },
-  "github-1-1a0b90fd.eml": { "nodes": 333, "fragments": 63, "height_tenths": 6137, "fingerprint": "0d1eb8687d3a62e9" },
-  "github-2-1a0b861c.eml": { "nodes": 453, "fragments": 136, "height_tenths": 9517, "fingerprint": "ab5150a0a2492295" },
-  "newsletter-0-1a0c13e4.eml": { "nodes": 858, "fragments": 279, "height_tenths": 27576, "fingerprint": "c7accd21cdd7d488" },
-  "newsletter-1-1a0c10a8.eml": { "nodes": 1455, "fragments": 162, "height_tenths": 102915, "fingerprint": "221d15b86024f744" },
-  "newsletter-2-1a0c0f8c.eml": { "nodes": 519, "fragments": 353, "height_tenths": 20120, "fingerprint": "4379839f0eb3f42f" },
-  "notification-0-1a0c1715.eml": { "nodes": 60, "fragments": 123, "height_tenths": 6780, "fingerprint": "472c03a266a8a7c2" },
-  "notification-1-1a0c16a5.eml": { "nodes": 93, "fragments": 114, "height_tenths": 6236, "fingerprint": "904898be08546855" },
-  "notification-2-1a0c10e6.eml": { "nodes": 462, "fragments": 4562, "height_tenths": 130061, "fingerprint": "ed81d3b9057c6ad7" },
-  "plain-0-1a0c1715.eml": { "nodes": 60, "fragments": 123, "height_tenths": 6780, "fingerprint": "472c03a266a8a7c2" },
-  "plain-1-1a0c16c9.eml": { "nodes": 1316, "fragments": 208, "height_tenths": 17481, "fingerprint": "35f3f0ed27bd72fc" },
-  "plain-2-1a0c16a5.eml": { "nodes": 93, "fragments": 114, "height_tenths": 6236, "fingerprint": "904898be08546855" },
-  "quoted-chain-0-1a0c071e.eml": { "nodes": 60, "fragments": 347, "height_tenths": 14464, "fingerprint": "8712ccbab6fca28c" },
-  "quoted-chain-1-1a0b7ede.eml": { "nodes": 440, "fragments": 1174, "height_tenths": 18578, "fingerprint": "2a15a8bc1269f75e" },
-  "quoted-chain-2-1a0b7b8e.eml": { "nodes": 1641, "fragments": 388, "height_tenths": 37300, "fingerprint": "da95fe6ed5920dac" },
-  "receipt-0-1a0bfc04.eml": { "nodes": 709, "fragments": 434, "height_tenths": 16667, "fingerprint": "247346625d64d06c" },
-  "receipt-1-1a0b81b4.eml": { "nodes": 1641, "fragments": 390, "height_tenths": 37300, "fingerprint": "926679d83cc69b09" },
-  "receipt-2-1a0b5927.eml": { "nodes": 846, "fragments": 420, "height_tenths": 33844, "fingerprint": "be20ec70aa86bc6b" },
-  "linkedin.html": { "nodes": 26, "fragments": 20, "height_tenths": 1544, "fingerprint": "3b1e9b21b4f0de80" },
-  "new-york-times.html": { "nodes": 30, "fragments": 21, "height_tenths": 3472, "fingerprint": "14c9ebe6802ec97f" },
-  "spotify.html": { "nodes": 88, "fragments": 54, "height_tenths": 3301, "fingerprint": "450e73b1c7826b72" },
-  "linkedin-job-alert.html": { "nodes": 85, "fragments": 22, "height_tenths": 1620, "fingerprint": "b02d28fd66f6a312" },
-  "klaviyo-product-grid.html": { "nodes": 123, "fragments": 18, "height_tenths": 6148, "fingerprint": "864df270ad0d2c81" },
-  "washington-post-byline.html": { "nodes": 28, "fragments": 10, "height_tenths": 1114, "fingerprint": "66305a6ff6a39d62" }
+  "attachment-0-1a0b9a74.eml": {
+    "nodes": 1547,
+    "fragments": 481,
+    "height_tenths": 40385,
+    "fingerprint": "b37ad4481e199477"
+  },
+  "attachment-1-1a0b47f4.eml": {
+    "nodes": 1152,
+    "fragments": 387,
+    "height_tenths": 27551,
+    "fingerprint": "9af38c6a1e9d04aa"
+  },
+  "attachment-2-1a0af591.eml": {
+    "nodes": 1602,
+    "fragments": 465,
+    "height_tenths": 39112,
+    "fingerprint": "b429b702565cb51f"
+  },
+  "calendar-invite-0-1a0ac6db.eml": {
+    "nodes": 249,
+    "fragments": 634,
+    "height_tenths": 32982,
+    "fingerprint": "4fa664ced502e47e"
+  },
+  "calendar-invite-1-1a0a53b7.eml": {
+    "nodes": 476,
+    "fragments": 494,
+    "height_tenths": 26506,
+    "fingerprint": "72f2b09149223f54"
+  },
+  "calendar-invite-2-1a08196d.eml": {
+    "nodes": 476,
+    "fragments": 494,
+    "height_tenths": 26506,
+    "fingerprint": "14a025eeacfa659e"
+  },
+  "github-0-1a0be445.eml": {
+    "nodes": 333,
+    "fragments": 63,
+    "height_tenths": 6137,
+    "fingerprint": "0bd293db9a313041"
+  },
+  "github-1-1a0b90fd.eml": {
+    "nodes": 333,
+    "fragments": 63,
+    "height_tenths": 6137,
+    "fingerprint": "0d1eb8687d3a62e9"
+  },
+  "github-2-1a0b861c.eml": {
+    "nodes": 453,
+    "fragments": 136,
+    "height_tenths": 9517,
+    "fingerprint": "ab5150a0a2492295"
+  },
+  "newsletter-0-1a0c13e4.eml": {
+    "nodes": 857,
+    "fragments": 278,
+    "height_tenths": 27566,
+    "fingerprint": "17e06ea562442f9b"
+  },
+  "newsletter-1-1a0c10a8.eml": {
+    "nodes": 1453,
+    "fragments": 162,
+    "height_tenths": 102915,
+    "fingerprint": "71abfce1f41c8f62"
+  },
+  "newsletter-2-1a0c0f8c.eml": {
+    "nodes": 519,
+    "fragments": 353,
+    "height_tenths": 20120,
+    "fingerprint": "4379839f0eb3f42f"
+  },
+  "notification-0-1a0c1715.eml": {
+    "nodes": 60,
+    "fragments": 123,
+    "height_tenths": 6780,
+    "fingerprint": "472c03a266a8a7c2"
+  },
+  "notification-1-1a0c16a5.eml": {
+    "nodes": 93,
+    "fragments": 114,
+    "height_tenths": 6236,
+    "fingerprint": "904898be08546855"
+  },
+  "notification-2-1a0c10e6.eml": {
+    "nodes": 462,
+    "fragments": 4562,
+    "height_tenths": 130061,
+    "fingerprint": "ed81d3b9057c6ad7"
+  },
+  "plain-0-1a0c1715.eml": {
+    "nodes": 60,
+    "fragments": 123,
+    "height_tenths": 6780,
+    "fingerprint": "472c03a266a8a7c2"
+  },
+  "plain-1-1a0c16c9.eml": {
+    "nodes": 1316,
+    "fragments": 208,
+    "height_tenths": 17481,
+    "fingerprint": "35f3f0ed27bd72fc"
+  },
+  "plain-2-1a0c16a5.eml": {
+    "nodes": 93,
+    "fragments": 114,
+    "height_tenths": 6236,
+    "fingerprint": "904898be08546855"
+  },
+  "quoted-chain-0-1a0c071e.eml": {
+    "nodes": 59,
+    "fragments": 347,
+    "height_tenths": 14464,
+    "fingerprint": "8712ccbab6fca28c"
+  },
+  "quoted-chain-1-1a0b7ede.eml": {
+    "nodes": 439,
+    "fragments": 1173,
+    "height_tenths": 18568,
+    "fingerprint": "c9e1dcafed7f2640"
+  },
+  "quoted-chain-2-1a0b7b8e.eml": {
+    "nodes": 1641,
+    "fragments": 388,
+    "height_tenths": 37300,
+    "fingerprint": "da95fe6ed5920dac"
+  },
+  "receipt-0-1a0bfc04.eml": {
+    "nodes": 709,
+    "fragments": 434,
+    "height_tenths": 16667,
+    "fingerprint": "247346625d64d06c"
+  },
+  "receipt-1-1a0b81b4.eml": {
+    "nodes": 1641,
+    "fragments": 390,
+    "height_tenths": 37300,
+    "fingerprint": "926679d83cc69b09"
+  },
+  "receipt-2-1a0b5927.eml": {
+    "nodes": 845,
+    "fragments": 419,
+    "height_tenths": 33834,
+    "fingerprint": "2fc10000dd161737"
+  },
+  "linkedin.html": {
+    "nodes": 26,
+    "fragments": 20,
+    "height_tenths": 1544,
+    "fingerprint": "3b1e9b21b4f0de80"
+  },
+  "new-york-times.html": {
+    "nodes": 30,
+    "fragments": 21,
+    "height_tenths": 3472,
+    "fingerprint": "14c9ebe6802ec97f"
+  },
+  "spotify.html": {
+    "nodes": 88,
+    "fragments": 54,
+    "height_tenths": 3301,
+    "fingerprint": "450e73b1c7826b72"
+  },
+  "linkedin-job-alert.html": {
+    "nodes": 85,
+    "fragments": 22,
+    "height_tenths": 1620,
+    "fingerprint": "b02d28fd66f6a312"
+  },
+  "klaviyo-product-grid.html": {
+    "nodes": 123,
+    "fragments": 18,
+    "height_tenths": 6148,
+    "fingerprint": "864df270ad0d2c81"
+  },
+  "washington-post-byline.html": {
+    "nodes": 28,
+    "fragments": 10,
+    "height_tenths": 1114,
+    "fingerprint": "66305a6ff6a39d62"
+  }
 }

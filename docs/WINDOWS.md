@@ -80,12 +80,35 @@ those roots for disposable test profiles. Snail must never write beside the exec
 
 - A physical DirectX adapter supported by GPUI is required. Software rendering is not enabled.
 - RDP/VDI and Windows on ARM are not v1 promises.
-- Portable-build notification clicks are supported while Snail is running or minimized. Activation
-  after the process has exited requires installed COM registration and is not promised.
+- Portable-build notification clicks work while Snail is running or minimized. For new-mail
+  actions after Snail has exited, use the installer. It registers Snail's notification link handler.
+
+## Download a CI build
+
+Run `./scripts/package-windows.ps1` from PowerShell 7 to produce
+`dist\snail-<version>-windows-x86_64.zip` and its SHA-256 file.
+GitHub Actions builds them on the Windows runner for pull requests, pushes to `main`, and manual
+CI runs. Open a successful CI run in **Actions** and download **snail-windows-x86_64** under
+**Artifacts**. Unpack that download to get the portable ZIP and its checksum. The portable ZIP
+contains only `snail.exe`, `snail-cli.exe`, and `README-WINDOWS.md`.
+
+CI checks executable metadata and runtime imports, verifies the checksum, and runs the unpacked CLI
+against a synthetic fixture in a disposable Windows profile. The package links the Visual C++
+runtime statically so it does not require a separate redistributable install. CI does not exercise
+the DirectX GUI or bundle a Google OAuth client.
 
 ## Acceptance record
 
-The current portable artifact is `dist\snail-0.1.0-windows-x86_64.zip`, accompanied by a SHA-256
-file. It contains only `snail.exe`, `snail-cli.exe`, and `README-WINDOWS.md`.
+### Windows 11 VM smoke test (2026-12-04)
+
+The x64 debug build ran on Windows 11 build `26300.9457` under QEMU/KVM with the Microsoft Basic
+Render Driver. The CLI created and reopened a fixture of 100 messages and 10 events in a
+disposable profile with spaces and non-ASCII characters in the path. The GUI rendered the mail
+list and calendar and responded to `Ctrl+K` and window maximization.
+
+GPUI debug builds compile shaders at runtime from the build machine's Cargo registry paths. The
+host-cross-built executable needed a temporary copy of those shader files at the matching path in
+the guest. This is a debug-build constraint. GPUI's native release build embeds compiled shaders.
+The VM test does not establish physical GPU, mixed-DPI, or real-account acceptance.
 
 Status: **in progress**. E19.13 is not complete and this document is not yet a release sign-off.

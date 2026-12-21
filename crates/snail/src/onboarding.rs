@@ -40,6 +40,7 @@ enum Step {
     ICloud,
     /// CalDAV and IMAP discovery are running off the UI thread.
     ICloudWaiting,
+    Mail,
     /// OAuth and discovery succeeded; no message or event has been pulled yet.
     Choose,
 }
@@ -60,6 +61,8 @@ pub struct Onboarding {
     icloud_address: Entity<InputState>,
     icloud_password: Entity<InputState>,
     icloud_username: Entity<InputState>,
+    mail_form: Option<Entity<crate::account_form::AccountForm>>,
+    mail_subscription: Option<Subscription>,
     error: Option<String>,
     cancel: Option<Arc<AtomicBool>>,
     /// Bumped per sign-in attempt, so a superseded attempt's late result is ignored.
@@ -107,6 +110,8 @@ impl Onboarding {
             icloud_address,
             icloud_password,
             icloud_username,
+            mail_form: None,
+            mail_subscription: None,
             error: None,
             cancel: None,
             attempt: 0,
@@ -130,6 +135,25 @@ impl Onboarding {
         cx.notify();
     }
 
+    fn choose_mail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let hub = self.hub.clone();
+        let form = cx.new(|cx| crate::account_form::AccountForm::new(hub, true, None, window, cx));
+        self.mail_subscription = Some(cx.subscribe(
+            &form,
+            |this, _, event: &crate::account_form::MailConnected, cx| {
+                this.connected_address = Some(event.0.address.clone());
+                this.step = Step::Choose;
+                this.mail_form = None;
+                this.mail_subscription = None;
+                cx.notify();
+            },
+        ));
+        self.mail_form = Some(form);
+        self.error = None;
+        self.step = Step::Mail;
+        cx.notify();
+    }
+
     fn show_provider(&mut self, cx: &mut Context<Self>) {
         if let Some(cancel) = self.cancel.take() {
             cancel.store(true, Ordering::Relaxed);
@@ -137,6 +161,8 @@ impl Onboarding {
         self.attempt += 1;
         self.error = None;
         self.step = Step::Provider;
+        self.mail_form = None;
+        self.mail_subscription = None;
         cx.notify();
     }
 
@@ -298,6 +324,7 @@ impl Onboarding {
     }
 
     fn finish_setup(&mut self, cx: &mut Context<Self>) {
+        crate::settings::dismiss_default_mail_offer(cx);
         self.hub.update(cx, |hub, cx| hub.finish_setup(cx));
     }
 }
@@ -390,7 +417,7 @@ impl Render for Onboarding {
             Step::Provider => (
                 "First run",
                 "Connect an account",
-                "Choose a provider. Snail connects directly to Google or Apple and keeps your credentials in the operating system's secure store."
+                "Choose your mail provider. Snail keeps credentials in the operating system’s secure store."
                     .into(),
             ),
             Step::Client => (
@@ -438,6 +465,11 @@ impl Render for Onboarding {
                 "Checking your iCloud account…",
                 "Snail is discovering the CalDAV account, IMAP login, mailboxes, and service endpoints. Nothing is downloaded until you choose what to sync."
                     .into(),
+            ),
+            Step::Mail => (
+                "Mail",
+                "Connect a mail account",
+                "Choose your provider or look up the server settings for any IMAP mailbox.".into(),
             ),
             Step::Choose => (
                 "Step 3 of 3",
@@ -496,6 +528,16 @@ impl Render for Onboarding {
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| this.choose_icloud(cx)),
                             )),
+                    )
+                    .child(
+                        div()
+                            .flex().flex_col().gap_2().p_4()
+                            .rounded(px(palette.radii.card)).border_1()
+                            .border_color(style::color(palette.colors.border_soft))
+                            .child(style::text("More mail providers", TextRole::EventTitle, cx))
+                            .child(style::text("Microsoft, Fastmail, Yahoo, Proton Bridge, or another IMAP account.", TextRole::ReadingMeta, cx))
+                            .child(primary_button("Connect another mail provider", cx)
+                                .on_click(cx.listener(|this, _, window, cx| this.choose_mail(window, cx)))),
                     )
                     .child(
                         div()
@@ -734,6 +776,15 @@ impl Render for Onboarding {
                     cx.listener(|this, _, _, cx| this.show_provider(cx)),
                 ));
             }
+            Step::Mail => {
+                if let Some(form) = &self.mail_form {
+                    content = content.child(form.clone());
+                }
+                content = content.child(
+                    secondary_button("Choose another provider", cx)
+                        .on_click(cx.listener(|this, _, _, cx| this.show_provider(cx))),
+                );
+            }
             Step::Choose => {
                 let collections = self.hub.read(cx).setup_collections();
                 let mut choices = div()
@@ -774,6 +825,35 @@ impl Render for Onboarding {
                             .child(style::text(collection.name, TextRole::EventTitle, cx))
                             .child(div().flex_1())
                             .child(if collection.enabled { "On" } else { "Off" }),
+                    );
+                }
+                if crate::settings::default_mail_offer(cx) {
+                    choices = choices.child(
+                        div()
+                            .p_3()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(style::text(
+                                "Use Snail for email links",
+                                TextRole::ListHeaderTitle,
+                                cx,
+                            ))
+                            .child(style::text(
+                                crate::system_open::default_mail_help(),
+                                TextRole::ReadingMeta,
+                                cx,
+                            ))
+                            .when(crate::system_open::can_request_default(), |view| {
+                                view.child(
+                                    secondary_button("Make Snail the default mail app", cx)
+                                        .on_click(cx.listener(|_, _, _, cx| {
+                                            crate::settings::dismiss_default_mail_offer(cx);
+                                            crate::system_open::request_default(cx);
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
                     );
                 }
                 content = content.child(choices).child(
@@ -832,7 +912,6 @@ impl Render for Onboarding {
             .flex()
             .flex_col()
             .items_center()
-            .justify_center()
             .gap_3()
             .p_6()
             .bg(style::color(palette.colors.canvas))

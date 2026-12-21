@@ -201,6 +201,10 @@ pub fn repair_damaged(
                     crate::sync_model::connect_icloud_mail(store, accounts, &row, &password)?;
                 mail.repair_damaged(damaged, now())
             }
+            "imap" | "microsoft" => {
+                snail_services::imap_account::open(store.clone(), accounts.clone(), &row)?
+                    .repair_damaged(damaged, now())
+            }
             _ => continue,
         }
         .map_err(|error| anyhow!("{}: {error}", row.address))?;

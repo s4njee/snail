@@ -34,6 +34,19 @@ impl Selection {
         }
     }
 
+    /// Select every displayed row without changing which message is open.
+    pub fn select_all(&mut self, ids: &[i64]) {
+        if self.cursor.is_none_or(|id| !ids.contains(&id)) {
+            self.cursor = ids.first().copied();
+        }
+        self.anchor = self.cursor;
+        self.extra = ids
+            .iter()
+            .copied()
+            .filter(|id| Some(*id) != self.cursor)
+            .collect();
+    }
+
     pub fn cursor(&self) -> Option<i64> {
         self.cursor
     }
@@ -83,6 +96,18 @@ impl Selection {
         self.rebuild_range(ids);
     }
 
+    pub fn extend_to(&mut self, ids: &[i64], id: i64) {
+        if self.anchor.is_none() {
+            self.anchor = Some(id);
+        }
+        self.cursor = Some(id);
+        self.last_index = ids
+            .iter()
+            .position(|candidate| *candidate == id)
+            .unwrap_or(0);
+        self.rebuild_range(ids);
+    }
+
     /// Toggle one id into or out of the selection (⌘/Ctrl-click).
     pub fn toggle(&mut self, id: i64) {
         if self.cursor == Some(id) {
@@ -99,7 +124,13 @@ impl Selection {
     /// position (the next row) is selected — never the top.
     pub fn reconcile(&mut self, ids: &[i64]) {
         let present = |id: i64| ids.contains(&id);
-        self.extra.retain(|id| present(*id));
+        if !self.extra.is_empty() {
+            let available = ids
+                .iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>();
+            self.extra.retain(|id| available.contains(id));
+        }
 
         match self.cursor {
             Some(cursor) if present(cursor) => {

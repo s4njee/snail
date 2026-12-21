@@ -3,26 +3,27 @@
 # Build Snail in release and bundle it into `dist/Snail.app` (plan.md E18.1).
 #
 # macOS only: the `.app`, the `.icns` and the ad-hoc signature are macOS concepts. The app's fonts
-# and icons are embedded in the binary with `include_bytes!`, so the bundle carries only the
-# executable, the Info.plist and the icon — no loose assets to keep in sync.
+# and icons are embedded in the binary with `include_bytes!`. The bundle also carries the
+# application licences and bundled font notices in Contents/Resources.
 #
-# Ad-hoc signing is enough for personal use (no notarization). If that ever stops being true, the
-# change is: a Developer ID certificate, `codesign --options runtime` with entitlements, then
-# `xcrun notarytool submit` and `xcrun stapler staple`.
+# The default is a local ad-hoc build. --release signs with Developer ID, notarizes, staples,
+# and verifies a distribution DMG. Set SNAIL_MAC_SIGN_ID and SNAIL_NOTARY_PROFILE to use it.
 #
 # The bundle is also what makes new-mail notifications work (plan.md E16.8): macOS delivers them
 # only to an app with a bundle id, so under `cargo run` they are dropped. The Dock badge works
 # either way. Launch with `--test-notification` to check delivery (the first one asks permission).
 #
-# Usage: scripts/bundle.sh [--install]
+# Usage: scripts/bundle.sh [--install] [--release]
 #   --install   also quit any running Snail, replace /Applications/Snail.app with this build, and
 #               re-register it with Launch Services so the Dock and Notification Center use it.
 set -euo pipefail
 
 INSTALL=0
+RELEASE=0
 for arg in "$@"; do
     case "$arg" in
         --install) INSTALL=1 ;;
+        --release) RELEASE=1 ;;
         -h | --help)
             sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
             exit 0
@@ -65,6 +66,14 @@ VERSION="$(awk -F'"' '/^\[workspace\.package\]/{found=1} found && /^version/{pri
 VERSION="${VERSION:-0.0.0}"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 
+if [[ "$RELEASE" == 1 ]]; then
+    : "${SNAIL_MAC_SIGN_ID:?Set a Developer ID Application signing identity}"
+    : "${SNAIL_NOTARY_PROFILE:?Set the notarytool keychain profile name}"
+    : "${SNAIL_UPDATE_PUBLIC_KEY:?Set the release manifest Ed25519 public key in hex}"
+    [[ "$SNAIL_UPDATE_PUBLIC_KEY" =~ ^[a-fA-F0-9]{64}$ ]] || { echo "Invalid update public key" >&2; exit 1; }
+    for tool in xcrun hdiutil spctl; do command -v "$tool" >/dev/null || exit 1; done
+fi
+
 echo "==> building $EXECUTABLE $VERSION (release)"
 cargo build --release --locked --bin "$EXECUTABLE" --manifest-path "$ROOT/Cargo.toml"
 
@@ -78,6 +87,9 @@ echo "==> assembling $APP"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/$EXECUTABLE"
+cp "$ROOT/LICENSE-MIT" "$ROOT/LICENSE-APACHE" "$APP/Contents/Resources/"
+mkdir "$APP/Contents/Resources/font-licenses"
+cp "$ROOT"/crates/snail/assets/fonts/*.txt "$APP/Contents/Resources/font-licenses/"
 
 # A JPEG cannot be a bundle icon, so render the sizes iconutil expects and pack them to .icns.
 ICONSET_ROOT="$(mktemp -d)"
@@ -122,6 +134,24 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <string>${VERSION}</string>
     <key>CFBundleVersion</key>
     <string>${VERSION}</string>
+    <key>CFBundleURLTypes</key>
+    <array><dict>
+        <key>CFBundleURLName</key><string>dev.snail.app.mailto</string>
+        <key>CFBundleTypeRole</key><string>Viewer</string>
+        <key>CFBundleURLSchemes</key><array><string>mailto</string></array>
+    </dict><dict>
+        <key>CFBundleURLName</key><string>dev.snail.app.search</string>
+        <key>CFBundleTypeRole</key><string>Viewer</string>
+        <key>CFBundleURLSchemes</key><array><string>snail-mail</string></array>
+    </dict></array>
+    <key>CFBundleDocumentTypes</key>
+    <array><dict>
+        <key>CFBundleTypeName</key><string>Email message</string>
+        <key>CFBundleTypeRole</key><string>Viewer</string>
+        <key>LSHandlerRank</key><string>Alternate</string>
+        <key>LSItemContentTypes</key><array><string>public.email-message</string></array>
+        <key>CFBundleTypeExtensions</key><array><string>eml</string></array>
+    </dict></array>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.productivity</string>
     <key>LSMinimumSystemVersion</key>
@@ -136,9 +166,31 @@ PLIST
 
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
-echo "==> ad-hoc signing"
-codesign --force --sign - "$APP"
-codesign --verify --verbose=2 "$APP"
+if [[ "$RELEASE" == 1 ]]; then
+    codesign --force --options runtime --timestamp --sign "$SNAIL_MAC_SIGN_ID" "$APP"
+    codesign --verify --strict --verbose=2 "$APP"
+    STAGE="$ICONSET_ROOT/dmg"
+    mkdir "$STAGE"
+    ditto "$APP" "$STAGE/$APP_NAME.app"
+    ln -s /Applications "$STAGE/Applications"
+    ARCH="$(uname -m)"
+    [[ "$ARCH" = "arm64" ]] && ARCH=aarch64
+    DMG="$DIST/snail-$VERSION-macos-$ARCH.dmg"
+    NOTARIZING="$ICONSET_ROOT/Snail.dmg"
+    hdiutil create -quiet -volname Snail -srcfolder "$STAGE" -format UDZO "$NOTARIZING"
+    codesign --force --timestamp --sign "$SNAIL_MAC_SIGN_ID" "$NOTARIZING"
+    xcrun notarytool submit "$NOTARIZING" --keychain-profile "$SNAIL_NOTARY_PROFILE" --wait
+    xcrun stapler staple "$NOTARIZING"
+    xcrun stapler validate "$NOTARIZING"
+    spctl -a -t open --context context:primary-signature "$NOTARIZING"
+    mv -f "$NOTARIZING" "$DMG"
+    (cd "$DIST" && shasum -a 256 "$(basename "$DMG")") > "$DMG.sha256"
+    echo "Signed and notarized: $DMG"
+else
+    echo "==> ad-hoc signing"
+    codesign --force --sign - "$APP"
+    codesign --verify --verbose=2 "$APP"
+fi
 
 echo
 echo "bundled: $APP"

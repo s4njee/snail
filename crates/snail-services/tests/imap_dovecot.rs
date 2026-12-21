@@ -60,6 +60,8 @@ fn imap_config(user: &str) -> ImapConfig {
         security: Security::Plain,
         username: user.to_string(),
         password: "test".into(),
+        oauth: None,
+        bridge_cert: None,
         timeout: Duration::from_secs(20),
         // iCloud has no MOVE; exercise COPY + STORE + UID EXPUNGE unless a test opts back in.
         disable_move: true,
@@ -167,9 +169,13 @@ impl Other {
 }
 
 fn message(subject: &str, message_id: &str) -> Vec<u8> {
+    message_with_date(subject, message_id, "Thu, 03 Dec 2026 09:00:00 +0000")
+}
+
+fn message_with_date(subject: &str, message_id: &str, date: &str) -> Vec<u8> {
     format!(
         "From: Maya <maya@example.com>\r\nTo: me@icloud.com\r\nSubject: {subject}\r\n\
-         Message-ID: <{message_id}>\r\nDate: Thu, 03 Dec 2026 09:00:00 +0000\r\n\r\n\
+         Message-ID: <{message_id}>\r\nDate: {date}\r\n\r\n\
          Body of {subject}.\r\n"
     )
     .into_bytes()
@@ -216,6 +222,8 @@ fn account_with_store(user: &str, store: Arc<Store>, smtp: Option<&Sink>) -> Acc
         security: SmtpSecurity::Plain,
         username: format!("{user}@icloud.com"),
         password: "test".into(),
+        oauth: None,
+        bridge_cert: None,
         timeout: Duration::from_secs(10),
     };
     let mail = ICloudMail::with_configs(
@@ -242,6 +250,175 @@ fn sync(account: &Account) -> snail_services::sync::SyncReport {
         .mail
         .sync(&eager(), &mut |_, _| {})
         .unwrap_or_else(|error| panic!("sync failed: {error}"))
+}
+
+#[test]
+#[ignore = "needs the Dovecot test server: scripts/imap-test/run.sh"]
+fn inbox_hygiene_reads_muted_replies_and_hides_blocked_mail_without_changing_the_server() {
+    use snail_core::store::{SearchQuery, SmartMailbox};
+    let user = unique_user("inbox-hygiene");
+    let account = account(&user, None);
+    let mut other = Other::new(&user);
+    other.append(
+        "INBOX",
+        &message("Original", "hygiene-parent@example.com"),
+        "(\\Seen)",
+        None,
+    );
+    sync(&account);
+    let inbox = mailbox(&account, "inbox");
+    let original = message_by_subject(&account, "Original");
+    account.store.set_thread_muted(original, true).unwrap();
+    account
+        .store
+        .set_blocked_sender(account.id, "blocked@example.com", true)
+        .unwrap();
+    other.append(
+        "INBOX",
+        &reply(
+            "Original",
+            "hygiene-reply@example.com",
+            "hygiene-parent@example.com",
+        ),
+        "()",
+        None,
+    );
+    let blocked = String::from_utf8(message("Blocked", "hygiene-blocked@example.com"))
+        .unwrap()
+        .replace("maya@example.com", "BLOCKED@example.com");
+    other.append("INBOX", blocked.as_bytes(), "()", None);
+    sync(&account);
+    let matched = account
+        .store
+        .search(
+            &SearchQuery {
+                smart: Some(SmartMailbox::Blocked),
+                ..Default::default()
+            },
+            10,
+        )
+        .unwrap();
+    assert_eq!(matched.len(), 1);
+    assert_eq!(
+        account.store.message_mailbox(matched[0].id).unwrap(),
+        Some(inbox)
+    );
+    let reply = message_by_subject(&account, "Re: Original");
+    assert!(!account.store.message(reply).unwrap().unwrap().unread);
+    assert!(
+        account
+            .store
+            .new_unread_inbox(original, 0, 10)
+            .unwrap()
+            .is_empty()
+    );
+    let uids = other.uids("INBOX");
+    assert_eq!(uids.len(), 3);
+    assert!(!other.seen("INBOX", uids[1]));
+    let at = now();
+    account.store.snooze_message(original, at + 60, at).unwrap();
+    assert!(
+        !account
+            .store
+            .page(inbox, 10, 0)
+            .unwrap()
+            .iter()
+            .any(|row| row.id == original)
+    );
+    sync(&account);
+    assert!(!account.store.message(reply).unwrap().unwrap().unread);
+    assert_eq!(account.store.wake_mail_snoozes(at + 60).unwrap(), 1);
+    assert_eq!(account.store.page(inbox, 10, 0).unwrap()[0].id, original);
+    assert!(account.store.message(original).unwrap().unwrap().unread);
+    assert_eq!(other.uids("INBOX"), uids);
+    assert!(other.seen("INBOX", uids[0]));
+    assert!(account.store.pending_ops(10).unwrap().is_empty());
+}
+
+#[test]
+#[ignore = "needs the Dovecot test server: scripts/imap-test/run.sh"]
+fn drafts_go_both_directions_over_imap_and_preserve_independent_edits() {
+    let user = unique_user("drafts");
+    let account = account(&user, None);
+    let mut phone = Other::new(&user);
+    let raw = |subject: &str, id: &str| {
+        format!(
+            "From: author@example.net\r\nTo: reader@example.net\r\nMessage-ID: <{id}@example.net>\r\nSubject: {subject}\r\n\r\nThe body is {subject}.\r\n"
+        )
+    };
+    phone.append(
+        "Drafts",
+        raw("Phone", "phone").as_bytes(),
+        "(\\Draft)",
+        None,
+    );
+    sync(&account);
+    let mailbox = mailbox(&account, "drafts");
+    let page = account.store.page(mailbox, 20, 0).unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].subject.as_deref(), Some("Phone"));
+    let original = phone.uids("Drafts")[0];
+
+    let (local, hash) = account
+        .store
+        .save_editable_draft(
+            account.id,
+            None,
+            raw("Snail", "snail").as_bytes(),
+            false,
+            now(),
+        )
+        .unwrap();
+    sync(&account);
+    let uids = phone.uids("Drafts");
+    assert_eq!(uids.len(), 2);
+    let uploaded = *uids.iter().find(|uid| **uid != original).unwrap();
+    let (same, _) = account
+        .store
+        .save_editable_draft(
+            account.id,
+            Some((local, &hash)),
+            raw("Snail revised", "snail").as_bytes(),
+            false,
+            now(),
+        )
+        .unwrap();
+    assert_eq!(same, local);
+    sync(&account);
+    let uids = phone.uids("Drafts");
+    assert_eq!(uids.len(), 2, "revision replaces the old UID");
+    assert!(!uids.contains(&uploaded));
+
+    phone.append(
+        "Drafts",
+        raw("Phone revised", "phone").as_bytes(),
+        "(\\Draft)",
+        None,
+    );
+    phone.command(
+        Some("Drafts"),
+        &format!("UID STORE {original} +FLAGS.SILENT (\\Deleted)"),
+    );
+    phone.command(Some("Drafts"), &format!("UID EXPUNGE {original}"));
+    sync(&account);
+    let subjects: HashSet<_> = account
+        .store
+        .page(mailbox, 20, 0)
+        .unwrap()
+        .into_iter()
+        .filter_map(|row| row.subject)
+        .collect();
+    assert_eq!(
+        subjects,
+        HashSet::from(["Phone revised".to_owned(), "Snail revised".to_owned()])
+    );
+    assert!(account.store.discard_editable_draft(local).unwrap());
+    sync(&account);
+    assert_eq!(
+        phone.uids("Drafts").len(),
+        1,
+        "discard propagates to the phone"
+    );
 }
 
 fn mailbox(account: &Account, kind: &str) -> i64 {
@@ -607,6 +784,8 @@ fn trash_uses_move_where_the_server_has_it() {
             security: SmtpSecurity::Plain,
             username: String::new(),
             password: String::new(),
+            oauth: None,
+            bridge_cert: None,
             timeout: Duration::from_secs(1),
         },
     )
@@ -1119,4 +1298,257 @@ fn repair_refetches_damaged_mail_from_the_server_and_repacks_it() {
     drop(account);
     drop(store);
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+#[ignore = "needs the Dovecot test server: scripts/imap-test/run.sh"]
+fn d3_manages_nested_server_folders_and_moves_mail_in_and_out_of_junk() {
+    use snail_services::mailboxes::{Edit, imap_wire_name};
+    let user = unique_user("d3-folders");
+    let mut other = Other::new(&user);
+    let account = account(&user, None);
+    account
+        .mail
+        .change_mailbox(Edit::Create {
+            name: "D3 Projects".into(),
+        })
+        .unwrap();
+    let child = "D3 Projects/旅行";
+    account
+        .mail
+        .change_mailbox(Edit::Create { name: child.into() })
+        .unwrap();
+    let folder = account
+        .store
+        .mailboxes()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.name == "D3 Projects")
+        .unwrap();
+    account
+        .mail
+        .change_mailbox(Edit::Rename {
+            folder,
+            name: "D3 Updated".into(),
+        })
+        .unwrap();
+    let child = account
+        .store
+        .mailboxes()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.name == imap_wire_name("D3 Updated/旅行"))
+        .unwrap();
+    assert!(other.uids(&child.name).is_empty());
+    account
+        .mail
+        .change_mailbox(Edit::Delete {
+            folder: child.clone(),
+        })
+        .unwrap();
+    assert!(
+        account
+            .store
+            .mailbox_id(account.id, &child.name)
+            .unwrap()
+            .is_none()
+    );
+
+    // Dovecot closes a session which had the now-deleted folder selected.
+    let mut other = Other::new(&user);
+    let raw = b"From: sender@example.test\r\nTo: receiver@example.test\r\nSubject: Junk action fixture\r\nMessage-ID: <junk@example.test>\r\n\r\nBody.";
+    other.append("INBOX", raw, "", None);
+    let mut options = SyncOptions::default();
+    options.settle_secs = 0;
+    account.mail.sync(&options, &mut |_, _| {}).unwrap();
+    let inbox = account
+        .store
+        .mailbox_by_kind(account.id, "inbox")
+        .unwrap()
+        .unwrap()
+        .0;
+    let junk = account
+        .store
+        .mailbox_by_kind(account.id, "junk")
+        .unwrap()
+        .unwrap();
+    let message = account
+        .store
+        .page(inbox, 10, 0)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.subject.as_deref() == Some("Junk action fixture"))
+        .unwrap();
+    account
+        .store
+        .apply_triage(message.id, &TriageAction::Junk, "move-to-junk", now())
+        .unwrap();
+    account.mail.sync(&options, &mut |_, _| {}).unwrap();
+    assert!(other.uids("INBOX").is_empty());
+    assert_eq!(other.uids(&junk.1).len(), 1);
+    let message = account.store.page(junk.0, 10, 0).unwrap().remove(0);
+    account
+        .store
+        .apply_triage(
+            message.id,
+            &TriageAction::NotJunk,
+            "move-out-of-junk",
+            now(),
+        )
+        .unwrap();
+    account.mail.sync(&options, &mut |_, _| {}).unwrap();
+    assert_eq!(other.uids("INBOX").len(), 1);
+    assert!(other.uids(&junk.1).is_empty());
+}
+
+#[test]
+#[ignore = "needs the Dovecot test server: scripts/imap-test/run.sh"]
+fn server_search_is_read_only_and_does_not_import_opened_mail() {
+    use snail_core::store::SearchQuery;
+    use snail_services::remote_search::Key;
+
+    let user = unique_user("read-only-search");
+    let mut other = Other::new(&user);
+    let available = message("Budget for Rome", "budget-remote@x");
+    let recent = message("Recent budget", "budget-cached@x");
+    other.append("Archive", &available, "()", Some(&days_ago(90)));
+    other.append("INBOX", &recent, "()", None);
+    other.append("Junk", &message("Budget junk", "budget-junk@x"), "()", None);
+    let account = account(&user, None);
+    account
+        .mail
+        .sync(&SyncOptions::default(), &mut |_, _| {})
+        .unwrap();
+    let before = account.store.search(&SearchQuery::default(), 50).unwrap();
+    let query = SearchQuery {
+        subject: vec!["budget".into()],
+        from: vec!["maya@example.com".into()],
+        unread: Some(true),
+        ..Default::default()
+    };
+    let results = account.mail.search_remote(&query).unwrap();
+    assert_eq!(results.hits.len(), 1, "{:?}", results.hits);
+    assert_eq!(results.hits[0].subject.as_deref(), Some("Budget for Rome"));
+    let Key::ICloud {
+        folder,
+        uidvalidity,
+        uid,
+    } = &results.hits[0].key
+    else {
+        panic!("not an IMAP result")
+    };
+    assert_eq!(folder, "Archive");
+    assert!(
+        account
+            .mail
+            .open_remote(folder, uidvalidity.wrapping_add(1), *uid)
+            .is_err()
+    );
+    let read = account
+        .mail
+        .open_remote(folder, *uidvalidity, *uid)
+        .unwrap();
+    assert_eq!(read.bytes, available);
+    assert!(!other.seen(folder, *uid));
+    assert_eq!(
+        account
+            .store
+            .search(&SearchQuery::default(), 50)
+            .unwrap()
+            .len(),
+        before.len()
+    );
+    assert!(
+        account
+            .store
+            .cache()
+            .get(&snail_core::cache::hash_bytes(&available))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+#[ignore = "needs the Dovecot test server: scripts/imap-test/run.sh"]
+fn notification_archive_and_mark_read_use_the_imap_undo_queue() {
+    use snail_core::store::{AlertAction, AlertResponse, NotificationRange};
+    let user = unique_user("notification-actions");
+    let mut other = Other::new(&user);
+    let account = account(&user, None);
+    let mut options = SyncOptions::default();
+    options.settle_secs = 0;
+    account.mail.sync(&options, &mut |_, _| {}).unwrap();
+    let after = account.store.notification_watermark().unwrap();
+
+    let old_date = chrono::DateTime::from_timestamp(now() - 3 * 86400, 0)
+        .unwrap()
+        .to_rfc2822();
+    // The server receives these messages today even though the senders dated them earlier.
+    other.append(
+        "INBOX",
+        &message_with_date("Alert to mark read", "notice-read@x", &old_date),
+        "()",
+        None,
+    );
+    other.append(
+        "INBOX",
+        &message_with_date("Alert to archive", "notice-archive@x", &old_date),
+        "()",
+        None,
+    );
+    account.mail.sync(&options, &mut |_, _| {}).unwrap();
+    let through = account.store.notification_watermark().unwrap();
+    let alerts = account
+        .store
+        .collect_mail_alerts(
+            &[NotificationRange {
+                account: account.id,
+                after,
+                through,
+            }],
+            now(),
+            2 * 86400,
+            10,
+            3,
+        )
+        .unwrap();
+    assert_eq!(alerts.len(), 2);
+    for (subject, action) in [
+        ("Alert to mark read", AlertAction::MarkRead),
+        ("Alert to archive", AlertAction::Archive),
+    ] {
+        let token = alerts
+            .iter()
+            .find(|alert| alert.message.subject.as_deref() == Some(subject))
+            .unwrap()
+            .token
+            .as_deref()
+            .unwrap();
+        let acted = account
+            .store
+            .respond_to_mail_alert(token, action, now())
+            .unwrap();
+        assert!(matches!(
+            acted,
+            Some(AlertResponse::Triage {
+                operation: Some(_),
+                ..
+            })
+        ));
+    }
+    let pending = account.store.op_counts_for_account(account.id).unwrap();
+    assert_eq!(pending.pending, 2);
+    account.mail.sync(&options, &mut |_, _| {}).unwrap();
+    let remaining = other.uids("INBOX");
+    assert_eq!(remaining.len(), 1);
+    assert!(other.seen("INBOX", remaining[0]));
+    assert_eq!(other.uids("Archive").len(), 1);
+    assert_eq!(
+        account
+            .store
+            .op_counts_for_account(account.id)
+            .unwrap()
+            .pending,
+        0
+    );
 }

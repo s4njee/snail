@@ -1,0 +1,492 @@
+use super::*;
+use crate::mail_model::{MailSort, SearchQuery, SmartMailbox};
+use gpui_kit::prelude::*;
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Quick {
+    unread: bool,
+    flagged: bool,
+    attachment: bool,
+    sort: MailSort,
+}
+
+#[derive(Clone)]
+pub(super) struct MailDrag {
+    pub row: i64,
+    pub title: String,
+}
+#[derive(Clone)]
+pub(super) struct AttachmentDrag {
+    pub raw: Option<Arc<Vec<u8>>>,
+    pub index: usize,
+    pub name: String,
+}
+pub(super) struct DragLabel(pub String);
+
+impl Render for DragLabel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = style::palette(cx);
+        div()
+            .max_w(px(245.))
+            .px_3()
+            .py_2()
+            .bg(style::color(palette.colors.card))
+            .rounded(px(palette.radii.button))
+            .border_1()
+            .border_color(style::color(palette.colors.border_soft))
+            .child(style::text(self.0.clone(), TextRole::SidebarItem, cx).truncate())
+    }
+}
+
+impl Shell {
+    pub(super) fn has_quick_scope(&self) -> bool {
+        self.smart_mailbox.is_some()
+            || self.quick.unread
+            || self.quick.flagged
+            || self.quick.attachment
+            || self.quick.sort != MailSort::Grouped
+            || self
+                .mailboxes
+                .get(self.selected_mailbox)
+                .is_some_and(|row| row.kind == "label")
+    }
+
+    pub(super) fn current_mail_label(&self) -> String {
+        match self.smart_mailbox {
+            Some(SmartMailbox::Inboxes) => "All Inboxes".into(),
+            Some(SmartMailbox::Flagged) => "Flagged".into(),
+            Some(SmartMailbox::Blocked) => "Blocked Mail".into(),
+            Some(SmartMailbox::Snoozed) => "Snoozed".into(),
+            Some(SmartMailbox::FollowUp) => "Follow Up".into(),
+            None => self
+                .mailboxes
+                .get(self.selected_mailbox)
+                .map(|row| row.name.clone())
+                .unwrap_or_else(|| "Mail".into()),
+        }
+    }
+
+    pub(super) fn apply_quick_scope(&self, query: &mut SearchQuery, timed: bool) {
+        query.smart = self.smart_mailbox;
+        if self.smart_mailbox.is_some() {
+            query.mailbox_id = None;
+        } else if self.has_quick_scope() || timed && query.mailbox.is_none() {
+            query.mailbox_id = self.mailboxes.get(self.selected_mailbox).map(|row| row.id);
+        }
+        query.quick_unread = self.quick.unread;
+        query.flagged_only = self.quick.flagged;
+        query.has_attachment |= self.quick.attachment;
+        query.sort = if self.quick.sort == MailSort::Grouped && self.has_quick_scope() {
+            MailSort::Date
+        } else {
+            self.quick.sort
+        };
+    }
+
+    pub(super) fn smart_rows(
+        &self,
+        palette: &snail_ui::theme::Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let inbox_unread = self
+            .mailboxes
+            .iter()
+            .filter(|row| row.kind == "inbox")
+            .map(|row| row.unread)
+            .sum::<i64>();
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .pb_2()
+            .children(
+                [
+                    (
+                        SmartMailbox::Inboxes,
+                        "All Inboxes",
+                        "all-inboxes",
+                        Icon::Inbox,
+                    ),
+                    (
+                        SmartMailbox::Flagged,
+                        "Flagged",
+                        "flagged-mail",
+                        Icon::Archive,
+                    ),
+                    (
+                        SmartMailbox::Snoozed,
+                        "Snoozed",
+                        "snoozed-mail",
+                        Icon::Clock,
+                    ),
+                    (
+                        SmartMailbox::Blocked,
+                        "Blocked Mail",
+                        "blocked-mail",
+                        Icon::Shield,
+                    ),
+                    (
+                        SmartMailbox::FollowUp,
+                        "Follow Up",
+                        "followup-mail",
+                        Icon::Bell,
+                    ),
+                ]
+                .into_iter()
+                .filter(|(scope, ..)| *scope != SmartMailbox::FollowUp || self.followup_enabled)
+                .map(|(scope, label, id, glyph)| {
+                    let selected = self.smart_mailbox == Some(scope);
+                    div()
+                        .id(id)
+                        .px_2()
+                        .py_1()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .rounded(px(palette.radii.button))
+                        .cursor_pointer()
+                        .hover(|row| row.bg(style::color(palette.colors.accent_tint)))
+                        .when(selected, |row| {
+                            row.bg(style::color(palette.colors.accent_tint_deep))
+                        })
+                        .child(icon(glyph).text_color(style::color(palette.colors.muted)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(style::text(label, TextRole::SidebarItem, cx)),
+                        )
+                        .when(scope == SmartMailbox::Inboxes && inbox_unread > 0, |row| {
+                            row.child(style::text(
+                                inbox_unread.to_string(),
+                                TextRole::SidebarCount,
+                                cx,
+                            ))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.person_narrow = None;
+                            this.smart_mailbox = Some(scope);
+                            this.selection = Selection::new();
+                            this.reading = None;
+                            this.reading_id = None;
+                            this.list_scroll
+                                .scroll_to_item_strict(0, ScrollStrategy::Top);
+                            this.run_search(cx);
+                        }))
+                }),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn quick_mail_controls(
+        &self,
+        palette: &snail_ui::theme::Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let accent = style::color(palette.colors.accent_tint_deep);
+        let filters = [
+            ("Unread", "quick-unread", self.quick.unread),
+            ("Flagged", "quick-flagged", self.quick.flagged),
+            ("Has attachment", "quick-attachment", self.quick.attachment),
+        ];
+        let sort = match self.quick.sort {
+            MailSort::Grouped | MailSort::Date => "Sort: Date",
+            MailSort::Sender => "Sort: Sender",
+            MailSort::Size => "Sort: Size",
+        };
+        let chip = |id, label, active| {
+            div()
+                .id(id)
+                .px_2()
+                .py_1()
+                .cursor_pointer()
+                .rounded(px(palette.radii.button))
+                .border_1()
+                .border_color(style::color(palette.colors.border_soft))
+                .hover(move |chip| chip.bg(accent))
+                .when(active, |chip| chip.bg(accent))
+                .child(style::text(label, TextRole::SidebarCount, cx))
+        };
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .children(
+                filters
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (label, id, active))| {
+                        chip(id, label, active).on_click(cx.listener(move |this, _, _, cx| {
+                            match index {
+                                0 => this.quick.unread = !this.quick.unread,
+                                1 => this.quick.flagged = !this.quick.flagged,
+                                _ => this.quick.attachment = !this.quick.attachment,
+                            }
+                            this.run_search(cx);
+                        }))
+                    }),
+            )
+            .child(
+                chip("quick-sort", sort, false).on_click(cx.listener(|this, _, _, cx| {
+                    this.quick.sort = match this.quick.sort {
+                        MailSort::Grouped | MailSort::Date => MailSort::Sender,
+                        MailSort::Sender => MailSort::Size,
+                        MailSort::Size => MailSort::Grouped,
+                    };
+                    this.run_search(cx);
+                })),
+            )
+            .child(
+                chip("mark-all-read", "Mark all read", false).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.mark_all_mail_read(cx);
+                    },
+                )),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn reader_actions(
+        &self,
+        palette: &snail_ui::theme::Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_junk = self
+            .selection
+            .cursor()
+            .and_then(|message| self.mail.mailbox_of(message))
+            .is_some_and(|id| {
+                self.mailboxes
+                    .iter()
+                    .any(|row| row.id == id && row.kind == "junk")
+            });
+        let flagged = self
+            .selection
+            .cursor()
+            .is_some_and(|id| self.mail.is_flagged(id));
+        let actions = [
+            (
+                CommandId::OpenMessageWindow,
+                "Open in new window",
+                "open-message-window",
+            ),
+            (CommandId::ViewSource, "View source", "view-message-source"),
+            (CommandId::SaveEml, "Save .eml", "save-message-eml"),
+            (CommandId::PrintMail, "Print", "print-message"),
+            (CommandId::SaveMailPdf, "Save PDF", "save-message-pdf"),
+            (
+                CommandId::ForwardAttached,
+                "Forward as attachment",
+                "forward-attached",
+            ),
+            (CommandId::EditAsNew, "Edit as new", "edit-message-as-new"),
+            (CommandId::RedirectMessage, "Redirect", "redirect-message"),
+            (
+                CommandId::ToggleFlagged,
+                if flagged { "Remove flag" } else { "Flag" },
+                "flag-message",
+            ),
+            (
+                if is_junk {
+                    CommandId::NotJunk
+                } else {
+                    CommandId::Junk
+                },
+                if is_junk { "Not Junk" } else { "Move to Junk" },
+                "junk-message",
+            ),
+        ];
+        div()
+            .px_6()
+            .py_2()
+            .border_b_1()
+            .border_color(style::color(palette.colors.border_soft))
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .children(actions.map(|(id, label, key)| {
+                crate::message_actions::button(key, label, cx).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.action_menu = false;
+                        this.execute_command(id, window, cx);
+                    },
+                ))
+            }))
+            .children(self.hygiene_actions(cx))
+            .into_any_element()
+    }
+
+    pub(super) fn mark_all_mail_read(&mut self, cx: &mut Context<Self>) {
+        if self.search.as_ref().is_some_and(|search| search.running) {
+            return;
+        }
+        let criteria = match self.search.as_ref() {
+            Some(search) => search.criteria.clone(),
+            None => {
+                let Some(box_) = self.mailboxes.get(self.selected_mailbox) else {
+                    return;
+                };
+                SearchQuery {
+                    mailbox_id: Some(box_.id),
+                    ..Default::default()
+                }
+            }
+        };
+        // A dwell timer from the old reading snapshot must not queue a second read after the
+        // batch, otherwise Undo would only reverse one of two writes to the same message.
+        self.mark_read = None;
+        let mail = self.mail.clone();
+        let mark = cx
+            .background_executor()
+            .spawn(async move { mail.mark_matching_read(&criteria) });
+        cx.spawn(async move |this, cx| {
+            let result = mark.await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(ops) if !ops.is_empty() => {
+                        let label = format!("Marked {} as read", ops.len());
+                        this.undo = Some(UndoBar {
+                            ops,
+                            label,
+                            at: Instant::now(),
+                        });
+                        this.reading_id = None;
+                        this.reload(cx);
+                    }
+                    Ok(_) => {}
+                    Err(error) => this
+                        .mail_action_notice(format!("Couldn’t mark messages as read: {error}"), cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(super) fn toggle_mail_flag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.selection.cursor() else {
+            return;
+        };
+        let flag = !self.mail.is_flagged(id);
+        self.triage_selection(
+            snail_core::triage::TriageAction::MarkFlagged(flag),
+            if flag { "Flagged" } else { "Flag removed" },
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn dragged_messages(&self, origin: i64) -> Vec<i64> {
+        if self.selection.is_selected(origin) {
+            self.selection.selected_ids()
+        } else {
+            vec![origin]
+        }
+    }
+
+    pub(super) fn drop_mail_on_folder(
+        &mut self,
+        origin: i64,
+        target: i64,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(folder) = self.mailboxes.iter().find(|row| row.id == target).cloned() else {
+            return;
+        };
+        let ids = self.dragged_messages(origin);
+        let source = self
+            .search
+            .as_ref()
+            .and_then(|search| search.criteria.mailbox_id)
+            .or_else(|| {
+                (self.search.is_none() && self.smart_mailbox.is_none())
+                    .then(|| self.mailboxes.get(self.selected_mailbox).map(|row| row.id))
+                    .flatten()
+            });
+        let mail = self.mail.clone();
+        let move_name = folder.name.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { mail.move_to_folder(&ids, folder, source) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| match result {
+                Ok(ops) if !ops.is_empty() => {
+                    this.undo = Some(UndoBar {
+                        ops,
+                        label: format!("Moved to {move_name}"),
+                        at: Instant::now(),
+                    });
+                    this.reload(cx);
+                }
+                Ok(_) => this.mail_action_notice(
+                    "No messages from this folder’s account to move".into(),
+                    cx,
+                ),
+                Err(error) => this.mail_action_notice(error.to_string(), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(super) fn mail_action_notice(&mut self, label: String, cx: &mut Context<Self>) {
+        self.undo = Some(UndoBar {
+            ops: Vec::new(),
+            label,
+            at: Instant::now(),
+        });
+        cx.notify();
+    }
+
+    pub(super) fn drag_message_file(&self, row: i64, cx: &mut App) -> Option<ExternalDragPayload> {
+        let mail = self.mail.clone();
+        let ids = self.dragged_messages(row);
+        crate::message_actions::drag_messages(&mail, &ids, cx)
+    }
+
+    pub(super) fn show_message_window(&self, id: i64, cx: &mut App) {
+        if let Some((draft, hash, private)) = self.mail.draft_to_resume(id) {
+            crate::compose::resume(self.mail.clone(), draft, id, hash, private, cx);
+        } else {
+            crate::local_message::open_stored(self.mail.clone(), id, cx);
+        }
+    }
+
+    pub(super) fn extra_message_action(
+        &mut self,
+        action: CommandId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.action_menu = false;
+        let Some(id) = self.selection.cursor() else {
+            return;
+        };
+        crate::message_actions::run(action, self.mail.clone(), id, window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn show_folder_manager(&self, cx: &mut App) {
+        crate::mailboxes::open(self.mail.clone(), cx);
+    }
+
+    pub(super) fn change_junk(&mut self, junk: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let action = if junk {
+            snail_core::triage::TriageAction::Junk
+        } else {
+            snail_core::triage::TriageAction::NotJunk
+        };
+        self.triage_selection(
+            action,
+            if junk {
+                "Moved to Junk"
+            } else {
+                "Moved out of Junk"
+            },
+            window,
+            cx,
+        );
+    }
+}

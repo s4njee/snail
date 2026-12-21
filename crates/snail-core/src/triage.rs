@@ -12,6 +12,7 @@ pub enum Mailbox {
     Drafts,
     Archive,
     Trash,
+    Junk,
 }
 
 impl Mailbox {
@@ -22,6 +23,7 @@ impl Mailbox {
             Mailbox::Drafts => "Drafts",
             Mailbox::Archive => "Archive",
             Mailbox::Trash => "Trash",
+            Mailbox::Junk => "Junk",
         }
     }
 
@@ -32,6 +34,7 @@ impl Mailbox {
             Mailbox::Drafts => "drafts",
             Mailbox::Archive => "archive",
             Mailbox::Trash => "trash",
+            Mailbox::Junk => "junk",
         }
     }
 }
@@ -40,6 +43,10 @@ impl Mailbox {
 pub enum TriageAction {
     Archive,
     Trash,
+    Junk,
+    NotJunk,
+    /// The target and optional source are local mailbox ids, never foreign-account names.
+    MoveTo { target: i64, source: Option<i64> },
     MarkRead(bool),
     MarkFlagged(bool),
     /// A move to an arbitrary named mailbox (IMAP folders; Gmail labels, E8.6).
@@ -53,6 +60,9 @@ impl TriageAction {
         match self {
             TriageAction::Archive => "archive",
             TriageAction::Trash => "trash",
+            TriageAction::Junk => "junk",
+            TriageAction::NotJunk => "not_junk",
+            TriageAction::MoveTo { .. } => "move",
             TriageAction::MarkRead(_) => "mark_read",
             TriageAction::MarkFlagged(_) => "mark_flagged",
             TriageAction::Move { .. } => "move",

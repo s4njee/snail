@@ -7,11 +7,51 @@ use chrono::{DateTime, Datelike, Duration, NaiveDate, Timelike, Utc, Weekday};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 
+pub mod timeline;
+
 pub const MONTH_ROWS: usize = 6;
 pub const WEEK_DAYS: usize = 7;
 pub const MONTH_CELLS: usize = MONTH_ROWS * WEEK_DAYS;
 pub const MINI_MONTH_CELL_PX: f32 = 27.0;
 pub const SNAP_MINUTES: i32 = 15;
+
+/// The first day of the week (backlog-calendar C2.4), as days after Sunday. Set from Calendar
+/// settings; grids and week ranges read it.
+static WEEK_START: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn set_week_start(day: Weekday) {
+    WEEK_START.store(
+        day.num_days_from_sunday() as u8,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+pub fn week_start() -> Weekday {
+    match WEEK_START.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Weekday::Mon,
+        6 => Weekday::Sat,
+        2 => Weekday::Tue,
+        3 => Weekday::Wed,
+        4 => Weekday::Thu,
+        5 => Weekday::Fri,
+        _ => Weekday::Sun,
+    }
+}
+
+/// The seven days in display order, starting from `first`.
+pub fn week_days_from(first: Weekday) -> [Weekday; 7] {
+    let mut day = first;
+    std::array::from_fn(|_| {
+        let current = day;
+        day = day.succ();
+        current
+    })
+}
+
+/// The seven days in display order for the current setting.
+pub fn week_days() -> [Weekday; 7] {
+    week_days_from(week_start())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct CivilDate {
@@ -51,7 +91,18 @@ impl CivilDate {
     }
 
     pub fn start_of_week_sunday(self) -> Self {
-        self.add_days(-(self.weekday().num_days_from_sunday() as i64))
+        self.start_of_week_from(Weekday::Sun)
+    }
+
+    /// The first day of this date's week when weeks start on `first`.
+    pub fn start_of_week_from(self, first: Weekday) -> Self {
+        let back = (7 + self.weekday().num_days_from_sunday() - first.num_days_from_sunday()) % 7;
+        self.add_days(-(back as i64))
+    }
+
+    /// The first day of this date's week, by the setting.
+    pub fn start_of_week(self) -> Self {
+        self.start_of_week_from(week_start())
     }
 
     pub fn first_of_month(self) -> Self {
@@ -86,10 +137,15 @@ pub struct MonthCell {
     pub iso_week: u32,
 }
 
-/// A fixed Sunday-first 6×7 month grid, including both adjacent months.
+/// A fixed 6×7 month grid, including both adjacent months, starting on the set first day.
 pub fn month_grid(month: CivilDate) -> [MonthCell; MONTH_CELLS] {
+    month_grid_from(month, week_start())
+}
+
+/// A 6×7 month grid whose weeks start on `first_day`.
+pub fn month_grid_from(month: CivilDate, first_day: Weekday) -> [MonthCell; MONTH_CELLS] {
     let first = month.first_of_month();
-    let start = first.start_of_week_sunday();
+    let start = first.start_of_week_from(first_day);
     std::array::from_fn(|index| {
         let date = start.add_days(index as i64);
         MonthCell {
@@ -259,15 +315,17 @@ pub enum CalendarView {
     ThreeDay,
     Day,
     Agenda,
+    Timeline,
 }
 
 impl CalendarView {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Month,
         Self::Week,
         Self::ThreeDay,
         Self::Day,
         Self::Agenda,
+        Self::Timeline,
     ];
 
     pub fn label(self) -> &'static str {
@@ -277,6 +335,7 @@ impl CalendarView {
             Self::ThreeDay => "3-day",
             Self::Day => "Day",
             Self::Agenda => "Agenda",
+            Self::Timeline => "Timeline",
         }
     }
 
@@ -285,7 +344,7 @@ impl CalendarView {
             Self::Month => focused.add_months(direction),
             Self::Week => focused.add_days(7 * direction as i64),
             Self::ThreeDay => focused.add_days(3 * direction as i64),
-            Self::Day => focused.add_days(direction as i64),
+            Self::Day | Self::Timeline => focused.add_days(direction as i64),
             Self::Agenda => focused.add_days(14 * direction as i64),
         }
     }
@@ -303,9 +362,9 @@ pub struct RangePlan {
 pub fn range_plan(view: CalendarView, focused: CivilDate) -> RangePlan {
     let (start, days) = match view {
         CalendarView::Month => (month_grid(focused)[0].date, 42),
-        CalendarView::Week => (focused.start_of_week_sunday(), 7),
+        CalendarView::Week => (focused.start_of_week(), 7),
         CalendarView::ThreeDay => (focused, 3),
-        CalendarView::Day => (focused, 1),
+        CalendarView::Day | CalendarView::Timeline => (focused, 1),
         // Agenda rows are virtualized; each generation loads a broad window around its anchor.
         CalendarView::Agenda => (focused.add_days(-90), 180),
     };
@@ -432,6 +491,36 @@ mod tests {
 
     fn date(year: i32, month: u32, day: u32) -> CivilDate {
         CivilDate::new(year, month, day).unwrap()
+    }
+
+    #[test]
+    fn weeks_can_start_on_monday_or_saturday() {
+        // Friday 4 December 2026.
+        let friday = date(2026, 12, 4);
+        assert_eq!(friday.start_of_week_from(Weekday::Sun), date(2026, 11, 29));
+        assert_eq!(friday.start_of_week_from(Weekday::Mon), date(2026, 11, 30));
+        assert_eq!(friday.start_of_week_from(Weekday::Sat), date(2026, 11, 28));
+        // A Monday is its own week start.
+        assert_eq!(
+            date(2026, 12, 7).start_of_week_from(Weekday::Mon),
+            date(2026, 12, 7)
+        );
+        let grid = month_grid_from(date(2026, 12, 15), Weekday::Mon);
+        assert_eq!(grid[0].date, date(2026, 11, 30));
+        assert_eq!(grid[0].date.weekday(), Weekday::Mon);
+        assert!(grid[1].in_month);
+        assert_eq!(
+            week_days_from(Weekday::Mon),
+            [
+                Weekday::Mon,
+                Weekday::Tue,
+                Weekday::Wed,
+                Weekday::Thu,
+                Weekday::Fri,
+                Weekday::Sat,
+                Weekday::Sun
+            ]
+        );
     }
 
     #[test]

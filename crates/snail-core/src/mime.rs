@@ -64,6 +64,8 @@ pub struct ParsedMessage {
     pub from_name: Option<String>,
     pub from_addr: Option<String>,
     pub to: Vec<Recipient>,
+    pub cc: Vec<Recipient>,
+    pub bcc: Vec<Recipient>,
     pub date: Option<i64>,
     pub preview: Option<String>,
     /// The full plain-text view, for the reading pane until E6 renders HTML.
@@ -79,6 +81,12 @@ impl Default for Body {
 }
 
 pub const PREVIEW_CHARS: usize = 240;
+
+pub fn draft_revision(raw: &[u8]) -> Option<String> {
+    let message = MessageParser::default().parse(raw)?;
+    let tag = message.header_raw("X-Snail-Draft-Revision")?.trim();
+    (tag.len() == 64 && tag.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| tag.to_owned())
+}
 
 /// The plain-text body kept for full-text search (E9.1), capped so one pathological message cannot
 /// bloat the store. The exact bytes still live content-addressed in the cache (E2.3).
@@ -113,20 +121,24 @@ pub fn parse_raw_with_preference(
         None => (None, None),
     };
 
-    let to = message
-        .to()
-        .map(|address| {
-            address
-                .iter()
-                .filter_map(|addr| {
-                    addr.address().map(|value| Recipient {
-                        name: addr.name().map(str::to_string),
-                        address: value.to_string(),
+    let recipients = |address: Option<&mail_parser::Address<'_>>| -> Vec<Recipient> {
+        address
+            .map(|address| {
+                address
+                    .iter()
+                    .filter_map(|addr| {
+                        addr.address().map(|value| Recipient {
+                            name: addr.name().map(str::to_string),
+                            address: value.to_string(),
+                        })
                     })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let to = recipients(message.to());
+    let cc = recipients(message.cc());
+    let bcc = recipients(message.bcc());
 
     let html = message.html_bodies().find_map(|part| {
         if !part.is_text_html() {
@@ -216,6 +228,8 @@ pub fn parse_raw_with_preference(
         from_name,
         from_addr,
         to,
+        cc,
+        bcc,
         date: message.date().map(|date| date.to_timestamp()),
         preview,
         plain,
@@ -452,6 +466,41 @@ pub struct SmtpEnvelope {
 
 /// The envelope for a raw outgoing message: the `From` address and every To/Cc/Bcc recipient.
 pub fn smtp_envelope(raw: &[u8]) -> Result<SmtpEnvelope> {
+    if raw.starts_with(b"Resent-Date:") {
+        // Snail prepends a block starting with Resent-Date. Ignore every original recipient,
+        // including recipients from an older Resent block. Refuse malformed blocks altogether.
+        let mut newest = Vec::new();
+        for line in raw.split_inclusive(|byte| *byte == b'\n') {
+            let lower = line
+                .get(..7)
+                .map(|prefix| prefix.eq_ignore_ascii_case(b"resent-"))
+                .unwrap_or(false);
+            let continuation = matches!(line.first(), Some(b' ' | b'\t'));
+            if !(lower || continuation) || !newest.is_empty() && line.starts_with(b"Resent-Date:") {
+                break;
+            }
+            if lower {
+                newest.extend_from_slice(&line[7..]);
+            } else {
+                newest.extend_from_slice(line);
+            }
+        }
+        anyhow::ensure!(
+            newest.len() <= 64 * 1024,
+            "The newest Resent block is too large."
+        );
+        newest.extend_from_slice(b"\r\n");
+        let envelope = standard_smtp_envelope(&newest)?;
+        anyhow::ensure!(
+            !envelope.recipients.is_empty(),
+            "The newest Resent block has no recipients."
+        );
+        return Ok(envelope);
+    }
+    standard_smtp_envelope(raw)
+}
+
+fn standard_smtp_envelope(raw: &[u8]) -> Result<SmtpEnvelope> {
     let message = MessageParser::default()
         .parse(raw)
         .context("mail-parser rejected the outgoing message")?;
@@ -498,7 +547,12 @@ pub fn without_bcc(raw: &[u8]) -> Vec<u8> {
     for line in head.split_inclusive(|byte| *byte == b'\n') {
         let continuation = matches!(line.first(), Some(b' ' | b'\t'));
         if !continuation {
-            skipping = line.len() >= 4 && line[..4].eq_ignore_ascii_case(b"bcc:");
+            skipping = line
+                .get(..4)
+                .is_some_and(|header| header.eq_ignore_ascii_case(b"bcc:"))
+                || line
+                    .get(..11)
+                    .is_some_and(|header| header.eq_ignore_ascii_case(b"resent-bcc:"));
         }
         if !skipping {
             out.extend_from_slice(line);
