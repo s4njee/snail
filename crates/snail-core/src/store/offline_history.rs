@@ -385,14 +385,15 @@ impl Store {
     }
 
     /// An IMAP account's complete-history walk (E23.9): enabled folders whose older mail is all
-    /// stored, of all enabled folders. `imap-history` is the walk's `sync_state` kind.
+    /// stored, of all enabled mail folders. Drafts have a separate complete snapshot, not a
+    /// historical walk. `imap-history` is the walk's `sync_state` kind.
     pub fn imap_history_progress(&self, account_id: i64) -> Result<(u64, u64)> {
         self.with_db(|conn| {
             let (walked, total): (i64, i64) = conn.query_row(
                 "SELECT count(s.collection), count(*) FROM mailbox m
                  LEFT JOIN sync_state s ON s.account_id = m.account_id AND s.kind = 'imap-history'
                       AND s.collection = m.name AND s.full_resync_needed = 0
-                 WHERE m.account_id = ?1 AND m.sync_enabled = 1",
+                 WHERE m.account_id = ?1 AND m.sync_enabled = 1 AND m.kind <> 'drafts'",
                 [account_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;

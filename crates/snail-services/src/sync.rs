@@ -9,7 +9,7 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context as _, Result, anyhow};
 
 use snail_core::calendar::CalendarProvider;
 use snail_core::providers::gmail::{GmailClient, TokenSource};
@@ -31,6 +31,7 @@ pub struct GoogleTokens {
     accounts: Arc<AccountStore>,
     address: String,
     cached: Mutex<Option<Tokens>>,
+    tasks_only: bool,
     failure: Mutex<Option<AuthError>>,
 }
 
@@ -41,8 +42,15 @@ impl GoogleTokens {
             accounts,
             address: address.to_string(),
             cached: Mutex::new(None),
+            tasks_only: false,
             failure: Mutex::new(None),
         }
+    }
+
+    pub fn for_tasks(oauth: GoogleOAuth, accounts: Arc<AccountStore>, address: &str) -> Self {
+        let mut source = Self::new(oauth, accounts, address);
+        source.tasks_only = true;
+        source
     }
 
     /// Seed with tokens just obtained from a sign-in, saving the refresh round trip.
@@ -68,7 +76,12 @@ impl TokenSource for GoogleTokens {
         if let Some(tokens) = cached.as_ref().filter(|tokens| tokens.is_fresh()) {
             return Ok(tokens.access_token.clone());
         }
-        let refresh_token = match self.accounts.google_refresh_token(&self.address) {
+        let saved = if self.tasks_only {
+            self.accounts.google_tasks_refresh_token(&self.address)
+        } else {
+            self.accounts.google_refresh_token(&self.address)
+        };
+        let refresh_token = match saved {
             Ok(Some(token)) => token,
             Ok(None) => return Err(self.fail(AuthError::TokenRevoked)),
             Err(error) => {
@@ -89,11 +102,17 @@ impl TokenSource for GoogleTokens {
             .refresh_token
             .as_deref()
             .filter(|new| *new != refresh_token)
-            && let Err(error) = self
-                .accounts
-                .set_google_refresh_token(&self.address, rotated)
         {
-            log::warn!("could not save the rotated refresh token: {error:#}");
+            let saved = if self.tasks_only {
+                self.accounts
+                    .set_google_tasks_refresh_token(&self.address, rotated)
+            } else {
+                self.accounts
+                    .set_google_refresh_token(&self.address, rotated)
+            };
+            if let Err(error) = saved {
+                log::warn!("could not save the rotated refresh token: {error:#}");
+            }
         }
         *self.failure.lock().unwrap() = None;
         let access = tokens.access_token.clone();
@@ -119,6 +138,15 @@ pub fn connect_google(
     oauth: &GoogleOAuth,
     cancel: &AtomicBool,
 ) -> Result<Connected> {
+    connect_google_account(accounts, oauth, cancel, None)
+}
+
+pub fn connect_google_account(
+    accounts: &Arc<AccountStore>,
+    oauth: &GoogleOAuth,
+    cancel: &AtomicBool,
+    expected_address: Option<&str>,
+) -> Result<Connected> {
     let tokens = oauth.authorize_loopback_until(cancel, crate::auth::LOOPBACK_TIMEOUT)?;
     let refresh_token = tokens.refresh_token.clone().ok_or_else(|| {
         anyhow!(AuthError::Other(
@@ -134,6 +162,14 @@ pub fn connect_google(
     if profile.email.is_empty() {
         return Err(anyhow!("Gmail did not say which address this account is"));
     }
+    anyhow::ensure!(
+        expected_address.is_none_or(|address| address.eq_ignore_ascii_case(&profile.email)),
+        "Google signed into a different mailbox. Choose the original account to reconnect."
+    );
+    anyhow::ensure!(
+        !cancel.load(std::sync::atomic::Ordering::Relaxed),
+        AuthError::Cancelled
+    );
     accounts.set_google_refresh_token(&profile.email, &refresh_token)?;
     let account_id = accounts.add_account("gmail", &profile.email, None, now_epoch() as i64)?;
     log::info!("connected Gmail account {} (#{account_id})", profile.email);
@@ -392,6 +428,116 @@ impl GmailAccount {
             })
     }
 
+    pub fn search_remote(
+        &self,
+        store: &Store,
+        criteria: &snail_core::store::SearchQuery,
+        cursor: Option<&str>,
+    ) -> Result<crate::remote_search::Listing> {
+        use crate::remote_search as rs;
+        let folders = store
+            .mailboxes()?
+            .into_iter()
+            .filter(|folder| folder.account_id == self.account_id)
+            .collect::<Vec<_>>();
+        let folder = rs::scope_folder(criteria, &folders);
+        if folder.is_none() && (criteria.mailbox.is_some() || criteria.mailbox_id.is_some()) {
+            return Ok(rs::Listing::default());
+        }
+        let label = folder
+            .map(|row| store.gmail_folder_target(self.account_id, row.id))
+            .transpose()?
+            .flatten()
+            .and_then(|(_, key)| key);
+        let request = rs::gmail_query(criteria, folder, label.as_deref())?;
+        let page = self.client.search_page(
+            &request.query,
+            request.label.as_deref(),
+            request.include_trash_spam,
+            cursor,
+            rs::PAGE_SIZE,
+        )?;
+        let local = store.cached_gmail_search_ids(self.account_id, &page.ids)?;
+        let mut hits = Vec::new();
+        for id in page
+            .ids
+            .iter()
+            .filter(|id| !local.contains(*id))
+            .take(rs::PAGE_SIZE)
+        {
+            let Some(header) = self.client.search_header(id)? else {
+                continue;
+            };
+            if !rs::within_dates(criteria, header.date) && header.date.is_some() {
+                continue;
+            }
+            hits.push(rs::Hit {
+                key: rs::Key::Gmail(header.id),
+                subject: header.subject,
+                from: header.from,
+                epoch: header.date,
+                folder: folder.map(|row| row.name.clone()),
+            });
+        }
+        let next = page.next_page_token.filter(|token| {
+            !token.is_empty() && token.len() <= 8192 && Some(token.as_str()) != cursor
+        });
+        Ok(rs::Listing {
+            hits,
+            next,
+            limited: false,
+        })
+    }
+
+    pub fn open_remote(&self, id: &str) -> Result<crate::remote_search::Opened> {
+        use crate::remote_search as rs;
+        anyhow::ensure!(
+            snail_core::providers::gmail::valid_message_id(id),
+            "Invalid Gmail result."
+        );
+        let (meta, bytes) = self.client.raw_message_with_meta(id)?;
+        anyhow::ensure!(
+            meta.id == id && bytes.len() <= rs::MAX_OPEN_BYTES,
+            "This Gmail message is unavailable or larger than 64 MB."
+        );
+        Ok(rs::Opened {
+            bytes,
+            provider: rs::Provider::Gmail,
+            received_gmail: !meta
+                .label_ids
+                .iter()
+                .any(|label| matches!(label.as_str(), "SENT" | "DRAFT")),
+        })
+    }
+
+    pub fn change_label(&self, store: &Store, edit: crate::mailboxes::Edit) -> Result<()> {
+        use crate::mailboxes::Edit;
+        match edit {
+            Edit::Create { name } => {
+                let label = self.client.create_label(&name)?;
+                store.register_gmail_label(self.account_id, &label.id, &label.name)?;
+            }
+            Edit::Rename { folder, name } => {
+                let (_, key) = store
+                    .gmail_folder_target(self.account_id, folder.id)?
+                    .context("Gmail label not found")?;
+                let label = self
+                    .client
+                    .rename_label(&key.context("The label has not synced yet")?, &name)?;
+                store.register_gmail_label(self.account_id, &label.id, &label.name)?;
+            }
+            Edit::Delete { folder } => {
+                let (_, key) = store
+                    .gmail_folder_target(self.account_id, folder.id)?
+                    .context("Gmail label not found")?;
+                self.client
+                    .delete_label(&key.context("The label has not synced yet")?)?;
+                store.remove_server_folder(self.account_id, &folder, false)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Discover the account's selectable collections without pulling message bodies or events.
     /// This is the boundary between successful OAuth and the user's first-sync choices.
     pub fn discover_collections(&self, store: &Store, now: i64) -> Result<()> {
@@ -401,11 +547,12 @@ impl GmailAccount {
             ("Drafts", "drafts"),
             ("Archive", "archive"),
             ("Trash", "trash"),
+            ("Junk", "junk"),
         ] {
             store.ensure_mailbox(self.account_id, name, kind)?;
         }
         for label in self.client.labels()?.into_iter().filter(|label| label.user) {
-            store.ensure_mailbox(self.account_id, &label.name, "other")?;
+            store.register_gmail_label(self.account_id, &label.id, &label.name)?;
         }
         let discovery = self.calendar.discover_calendars(None)?;
         store.apply_calendar_discovery(self.account_id, "google", &discovery, now)?;
@@ -441,6 +588,20 @@ impl GmailAccount {
         let mut report = SyncReport::default();
         let now = now_epoch() as i64;
 
+        if store
+            .meta(&format!("gmail-label-discovery-v1:{}", self.account_id))?
+            .is_none()
+        {
+            store.ensure_mailbox(self.account_id, "Junk", "junk")?;
+            for label in self.client.labels()?.into_iter().filter(|label| label.user) {
+                store.register_gmail_label(self.account_id, &label.id, &label.name)?;
+            }
+            store.set_meta(
+                &format!("gmail-label-discovery-v1:{}", self.account_id),
+                "1",
+            )?;
+        }
+
         // 1. Up: settled triage, then queued sends.
         let (pushed, rejected) = self.push_triage(store, now - options.settle_secs, now)?;
         report.pushed = pushed;
@@ -457,6 +618,39 @@ impl GmailAccount {
         // With every mailbox disabled, mail pulling pauses while calendar and outbound work keep
         // functioning. A later re-enable still has no cursor and therefore receives a backfill.
         let enabled_mailboxes = store.enabled_mailbox_filters(self.account_id)?;
+        let drafts = if enabled_mailboxes.iter().any(|(_, kind)| kind == "drafts") {
+            let mailbox = store.ensure_mailbox(self.account_id, "Drafts", "drafts")?;
+            match crate::drafts::reconcile(store, self.account_id, mailbox, &mut &self.client, now)
+            {
+                Ok(count) => count,
+                Err(error) => {
+                    log::warn!("Gmail Drafts sync: {error:#}");
+                    0
+                }
+            }
+        } else {
+            0
+        };
+        let junk_seed = format!("gmail-junk-seed-v1:{}", self.account_id);
+        if enabled_mailboxes.iter().any(|(_, kind)| kind == "junk")
+            && store.meta(&junk_seed)?.is_none()
+        {
+            // Existing cursors may have skipped SPAM on their original backfill. Import one bounded
+            // recent page without replacing that account's live history checkpoint.
+            if store
+                .get_sync_state(self.account_id, "gmail", "")?
+                .and_then(|s| s.history_id)
+                .is_some()
+            {
+                let query = format!("newer_than:{}d in:spam", options.backfill_days);
+                let ids = self.client.list_ids(&query, None)?.ids;
+                let take = ids.len().min(options.backfill_limit.max(1));
+                report.inserted +=
+                    self.client
+                        .import_ids(store, self.account_id, None, &ids[..take], progress)?;
+            }
+            store.set_meta(&junk_seed, "1")?;
+        }
         let mut live_ready = false;
         if !enabled_mailboxes.is_empty() {
             let state = store
@@ -505,6 +699,7 @@ impl GmailAccount {
                 }
             }
         }
+        report.relabelled += drafts;
         // Calendar shares the OAuth account but has independent per-collection cursors and quota.
         // A transient calendar failure does not roll back mail already committed in this pass.
         let calendar = crate::calendar_sync::sync_account(
@@ -614,9 +809,28 @@ impl GmailAccount {
             };
             // Local-only rows (a sent stand-in, an import) have nothing to push.
             let gmail_id = gmail_id.filter(|id| !is_local_only(id));
-            let delta = action.as_ref().and_then(gmail_label_delta);
-            let (Some(gmail_id), Some((add, remove))) = (gmail_id, delta) else {
+            let mut delta = action.as_ref().and_then(gmail_label_delta);
+            if let Some(TriageAction::MoveTo { target, source }) = action {
+                let target = store.gmail_folder_target(self.account_id, target)?;
+                let old = source
+                    .map(|id| store.gmail_folder_target(self.account_id, id))
+                    .transpose()?
+                    .flatten();
+                delta =
+                    target.and_then(|(kind, label)| gmail_move_delta(&kind, label.as_deref(), old));
+            }
+            let Some(gmail_id) = gmail_id else {
                 store.set_op_state(op.id, "done", None, now)?;
+                continue;
+            };
+            let Some((add, remove)) = delta else {
+                store.set_op_state(
+                    op.id,
+                    "dead",
+                    Some("That Gmail label or folder can’t be changed."),
+                    now,
+                )?;
+                rejected += 1;
                 continue;
             };
             let outcome = self
@@ -691,12 +905,12 @@ fn history_mail_query(mailboxes: &[(String, String)]) -> String {
 
 /// The Gmail search terms for the enabled mailboxes, or `None` when all five are enabled.
 fn selected_mail_terms(mailboxes: &[(String, String)]) -> Option<String> {
-    const ALL: [&str; 5] = ["inbox", "sent", "drafts", "archive", "trash"];
+    const ALL: [&str; 6] = ["inbox", "sent", "drafts", "archive", "trash", "junk"];
     if ALL
         .iter()
         .all(|kind| mailboxes.iter().any(|(_, value)| value == kind))
     {
-        return None;
+        return Some("in:anywhere".into());
     }
     let mut terms: Vec<String> = Vec::new();
     for kind in ALL {
@@ -709,15 +923,16 @@ fn selected_mail_terms(mailboxes: &[(String, String)]) -> Option<String> {
                 "sent" => "in:sent",
                 "drafts" => "in:drafts",
                 "trash" => "in:trash",
+                "junk" => "in:spam",
                 // Gmail has no `in:archive`; Archive means mail outside the four special buckets.
-                "archive" => "(-in:inbox -in:sent -in:drafts -in:trash)",
+                "archive" => "(-in:inbox -in:sent -in:drafts -in:trash -in:spam)",
                 _ => unreachable!(),
             }
             .into(),
         );
     }
     for (name, kind) in mailboxes {
-        if kind == "other" {
+        if kind == "other" || kind == "label" {
             terms.push(format!("label:\"{}\"", name.replace('"', "")));
         }
     }
@@ -746,18 +961,53 @@ pub fn gmail_label_delta(action: &TriageAction) -> Option<(Vec<String>, Vec<Stri
     Some(match action {
         TriageAction::Archive => (vec![], labels(&["INBOX"])),
         TriageAction::Trash => (labels(&["TRASH"]), labels(&["INBOX"])),
+        TriageAction::Junk => (labels(&["SPAM"]), labels(&["INBOX", "TRASH"])),
+        TriageAction::NotJunk => (labels(&["INBOX"]), labels(&["SPAM"])),
+        TriageAction::MoveTo { .. } => return None,
         TriageAction::MarkRead(true) => (vec![], labels(&["UNREAD"])),
         TriageAction::MarkRead(false) => (labels(&["UNREAD"]), vec![]),
         TriageAction::MarkFlagged(true) => (labels(&["STARRED"]), vec![]),
         TriageAction::MarkFlagged(false) => (vec![], labels(&["STARRED"])),
         // Undo of archive/trash arrives as a move back to where the message was (E8.5).
         TriageAction::Move { mailbox } => match mailbox.as_str() {
-            "Inbox" => (labels(&["INBOX"]), labels(&["TRASH"])),
-            "Archive" => (vec![], labels(&["INBOX", "TRASH"])),
-            "Trash" => (labels(&["TRASH"]), labels(&["INBOX"])),
+            "Inbox" => (labels(&["INBOX"]), labels(&["TRASH", "SPAM"])),
+            "Archive" => (vec![], labels(&["INBOX", "TRASH", "SPAM"])),
+            "Trash" => (labels(&["TRASH"]), labels(&["INBOX", "SPAM"])),
+            "Junk" => (labels(&["SPAM"]), labels(&["INBOX", "TRASH"])),
             _ => return None,
         },
     })
+}
+
+fn gmail_move_delta(
+    kind: &str,
+    remote: Option<&str>,
+    source: Option<(String, Option<String>)>,
+) -> Option<(Vec<String>, Vec<String>)> {
+    let (add, mut remove) = match kind {
+        "label" => (
+            vec![remote?.into()],
+            vec!["INBOX".into(), "TRASH".into(), "SPAM".into()],
+        ),
+        "inbox" => gmail_label_delta(&TriageAction::Move {
+            mailbox: "Inbox".into(),
+        })?,
+        "trash" => gmail_label_delta(&TriageAction::Move {
+            mailbox: "Trash".into(),
+        })?,
+        "junk" => gmail_label_delta(&TriageAction::Junk)?,
+        "archive" => gmail_label_delta(&TriageAction::Move {
+            mailbox: "Archive".into(),
+        })?,
+        _ => return None,
+    };
+    if let Some((_, Some(old))) = source
+        && !add.contains(&old)
+        && !remove.contains(&old)
+    {
+        remove.push(old);
+    }
+    Some((add, remove))
 }
 
 #[cfg(test)]
@@ -795,13 +1045,36 @@ mod tests {
             gmail_label_delta(&TriageAction::Move {
                 mailbox: "Inbox".into()
             }),
-            Some((strings(&["INBOX"]), strings(&["TRASH"])))
+            Some((strings(&["INBOX"]), strings(&["TRASH", "SPAM"])))
         );
         assert_eq!(
             gmail_label_delta(&TriageAction::Move {
                 mailbox: "Receipts".into()
             }),
             None
+        );
+    }
+
+    #[test]
+    fn gmail_junk_and_label_moves_change_the_correct_server_labels() {
+        assert_eq!(
+            gmail_label_delta(&TriageAction::Junk),
+            Some((strings(&["SPAM"]), strings(&["INBOX", "TRASH"])))
+        );
+        assert_eq!(
+            gmail_label_delta(&TriageAction::NotJunk),
+            Some((strings(&["INBOX"]), strings(&["SPAM"])))
+        );
+        assert_eq!(
+            gmail_move_delta(
+                "label",
+                Some("Label_200"),
+                Some(("label".into(), Some("Label_100".into())))
+            ),
+            Some((
+                strings(&["Label_200"]),
+                strings(&["INBOX", "TRASH", "SPAM", "Label_100"])
+            ))
         );
     }
 
@@ -883,7 +1156,7 @@ mod tests {
         );
         assert_eq!(
             selected_mail_query(7, &[("Archive".into(), "archive".into())]),
-            "newer_than:7d {(-in:inbox -in:sent -in:drafts -in:trash)}"
+            "newer_than:7d {(-in:inbox -in:sent -in:drafts -in:trash -in:spam)}"
         );
         assert_eq!(
             selected_mail_query(
@@ -894,19 +1167,20 @@ mod tests {
                     ("Drafts".into(), "drafts".into()),
                     ("Archive".into(), "archive".into()),
                     ("Trash".into(), "trash".into()),
+                    ("Junk".into(), "junk".into()),
                 ],
             ),
-            "newer_than:30d"
+            "newer_than:30d in:anywhere"
         );
     }
 
     #[test]
     fn the_history_query_keeps_the_selection_and_drops_the_date() {
-        let all: Vec<(String, String)> = ["inbox", "sent", "drafts", "archive", "trash"]
+        let all: Vec<(String, String)> = ["inbox", "sent", "drafts", "archive", "trash", "junk"]
             .iter()
             .map(|kind| (kind.to_string(), kind.to_string()))
             .collect();
-        assert_eq!(history_mail_query(&all), "-in:chats");
+        assert_eq!(history_mail_query(&all), "in:anywhere");
         assert_eq!(
             history_mail_query(&[
                 ("Inbox".into(), "inbox".into()),

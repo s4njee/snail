@@ -22,6 +22,7 @@ use crate::calendar::{
     EventIdentity, WriteOutcome,
 };
 use crate::ical::parse_event_resource;
+pub mod carddav;
 
 const DEFAULT_ROOT: &str = "https://caldav.icloud.com/";
 const MAX_DAV_BYTES: usize = 16 * 1024 * 1024;
@@ -66,6 +67,7 @@ pub struct DavResource {
     pub calendar_data: Option<String>,
     pub is_calendar: bool,
     pub supports_vevent: bool,
+    pub supports_vtodo: bool,
     pub supports_sync_collection: bool,
     pub can_write: bool,
 }
@@ -83,6 +85,7 @@ pub struct CalDavClient {
     /// Retained only for this process; an unexpected 404 asks discovery to resolve the canonical
     /// caldav.icloud.com endpoint again rather than persisting a stale pNN shard.
     shard_root: Mutex<Url>,
+    discovery_root: Url,
 }
 
 #[derive(Clone, Copy)]
@@ -113,7 +116,8 @@ impl CalDavClient {
                 .build()?,
             username: username.into(),
             password: app_password.into(),
-            shard_root: Mutex::new(root),
+            shard_root: Mutex::new(root.clone()),
+            discovery_root: root,
         })
     }
 
@@ -134,6 +138,11 @@ impl CalDavClient {
         content_type: Option<&str>,
         precondition: WritePrecondition<'_>,
     ) -> Result<Response> {
+        let root = self.root();
+        anyhow::ensure!(
+            trusted_redirect(&root, &url) && url.username().is_empty() && url.password().is_none(),
+            "CalDAV refused to send credentials outside the connected server."
+        );
         let mut current_url = url;
         'retry: for attempt in 0..MAX_RETRIES {
             let mut redirects = 0;
@@ -176,7 +185,7 @@ impl CalDavClient {
                     if next.scheme() != "https" {
                         bail!("CalDAV refused a non-HTTPS redirect");
                     }
-                    if !trusted_redirect(&current_url, &next) {
+                    if !trusted_redirect(&current_url, &next) || !next.username().is_empty() || next.password().is_some() {
                         bail!("CalDAV refused to send credentials to redirect host");
                     }
                     current_url = next;
@@ -216,7 +225,7 @@ impl CalDavClient {
             Some("application/xml; charset=utf-8"),
             WritePrecondition::None,
         )?;
-        if response.status() == StatusCode::NOT_FOUND {
+        if response.status() == StatusCode::NOT_FOUND && is_icloud_url(&self.root()) {
             *self.shard_root.lock().expect("CalDAV shard mutex") = Url::parse(DEFAULT_ROOT)?;
             return Err(anyhow!(CalDavError {
                 kind: CalDavErrorKind::Rediscover,
@@ -240,10 +249,10 @@ impl CalDavClient {
         parse_multistatus(std::str::from_utf8(&bytes).context("CalDAV XML is not UTF-8")?)
     }
 
-    fn discover(&self) -> Result<Vec<CalendarInfo>> {
+    fn discover_resources(&self) -> Result<(Vec<DavResource>, bool)> {
         // A server given with a path (Nextcloud's `/remote.php/dav/`) is asked there first;
         // otherwise, or if that says nothing useful, the well-known address (RFC 6764).
-        let given = self.root();
+        let given = self.discovery_root.clone();
         let from_given = if given.path() != "/" {
             self.dav(propfind(), given.clone(), "0", PRINCIPAL_BODY)
                 .ok()
@@ -279,8 +288,12 @@ impl CalDavClient {
             resource.schedule_inbox_href.is_some() && resource.schedule_outbox_href.is_some()
         });
         let collections = self.dav(propfind(), self.resolve(home_href)?, "1", DISCOVERY_BODY)?;
+        Ok((collections.responses, supports_scheduling))
+    }
+
+    fn discover(&self) -> Result<Vec<CalendarInfo>> {
+        let (collections, supports_scheduling) = self.discover_resources()?;
         Ok(collections
-            .responses
             .into_iter()
             .filter(|r| r.is_calendar && r.supports_vevent)
             .map(|r| CalendarInfo {
@@ -295,6 +308,7 @@ impl CalDavClient {
                 ctag: r.ctag,
                 supports_sync_collection: r.supports_sync_collection,
                 supports_scheduling,
+                primary: false,
             })
             .collect())
     }
@@ -408,7 +422,7 @@ impl CalDavClient {
             None,
             WritePrecondition::None,
         )?;
-        if response.status() == StatusCode::NOT_FOUND {
+        if response.status() == StatusCode::NOT_FOUND && is_icloud_url(&self.root()) {
             *self.shard_root.lock().expect("CalDAV shard mutex") = Url::parse(DEFAULT_ROOT)?;
         }
         if !response.status().is_success() {
@@ -422,6 +436,8 @@ impl CalDavClient {
         Ok((response.text()?, etag))
     }
 }
+
+mod tasks;
 
 impl CalendarProvider for CalDavClient {
     fn discover_calendars(&self, _cursor: Option<&str>) -> Result<CalendarBatch> {
@@ -559,18 +575,28 @@ fn calendar_url(calendar: &CalendarInfo) -> Result<Url> {
         .context("calendar has no absolute server href")
 }
 
-fn trusted_redirect(from: &Url, to: &Url) -> bool {
-    if from.host_str() == to.host_str() {
-        return true;
-    }
-    let is_icloud_caldav = |host: &str| {
-        host == "caldav.icloud.com"
-            || host
+fn is_icloud_url(url: &Url) -> bool {
+    icloud_service(url, "caldav")
+}
+
+fn icloud_service(url: &Url, service: &str) -> bool {
+    url.scheme() == "https"
+        && url.port_or_known_default() == Some(443)
+        && url.host_str().is_some_and(|host| {
+            let Some(prefix) = host.strip_suffix(".icloud.com") else { return false };
+            prefix == service || prefix
                 .strip_prefix('p')
-                .and_then(|host| host.strip_suffix("-caldav.icloud.com"))
-                .is_some_and(|shard| !shard.is_empty() && shard.bytes().all(|b| b.is_ascii_digit()))
-    };
-    from.host_str().is_some_and(is_icloud_caldav) && to.host_str().is_some_and(is_icloud_caldav)
+                .and_then(|part| part.split_once('-'))
+                .is_some_and(|(shard, name)| {
+                    name == service && !shard.is_empty() && shard.bytes().all(|b| b.is_ascii_digit())
+                })
+        })
+}
+
+fn trusted_redirect(from: &Url, to: &Url) -> bool {
+    from.origin() == to.origin()
+        || (is_icloud_url(from) && is_icloud_url(to))
+        || (icloud_service(from, "contacts") && icloud_service(to, "contacts"))
 }
 
 fn retry_delay(response: &Response, attempt: usize) -> Duration {
@@ -685,8 +711,8 @@ fn xml_escape(value: &str) -> String {
 
 pub fn parse_multistatus(xml: &str) -> Result<DavMultistatus> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
     let mut stack = Vec::<String>::new();
+    let mut chunks = Vec::<String>::new();
     let mut out = DavMultistatus::default();
     let mut current: Option<DavResource> = None;
     loop {
@@ -710,6 +736,7 @@ pub fn parse_multistatus(xml: &str) -> Result<DavMultistatus> {
                     current.as_mut(),
                 );
                 stack.push(name);
+                chunks.push(String::new());
             }
             Event::Empty(empty) => {
                 let name = local_name(empty.name().as_ref());
@@ -728,22 +755,39 @@ pub fn parse_multistatus(xml: &str) -> Result<DavMultistatus> {
                 );
             }
             Event::Text(text) => {
-                assign_text(
-                    &stack,
-                    text.decode()?.into_owned(),
-                    current.as_mut(),
-                    &mut out,
-                );
+                if let Some(chunk) = chunks.last_mut() {
+                    chunk.push_str(&text.decode()?);
+                }
             }
             Event::CData(text) => {
-                assign_text(
-                    &stack,
-                    text.decode()?.into_owned(),
-                    current.as_mut(),
-                    &mut out,
-                );
+                if let Some(chunk) = chunks.last_mut() {
+                    chunk.push_str(&text.decode()?);
+                }
+            }
+            Event::GeneralRef(reference) => {
+                if let Some(chunk) = chunks.last_mut() {
+                    if let Some(ch) = reference.resolve_char_ref()? {
+                        chunk.push(ch);
+                    } else {
+                        let name = reference.decode()?;
+                        chunk.push_str(
+                            quick_xml::escape::resolve_xml_entity(&name)
+                                .context("Unsupported entity in CalDAV response")?,
+                        );
+                    }
+                }
             }
             Event::End(end) => {
+                if let Some(value) = chunks.pop()
+                    && !value.trim().is_empty()
+                {
+                    let data = if stack.last().is_some_and(|name| name == "calendar-data") {
+                        value
+                    } else {
+                        value.trim().into()
+                    };
+                    assign_text(&stack, data, current.as_mut(), &mut out);
+                }
                 if local_name(end.name().as_ref()) == "response"
                     && let Some(resource) = current.take()
                 {
@@ -772,11 +816,14 @@ fn mark_element(
     } else if name == "write" && stack.iter().any(|n| n == "privilege") {
         resource.can_write = true;
     } else if name == "comp"
-        && attrs
-            .into_iter()
-            .any(|(k, v)| k == "name" && v.eq_ignore_ascii_case("VEVENT"))
+        && stack
+            .iter()
+            .any(|name| name == "supported-calendar-component-set")
     {
-        resource.supports_vevent = true;
+        for (_, value) in attrs.filter(|(key, _)| key == "name") {
+            resource.supports_vevent |= value.eq_ignore_ascii_case("VEVENT");
+            resource.supports_vtodo |= value.eq_ignore_ascii_case("VTODO");
+        }
     }
 }
 
@@ -862,7 +909,7 @@ mod tests {
         let xml = "<d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/cal/not-the-uid.ics</d:href><d:propstat><d:prop><d:getetag>&quot;7&quot;</d:getetag></d:prop></d:propstat></d:response></d:multistatus>";
         let resource = parse_multistatus(xml).unwrap().responses.remove(0);
         assert_eq!(resource.href, "/cal/not-the-uid.ics");
-        assert_eq!(resource.etag.as_deref(), Some("7"));
+        assert_eq!(resource.etag.as_deref(), Some("\"7\""));
     }
 
     #[test]

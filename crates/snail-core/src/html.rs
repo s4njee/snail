@@ -6,10 +6,9 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
 
 use html5ever::tendril::TendrilSink;
-use markup5ever_rcdom::{Handle, NodeData, RcDom};
+use markup5ever_rcdom::{Handle, NodeData, RcDom, SerializableHandle};
 
 pub const REMOTE_TOKEN_PREFIX: &str = "snail-remote:";
 
@@ -41,6 +40,9 @@ pub struct SanitizedDocument {
     pub stylesheet: String,
     pub roots: Vec<HtmlNode>,
     pub remote_resources: Vec<RemoteResource>,
+    /// Distinct remote pixels or known open-tracking endpoints that will not be requested.
+    pub blocked_trackers: usize,
+    pub removed_link_parameters: usize,
     pub node_count: usize,
     pub plain_text: String,
 }
@@ -50,8 +52,6 @@ pub struct SanitizedDocument {
 /// the corresponding inert token.
 pub fn sanitize_document(source: &str) -> SanitizedDocument {
     let without_head = carry_body_style(&strip_document_head(source));
-    let resources = Arc::new(Mutex::new(Vec::<RemoteResource>::new()));
-    let filter_resources = resources.clone();
     let properties = supported_style_properties();
 
     let mut builder = ammonia::Builder::default();
@@ -135,28 +135,12 @@ pub fn sanitize_document(source: &str) -> SanitizedDocument {
             "href",
             "title",
         ]))
-        .url_schemes(HashSet::from([
-            "http",
-            "https",
-            "mailto",
-            "cid",
-            REMOTE_TOKEN_PREFIX.trim_end_matches(':'),
-        ]))
+        .url_schemes(HashSet::from(["http", "https", "mailto", "cid"]))
         .filter_style_properties(properties)
-        .attribute_filter(move |tag, attribute, value| {
+        .attribute_filter(move |_tag, attribute, value| {
             // Event attributes are not on the allowlist, but reject them here as defense in depth.
             if attribute.to_ascii_lowercase().starts_with("on") {
                 return None;
-            }
-            if is_remote_resource_attribute(tag, attribute) && is_remote_url(value) {
-                let token = register_remote(&filter_resources, value);
-                return Some(Cow::Owned(token));
-            }
-            if attribute == "style" {
-                return Some(Cow::Owned(rewrite_css_remote_urls(
-                    value,
-                    &filter_resources,
-                )));
             }
             if is_dangerous_url(value) && matches!(attribute, "src" | "href" | "background") {
                 return None;
@@ -165,23 +149,212 @@ pub fn sanitize_document(source: &str) -> SanitizedDocument {
         });
 
     let clean = builder.clean(&without_head).to_string();
-    let html = rewrite_css_remote_urls(&clean, &resources);
-    let stylesheet = rewrite_css_remote_urls(&extract_styles(source), &resources);
-    let dom = html5ever::parse_document(RcDom::default(), Default::default()).one(html.clone());
+    let dom = html5ever::parse_document(RcDom::default(), Default::default()).one(clean);
+    let mut privacy = RemotePrivacy::default();
+    protect_children(&dom.document, &mut privacy);
+    let stylesheet = rewrite_css_remote_urls(&extract_styles(source), &mut privacy);
+    let html = serialize_body(&dom.document);
     let mut roots = Vec::new();
     let mut node_count = 0;
     build_children(&dom.document, &mut roots, &mut node_count);
     let plain_text = flatten_text(&roots);
-    let remote_resources = resources.lock().expect("remote resource lock").clone();
-
     SanitizedDocument {
         html,
         stylesheet,
         roots,
-        remote_resources,
+        remote_resources: privacy.resources,
+        blocked_trackers: privacy.trackers.len(),
+        removed_link_parameters: privacy.link_parameters,
         node_count,
         plain_text,
     }
+}
+
+/// Make only literal web or mail URLs clickable in text/plain. Escaping the whole body first
+/// prevents Markdown-like text from hiding the destination of a link in a plain-text message.
+pub fn linked_plain_document(text: &str, quoted: Option<&str>) -> Option<SanitizedDocument> {
+    let mut html =
+        String::from("<div style=\"font-family:Georgia,serif;font-size:15px;line-height:25.5px\">");
+    let mut links = 0;
+    let escape = |text: &str| {
+        text.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    };
+    let mut write = |input: &str, html: &mut String| {
+        for (index, line) in input.split('\n').enumerate() {
+            if index != 0 {
+                html.push_str("<br>");
+            }
+            for part in line.split_inclusive(char::is_whitespace) {
+                let word = part.trim_end();
+                let start = word.trim_start_matches(['(', '<', '[', '"']);
+                let value = start.trim_end_matches(['.', ',', ';', '!', '>', ']', '"']);
+                let value = if value.ends_with(')')
+                    && value.matches(')').count() > value.matches('(').count()
+                {
+                    value.trim_end_matches(')')
+                } else {
+                    value
+                };
+                let (head, tail) = (&word[..word.len() - start.len()], &start[value.len()..]);
+                let lower = value.to_ascii_lowercase();
+                let target = if lower.starts_with("www.") {
+                    format!("https://{value}")
+                } else {
+                    value.to_owned()
+                };
+                let url = url::Url::parse(&target)
+                    .ok()
+                    .filter(|url| matches!(url.scheme(), "http" | "https" | "mailto"));
+                if url.is_some() {
+                    links += 1;
+                    html.push_str(&escape(head));
+                    html.push_str(&format!(
+                        "<a href=\"{}\">{}</a>",
+                        escape(&target),
+                        escape(value)
+                    ));
+                    html.push_str(&escape(tail));
+                    html.push_str(&escape(&part[word.len()..]));
+                } else {
+                    html.push_str(&escape(part));
+                }
+            }
+        }
+    };
+    write(text, &mut html);
+    if let Some(history) = quoted {
+        html.push_str("<blockquote>");
+        write(history, &mut html);
+        html.push_str("</blockquote>");
+    }
+    html.push_str("</div>");
+    (links > 0).then(|| sanitize_document(&html))
+}
+
+/// A no-link fallback for literal plain text, including characters that look like Markdown.
+pub fn literal_plain_html(text: &str) -> String {
+    format!(
+        "<div>{}</div>",
+        text.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('\n', "<br>")
+    )
+}
+
+#[derive(Default)]
+struct RemotePrivacy {
+    resources: Vec<RemoteResource>,
+    trackers: HashSet<String>,
+    link_parameters: usize,
+}
+
+fn web_resource(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let url = if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else {
+        trimmed.to_owned()
+    };
+    let parsed = url::Url::parse(&url).ok()?;
+    (matches!(parsed.scheme(), "http" | "https")
+        && parsed.host().is_some()
+        && parsed.username().is_empty()
+        && parsed.password().is_none())
+    .then_some(url)
+}
+
+fn protect_children(handle: &Handle, privacy: &mut RemotePrivacy) {
+    handle.children.borrow_mut().retain(|child| {
+        if let NodeData::Element { name, attrs, .. } = &child.data {
+            let tag = name.local.as_ref();
+            let mut attrs = attrs.borrow_mut();
+            if tag == "img" {
+                let get = |name: &str| {
+                    attrs
+                        .iter()
+                        .find(|attr| attr.name.local.as_ref() == name)
+                        .map(|attr| attr.value.as_ref())
+                };
+                if let Some(url) = get("src").and_then(web_resource)
+                    && (crate::privacy::known_open_tracker(&url)
+                        || is_tiny_image(get("width"), get("height"), get("style")))
+                {
+                    privacy.trackers.insert(url);
+                    return false;
+                }
+            }
+            attrs.retain_mut(|attr| {
+                let key = attr.name.local.as_ref();
+                let value = attr.value.as_ref();
+                if is_remote_resource_attribute(tag, key) && is_remote_url(value) {
+                    let Some(url) = web_resource(value) else {
+                        return false;
+                    };
+                    if crate::privacy::known_open_tracker(&url) {
+                        privacy.trackers.insert(url);
+                        return false;
+                    }
+                    attr.value = register_remote(&mut privacy.resources, &url).into();
+                } else if key == "style" {
+                    attr.value = rewrite_css_remote_urls(value, privacy).into();
+                } else if tag == "a" && key == "href" {
+                    let (target, removed) = crate::privacy::clean_link(value);
+                    privacy.link_parameters += removed;
+                    attr.value = target.into();
+                }
+                true
+            });
+        }
+        protect_children(child, privacy);
+        true
+    });
+}
+
+fn is_tiny_image(width: Option<&str>, height: Option<&str>, style: Option<&str>) -> bool {
+    fn tiny(value: &str) -> bool {
+        let value = value.split("!important").next().unwrap_or("").trim();
+        let value = value.strip_suffix("px").unwrap_or(value).trim();
+        value
+            .parse::<f32>()
+            .is_ok_and(|value| (0.0..=2.0).contains(&value))
+    }
+    let style = style.unwrap_or("");
+    let dimension = |name: &str, fallback: Option<&str>| {
+        let declared = style
+            .rsplit(';')
+            .filter_map(|decl| decl.split_once(':'))
+            .find(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+            .map(|(_, value)| value);
+        declared.or(fallback).is_some_and(tiny)
+    };
+    dimension("width", width) && dimension("height", height)
+}
+
+fn serialize_body(document: &Handle) -> String {
+    use html5ever::serialize::{SerializeOpts, serialize};
+    let tag = |node: &Handle, tag: &str| matches!(&node.data, NodeData::Element{name,..} if name.local.as_ref()==tag);
+    let body = document
+        .children
+        .borrow()
+        .iter()
+        .find(|node| tag(node, "html"))
+        .and_then(|html| {
+            html.children
+                .borrow()
+                .iter()
+                .find(|node| tag(node, "body"))
+                .cloned()
+        });
+    let mut bytes = Vec::new();
+    let node = SerializableHandle::from(body.unwrap_or_else(|| document.clone()));
+    if serialize(&mut bytes, &node, SerializeOpts::default()).is_err() {
+        return String::new();
+    }
+    String::from_utf8(bytes).unwrap_or_default()
 }
 
 fn supported_style_properties() -> HashSet<&'static str> {
@@ -262,8 +435,7 @@ fn is_dangerous_url(value: &str) -> bool {
     lower.starts_with("javascript:") || lower.starts_with("data:") || lower.starts_with("vbscript:")
 }
 
-fn register_remote(resources: &Arc<Mutex<Vec<RemoteResource>>>, url: &str) -> String {
-    let mut resources = resources.lock().expect("remote resource lock");
+fn register_remote(resources: &mut Vec<RemoteResource>, url: &str) -> String {
     if let Some(existing) = resources.iter().find(|entry| entry.url == url) {
         return existing.token.clone();
     }
@@ -277,7 +449,7 @@ fn register_remote(resources: &Arc<Mutex<Vec<RemoteResource>>>, url: &str) -> St
 
 /// Replace `url(http...)` in supported CSS. The scanner is intentionally narrow: quoted and
 /// unquoted url() forms are handled; arbitrary CSS syntax remains outside the supported subset.
-fn rewrite_css_remote_urls(input: &str, resources: &Arc<Mutex<Vec<RemoteResource>>>) -> String {
+fn rewrite_css_remote_urls(input: &str, privacy: &mut RemotePrivacy) -> String {
     let lower = input.to_ascii_lowercase();
     let mut output = String::with_capacity(input.len());
     let mut cursor = 0;
@@ -306,10 +478,19 @@ fn rewrite_css_remote_urls(input: &str, resources: &Arc<Mutex<Vec<RemoteResource
         if imported {
             output.push_str("url('')");
         } else if is_remote_url(value) {
-            let token = register_remote(resources, value);
-            output.push_str("url('");
-            output.push_str(&token);
-            output.push_str("')");
+            match web_resource(value) {
+                Some(url) if crate::privacy::known_open_tracker(&url) => {
+                    privacy.trackers.insert(url);
+                    output.push_str("none");
+                }
+                Some(url) => {
+                    let token = register_remote(&mut privacy.resources, &url);
+                    output.push_str("url('");
+                    output.push_str(&token);
+                    output.push_str("')");
+                }
+                None => output.push_str("none"),
+            }
         } else if is_dangerous_url(value) {
             output.push_str("none");
         } else {
@@ -648,6 +829,48 @@ mod tests {
         assert!(document.html.matches(REMOTE_TOKEN_PREFIX).count() >= 2);
     }
 
+    #[test]
+    fn tracking_pixels_never_enter_the_remote_fetch_list() {
+        let html = r#"
+            <img width="1" height="1" src="https://mail.test/t?id=a">
+            <img style="height:0; width: 2px" src="https://mail.test/t?id=b">
+            <img width="1" height="1" src="https://mail.test/t?id=a">
+            <img src="https://sender.list-manage.com/track/open.php?i=c">
+            <img width="240" height="100" src="https://mail.test/picture.jpg">
+            <div style="background:url('https://sender.list-manage.com/track/open.php?i=c')"></div>
+            <a href="https://example.test/page?utm_source=list&amp;item=3&amp;fbclid=click">Read</a>
+        "#;
+        let doc = sanitize_document(html);
+        assert_eq!(doc.blocked_trackers, 3);
+        assert_eq!(
+            doc.remote_resources
+                .iter()
+                .map(|item| item.url.as_str())
+                .collect::<Vec<_>>(),
+            ["https://mail.test/picture.jpg"]
+        );
+        assert!(!doc.html.contains("track/open.php"));
+        assert_eq!(doc.removed_link_parameters, 2);
+        assert!(
+            doc.html
+                .contains(r#"href="https://example.test/page?item=3""#)
+        );
+    }
+
+    #[test]
+    fn literal_plain_links_are_clickable_without_treating_plain_mail_as_markdown() {
+        assert!(linked_plain_document("[bank](https://other.test)", None).is_none());
+        assert!(!literal_plain_html("<a href='https://other.test'>bank</a>").contains("<a href"));
+        let doc = linked_plain_document(
+            "Read https://example.test/?utm_campaign=mail#p.",
+            Some("> Visit www.example.test"),
+        )
+        .unwrap();
+        assert!(doc.html.contains("href=\"https://example.test/#p\""));
+        assert!(doc.html.contains("href=\"https://www.example.test\""));
+        assert!(doc.html.contains("blockquote"));
+    }
+
     // Regression (Klaviyo): `@import url(…custom_fonts.css)` was queued as a remote image and
     // reported as one that couldn't be loaded.
     #[test]
@@ -663,7 +886,10 @@ mod tests {
             .map(|resource| resource.url.as_str())
             .collect();
         urls.sort_unstable();
-        assert_eq!(urls, ["https://img.test/a.png", "https://img.test/hero.png"]);
+        assert_eq!(
+            urls,
+            ["https://img.test/a.png", "https://img.test/hero.png"]
+        );
         assert!(!document.stylesheet.contains("fonts.test"));
     }
 

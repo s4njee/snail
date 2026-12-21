@@ -104,6 +104,7 @@ struct TaskExport<'a> {
     title: &'a str,
     notes: Option<&'a str>,
     due: Option<String>,
+    start: Option<&'a snail_core::reminders::Due>,
     done: bool,
     created: Option<String>,
 }
@@ -232,17 +233,29 @@ impl CalendarModel {
                         .and_then(|subscription| subscription.error),
                     _ => None,
                 };
+                // C2.10: Google's own birthday calendar, read-only, in the birthdays colour.
+                let birthdays = calendar.provider == "google"
+                    && snail_core::providers::google_calendar::is_birthday_calendar(
+                        &calendar.info.remote_id,
+                    );
                 items.push(CalendarListItem {
                     id: calendar.id,
-                    name: calendar.info.name.unwrap_or_else(|| "Calendar".into()),
+                    name: if birthdays {
+                        "Birthdays".into()
+                    } else {
+                        calendar.info.name.unwrap_or_else(|| "Calendar".into())
+                    },
                     color: calendar.info.color.unwrap_or_else(|| "#2c5fb8".into()),
                     visible: calendar.visible,
                     event_count: calendar.event_count,
                     supports_scheduling: calendar.info.supports_scheduling,
-                    swatch: calendar
-                        .swatch
-                        .unwrap_or_else(|| calendar.id.rem_euclid(5) as u8),
-                    read_only: calendar.info.read_only,
+                    google_colors: calendar.provider == "google" && !birthdays,
+                    swatch: calendar.swatch.unwrap_or(if birthdays {
+                        3
+                    } else {
+                        calendar.id.rem_euclid(5) as u8
+                    }),
+                    read_only: calendar.info.read_only || birthdays,
                     kind,
                     group: group.clone(),
                     error,
@@ -702,30 +715,53 @@ impl CalendarModel {
             events += count;
         }
 
-        let tasks = self.store.tasks_between(i64::MIN, i64::MAX)?;
-        let exported: Vec<TaskExport> = tasks
+        let reminders = self
+            .store
+            .reminders(&snail_core::store::ReminderList::All, true)?;
+        let exported: Vec<TaskExport> = reminders
             .iter()
-            .map(|task| TaskExport {
-                title: &task.title,
-                notes: task.notes.as_deref(),
-                due: task.due_utc.and_then(rfc3339),
-                done: task.done,
-                created: rfc3339(task.created_at),
+            .map(|reminder| TaskExport {
+                title: &reminder.title,
+                notes: reminder.notes.as_deref(),
+                due: reminder.due.as_ref().map(|due| match due.minute {
+                    Some(minute) => format!(
+                        "{}T{:02}:{:02}",
+                        due.date.format("%Y-%m-%d"),
+                        minute / 60,
+                        minute % 60
+                    ),
+                    None => due.date.format("%Y-%m-%d").to_string(),
+                }),
+                start: reminder.start.as_ref(),
+                done: reminder.is_done(),
+                created: rfc3339(reminder.created_at),
             })
             .collect();
         std::fs::write(
             folder.join("reminders.json"),
             serde_json::to_string_pretty(&exported)?,
         )?;
-        let mut csv = String::from("title,notes,due,done,created\r\n");
+        let mut csv = String::from("title,notes,due,done,created,start,start_time_zone\r\n");
         for task in &exported {
             csv.push_str(&format!(
-                "{},{},{},{},{}\r\n",
+                "{},{},{},{},{},{},{}\r\n",
                 csv_field(task.title),
                 csv_field(task.notes.unwrap_or_default()),
                 task.due.as_deref().unwrap_or_default(),
                 task.done,
                 task.created.as_deref().unwrap_or_default(),
+                task.start
+                    .map(|start| match start.minute {
+                        Some(minute) =>
+                            format!("{}T{:02}:{:02}", start.date, minute / 60, minute % 60),
+                        None => start.date.to_string(),
+                    })
+                    .unwrap_or_default(),
+                csv_field(
+                    task.start
+                        .and_then(|start| start.tz.as_deref())
+                        .unwrap_or_default()
+                ),
             ));
         }
         std::fs::write(folder.join("reminders.csv"), csv)?;
@@ -733,7 +769,7 @@ impl CalendarModel {
             folder,
             calendars: calendars.len(),
             events,
-            tasks: tasks.len(),
+            tasks: exported.len(),
         })
     }
 }
@@ -775,6 +811,65 @@ mod tests {
     const MONDAY_9AM: i64 = 1_798_189_200; // 2026-12-14 09:00 UTC
 
     #[test]
+    fn a_follow_up_is_linked_to_the_occurrence_and_due_when_it_ends() {
+        let model = model();
+        let calendar = model.ensure_standalone_calendar(0).unwrap().unwrap();
+        let mut event = draft(calendar, "Standup", MONDAY_9AM);
+        event.rrule = Some("FREQ=WEEKLY;COUNT=3".into());
+        let event_id = model.save_event(&event, 1).unwrap()[0];
+        let occurrence = MONDAY_9AM + 7 * 86_400;
+        let (id, title, due) = model
+            .capture_event_reminder(event_id, occurrence, "America/Chicago", 2)
+            .unwrap();
+        assert_eq!(title, "Send notes from Standup");
+        assert_eq!(
+            due.unwrap().instant("America/Chicago"),
+            Some(occurrence + 3600)
+        );
+        let reminder = model.store.reminder(id).unwrap().unwrap();
+        assert_eq!(reminder.event_id, Some(event_id));
+        assert_eq!(reminder.event_occurrence_start, Some(occurrence));
+    }
+
+    #[test]
+    fn event_search_jumps_to_a_real_occurrence_after_a_cancellation() {
+        let model = model();
+        let calendar = model.ensure_standalone_calendar(0).unwrap().unwrap();
+        let mut event = draft(calendar, "Weekly review", MONDAY_9AM);
+        event.rrule = Some("FREQ=WEEKLY;COUNT=6".into());
+        let id = model.save_event(&event, 10).unwrap()[0];
+        let second = MONDAY_9AM + 7 * 86_400;
+        model
+            .delete_event(id, second, EventEditScope::This, 11)
+            .unwrap();
+        let hits = model
+            .search_event_titles("weekly review", second - 3_600, 5)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].start_utc, second + 7 * 86_400);
+    }
+
+    #[test]
+    fn local_event_colours_stay_local_and_can_be_reset() {
+        let model = model();
+        let calendar = model.ensure_standalone_calendar(0).unwrap().unwrap();
+        let event = draft(calendar, "Review", MONDAY_9AM);
+        let id = model
+            .save_event_with_color(&event, Some(Some(4)), 10)
+            .unwrap()[0];
+        let details = model.event_details(id, MONDAY_9AM).unwrap().unwrap();
+        assert_eq!(details.color, Some(4));
+        model
+            .save_event_with_color(&details.draft, Some(None), 11)
+            .unwrap();
+        assert_eq!(
+            model.event_details(id, MONDAY_9AM).unwrap().unwrap().color,
+            None
+        );
+        assert!(model.store.pending_ops(10).unwrap().is_empty());
+    }
+
+    #[test]
     fn a_new_user_gets_a_personal_calendar_that_saves_without_an_account() {
         let model = model();
         let id = model.ensure_standalone_calendar(0).unwrap().unwrap();
@@ -806,7 +901,7 @@ mod tests {
             CivilDate::new(2026, 12, 20).unwrap(),
         );
         model
-            .load(plan, "Europe/London")
+            .load(plan, "Europe/London", true)
             .unwrap()
             .occurrences
             .iter()
@@ -917,15 +1012,114 @@ mod tests {
         );
 
         model
-            .create_task("Renew passport", Some(MONDAY_9AM), 5)
+            .store()
+            .insert_reminder(
+                &snail_core::store::NewReminder {
+                    title: "Renew passport".into(),
+                    due: Some(snail_core::reminders::Due::at(
+                        chrono::NaiveDate::from_ymd_opt(2026, 12, 14).unwrap(),
+                        9 * 60,
+                    )),
+                    ..Default::default()
+                },
+                5,
+            )
             .unwrap();
         let report = model.export_everything(&folder, MONDAY_9AM).unwrap();
         assert_eq!((report.calendars, report.events, report.tasks), (2, 2, 1));
         let csv = std::fs::read_to_string(report.folder.join("reminders.csv")).unwrap();
-        assert!(csv.contains("Renew passport"));
+        assert!(csv.contains("Renew passport,,2026-12-14T09:00,false"));
         assert!(report.folder.join("Home.ics").exists());
         assert!(report.folder.join("Copy.ics").exists());
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn google_birthdays_are_read_only_and_recur_on_the_same_civil_date() {
+        use snail_core::calendar::{CalendarBatch, CalendarInfo, EventChange};
+        use snail_core::providers::google_calendar::parse_google_event;
+        use snail_ui::calendar::{CalendarView, range_plan};
+
+        let model = model();
+        let account = model
+            .store
+            .insert_account("gmail", "me@example.com", None, 0)
+            .unwrap();
+        model
+            .store
+            .apply_calendar_discovery(
+                account,
+                "google",
+                &CalendarBatch {
+                    calendars: vec![CalendarInfo {
+                        remote_id: "snail:google-birthdays:me@example.com".into(),
+                        name: Some("Birthdays".into()),
+                        subscribed: true,
+                        read_only: true,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+        let calendar = model
+            .store
+            .calendars_for_account(account)
+            .unwrap()
+            .remove(0);
+        let birthday = parse_google_event(&serde_json::json!({
+            "id": "sam", "eventType": "birthday", "summary": "Sam's birthday",
+            "start": {"date": "2026-05-01"}, "end": {"date": "2026-05-02"},
+            "recurrence": ["RRULE:FREQ=YEARLY"]
+        }));
+        model
+            .store
+            .apply_calendar_batch(
+                account,
+                "google",
+                &calendar,
+                &CalendarBatch {
+                    changes: vec![EventChange::Upsert(Box::new(birthday))],
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+
+        let may = CivilDate::new(2027, 5, 1).unwrap();
+        let plan = range_plan(CalendarView::Month, may);
+        let loaded = model.load(plan, "America/Chicago", false).unwrap();
+        let item = &loaded.calendars[0];
+        assert_eq!(item.name, "Birthdays");
+        assert!(item.read_only && !item.supports_scheduling);
+        assert_eq!(item.swatch, 3);
+        assert_eq!(loaded.occurrences.len(), 1);
+        let occurrence = &loaded.occurrences[0];
+        assert_eq!(occurrence.rendered.local_date, may);
+        assert!(occurrence.rendered.all_day);
+        assert!(
+            model
+                .delete_event(
+                    occurrence.event_id,
+                    occurrence.occurrence_start_utc,
+                    EventEditScope::All,
+                    1
+                )
+                .is_err()
+        );
+
+        model
+            .store
+            .set_calendar_visible(calendar.id, false)
+            .unwrap();
+        assert!(
+            model
+                .load(plan, "America/Chicago", false)
+                .unwrap()
+                .occurrences
+                .is_empty()
+        );
     }
 
     #[test]

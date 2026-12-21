@@ -40,6 +40,10 @@ reqwest = { version = "0.12", default-features = false, features = [
     "gzip",
 ] }
 rfd = "0.17"
+tempfile = "3"
+fontdb = "0.23"
+ttf-parser = "0.25"
+krilla = { version = "0.8", default-features = false, features = ["raster-images", "simple-text"] }
 # The episode player (backlog-rss R8.2): rodio decodes and plays; wsola changes speed without
 # changing pitch (it measured cleaner than libsonic on speech, and has no unsafe code).
 rodio = { version = "0.23", default-features = false, features = [
@@ -52,7 +56,9 @@ rodio = { version = "0.23", default-features = false, features = [
 ] }
 wsola = "0.3"
 dirs = "6"
+url = "2"
 rand = "0.8"
+unicode-segmentation = "1"
 # Only for the local UTC offset at an instant (the row timestamp); the date rules are snail-ui's.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 chrono-tz = "0.10"
@@ -72,14 +78,19 @@ objc2 = "0.6"
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std",
     "NSString",
+    "NSURL",
     "NSBundle",
     "NSError",
+    "NSArray",
 ] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std",
     "NSApplication",
     "NSDockTile",
     "NSResponder",
+    "NSWorkspace",
+    "NSSpellChecker",
+    "block2",
 ] }
 # Asking for notification permission *with badges* (E16.8): GPUI's own request covers alerts and
 # sounds only, and without badge permission the Dock hides the unread label.
@@ -91,11 +102,24 @@ objc2-user-notifications = { version = "0.3", default-features = false, features
 ] }
 block2 = "0.6"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libloading = "0.8"
+zbus = { version = "5.19", features = ["blocking-api"] }
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "print"] }
+
 [target.'cfg(target_os = "windows")'.dependencies]
+raw-window-handle = "0.6"
+windows = { version = "0.62", features = [
+    "Data_Xml_Dom", "UI_Notifications",
+    "Win32_Foundation", "Win32_Globalization", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Registry",
 ] }
 
 [build-dependencies]

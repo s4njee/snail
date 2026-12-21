@@ -9,6 +9,7 @@ use crate::mime::{ParsedMessage, Recipient};
 /// A message being written. Plain text by default (E7.8).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Draft {
+    pub message_id: Option<String>,
     pub from_name: Option<String>,
     pub from_addr: Option<String>,
     pub to: Vec<Recipient>,
@@ -21,8 +22,21 @@ pub struct Draft {
     pub body_html: Option<String>,
     /// Attachments, sent as `multipart/mixed` (E7.7).
     pub attachments: Vec<Attachment>,
+    pub inline_images: Vec<InlineImage>,
     pub in_reply_to: Option<String>,
     pub references: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlineImage {
+    pub id: String,
+    pub image: Attachment,
+}
+
+impl InlineImage {
+    pub fn marker(&self) -> String {
+        format!("[image:{}]", self.id)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +63,14 @@ impl Default for Attachment {
 
 /// Serialize a draft to RFC822 bytes. Angular brackets are added around the threading ids.
 pub fn build_raw(draft: &Draft) -> Result<Vec<u8>> {
+    build(draft, false)
+}
+
+pub fn build_draft_raw(draft: &Draft) -> Result<Vec<u8>> {
+    build(draft, true)
+}
+
+fn build(draft: &Draft, editable: bool) -> Result<Vec<u8>> {
     let addresses = |list: &[Recipient]| -> Vec<(String, String)> {
         list.iter()
             .map(|recipient| {
@@ -66,15 +88,9 @@ pub fn build_raw(draft: &Draft) -> Result<Vec<u8>> {
             draft.from_addr.clone().unwrap_or_default(),
         ))
         .to(addresses(&draft.to))
-        .subject(draft.subject.clone())
-        .text_body(draft.body_text.clone());
-
-    if let Some(html) = draft
-        .body_html
-        .as_deref()
-        .filter(|html| !html.trim().is_empty())
-    {
-        builder = builder.html_body(html.to_string());
+        .subject(draft.subject.clone());
+    if let Some(id) = draft.message_id.as_deref() {
+        builder = builder.message_id(id.to_owned());
     }
     if !draft.cc.is_empty() {
         builder = builder.cc(addresses(&draft.cc));
@@ -82,12 +98,89 @@ pub fn build_raw(draft: &Draft) -> Result<Vec<u8>> {
     if !draft.bcc.is_empty() {
         builder = builder.bcc(addresses(&draft.bcc));
     }
-    for attachment in &draft.attachments {
-        builder = builder.attachment(
-            attachment.content_type.clone(),
-            attachment.filename.clone(),
-            attachment.bytes.clone(),
+    use mail_builder::mime::MimePart;
+    let mut plain = draft.body_text.clone();
+    let mut html = draft
+        .body_html
+        .clone()
+        .filter(|html| !html.trim().is_empty());
+    let mut images = Vec::new();
+    let has_markers = draft
+        .inline_images
+        .iter()
+        .any(|image| plain.contains(&image.marker()));
+    if has_markers && html.is_none() {
+        html = Some(format!(
+            "<div data-snail-compose=\"plain\" style=\"white-space: pre-wrap\">{}</div>",
+            escape_html(&plain)
+        ));
+    }
+    for item in &draft.inline_images {
+        let marker = item.marker();
+        let cid = format!("cid:{}", item.id);
+        let Some(html) = html
+            .as_mut()
+            .filter(|html| html.contains(&marker) || html.contains(&cid))
+        else {
+            continue;
+        };
+        // Keep the marker in the plain alternative for editing a saved draft.
+        if has_markers {
+            *html = html.replace(
+                &marker,
+                &format!(
+                    "<img src=\"{}\" alt=\"{}\">",
+                    escape_html(&cid),
+                    escape_html(&item.image.filename)
+                ),
+            );
+            if !editable {
+                plain = plain.replace(&marker, &format!("[Inline image: {}]", item.image.filename));
+            }
+        }
+        images.push(
+            MimePart::new(item.image.content_type.clone(), item.image.bytes.clone())
+                .header(
+                    "Content-Disposition",
+                    mail_builder::headers::content_type::ContentType::new("inline")
+                        .attribute("filename", item.image.filename.clone()),
+                )
+                .cid(item.id.clone()),
         );
+    }
+    let plain = MimePart::new("text/plain", plain);
+    let first = if let Some(html) = html {
+        let rich = MimePart::new("text/html", html);
+        let rich = if images.is_empty() {
+            rich
+        } else {
+            images.insert(0, rich);
+            MimePart::new("multipart/related", images)
+        };
+        MimePart::new("multipart/alternative", vec![plain, rich])
+    } else {
+        plain
+    };
+    if !draft.attachments.is_empty() {
+        let mut parts = vec![first];
+        for attachment in &draft.attachments {
+            let part = MimePart::new(attachment.content_type.clone(), attachment.bytes.clone())
+                .attachment(attachment.filename.clone());
+            // RFC 2046 prohibits Base64 or quoted-printable on message/rfc822 itself.
+            parts.push(
+                if attachment
+                    .content_type
+                    .eq_ignore_ascii_case("message/rfc822")
+                {
+                    part.transfer_encoding("8bit")
+                } else {
+                    part
+                },
+            );
+        }
+        builder = builder.body(MimePart::new("multipart/mixed", parts));
+    } else {
+        builder = builder.body(first);
     }
     if let Some(in_reply_to) = draft.in_reply_to.as_deref().filter(|id| !id.is_empty()) {
         builder = builder.in_reply_to(format!("<{in_reply_to}>"));
@@ -101,8 +194,200 @@ pub fn build_raw(draft: &Draft) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+/// Look only at the text the sender wrote, not quoted history or signatures.
+pub fn mentions_attachment(body: &str) -> bool {
+    for line in body.lines() {
+        let line = line.trim();
+        if line == "--"
+            || line.starts_with("---------- Forwarded message")
+            || (line.starts_with("On ") && line.ends_with(" wrote:"))
+        {
+            break;
+        }
+        if line.starts_with('>') {
+            continue;
+        }
+        let words: Vec<_> = line
+            .split(|c: char| !c.is_alphabetic())
+            .filter(|word| !word.is_empty())
+            .map(str::to_lowercase)
+            .collect();
+        if words.iter().any(|word| {
+            matches!(
+                word.as_str(),
+                "attached" | "attachment" | "attachments" | "attaching"
+            )
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+/// A genuine RFC 5322 redirect. SMTP reads the newest Resent block as its envelope, while
+/// recipients see the original headers and body. Never add these headers to a Gmail REST send.
+pub fn redirect(original: &[u8], sender: &str, recipients: &[String]) -> Result<Vec<u8>> {
+    use anyhow::ensure;
+    ensure!(
+        !recipients.is_empty() && recipients.len() <= 100,
+        "Enter one or more redirect recipients."
+    );
+    ensure!(
+        mailbox_address(sender) && recipients.iter().all(|addr| mailbox_address(addr)),
+        "Enter complete email addresses without display names."
+    );
+    ensure!(
+        crate::mime::parse_raw(original).is_ok(),
+        "Couldn’t read the original message."
+    );
+    let (_, domain) = sender.rsplit_once('@').unwrap();
+    let date = chrono::Utc::now().to_rfc2822();
+    let resent_id = format!("{:032x}@{domain}", rand::random::<u128>());
+    let mut out = format!("Resent-Date: {date}\r\nResent-From: <{sender}>\r\nResent-To: {}\r\nResent-Message-ID: <{resent_id}>\r\n",
+        recipients.iter().map(|addr| format!("<{addr}>")).collect::<Vec<_>>().join(",\r\n ")).into_bytes();
+    out.extend_from_slice(&crate::mime::without_bcc(original));
+    Ok(out)
+}
+
+fn mailbox_address(address: &str) -> bool {
+    let Some((local, domain)) = address.split_once('@') else {
+        return false;
+    };
+    address.len() <= 254
+        && !local.is_empty()
+        && !domain.is_empty()
+        && local
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~.".contains(&c))
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        })
+}
+
+pub fn forward_attached(original: &ParsedMessage, raw: Vec<u8>, name: String) -> Draft {
+    Draft {
+        subject: with_prefix(original.subject.as_deref().unwrap_or_default(), "Fwd:"),
+        attachments: vec![Attachment {
+            filename: name,
+            content_type: "message/rfc822".into(),
+            bytes: crate::mime::without_bcc(&raw),
+        }],
+        ..Default::default()
+    }
+}
+
+pub fn edit_as_new(original: &ParsedMessage, raw: &[u8]) -> Draft {
+    let body_text = original
+        .plain
+        .clone()
+        .unwrap_or_else(|| match &original.body {
+            crate::mime::Body::Text(text) => text.clone(),
+            crate::mime::Body::Html(html) => crate::html::sanitize_document(html).plain_text,
+            _ => String::new(),
+        });
+    Draft {
+        to: original.to.clone(),
+        cc: original.cc.clone(),
+        subject: original.subject.clone().unwrap_or_default(),
+        body_text,
+        attachments: draft_attachments(original, raw, &[]),
+        ..Default::default()
+    }
+}
+
+fn draft_attachments(
+    original: &ParsedMessage,
+    raw: &[u8],
+    inline: &[InlineImage],
+) -> Vec<Attachment> {
+    original
+        .attachments
+        .iter()
+        .enumerate()
+        .filter(|(_, part)| {
+            !inline
+                .iter()
+                .any(|image| part.content_id.as_deref() == Some(image.id.as_str()))
+        })
+        .filter_map(|(index, part)| {
+            Some(Attachment {
+                filename: part
+                    .filename
+                    .clone()
+                    .unwrap_or_else(|| format!("Attachment {}", index + 1)),
+                content_type: part
+                    .content_type
+                    .clone()
+                    .unwrap_or_else(|| "application/octet-stream".into()),
+                bytes: crate::mime::attachment_bytes(raw, index)?,
+            })
+        })
+        .collect()
+}
+
+pub fn resume(original: &ParsedMessage, raw: &[u8]) -> Draft {
+    let mut draft = edit_as_new(original, raw);
+    draft.message_id = original.message_id.clone();
+    draft.from_addr = original.from_addr.clone();
+    draft.from_name = original.from_name.clone();
+    draft.bcc = original.bcc.clone();
+    draft.in_reply_to = original.in_reply_to.clone();
+    draft.references = original.references.clone();
+    if let crate::mime::Body::Html(html) = &original.body {
+        for part in crate::mime::inline_images(raw) {
+            if !html.contains(&format!("cid:{}", part.content_id)) {
+                continue;
+            }
+            let Some(content_type) = part.content_type.filter(|ty| ty.starts_with("image/")) else {
+                continue;
+            };
+            let filename = original
+                .attachments
+                .iter()
+                .find(|attachment| {
+                    attachment.content_id.as_deref() == Some(part.content_id.as_str())
+                })
+                .and_then(|attachment| attachment.filename.clone())
+                .unwrap_or_else(|| "Inline image".into());
+            let item = InlineImage {
+                id: part.content_id,
+                image: Attachment {
+                    filename,
+                    content_type,
+                    bytes: part.bytes,
+                },
+            };
+            draft.inline_images.push(item);
+        }
+        // Snail's generated HTML mirrors the plain editor. Real rich drafts keep their source.
+        draft.body_html = (!html.contains("data-snail-compose=\"plain\"")).then(|| html.clone());
+        draft.attachments = draft_attachments(original, raw, &draft.inline_images);
+    }
+    draft
+}
+
 /// Derive a reply. `self_addr` excludes the user's own address from a reply-all.
 pub fn reply(original: &ParsedMessage, self_addr: Option<&str>, all: bool) -> Draft {
+    reply_selected(original, self_addr, all, None)
+}
+
+pub fn reply_selected(
+    original: &ParsedMessage,
+    self_addr: Option<&str>,
+    all: bool,
+    selection: Option<&str>,
+) -> Draft {
     let mut draft = Draft {
         subject: with_prefix(&original.subject.clone().unwrap_or_default(), "Re:"),
         in_reply_to: original.message_id.clone(),
@@ -129,7 +414,7 @@ pub fn reply(original: &ParsedMessage, self_addr: Option<&str>, all: bool) -> Dr
         }
     }
 
-    draft.body_text = quote(original);
+    draft.body_text = quote_text(original, selection);
     draft
 }
 
@@ -165,6 +450,10 @@ pub fn forward(original: &ParsedMessage) -> Draft {
 
 /// `On <date>, <from> wrote:` followed by the original, `> `-quoted.
 pub fn quote(original: &ParsedMessage) -> String {
+    quote_text(original, None)
+}
+
+fn quote_text(original: &ParsedMessage, selection: Option<&str>) -> String {
     let from = original
         .from_name
         .clone()
@@ -175,7 +464,12 @@ pub fn quote(original: &ParsedMessage) -> String {
         .map(|epoch| format!("{epoch}"))
         .unwrap_or_else(|| "an earlier date".into());
     let mut out = format!("\n\nOn {when}, {from} wrote:\n");
-    for line in original.plain.as_deref().unwrap_or("").lines() {
+    for line in selection
+        .filter(|text| !text.trim().is_empty())
+        .or(original.plain.as_deref())
+        .unwrap_or("")
+        .lines()
+    {
         if line.is_empty() {
             out.push_str(">\n");
         } else {
@@ -244,6 +538,8 @@ mod tests {
 
     fn original() -> ParsedMessage {
         ParsedMessage {
+            cc: Vec::new(),
+            bcc: Vec::new(),
             message_id: Some("m2@example.com".into()),
             in_reply_to: Some("m1@example.com".into()),
             references: Some("m0@example.com m1@example.com".into()),
@@ -266,6 +562,54 @@ mod tests {
             body: Body::Text("The grid checks out.\nSecond line.".into()),
             attachments: Vec::new(),
         }
+    }
+
+    #[test]
+    fn redirect_keeps_body_and_routes_to_only_the_newest_recipients() {
+        let original = b"Resent-Date: Tue, 1 Dec 2026 13:00:00 +0000\r\nResent-From: older@example.test\r\nResent-To: prior@example.test\r\nResent-Bcc: blind-prior@example.test\r\nFrom: writer@example.test\r\nTo: old@example.test\r\nBcc: blind@example.test\r\nSubject: Original\r\n\r\nBody remains intact\r\n";
+        let recipients = [
+            "new@example.test".to_string(),
+            "another@example.test".to_string(),
+        ];
+        let raw = redirect(original, "sender@example.test", &recipients).unwrap();
+        let envelope = crate::mime::smtp_envelope(&raw).unwrap();
+        assert_eq!(envelope.from, "sender@example.test");
+        assert_eq!(envelope.recipients, recipients);
+        let text = std::str::from_utf8(&raw).unwrap();
+        assert!(text.contains("From: writer@example.test"));
+        assert!(text.contains("To: old@example.test"));
+        assert!(text.ends_with("Body remains intact\r\n"));
+        assert!(!text.contains("blind"));
+        assert!(
+            redirect(
+                original,
+                "sender@example.test",
+                &["new@example.test\nBcc: stealth@example.test".into()]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn forward_attachment_is_message_rfc822_and_edit_drops_thread_headers() {
+        let raw = b"From: writer@example.test\r\nTo: old@example.test\r\nCc: other@example.test\r\nSubject: Original\r\nMessage-ID: <id@example.test>\r\n\r\nBody\r\n";
+        let parsed = crate::mime::parse_raw(raw).unwrap();
+        let forwarded = forward_attached(&parsed, raw.to_vec(), "Original.eml".into());
+        assert!(forwarded.to.is_empty());
+        assert_eq!(forwarded.attachments[0].content_type, "message/rfc822");
+        let mut sent = forwarded.clone();
+        sent.from_addr = Some("me@example.test".into());
+        sent.to = vec![Recipient {
+            name: None,
+            address: "to@example.test".into(),
+        }];
+        let encoded = build_raw(&sent).unwrap();
+        assert_eq!(crate::mime::attachment_bytes(&encoded, 0).unwrap(), raw);
+        let edit = edit_as_new(&parsed, raw);
+        assert!(edit.in_reply_to.is_none());
+        assert!(edit.references.is_none());
+        assert_eq!(edit.cc[0].address, "other@example.test");
+        assert!(edit.body_text.contains("Body"));
     }
 
     #[test]
@@ -374,5 +718,79 @@ mod tests {
         );
         assert_eq!(parsed.to[0].address, "maya@example.com");
         assert!(matches!(parsed.body, Body::Text(_)));
+    }
+
+    #[test]
+    fn reply_quotes_the_selected_text_and_only_it() {
+        let message = original();
+        let selected = reply_selected(&message, None, true, Some("grid checks\nSecond"));
+        assert!(selected.body_text.ends_with("> grid checks\n> Second\n"));
+        assert!(!selected.body_text.contains("Second line."));
+        assert_eq!(selected.in_reply_to, message.message_id);
+        assert_eq!(
+            reply_selected(&message, None, false, Some(" \n")),
+            reply(&message, None, false)
+        );
+    }
+
+    #[test]
+    fn attachment_reminder_ignores_quoted_mail_and_signatures() {
+        assert!(mentions_attachment("Hi, the report is ATTACHED!\n"));
+        assert!(mentions_attachment("I'm attaching the report."));
+        assert!(!mentions_attachment(
+            "Thanks!\n> Please see attached.\n\n-- \nAttachment info"
+        ));
+        assert!(!mentions_attachment(
+            "See below\n---------- Forwarded message ----------\nThe file is attached."
+        ));
+        assert!(!mentions_attachment("The parts became detached."));
+    }
+
+    #[test]
+    fn inline_image_round_trips_without_becoming_a_regular_attachment() {
+        let image = InlineImage {
+            id: "test-inline@snail".into(),
+            image: Attachment {
+                filename: "picture.png".into(),
+                content_type: "image/png".into(),
+                bytes: vec![0x89, 0x50, 0xff],
+            },
+        };
+        let draft = Draft {
+            message_id: Some("draft@example.org".into()),
+            from_addr: Some("sender@example.org".into()),
+            bcc: vec![Recipient {
+                name: None,
+                address: "hidden@example.org".into(),
+            }],
+            body_text: format!("Before <tag>\n{}\nAfter", image.marker()),
+            inline_images: vec![image.clone()],
+            attachments: vec![Attachment {
+                filename: "notes.txt".into(),
+                content_type: "text/plain".into(),
+                bytes: b"notes".to_vec(),
+            }],
+            ..Default::default()
+        };
+        let raw = build_draft_raw(&draft).unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("multipart/related"));
+        let parsed = crate::mime::parse_raw(&raw).unwrap();
+        let Body::Html(html) = &parsed.body else {
+            panic!("Inline CID should have an HTML alternative")
+        };
+        assert!(html.contains("cid:test-inline@snail") && html.contains("Before &lt;tag&gt;"));
+        let restored = resume(&parsed, &raw);
+        assert_eq!(restored.inline_images, vec![image]);
+        assert_eq!(restored.attachments, draft.attachments);
+        assert!(restored.body_html.is_none());
+        assert!(restored.body_text.contains("[image:test-inline@snail]"));
+        assert_eq!(restored.message_id, draft.message_id);
+        assert_eq!(restored.bcc, draft.bcc);
+        let sent = crate::mime::parse_raw(&build_raw(&restored).unwrap()).unwrap();
+        assert!(sent.plain.unwrap().contains("[Inline image: picture.png]"));
+        let mut cleared = restored;
+        cleared.body_text = "Deleted the image".into();
+        assert!(crate::mime::inline_images(&build_raw(&cleared).unwrap()).is_empty());
     }
 }

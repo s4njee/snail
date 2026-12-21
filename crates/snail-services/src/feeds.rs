@@ -67,6 +67,44 @@ pub struct Fetcher {
     public_client: reqwest::blocking::Client,
 }
 
+/// Remote resources in email never use cookies, Referer, embedded credentials or the system's
+/// HTTP proxy. DNS and each redirect are checked by the same public-address policy as articles.
+pub struct MailResourceFetcher(reqwest::blocking::Client);
+
+impl MailResourceFetcher {
+    pub fn new() -> Result<Self> {
+        Ok(Self(
+            client_builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(15))
+                .user_agent("Snail (desktop mail client)")
+                .dns_resolver(Arc::new(PublicOnly))
+                .build()?,
+        ))
+    }
+
+    pub fn allows_url(url: &str) -> bool {
+        is_public_url(url)
+    }
+
+    pub fn fetch(&self, url: &str, language: &str) -> Result<Vec<u8>> {
+        let response = Fetcher::get_on(
+            &self.0,
+            true,
+            url,
+            None,
+            None,
+            "image/webp,image/png,image/jpeg,image/gif,image/*;q=0.8,*/*;q=0.5",
+            Some(language),
+        )?;
+        anyhow::ensure!(
+            (200..300).contains(&response.status) && !response.body.is_empty(),
+            "The remote resource could not be loaded."
+        );
+        Ok(response.body)
+    }
+}
+
 /// Refused because the address is on a private network (R5.3).
 #[derive(Debug)]
 pub struct PrivateAddress;
@@ -109,12 +147,12 @@ impl Fetcher {
         last_modified: Option<&str>,
         accept: &str,
     ) -> Result<Response> {
-        self.get_on(&self.client, false, url, etag, last_modified, accept)
+        Self::get_on(&self.client, false, url, etag, last_modified, accept, None)
     }
 
     /// GET a web page that must be on the public internet, at every redirect hop (R5.3).
     pub fn get_public(&self, url: &str, accept: &str) -> Result<Response> {
-        self.get_on(&self.public_client, true, url, None, None, accept)
+        Self::get_on(&self.public_client, true, url, None, None, accept, None)
     }
 
     /// RFC 8058 one-click unsubscribe (backlog-rss R9.3, backlog-prod D5.1): a POST of
@@ -254,13 +292,13 @@ impl Fetcher {
     }
 
     fn get_on(
-        &self,
         client: &reqwest::blocking::Client,
         public_only: bool,
         url: &str,
         etag: Option<&str>,
         last_modified: Option<&str>,
         accept: &str,
+        language: Option<&str>,
     ) -> Result<Response> {
         let mut current = url.to_string();
         let mut all_permanent = true;
@@ -270,7 +308,13 @@ impl Fetcher {
             if public_only && !is_public_url(&current) {
                 return Err(PrivateAddress.into());
             }
+            if language.is_some() && snail_core::privacy::known_open_tracker(&current) {
+                return Err(anyhow!("The remote resource redirects to an open tracker."));
+            }
             let mut request = client.get(&current).header(reqwest::header::ACCEPT, accept);
+            if let Some(language) = language {
+                request = request.header(reqwest::header::ACCEPT_LANGUAGE, language);
+            }
             if let Some(etag) = etag {
                 request = request.header(reqwest::header::IF_NONE_MATCH, etag);
             }
@@ -421,6 +465,12 @@ fn is_public_url(url: &str) -> bool {
     let Ok(url) = url::Url::parse(url) else {
         return false;
     };
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return false;
+    }
     match url.host() {
         Some(url::Host::Ipv4(ip)) => is_public_ip(ip.into()),
         Some(url::Host::Ipv6(ip)) => is_public_ip(ip.into()),
@@ -1083,6 +1133,47 @@ mod tests {
         format!("HTTP/1.1 {code} X\r\nContent-Length: 0\r\n{extra}Connection: close\r\n\r\n")
     }
 
+    #[test]
+    fn mail_fetch_sends_no_cookies_or_referer_after_a_redirect() {
+        let (base, seen) = serve(vec![
+            status(
+                302,
+                "Location: /picture\r\nSet-Cookie: session=private; Path=/\r\n",
+            ),
+            ok("fixture", ""),
+        ]);
+        let fetcher = MailResourceFetcher::new().unwrap();
+        assert!(
+            fetcher
+                .fetch(&format!("{base}/identity-token"), "en")
+                .is_err(),
+            "message resources can't reach loopback"
+        );
+        assert!(!MailResourceFetcher::allows_url(
+            "https://user:password@example.com/image"
+        ));
+        // Only this offline fixture bypasses the public-IP check. It uses the real mail client
+        // and redirect code so the second request proves what would be sent on the wire.
+        let reply = Fetcher::get_on(
+            &fetcher.0,
+            false,
+            &format!("{base}/identity-token"),
+            None,
+            None,
+            "image/*",
+            Some("en"),
+        )
+        .unwrap();
+        assert_eq!(reply.body, b"fixture");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[1].starts_with("GET /picture "));
+        for request in &*seen {
+            let wire = request.to_ascii_lowercase();
+            assert!(!wire.contains("\ncookie:") && !wire.contains("\nreferer:"));
+        }
+    }
+
     const RSS: &str = r#"<rss version="2.0"><channel><title>Local</title><link>http://local.test/</link>
 <item><guid>a</guid><title>A</title><description>first</description></item>
 <item><guid>b</guid><title>B</title><description>second</description></item></channel></rss>"#;
@@ -1373,7 +1464,9 @@ mod tests {
         // far it has got.
         let progress = DownloadProgress::default();
         assert_eq!(
-            fetcher.download(&url, &dest, 1024, false, Some(&progress)).unwrap(),
+            fetcher
+                .download(&url, &dest, 1024, false, Some(&progress))
+                .unwrap(),
             body.len() as u64
         );
         assert_eq!(progress.done.load(Ordering::Relaxed), body.len() as u64);

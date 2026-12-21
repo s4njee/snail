@@ -161,6 +161,45 @@ impl Store {
         })
     }
 
+    /// Persist all pieces of a Timeline edit together. In particular, we must not shorten a
+    /// series without also writing (or enqueueing) its successor.
+    pub fn put_calendar_motion(
+        &self,
+        calendar: &super::CalendarRow,
+        mutation: &crate::calendar::ScopedEventMutation,
+        color: Option<&str>,
+        now: i64,
+    ) -> Result<Vec<i64>> {
+        use crate::calendar::CalendarWrite;
+        self.transaction(|tx| {
+            let writable: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM calendar WHERE id = ?1 AND read_only = 0 AND subscribed = 1)",
+                [calendar.id], |row| row.get(0),
+            )?;
+            anyhow::ensure!(writable, "That calendar is read-only or no longer available.");
+            let mut ids = Vec::new();
+            for (kind, event) in [("master", &mutation.master), ("exception", &mutation.exception), ("successor", &mutation.successor)] {
+                let Some(event) = event else { continue; };
+                let id = upsert_calendar_event(tx, calendar.id, event, false)?;
+                if let Some(color) = color {
+                    tx.execute("UPDATE event SET color = ?2 WHERE id = ?1", params![id, color])?;
+                }
+                if calendar.provider != LOCAL_PROVIDER {
+                    let write = CalendarWrite::Put { calendar: calendar.info.clone(), event: event.clone(), base_etag: event.etag.clone() };
+                    tx.execute(
+                        "INSERT INTO pending_op (account_id, target_kind, target_id, operation, payload_json,
+                         idempotency_key, attempts, state, created_at, updated_at)
+                         VALUES (?1, 'event', ?2, 'calendar_put', ?3, ?4, 0, 'pending', ?5, ?5)",
+                        params![calendar.account_id, id, serde_json::to_string(&write)?,
+                            format!("event:{}:{kind}:{}", event.remote_id, event.sequence.unwrap_or(0)), now],
+                    )?;
+                }
+                ids.push(id);
+            }
+            Ok(ids)
+        })
+    }
+
     /// Delete an event from a local calendar, with the moved or edited occurrences of its series.
     pub fn delete_local_event(&self, event_id: i64) -> Result<()> {
         self.transaction(|tx| {
@@ -448,6 +487,88 @@ mod tests {
         );
         store.delete_local_calendar(id).unwrap();
         assert!(store.calendar_by_id(id).unwrap().is_none());
+    }
+
+    #[test]
+    fn events_are_found_by_title_place_notes_and_people() {
+        let store = Store::open_in_memory().unwrap();
+        let id = store.create_local_calendar("Personal", None, 10).unwrap();
+        let mut lunch = event("lunch", 10_000);
+        lunch.summary = Some("Lunch with Sam".into());
+        lunch.location = Some("Dishoom, Covent Garden".into());
+        let lunch = store.put_local_event(id, &lunch).unwrap();
+        let mut review = event("review", 50_000);
+        review.summary = Some("Design review".into());
+        review.description = Some("Bring the café sketches".into());
+        let review = store.put_local_event(id, &review).unwrap();
+        store
+            .replace_event_attendees(
+                review,
+                &[crate::store::AttendeeRow {
+                    id: 0,
+                    event_id: review,
+                    email: "priya@example.com".into(),
+                    display_name: Some("Priya Shah".into()),
+                    role: "required".into(),
+                    status: "accepted".into(),
+                    is_self: false,
+                }],
+            )
+            .unwrap();
+        let found = |text: &str| {
+            store
+                .search_events(text, 0, 10)
+                .unwrap()
+                .into_iter()
+                .map(|hit| hit.event_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(found("lun"), [lunch]);
+        assert_eq!(found("dishoom"), [lunch]);
+        assert_eq!(found("cafe"), [review]);
+        assert_eq!(found("priya"), [review]);
+        assert_eq!(found("shah design"), [review]);
+        assert_eq!(
+            store.search_event_titles("lunch sam", 0, 10).unwrap()[0].event_id,
+            lunch
+        );
+        assert!(
+            store
+                .search_event_titles("dishoom", 0, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(found("\"").is_empty());
+        // Nearest to now first.
+        let mut later = event("lunch-2", 90_000);
+        later.summary = Some("Lunch again".into());
+        let later = store.put_local_event(id, &later).unwrap();
+        assert_eq!(
+            store.search_events("lunch", 80_000, 10).unwrap()[0].event_id,
+            later
+        );
+        // Edits and deletes keep the index current.
+        store.replace_event_attendees(review, &[]).unwrap();
+        assert!(found("priya").is_empty());
+        store.delete_local_event(lunch).unwrap();
+        assert_eq!(found("lunch"), [later]);
+    }
+
+    #[test]
+    fn provider_metadata_and_local_event_colour_have_separate_storage() {
+        let store = Store::open_in_memory().unwrap();
+        let calendar_id = store.create_local_calendar("Personal", None, 10).unwrap();
+        let mut event = event("meeting", 20_000);
+        event.conference_url = Some("https://meet.google.com/abc-defg-hij".into());
+        event.provider_color = Some("6".into());
+        let id = store.put_local_event(calendar_id, &event).unwrap();
+        store.set_event_color(id, Some("swatch:1")).unwrap();
+        event.provider_color = None;
+        store.accept_calendar_write(id, &event).unwrap();
+        let row = store.event_by_id(id).unwrap().unwrap();
+        assert_eq!(row.event.conference_url, event.conference_url);
+        assert_eq!(row.event.provider_color, None);
+        assert_eq!(row.color.as_deref(), Some("swatch:1"));
     }
 
     #[test]

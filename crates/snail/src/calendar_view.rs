@@ -3,6 +3,7 @@
 //! Date math and packing live in `snail-ui`; this module only coordinates background loads and
 //! paints the shared focused date into month, time-grid and agenda presentations.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,14 +23,21 @@ use snail_ui::calendar::{
 use snail_ui::text::{Family, TextRole};
 
 use crate::calendar_model::{
-    CalendarLoad, CalendarModel, CalendarOccurrence, CalendarTask, EventDetails, EventDraft,
+    CalendarLoad, CalendarModel, CalendarOccurrence, EventDetails, EventDraft,
 };
 use crate::icons::{Icon, icon};
 use crate::style;
 
+mod keys;
 mod manage;
+mod reminder_grid;
+mod reminders;
+use reminder_grid::{ReminderDays, reminder_end_minute};
+mod timeline;
 
 use manage::ManageSheet;
+use reminders::RemindersState;
+use snail_core::store::Reminder;
 
 const SIDEBAR_WIDTH: f32 = 232.0;
 const AGENDA_DATE_WIDTH: f32 = 132.0;
@@ -45,6 +53,15 @@ pub struct ShowMailFor {
 }
 
 impl EventEmitter<ShowMailFor> for CalendarWorkspace {}
+
+/// Things the calendar asks the shell for: quick add over the whole window (C3.3), or a message
+/// a reminder links to (C3.9).
+pub enum CalendarRequest {
+    QuickAdd(crate::quick_add::QuickAddContext),
+    OpenMessage(i64),
+}
+
+impl EventEmitter<CalendarRequest> for CalendarWorkspace {}
 
 pub struct CalendarWorkspace {
     focus: FocusHandle,
@@ -65,7 +82,8 @@ pub struct CalendarWorkspace {
     drag_preview: Option<EventDrag>,
     drag_preview_day: Option<usize>,
     editor: Option<EventEditor>,
-    task_input: Option<Entity<InputState>>,
+    /// Reminders (backlog-calendar C3).
+    reminders: RemindersState,
     /// New calendar, subscribe, calendar settings or import (C1).
     sheet: Option<ManageSheet>,
     sheet_subscriptions: Vec<Subscription>,
@@ -74,6 +92,12 @@ pub struct CalendarWorkspace {
     notice: Option<String>,
     /// For connecting a CalDAV server from the calendar (C1.6).
     sync: Option<Entity<crate::sync_model::SyncHub>>,
+    /// Calendar settings as last applied (C2.4).
+    prefs: crate::settings::CalendarSettings,
+    _prefs_sub: Subscription,
+    /// The keyboard: selection, go to date, search, delete with undo, copy (C2.1, C2.2, C2.7).
+    keys: keys::KeysState,
+    timeline: timeline::TimelineState,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,31 +142,54 @@ struct EventEditor {
     date: Entity<InputState>,
     start: Entity<InputState>,
     end: Entity<InputState>,
+    /// The zone the times are typed in (C2.5): the event's own, or the calendar's for a new one.
+    zone: Entity<InputState>,
     location: Entity<InputState>,
     notes: Entity<TextareaState>,
     repeat_end: Entity<InputState>,
     attendee: Entity<InputState>,
     all_day: bool,
+    all_day_span: u64,
     frequency: RepeatFrequency,
     repeat_days: [bool; 7],
     reminders: Vec<ReminderKind>,
     attendees: Vec<AttendeeRow>,
+    /// People on the event this one was copied from (C2.7), invited only when asked.
+    held_attendees: Vec<AttendeeRow>,
+    /// The event's own colour (C2.8), and whether it was changed here.
+    color: Option<u8>,
+    color_changed: bool,
+    /// The link to join by (C2.6).
+    meeting: Option<snail_core::meeting::MeetingLink>,
     scope: EventEditScope,
     recurring: bool,
     saving: bool,
+    conflict_probe: Option<(RangePlanForConflicts, Vec<CalendarOccurrence>)>,
     error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RangePlanForConflicts {
+    first: CivilDate,
+    end: CivilDate,
+}
+
 #[derive(Clone)]
 struct CalendarDrag(EventDrag, usize);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GridAppointment {
+    Event(i64, i64),
+    Reminder(i64),
+}
 
 struct CalendarDragPreview(CalendarDrag);
 
 #[derive(Clone)]
 enum AgendaRowItem {
     Event(CalendarOccurrence),
-    Task(CalendarTask),
+    Task(Reminder),
 }
 
 impl Render for CalendarDragPreview {
@@ -172,7 +219,7 @@ impl Render for CalendarDragPreview {
 
 impl CalendarWorkspace {
     pub fn new(model: CalendarModel, cx: &mut Context<Self>) -> Self {
-        let local_timezone = CalendarModel::local_timezone();
+        let local_timezone = zone_setting(&crate::settings::calendar(cx));
         let (today, now_minute) = local_now(&local_timezone);
         let mut this = Self {
             focus: cx.focus_handle(),
@@ -193,16 +240,55 @@ impl CalendarWorkspace {
             drag_preview: None,
             drag_preview_day: None,
             editor: None,
-            task_input: None,
+            reminders: RemindersState::new(cx),
             sheet: None,
             sheet_subscriptions: Vec::new(),
             add_menu_open: false,
             notice: None,
             sync: None,
+            prefs: crate::settings::calendar(cx),
+            _prefs_sub: cx.observe_global::<crate::settings::CalendarPrefs>(|this, cx| {
+                this.prefs_changed(cx)
+            }),
+            keys: keys::KeysState::default(),
+            timeline: timeline::TimelineState::new(cx),
         };
         this.request_load(cx);
         this.start_subscription_refresh(cx);
         this
+    }
+
+    /// Calendar settings changed (C2.4): a new zone, week start or filter means a new load.
+    fn prefs_changed(&mut self, cx: &mut Context<Self>) {
+        let prefs = crate::settings::calendar(cx);
+        if prefs == self.prefs {
+            return;
+        }
+        self.local_timezone = zone_setting(&prefs);
+        let (today, minute) = local_now(&self.local_timezone);
+        self.today = today;
+        self.now_minute = minute;
+        self.prefs = prefs;
+        self.request_load(cx);
+        cx.notify();
+    }
+
+    /// The second zone's labels for the time grid starting on `date` (C2.5).
+    fn second_zone(&self, date: CivilDate) -> Option<(String, String, Vec<String>)> {
+        second_zone_hours(
+            &self.local_timezone,
+            self.prefs.second_timezone.as_deref(),
+            date,
+        )
+    }
+
+    /// Width of the hour gutter left of the time grid.
+    fn gutter(&self) -> f32 {
+        if self.second_zone(self.focused).is_some() {
+            GUTTER + SECOND_GUTTER
+        } else {
+            GUTTER
+        }
     }
 
     pub fn set_sync_hub(&mut self, hub: Entity<crate::sync_model::SyncHub>) {
@@ -219,9 +305,11 @@ impl CalendarWorkspace {
     }
 
     pub fn set_view(&mut self, view: CalendarView, cx: &mut Context<Self>) {
+        self.close_reminders(cx);
         if self.view == view {
             return;
         }
+        self.timeline.reset_selection();
         self.view = view;
         self.initial_scroll_pending = true;
         self.request_load(cx);
@@ -230,18 +318,27 @@ impl CalendarWorkspace {
 
     pub fn step(&mut self, direction: i32, cx: &mut Context<Self>) {
         self.focused = self.view.step(self.focused, direction);
+        self.timeline.reset_selection();
         self.request_load(cx);
         cx.notify();
     }
 
     pub fn go_today(&mut self, cx: &mut Context<Self>) {
+        if self.prefs.today_opens_timeline {
+            self.set_view(CalendarView::Timeline, cx);
+        }
         self.focused = self.today;
+        self.timeline.reset_selection();
         self.initial_scroll_pending = true;
         self.request_load(cx);
         cx.notify();
     }
 
     pub fn go_to_date(&mut self, date: CivilDate, cx: &mut Context<Self>) {
+        self.close_reminders(cx);
+        if self.focused != date {
+            self.timeline.reset_selection();
+        }
         self.focused = date;
         self.initial_scroll_pending = true;
         self.request_load(cx);
@@ -267,8 +364,7 @@ impl CalendarWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.go_to_epoch(occurrence_start, cx);
-        self.open_existing_editor(event_id, occurrence_start, window, cx);
+        self.load_event_editor(event_id, occurrence_start, true, window, cx);
     }
 
     pub fn show_calendar(&mut self, id: i64, cx: &mut Context<Self>) {
@@ -287,27 +383,47 @@ impl CalendarWorkspace {
 
     pub fn has_editor(&self) -> bool {
         self.editor.is_some()
+            || self.reminder_editor_open()
+            || self.key_overlay_open()
+            || self.timeline_modal_open()
     }
 
-    pub fn save_open_editor(&mut self, cx: &mut Context<Self>) {
+    pub fn save_open_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.editor.is_some() {
-            self.save_editor(cx);
+            self.save_editor(window, cx);
+        } else if self.reminder_editor_open() {
+            self.save_reminder_editor(window, cx);
         }
     }
 
     pub fn cancel_open_editor(&mut self, cx: &mut Context<Self>) {
         if self.editor.take().is_some() {
             cx.notify();
+        } else if self.reminder_editor_open() {
+            self.cancel_reminder_editor(cx);
+        } else if self.timeline_modal_open() {
+            self.close_timeline_sheet(cx);
+        } else {
+            self.close_key_overlay(cx);
         }
     }
 
+    /// Where keys go once an editor or prompt closes.
+    pub fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
     fn select_date(&mut self, date: CivilDate, cx: &mut Context<Self>) {
+        self.close_reminders(cx);
+        if self.focused != date {
+            self.timeline.reset_selection();
+        }
         self.focused = date;
         self.request_load(cx);
         cx.notify();
     }
 
-    fn open_new_editor(
+    pub(super) fn open_new_editor(
         &mut self,
         date: CivilDate,
         start_minute: u16,
@@ -326,9 +442,10 @@ impl CalendarWorkspace {
             let model = self.model.clone();
             let plan = range_plan(self.view, self.focused);
             let timezone = self.local_timezone.clone();
+            let show_declined = crate::settings::calendar(cx).show_declined;
             let task = cx.background_executor().spawn(async move {
                 model.ensure_standalone_calendar(Utc::now().timestamp())?;
-                model.load(plan, &timezone)
+                model.load(plan, &timezone, show_declined)
             });
             cx.spawn_in(window, async move |this, cx| {
                 let result = task.await;
@@ -367,11 +484,11 @@ impl CalendarWorkspace {
             location: String::new(),
             notes: String::new(),
             start_utc: start,
-            end_utc: start + 3600,
+            end_utc: start + i64::from(self.prefs.default_minutes.max(5)) * 60,
             all_day: false,
             timezone: self.local_timezone.clone(),
             rrule: None,
-            reminders: vec![ReminderKind::MinutesBefore(10)],
+            reminders: self.prefs.default_alerts(false),
             attendees: Vec::new(),
             scope: EventEditScope::All,
         };
@@ -379,6 +496,8 @@ impl CalendarWorkspace {
             EventDetails {
                 draft,
                 is_recurring: false,
+                color: None,
+                conference: None,
             },
             window,
             cx,
@@ -392,6 +511,19 @@ impl CalendarWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.load_event_editor(event_id, occurrence_start_utc, false, window, cx);
+    }
+
+    fn load_event_editor(
+        &mut self,
+        event_id: i64,
+        occurrence_start_utc: i64,
+        jump_to_date: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // C2.1: the event stays selected once the editor closes, for Enter, Delete and Ctrl+D.
+        self.keys.selected = Some((event_id, occurrence_start_utc));
         let model = self.model.clone();
         let task = cx
             .background_executor()
@@ -399,7 +531,18 @@ impl CalendarWorkspace {
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             this.update_in(cx, |this, window, cx| match result {
-                Ok(Some(details)) => this.install_editor(details, window, cx),
+                Ok(Some(details)) => {
+                    if jump_to_date {
+                        if details.draft.all_day {
+                            if let Some(at) = DateTime::from_timestamp(occurrence_start_utc, 0) {
+                                this.go_to_date(CivilDate::from_naive(at.date_naive()), cx);
+                            }
+                        } else {
+                            this.go_to_epoch(occurrence_start_utc, cx);
+                        }
+                    }
+                    this.install_editor(details, window, cx);
+                }
                 Ok(None) => {}
                 Err(error) => log::warn!("could not load event editor: {error:#}"),
             })
@@ -414,7 +557,11 @@ impl CalendarWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let zone: Tz = details.draft.timezone.parse().unwrap_or(chrono_tz::UTC);
+        let zone = if details.draft.all_day {
+            chrono_tz::UTC
+        } else {
+            details.draft.timezone.parse().unwrap_or(chrono_tz::UTC)
+        };
         let start = Utc
             .timestamp_opt(details.draft.start_utc, 0)
             .single()
@@ -444,6 +591,16 @@ impl CalendarWorkspace {
             InputState::new(window, cx)
                 .placeholder("10:00")
                 .default_value(end.format("%H:%M").to_string())
+        });
+        let zone_name = if details.draft.timezone.parse::<Tz>().is_ok() {
+            details.draft.timezone.clone()
+        } else {
+            self.local_timezone.clone()
+        };
+        let zone_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Europe/London")
+                .default_value(zone_name)
         });
         let location = cx.new(|cx| {
             InputState::new(window, cx)
@@ -476,12 +633,14 @@ impl CalendarWorkspace {
             &date,
             &start_input,
             &end_input,
+            &zone_input,
             &location,
             &repeat_end,
             &attendee,
         ] {
-            subscriptions.push(cx.subscribe(input, |_this, _state, event, cx| {
+            subscriptions.push(cx.subscribe(input, |this, _state, event, cx| {
                 if matches!(event, InputEvent::Change) {
+                    this.refresh_editor_conflicts(cx);
                     cx.notify();
                 }
             }));
@@ -493,6 +652,7 @@ impl CalendarWorkspace {
         }));
         let (frequency, repeat_days) =
             parse_repeat(details.draft.rrule.as_deref(), start.weekday());
+        title.update(cx, |input, cx| input.focus(window, cx));
         self.editor = Some(EventEditor {
             event_id: details.draft.event_id,
             occurrence_start_utc: details.draft.occurrence_start_utc,
@@ -501,34 +661,144 @@ impl CalendarWorkspace {
             date,
             start: start_input,
             end: end_input,
+            zone: zone_input,
             location,
             notes,
             repeat_end,
             attendee,
             all_day: details.draft.all_day,
+            all_day_span: if details.draft.all_day {
+                (details
+                    .draft
+                    .end_utc
+                    .saturating_sub(details.draft.start_utc)
+                    / 86_400)
+                    .max(1) as u64
+            } else {
+                1
+            },
             frequency,
             repeat_days,
             reminders: details.draft.reminders,
             attendees: details.draft.attendees,
+            held_attendees: Vec::new(),
+            color: details.color,
+            color_changed: details.draft.event_id.is_none() && details.color.is_some(),
+            meeting: details.conference,
             scope: EventEditScope::All,
             recurring: details.is_recurring,
             saving: false,
+            conflict_probe: None,
             error: None,
             _subscriptions: subscriptions,
         });
+        self.refresh_editor_conflicts(cx);
         cx.notify();
     }
 
+    fn editor_conflict_range(&self, draft: &EventDraft) -> Option<RangePlanForConflicts> {
+        if draft.all_day {
+            return None;
+        }
+        let zone: Tz = self.local_timezone.parse().ok()?;
+        let local_day = |at| {
+            DateTime::from_timestamp(at, 0)
+                .map(|at| CivilDate::from_naive(at.with_timezone(&zone).date_naive()))
+        };
+        let first = local_day(draft.start_utc)?;
+        let end = local_day(draft.end_utc)?.add_days(1);
+        (!self.load.as_ref().is_some_and(|load| {
+            load.plan.load_start <= first
+                && load.plan.load_end >= end
+                && load.local_timezone == self.local_timezone
+        }))
+        .then_some(RangePlanForConflicts { first, end })
+    }
+
+    fn refresh_editor_conflicts(&mut self, cx: &mut Context<Self>) {
+        let Some(range) = self
+            .editor_preview_draft(cx)
+            .ok()
+            .and_then(|draft| self.editor_conflict_range(&draft))
+        else {
+            return;
+        };
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        if editor
+            .conflict_probe
+            .as_ref()
+            .is_some_and(|(prior, _)| *prior == range)
+        {
+            return;
+        }
+        editor.conflict_probe = Some((range, Vec::new()));
+        let title = editor.title.clone();
+        let model = self.model.clone();
+        let timezone = self.local_timezone.clone();
+        let executor = cx.background_executor().clone();
+        let timer = executor.timer(Duration::from_millis(120));
+        cx.spawn(async move |this, cx| {
+            timer.await;
+            let still_current = this
+                .update(cx, |this, _| {
+                    this.editor.as_ref().is_some_and(|editor| {
+                        editor.title == title
+                            && editor
+                                .conflict_probe
+                                .as_ref()
+                                .is_some_and(|(prior, _)| *prior == range)
+                    })
+                })
+                .unwrap_or(false);
+            if !still_current {
+                return;
+            }
+            let load = executor
+                .spawn(async move {
+                    let plan = snail_ui::calendar::RangePlan {
+                        visible_start: range.first,
+                        visible_end: range.end,
+                        load_start: range.first,
+                        load_end: range.end,
+                    };
+                    model.load(plan, &timezone, false)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if let (Ok(mut load), Some(editor)) = (load, &this.editor)
+                    && editor.title == title
+                    && editor
+                        .conflict_probe
+                        .as_ref()
+                        .is_some_and(|(prior, _)| *prior == range)
+                {
+                    this.hide_pending_delete(&mut load);
+                    if let Some(editor) = &mut this.editor {
+                        editor.conflict_probe = Some((range, load.occurrences));
+                    }
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn request_load(&mut self, cx: &mut Context<Self>) {
+        self.load_reminders(cx);
         self.generation += 1;
         let generation = self.generation;
+        self.reload_timeline_tray(generation, cx);
         self.loading = true;
         let model = self.model.clone();
         let timezone = self.local_timezone.clone();
         let plan = range_plan(self.view, self.focused);
+        let show_declined = crate::settings::calendar(cx).show_declined;
         let task = cx
             .background_executor()
-            .spawn(async move { model.load(plan, &timezone) });
+            .spawn(async move { model.load(plan, &timezone, show_declined) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -537,7 +807,10 @@ impl CalendarWorkspace {
                 }
                 this.loading = false;
                 match result {
-                    Ok(load) => this.load = Some(Arc::new(load)),
+                    Ok(mut load) => {
+                        this.hide_pending_delete(&mut load);
+                        this.load = Some(Arc::new(load));
+                    }
                     Err(error) => log::warn!("calendar range load failed: {error:#}"),
                 }
                 cx.notify();
@@ -570,9 +843,10 @@ impl CalendarWorkspace {
         let model = self.model.clone();
         let timezone = self.local_timezone.clone();
         let plan = range_plan(self.view, self.focused);
+        let show_declined = crate::settings::calendar(cx).show_declined;
         let task = cx.background_executor().spawn(async move {
             model.set_visible(id, visible)?;
-            model.load(plan, &timezone)
+            model.load(plan, &timezone, show_declined)
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -582,7 +856,10 @@ impl CalendarWorkspace {
                 }
                 this.loading = false;
                 match result {
-                    Ok(load) => this.load = Some(Arc::new(load)),
+                    Ok(mut load) => {
+                        this.hide_pending_delete(&mut load);
+                        this.load = Some(Arc::new(load));
+                    }
                     Err(error) => log::warn!("calendar visibility update failed: {error:#}"),
                 }
                 cx.notify();
@@ -627,17 +904,26 @@ impl CalendarWorkspace {
         } else {
             parse_time(&editor.end.read(cx).value())?
         };
-        let zone: Tz = self
-            .local_timezone
-            .parse()
-            .map_err(|_| "The local timezone is invalid.".to_string())?;
+        let zone_name = match editor.zone.read(cx).value().trim() {
+            "" => self.local_timezone.clone(),
+            zone => zone.to_string(),
+        };
+        let zone: Tz = if editor.all_day {
+            chrono_tz::UTC
+        } else {
+            zone_name
+                .parse()
+                .map_err(|_| format!("“{zone_name}” is not a time zone Snail knows."))?
+        };
         let start = zone
             .from_local_datetime(&date.and_time(start_time))
             .earliest()
             .ok_or_else(|| "That start time does not exist in this timezone.".to_string())?;
         let mut end_date = date;
         if editor.all_day {
-            end_date = date.succ_opt().ok_or("The date is out of range")?;
+            end_date = date
+                .checked_add_days(chrono::Days::new(editor.all_day_span))
+                .ok_or("The date is out of range")?;
         } else if end_time <= start_time {
             end_date = date.succ_opt().ok_or("The date is out of range")?;
         }
@@ -656,7 +942,11 @@ impl CalendarWorkspace {
             start_utc: start.timestamp(),
             end_utc: end.timestamp(),
             all_day: editor.all_day,
-            timezone: self.local_timezone.clone(),
+            timezone: if editor.all_day {
+                zone_name
+            } else {
+                zone.name().to_string()
+            },
             rrule,
             reminders: editor.reminders.clone(),
             attendees: editor.attendees.clone(),
@@ -664,7 +954,14 @@ impl CalendarWorkspace {
         })
     }
 
-    fn save_editor(&mut self, cx: &mut Context<Self>) {
+    fn save_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.saving || self.calendar_read_only(editor.calendar_id))
+        {
+            return;
+        }
         let draft = match self.editor_draft(cx) {
             Ok(draft) => draft,
             Err(error) => {
@@ -675,20 +972,23 @@ impl CalendarWorkspace {
                 return;
             }
         };
+        let mut color_change = None;
         if let Some(editor) = &mut self.editor {
             editor.saving = true;
             editor.error = None;
+            color_change = editor.color_changed.then_some(editor.color);
         }
         let model = self.model.clone();
         let now = Utc::now().timestamp();
         let task = cx
             .background_executor()
-            .spawn(async move { model.save_event(&draft, now) });
-        cx.spawn(async move |this, cx| {
+            .spawn(async move { model.save_event_with_color(&draft, color_change, now) });
+        cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            this.update(cx, |this, cx| match result {
+            this.update_in(cx, |this, window, cx| match result {
                 Ok(_) => {
                     this.editor = None;
+                    window.focus(&this.focus, cx);
                     this.request_load(cx);
                 }
                 Err(error) => {
@@ -704,40 +1004,74 @@ impl CalendarWorkspace {
         .detach();
     }
 
-    fn delete_editor(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = &mut self.editor else {
-            return;
-        };
-        let (Some(event_id), Some(occurrence)) = (editor.event_id, editor.occurrence_start_utc)
+    pub fn display_timezone(&self) -> &str {
+        &self.local_timezone
+    }
+
+    /// Capture a follow-up from the saved occurrence, not unsaved edits in the event sheet.
+    fn follow_up_event(&mut self, cx: &mut Context<Self>) {
+        let Some((event_id, occurrence)) = self
+            .editor
+            .as_ref()
+            .and_then(|editor| Some((editor.event_id?, editor.occurrence_start_utc?)))
         else {
-            self.editor = None;
-            cx.notify();
             return;
         };
-        editor.saving = true;
-        let scope = editor.scope;
         let model = self.model.clone();
+        let zone = self.local_timezone.clone();
         let task = cx.background_executor().spawn(async move {
-            model.delete_event(event_id, occurrence, scope, Utc::now().timestamp())
+            model.capture_event_reminder(event_id, occurrence, &zone, Utc::now().timestamp())
         });
+        self.editor = None;
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| match result {
-                Ok(()) => {
-                    this.editor = None;
+                Ok((id, title, due)) => {
                     this.request_load(cx);
+                    cx.emit(CalendarRequest::QuickAdd(
+                        crate::quick_add::QuickAddContext {
+                            prefill: format!("{title} "),
+                            source_title: Some(title),
+                            existing_reminder: Some(id),
+                            due,
+                            event_id: Some(event_id),
+                            event_occurrence_start: Some(occurrence),
+                            link_label: Some("Follow-up · saved to Inbox".into()),
+                            ..Default::default()
+                        },
+                    ));
                 }
                 Err(error) => {
-                    if let Some(editor) = &mut this.editor {
-                        editor.saving = false;
-                        editor.error = Some(format!("Could not delete: {error:#}"));
-                    }
+                    this.notice = Some(format!("{error:#}"));
                     cx.notify();
                 }
             })
             .ok();
         })
         .detach();
+    }
+
+    fn calendar_read_only(&self, id: i64) -> bool {
+        self.load
+            .as_ref()
+            .and_then(|load| load.calendars.iter().find(|calendar| calendar.id == id))
+            .is_some_and(|calendar| calendar.read_only)
+    }
+
+    fn delete_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = &self.editor else { return };
+        let (Some(event_id), Some(occurrence)) = (editor.event_id, editor.occurrence_start_utc)
+        else {
+            return;
+        };
+        if editor.saving || self.calendar_read_only(editor.calendar_id) {
+            return;
+        }
+        let scope = editor.scope;
+        let title = editor.title.read(cx).value().to_string();
+        self.editor = None;
+        window.focus(&self.focus, cx);
+        self.queue_event_delete(event_id, occurrence, scope, title, cx);
     }
 
     fn add_attendee(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -763,67 +1097,6 @@ impl CalendarWorkspace {
         cx.notify();
     }
 
-    fn begin_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.task_input.is_none() {
-            self.task_input =
-                Some(cx.new(|cx| InputState::new(window, cx).placeholder("New task")));
-        }
-        cx.notify();
-    }
-
-    fn commit_task(&mut self, cx: &mut Context<Self>) {
-        let Some(input) = &self.task_input else {
-            return;
-        };
-        let title = input.read(cx).value().trim().to_string();
-        if title.is_empty() {
-            self.task_input = None;
-            cx.notify();
-            return;
-        }
-        let zone: Tz = self.local_timezone.parse().unwrap_or(chrono_tz::UTC);
-        let due = self
-            .focused
-            .to_naive()
-            .and_hms_opt(17, 0, 0)
-            .and_then(|value| zone.from_local_datetime(&value).earliest())
-            .map(|value| value.timestamp());
-        let model = self.model.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { model.create_task(&title, due, Utc::now().timestamp()) });
-        self.task_input = None;
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            this.update(cx, |this, cx| {
-                if let Err(error) = result {
-                    log::warn!("could not create task: {error:#}");
-                }
-                this.request_load(cx);
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn toggle_task_done(&mut self, task_id: i64, done: bool, cx: &mut Context<Self>) {
-        let model = self.model.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { model.set_task_done(task_id, done) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            this.update(cx, |this, cx| {
-                if let Err(error) = result {
-                    log::warn!("could not update task: {error:#}");
-                }
-                this.request_load(cx);
-            })
-            .ok();
-        })
-        .detach();
-    }
-
     fn schedule_minute_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.minute_scheduled {
             return;
@@ -837,8 +1110,25 @@ impl CalendarWorkspace {
             cx.spawn(async move |this, cx| {
                 timer.await;
                 this.update(cx, |this, cx| {
+                    if this.prefs.timezone.is_none() {
+                        let zone = CalendarModel::local_timezone();
+                        if this.local_timezone != zone {
+                            this.local_timezone = zone;
+                            this.request_load(cx);
+                        }
+                    }
                     let (today, minute) = local_now(&this.local_timezone);
-                    this.today = today;
+                    if this.today != today {
+                        this.today = today;
+                        if matches!(
+                            this.reminders.list,
+                            Some(snail_core::store::ReminderList::Today(_))
+                        ) {
+                            this.reminders.list =
+                                Some(snail_core::store::ReminderList::Today(today.to_naive()));
+                        }
+                        this.load_reminders(cx);
+                    }
                     this.now_minute = minute;
                     this.minute_scheduled = false;
                     cx.notify();
@@ -896,21 +1186,12 @@ impl CalendarWorkspace {
             .as_ref()
             .map(|load| load.calendars.clone())
             .unwrap_or_default();
-        let tasks = self
-            .load
-            .as_ref()
-            .map(|load| load.tasks.clone())
-            .unwrap_or_default();
-        let task_input = self.task_input.clone();
-        div()
+        let column = div()
             .flex_none()
-            .w(px(SIDEBAR_WIDTH))
-            .h_full()
+            .w_full()
+            .min_h_full()
             .flex()
             .flex_col()
-            .bg(style::color(palette.colors.chrome))
-            .border_r_1()
-            .border_color(style::color(palette.colors.border_soft))
             .px_3()
             .py_3()
             .gap_3()
@@ -932,7 +1213,8 @@ impl CalendarWorkspace {
                 div()
                     .grid()
                     .grid_cols(7)
-                    .children(["S", "M", "T", "W", "T", "F", "S"].map(|day| {
+                    .children(snail_ui::calendar::week_days().map(|day| {
+                        let day = &weekday_name(day)[..1];
                         div()
                             .h(px(20.0))
                             .flex()
@@ -956,75 +1238,7 @@ impl CalendarWorkspace {
                         .child(style::text(notice, TextRole::SidebarCount, cx)),
                 )
             })
-            .child(
-                div()
-                    .mt_2()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(style::color(palette.colors.border_soft))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(style::text(
-                        "Tasks · local only",
-                        TextRole::WeekdayLabel,
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .id("task-add")
-                            .cursor_pointer()
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.begin_task(window, cx)),
-                            )
-                            .child("+"),
-                    ),
-            )
-            .children(tasks.iter().take(6).map(|task| {
-                let id = task.id;
-                let done = task.done;
-                let overdue = task.due_date.is_some_and(|date| date < self.today) && !done;
-                div()
-                    .id(("task", id as u64))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .cursor_pointer()
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.toggle_task_done(id, !done, cx)),
-                    )
-                    .child(if done { "✓" } else { "○" })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .when(overdue, |this| {
-                                this.text_color(style::color(palette.colors.danger))
-                            })
-                            .when(done, |this| this.opacity(0.55).line_through())
-                            .child(style::text(task.title.clone(), TextRole::EventNotes, cx)),
-                    )
-            }))
-            .when_some(task_input, |this, input| {
-                this.child(
-                    div()
-                        .flex()
-                        .gap_1()
-                        .child(div().flex_1().min_w_0().child(Input::new(&input)))
-                        .child(
-                            div()
-                                .id("task-save")
-                                .px_2()
-                                .flex()
-                                .items_center()
-                                .rounded(px(palette.radii.button))
-                                .bg(style::color(palette.colors.accent_fill))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| this.commit_task(cx)))
-                                .child(style::text("Add", TextRole::CalendarButtonLabelFilled, cx)),
-                        ),
-                )
-            })
+            .child(self.reminders_sidebar(cx))
             .child(div().flex_1())
             .when(self.loading, |this| {
                 this.child(style::text("Loading…", TextRole::SidebarCount, cx))
@@ -1033,7 +1247,18 @@ impl CalendarWorkspace {
                 self.local_timezone.clone(),
                 TextRole::SidebarCount,
                 cx,
-            ))
+            ));
+        // The reminders below the calendars can run past the window: the sidebar scrolls.
+        div()
+            .id("calendar-sidebar")
+            .overflow_y_scroll()
+            .flex_none()
+            .w(px(SIDEBAR_WIDTH))
+            .h_full()
+            .bg(style::color(palette.colors.chrome))
+            .border_r_1()
+            .border_color(style::sidebar_edge(palette))
+            .child(column)
             .into_any_element()
     }
 
@@ -1071,6 +1296,7 @@ impl CalendarWorkspace {
             CalendarView::ThreeDay => self.focused.to_naive().format("%b %-d").to_string(),
             CalendarView::Day => self.focused.to_naive().format("%A, %B %-d").to_string(),
             CalendarView::Agenda => "Agenda".into(),
+            CalendarView::Timeline => self.focused.to_naive().format("%A, %B %-d").to_string(),
         };
         div()
             .h(px(height))
@@ -1225,7 +1451,12 @@ impl CalendarWorkspace {
             .border_color(style::color(palette.colors.border_soft))
             .cursor_pointer()
             .hover(|this| this.bg(style::color(palette.colors.sunken)))
-            .on_click(cx.listener(|this, _, _, cx| this.go_today(cx)))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.go_today(cx);
+                if this.prefs.plan_my_day {
+                    this.open_day_plan(window, cx);
+                }
+            }))
             .child(style::text("Today", TextRole::ButtonLabel, cx))
             .into_any_element()
     }
@@ -1233,15 +1464,32 @@ impl CalendarWorkspace {
     fn month_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = style::palette(cx);
         let occurrences = self.occurrences();
+        let reminder_days = self.grid_reminders(self.prefs.reminders_in_month);
         let mut cells = div().grid().grid_cols(7).grid_rows(6).flex_1().min_h_0();
         for cell in month_grid(self.focused) {
-            let mut events: Vec<_> = occurrences
+            let events: Vec<_> = occurrences
                 .iter()
                 .filter(|event| event.rendered.local_date == cell.date)
                 .collect();
-            events.sort_by_key(|event| (event.rendered.local_start_minute, event.event_id));
-            let overflow = events.len().saturating_sub(3);
+            let reminders = reminder_days
+                .get(&cell.date)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let mut chips: Vec<(Option<u16>, AnyElement)> = Vec::new();
+            for event in events {
+                chips.push((
+                    (!event.rendered.all_day).then_some(event.rendered.local_start_minute),
+                    self.month_chip(event, cx),
+                ));
+            }
+            for (reminder, due) in reminders {
+                chips.push((due.minute, self.reminder_chip(reminder, due.minute, cx)));
+            }
+            chips.sort_by_key(|(time, _)| *time);
+            let overflow = chips.len().saturating_sub(3);
             let date = cell.date;
+            let week_number =
+                (self.prefs.week_numbers && cell.column == 0).then_some(cell.iso_week);
             cells = cells.child(
                 div()
                     .id(("month-cell", date_key(cell.date)))
@@ -1258,6 +1506,16 @@ impl CalendarWorkspace {
                     .on_click(cx.listener(move |this, _, _, cx| this.select_date(date, cx)))
                     .group("month-cell")
                     .relative()
+                    // C2.4: the ISO week number, in the first cell of each row.
+                    .when_some(week_number, |this, week| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .bottom(px(4.0))
+                                .right(px(6.0))
+                                .child(style::text(format!("W{week}"), TextRole::SidebarCount, cx)),
+                        )
+                    })
                     // E21.7: this day's mail, from a small envelope that appears on hover.
                     .when(crate::settings::mail_by_month(cx), |this| {
                         this.child(
@@ -1313,18 +1571,28 @@ impl CalendarWorkspace {
                                 cx,
                             )),
                     )
-                    .children(
-                        events
-                            .into_iter()
-                            .take(3)
-                            .map(|event| self.month_chip(event, cx)),
-                    )
+                    .children(chips.into_iter().take(3).map(|(_, chip)| chip))
                     .when(overflow > 0, |this| {
-                        this.child(style::text(
-                            format!("+{overflow} more"),
-                            TextRole::EventNotes,
-                            cx,
-                        ))
+                        this.child(
+                            div()
+                                .id(("month-more-items", date_key(date)))
+                                // Keep the route to the complete day visible in compact cells,
+                                // even when three chips already fill the space below the date.
+                                .absolute()
+                                .left(px(40.0))
+                                .top(px(12.0))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.set_view(CalendarView::Day, cx);
+                                    this.go_to_date(date, cx);
+                                }))
+                                .child(style::text(
+                                    format!("+{overflow} more"),
+                                    TextRole::SidebarCount,
+                                    cx,
+                                )),
+                        )
                     }),
             );
         }
@@ -1342,22 +1610,15 @@ impl CalendarWorkspace {
                     .border_b_1()
                     .border_color(style::color(palette.colors.border_soft))
                     .children(
-                        [
-                            "Sunday",
-                            "Monday",
-                            "Tuesday",
-                            "Wednesday",
-                            "Thursday",
-                            "Friday",
-                            "Saturday",
-                        ]
-                        .map(|day| {
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(style::text(day, TextRole::WeekdayLabel, cx))
-                        }),
+                        snail_ui::calendar::week_days()
+                            .map(weekday_name)
+                            .map(|day| {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(style::text(day, TextRole::WeekdayLabel, cx))
+                            }),
                     ),
             )
             .child(cells)
@@ -1365,6 +1626,15 @@ impl CalendarWorkspace {
     }
 
     fn month_chip(&self, event: &CalendarOccurrence, cx: &mut Context<Self>) -> AnyElement {
+        self.event_chip(event, TextRole::EventNotes, cx)
+    }
+
+    fn event_chip(
+        &self,
+        event: &CalendarOccurrence,
+        title_role: TextRole,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let palette = style::palette(cx);
         let event_id = event.event_id;
         let occurrence_start = event.occurrence_start_utc;
@@ -1377,7 +1647,11 @@ impl CalendarWorkspace {
             .items_center()
             .gap_1()
             .rounded(px(palette.radii.label))
-            .bg(calendar_tint(event.swatch, palette))
+            .bg(event_tint(event, palette))
+            .when(self.is_selected(event), |this| {
+                this.border_1()
+                    .border_color(style::color(palette.colors.accent))
+            })
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1387,9 +1661,12 @@ impl CalendarWorkspace {
                 div()
                     .size(px(6.0))
                     .rounded(px(3.0))
-                    .bg(calendar_color(event.swatch, palette)),
+                    .bg(event_accent(event, palette)),
             )
-            .child(style::text(event.title.clone(), TextRole::EventNotes, cx).truncate())
+            .child(style::text(event.title.clone(), title_role, cx).truncate())
+            .when(self.has_conflict(event), |this| {
+                this.child(self.conflict_dot(cx))
+            })
             .into_any_element()
     }
 
@@ -1408,7 +1685,7 @@ impl CalendarWorkspace {
             106.0
         };
         let start = if days == 7 {
-            self.focused.start_of_week_sunday()
+            self.focused.start_of_week()
         } else {
             self.focused
         };
@@ -1421,14 +1698,23 @@ impl CalendarWorkspace {
             .collect();
         let grid_height = pitch.pixels() * 24.0;
         if self.initial_scroll_pending {
-            let target = (self.now_minute.saturating_sub(60) as f32 / 60.0) * pitch.pixels();
+            // A found event (C2.2) rather than now.
+            let anchor = self.keys.scroll_to_minute.take().unwrap_or(self.now_minute);
+            let target = (anchor.saturating_sub(60) as f32 / 60.0) * pitch.pixels();
             self.time_scroll.set_offset(point(px(0.0), px(-target)));
             self.initial_scroll_pending = false;
         }
 
+        let reminder_days = self.grid_reminders(if days == 1 {
+            self.prefs.reminders_in_day
+        } else {
+            self.prefs.reminders_in_week
+        });
+        let gutter = self.gutter();
+        let second_zone = self.second_zone(start);
         let mut columns = div()
             .relative()
-            .ml(px(58.0))
+            .ml(px(gutter))
             .h(px(grid_height))
             .grid()
             .grid_cols(days as u16);
@@ -1439,14 +1725,25 @@ impl CalendarWorkspace {
                 .filter(|event| !event.rendered.all_day && event.rendered.local_date == date)
                 .cloned()
                 .collect();
-            let intervals: Vec<_> = day_events
+            let timed_reminders = reminder_days
+                .get(&date)
+                .into_iter()
+                .flatten()
+                .filter_map(|(item, due)| due.minute.map(|minute| (item, minute)))
+                .collect::<Vec<_>>();
+            let mut intervals: Vec<_> = day_events
                 .iter()
                 .map(|event| Interval {
-                    id: (event.event_id, event.occurrence_start_utc),
+                    id: GridAppointment::Event(event.event_id, event.occurrence_start_utc),
                     start: event.rendered.local_start_minute as i64,
                     end: end_minute(event) as i64,
                 })
                 .collect();
+            intervals.extend(timed_reminders.iter().map(|(item, minute)| Interval {
+                id: GridAppointment::Reminder(item.id),
+                start: i64::from(*minute),
+                end: i64::from(reminder_end_minute(item, *minute)),
+            }));
             let packed = pack_overlaps(&intervals);
             let mut column = div()
                 .id(("time-day", index))
@@ -1457,6 +1754,30 @@ impl CalendarWorkspace {
                 .when(date == self.today, |this| {
                     this.bg(style::color(palette.colors.accent_tint))
                 });
+            // C2.4: shade the hours outside working hours.
+            let (work_start, work_end) = (self.prefs.work_start, self.prefs.work_end.min(24 * 60));
+            if work_start < work_end {
+                let shade = style::color(palette.colors.sunken).opacity(0.7);
+                column = column
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(f32::from(work_start) / 60.0 * pitch.pixels()))
+                            .bg(shade),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(f32::from(work_end) / 60.0 * pitch.pixels()))
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .bg(shade),
+                    );
+            }
             for hour in 0..24 {
                 column = column.child(
                     div()
@@ -1507,10 +1828,9 @@ impl CalendarWorkspace {
                 );
             }
             for event in day_events {
-                let Some(slot) = packed
-                    .iter()
-                    .find(|slot| slot.id == (event.event_id, event.occurrence_start_utc))
-                else {
+                let Some(slot) = packed.iter().find(|slot| {
+                    slot.id == GridAppointment::Event(event.event_id, event.occurrence_start_utc)
+                }) else {
                     continue;
                 };
                 let rect = time_rect(
@@ -1530,6 +1850,29 @@ impl CalendarWorkspace {
                     pitch,
                     cx,
                 ));
+            }
+            for (item, minute) in timed_reminders {
+                if let Some(slot) = packed
+                    .iter()
+                    .find(|slot| slot.id == GridAppointment::Reminder(item.id))
+                {
+                    let rect = time_rect(
+                        i32::from(minute),
+                        i32::from(reminder_end_minute(item, minute)),
+                        0,
+                        pitch,
+                        2.0,
+                    );
+                    column = column.child(self.timed_reminder(
+                        item,
+                        minute,
+                        slot.left_fraction,
+                        slot.width_fraction,
+                        rect.top,
+                        rect.height,
+                        cx,
+                    ));
+                }
             }
             if date == self.today {
                 let top = now_line(self.now_minute, 0, pitch);
@@ -1594,9 +1937,9 @@ impl CalendarWorkspace {
                     let relative_y =
                         f32::from(event.event.position.y - event.bounds.top()) + scroll_y;
                     let target = (relative_y / drag_pitch.pixels() * 60.0) as i32;
-                    let available_width = (f32::from(event.bounds.size.width) - 58.0).max(1.0);
+                    let available_width = (f32::from(event.bounds.size.width) - gutter).max(1.0);
                     let relative_x = (f32::from(event.event.position.x - event.bounds.left())
-                        - 58.0)
+                        - gutter)
                         .clamp(0.0, available_width - 1.0);
                     this.drag_preview_day = Some(
                         (relative_x / (available_width / drag_days as f32))
@@ -1629,7 +1972,7 @@ impl CalendarWorkspace {
                         div()
                             .absolute()
                             .top(px(hour as f32 * pitch.pixels() - 7.0))
-                            .left_0()
+                            .left(px(gutter - GUTTER))
                             .w(px(52.0))
                             .flex()
                             .justify_end()
@@ -1640,6 +1983,20 @@ impl CalendarWorkspace {
                                 cx,
                             ))
                     }))
+                    .when_some(second_zone.as_ref(), |this, (_, _, hours)| {
+                        this.children(hours.iter().enumerate().map(|(hour, label)| {
+                            div()
+                                .absolute()
+                                .top(px(hour as f32 * pitch.pixels() - 7.0))
+                                .left_0()
+                                .w(px(SECOND_GUTTER))
+                                .flex()
+                                .justify_end()
+                                .pr_1()
+                                .opacity(0.6)
+                                .child(style::text(label.clone(), TextRole::HourGutter, cx))
+                        }))
+                    })
                     .child(columns)
                     .when(
                         pitch == GridPitch::ThreeDay && dates.contains(&self.today),
@@ -1649,7 +2006,7 @@ impl CalendarWorkspace {
                                 div()
                                     .absolute()
                                     .top(px(top - 10.0))
-                                    .left(px(5.0))
+                                    .left(px(gutter - GUTTER + 5.0))
                                     .w(px(48.0))
                                     .h(px(20.0))
                                     .flex()
@@ -1679,7 +2036,7 @@ impl CalendarWorkspace {
             .flex_col()
             .child(self.header(header_height, cx))
             .child(self.day_headers(&dates, cx))
-            .child(self.all_day_band(&dates, &all_day, cx))
+            .child(self.all_day_band(&dates, &all_day, &reminder_days, cx))
             .child(body);
 
         if days == 1 {
@@ -1696,10 +2053,40 @@ impl CalendarWorkspace {
 
     fn day_headers(&self, dates: &[CivilDate], cx: &mut Context<Self>) -> AnyElement {
         let palette = style::palette(cx);
+        let gutter = self.gutter();
+        let zones = dates.first().and_then(|date| self.second_zone(*date));
         div()
+            .relative()
             .h(px(52.0))
             .flex_none()
-            .pl(px(58.0))
+            .pl(px(gutter))
+            .when_some(zones, |this, (primary, second, _)| {
+                this.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .bottom(px(6.0))
+                        .w(px(gutter))
+                        .flex()
+                        .child(
+                            div()
+                                .w(px(SECOND_GUTTER))
+                                .flex()
+                                .justify_end()
+                                .pr_1()
+                                .opacity(0.6)
+                                .child(style::text(second, TextRole::HourGutter, cx)),
+                        )
+                        .child(
+                            div()
+                                .w(px(52.0))
+                                .flex()
+                                .justify_end()
+                                .pr_2()
+                                .child(style::text(primary, TextRole::HourGutter, cx)),
+                        ),
+                )
+            })
             .grid()
             .grid_cols(dates.len() as u16)
             .border_b_1()
@@ -1733,13 +2120,19 @@ impl CalendarWorkspace {
         &self,
         dates: &[CivilDate],
         events: &[CalendarOccurrence],
+        reminders: &ReminderDays<'_>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = style::palette(cx);
+        let show_reminders = dates.iter().any(|date| {
+            reminders
+                .get(date)
+                .is_some_and(|items| items.iter().any(|(_, due)| due.minute.is_none()))
+        });
         div()
-            .h(px(40.0))
+            .h(px(if show_reminders { 86.0 } else { 40.0 }))
             .flex_none()
-            .pl(px(58.0))
+            .pl(px(self.gutter()))
             .grid()
             .grid_cols(dates.len() as u16)
             .border_b_1()
@@ -1755,6 +2148,36 @@ impl CalendarWorkspace {
                             .filter(move |event| event.rendered.local_date == date)
                             .take(1)
                             .map(|event| self.month_chip(event, cx)),
+                    )
+                    .children(
+                        reminders
+                            .get(&date)
+                            .into_iter()
+                            .flatten()
+                            .filter(|(_, due)| due.minute.is_none())
+                            .take(2)
+                            .map(|(item, _)| self.reminder_chip(item, None, cx)),
+                    )
+                    .when(
+                        reminders.get(&date).is_some_and(|items| {
+                            items.iter().filter(|(_, due)| due.minute.is_none()).count() > 2
+                        }),
+                        |this| {
+                            this.child(
+                                div()
+                                    .id(("all-day-more-reminders", date_key(date)))
+                                    .cursor_pointer()
+                                    .px_1()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.show_day_reminders(date, window, cx)
+                                    }))
+                                    .child(style::text(
+                                        "More reminders…",
+                                        TextRole::SidebarCount,
+                                        cx,
+                                    )),
+                            )
+                        },
                     )
             }))
             .into_any_element()
@@ -1810,8 +2233,29 @@ impl CalendarWorkspace {
             .cursor_grab()
             .rounded(px(palette.radii.label))
             .border_l_2()
-            .border_color(calendar_color(event.swatch, palette))
-            .bg(calendar_tint(event.swatch, palette))
+            .border_color(event_accent(&event, palette))
+            .bg(event_tint(&event, palette))
+            .when(self.has_conflict(&event), |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top(px(3.0))
+                        .right(px(4.0))
+                        .size(px(7.0))
+                        .rounded(px(3.5))
+                        .bg(style::color(palette.colors.home)),
+                )
+            })
+            .when(self.is_selected(&event), |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(palette.radii.label))
+                        .border_2()
+                        .border_color(style::color(palette.colors.accent)),
+                )
+            })
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_existing_editor(event_id, occurrence_start, window, cx)
             }))
@@ -1895,16 +2339,10 @@ impl CalendarWorkspace {
             .take(4)
             .cloned()
             .collect();
-        let tasks = self
-            .load
-            .as_ref()
-            .map(|load| {
-                load.tasks
-                    .iter()
-                    .filter(|task| task.due_date == Some(self.focused))
-                    .cloned()
-                    .collect::<Vec<_>>()
-            })
+        let tasks = self.grid_reminders(self.prefs.reminders_in_day);
+        let tasks = tasks
+            .get(&self.focused)
+            .map(Vec::as_slice)
             .unwrap_or_default();
         div()
             .w(px(palette.metrics.rail_w))
@@ -1917,14 +2355,28 @@ impl CalendarWorkspace {
             .bg(style::color(palette.colors.card))
             .p_4()
             .gap_4()
-            .child(self.task_rail_section(&tasks, cx))
-            .child(self.rail_section("Reminders", &reminders, cx))
-            .child(self.rail_section("Repeats", &[], cx))
-            .child(div().flex_1())
+            .child(
+                div()
+                    .id("day-rail-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .when(self.prefs.reminders_in_day, |this| {
+                                this.child(self.task_rail_section(tasks, cx))
+                            })
+                            .child(self.rail_section("Events", &reminders, cx)),
+                    ),
+            )
             .child(
                 div()
                     .id("calendar-add-to-day")
                     .h(px(46.0))
+                    .flex_none()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1971,33 +2423,42 @@ impl CalendarWorkspace {
 
     fn task_rail_section(
         &self,
-        tasks: &[crate::calendar_model::CalendarTask],
+        reminders: &[(&Reminder, snail_core::reminders::Due)],
         cx: &mut Context<Self>,
     ) -> AnyElement {
         div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(style::text("Due today", TextRole::WeekdayLabel, cx))
-            .when(tasks.is_empty(), |this| {
+            .child(style::text("Reminders", TextRole::WeekdayLabel, cx))
+            .when(reminders.is_empty(), |this| {
                 this.child(style::text("Nothing here", TextRole::EventNotes, cx))
             })
-            .children(tasks.iter().map(|task| {
-                let id = task.id;
-                let done = task.done;
+            .children(reminders.iter().map(|(reminder, due)| {
+                let id = reminder.id;
+                let done = reminder.is_done();
                 div()
                     .id(("rail-task", id as u64))
                     .flex()
                     .gap_2()
                     .cursor_pointer()
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.toggle_task_done(id, !done, cx)),
-                    )
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_reminder(id, cx)))
                     .child(if done { "✓" } else { "○" })
+                    .when_some(due.minute, |this, minute| {
+                        this.child(style::text(
+                            format!("{:02}:{:02}", minute / 60, minute % 60),
+                            TextRole::EventTime,
+                            cx,
+                        ))
+                    })
                     .child(
                         div()
                             .when(done, |this| this.opacity(0.55).line_through())
-                            .child(style::text(task.title.clone(), TextRole::EventNotes, cx)),
+                            .child(style::text(
+                                reminder.title.clone(),
+                                TextRole::EventNotes,
+                                cx,
+                            )),
                     )
             }))
             .into_any_element()
@@ -2022,10 +2483,13 @@ impl CalendarWorkspace {
                 self.load
                     .as_ref()
                     .into_iter()
-                    .flat_map(|load| load.tasks.iter())
-                    .filter_map(|task| {
-                        task.due_date
-                            .map(|date| (date, 24 * 60 - 1, AgendaRowItem::Task(task.clone())))
+                    .flat_map(|load| load.reminders.iter())
+                    .filter_map(|reminder| {
+                        let due = reminder.due.as_ref()?;
+                        let date =
+                            CivilDate::new(due.date.year(), due.date.month(), due.date.day())?;
+                        let minute = due.minute.unwrap_or(24 * 60 - 1);
+                        Some((date, minute, AgendaRowItem::Task(reminder.clone())))
                     }),
             );
         }
@@ -2042,14 +2506,51 @@ impl CalendarWorkspace {
                 (date, first, item)
             })
             .collect();
+        if std::mem::take(&mut self.keys.scroll_to_agenda_selection)
+            && let Some(index) = rows.iter().position(|(_, _, item)| {
+                matches!(item, AgendaRowItem::Event(event) if self.is_selected(event))
+            })
+        {
+            self.agenda_scroll.scroll_to_item(index, ScrollStrategy::Nearest);
+        }
         let rows = Arc::new(rows);
         let row_count = rows.len();
         let list_rows = rows.clone();
+        let selected = self.keys.selected;
+        let workspace = cx.weak_entity();
+        let load = self.load.clone();
         let list = uniform_list("calendar-agenda", row_count, move |range, _, cx| {
             let palette = style::palette(cx);
             range
                 .map(|index| {
                     let (date, first, item) = &list_rows[index];
+                    let meeting = match item {
+                        AgendaRowItem::Event(event) => event.meeting.clone(),
+                        AgendaRowItem::Task(_) => None,
+                    };
+                    let event_key = match item {
+                        AgendaRowItem::Event(event) => {
+                            Some((event.event_id, event.occurrence_start_utc))
+                        }
+                        AgendaRowItem::Task(_) => None,
+                    };
+                    let conflict = match item {
+                        AgendaRowItem::Event(event)
+                            if !event.rendered.all_day && !event.declined =>
+                        {
+                            load.as_ref().is_some_and(|load| {
+                                load.occurrences.iter().any(|other| {
+                                    conflicts_with(
+                                        other,
+                                        event.occurrence_start_utc,
+                                        event.occurrence_end_utc,
+                                        Some(event.event_id),
+                                    )
+                                })
+                            })
+                        }
+                        _ => false,
+                    };
                     let (time, color, title, location, done) = match item {
                         AgendaRowItem::Event(event) => (
                             if event.rendered.all_day {
@@ -2057,26 +2558,43 @@ impl CalendarWorkspace {
                             } else {
                                 event.rendered.local_label.clone()
                             },
-                            calendar_color(event.swatch, palette),
+                            event_accent(event, palette),
                             event.title.clone(),
                             event.location.clone().unwrap_or_default(),
                             false,
                         ),
-                        AgendaRowItem::Task(task) => (
-                            "Task".into(),
+                        AgendaRowItem::Task(reminder) => (
+                            match reminder.due.as_ref().and_then(|due| due.minute) {
+                                Some(minute) => format!("{:02}:{:02}", minute / 60, minute % 60),
+                                None => "Reminder".into(),
+                            },
                             style::color(palette.colors.personal),
-                            task.title.clone(),
-                            task.notes.clone().unwrap_or_else(|| "Local only".into()),
-                            task.done,
+                            reminder.title.clone(),
+                            reminder.notes.clone().unwrap_or_default(),
+                            reminder.is_done(),
                         ),
                     };
                     div()
+                        .id(("agenda-row", index))
                         .h(px(AGENDA_ROW_HEIGHT))
                         .w_full()
                         .flex()
                         .items_center()
                         .when(index % 2 == 1, |this| {
                             this.bg(style::color(palette.colors.sunken))
+                        })
+                        .when(event_key.is_some() && event_key == selected, |this| {
+                            this.bg(style::color(palette.colors.accent_tint))
+                        })
+                        .when_some(event_key, |this, (id, start)| {
+                            let workspace = workspace.clone();
+                            this.cursor_pointer().on_click(move |_, window, cx| {
+                                workspace
+                                    .update(cx, |this, cx| {
+                                        this.open_existing_editor(id, start, window, cx)
+                                    })
+                                    .ok();
+                            })
                         })
                         .border_b_1()
                         .border_color(style::color(palette.colors.border_hairline))
@@ -2130,13 +2648,52 @@ impl CalendarWorkspace {
                                 .min_w_0()
                                 .px_3()
                                 .when(done, |this| this.opacity(0.55).line_through())
-                                .child(style::text(title, TextRole::EventTitle, cx)),
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(style::text(title, TextRole::EventTitle, cx).truncate())
+                                .when(conflict, |this| {
+                                    this.child(
+                                        div()
+                                            .size(px(6.0))
+                                            .flex_none()
+                                            .rounded(px(3.0))
+                                            .bg(style::color(palette.colors.danger)),
+                                    )
+                                }),
                         )
                         .child(div().w(px(180.0)).child(style::text(
                             location,
                             TextRole::EventNotes,
                             cx,
                         )))
+                        // C2.6: join from the list.
+                        .child(div().w(px(150.0)).pr_3().flex().justify_end().when_some(
+                            meeting,
+                            |this, meeting| {
+                                let url = meeting.url.clone();
+                                this.child(
+                                    div()
+                                        .id(("agenda-join", index))
+                                        .h(px(26.0))
+                                        .px_3()
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(palette.radii.button))
+                                        .bg(style::color(palette.colors.accent_fill))
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            cx.open_url(&url);
+                                        })
+                                        .child(style::text(
+                                            format!("Join {}", meeting.service),
+                                            TextRole::CalendarButtonLabelFilled,
+                                            cx,
+                                        )),
+                                )
+                            },
+                        ))
                 })
                 .collect::<Vec<_>>()
         })
@@ -2183,7 +2740,7 @@ impl CalendarWorkspace {
             .child(self.segment_button("agenda-events", "Events", !self.show_tasks, false, cx))
             .child(self.segment_button(
                 "agenda-events-tasks",
-                "Events + tasks",
+                "Events + reminders",
                 self.show_tasks,
                 true,
                 cx,
@@ -2218,6 +2775,11 @@ impl CalendarWorkspace {
     }
 
     fn editor_sheet(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let prose = if self.view == CalendarView::Timeline {
+            TextRole::TimelineBody
+        } else {
+            TextRole::EventNotes
+        };
         let editor = self.editor.as_ref()?;
         let palette = style::palette(cx);
         let calendar = self.load.as_ref().and_then(|load| {
@@ -2239,6 +2801,26 @@ impl CalendarWorkspace {
         let date = editor.date.clone();
         let start = editor.start.clone();
         let end = editor.end.clone();
+        let zone = editor.zone.clone();
+        let zone_value = zone.read(cx).value().trim().to_string();
+        // C2.5: the same times in the calendar's zone and the second zone, as you type.
+        let other_zones: Vec<String> = [
+            Some(self.local_timezone.clone()),
+            self.prefs.second_timezone.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|other| other.parse::<Tz>().is_ok() && *other != zone_value)
+        .fold(Vec::new(), |mut zones, other| {
+            if !zones.contains(&other) {
+                zones.push(other);
+            }
+            zones
+        });
+        let elsewhere = self
+            .editor_preview_draft(cx)
+            .map(|draft| times_elsewhere(draft.start_utc, draft.end_utc, &other_zones))
+            .unwrap_or_default();
         let location = editor.location.clone();
         let notes = editor.notes.clone();
         let repeat_end = editor.repeat_end.clone();
@@ -2252,7 +2834,33 @@ impl CalendarWorkspace {
         let repeat_days = editor.repeat_days;
         let reminders = editor.reminders.clone();
         let attendees = editor.attendees.clone();
+        let held_attendees = editor.held_attendees.clone();
         let error = editor.error.clone();
+        let event_color = editor.color;
+        let read_only = self.calendar_read_only(editor.calendar_id);
+        let meeting = editor
+            .meeting
+            .clone()
+            .or_else(|| snail_core::meeting::find(editor.location.read(cx).value().as_ref()))
+            .or_else(|| snail_core::meeting::find(editor.notes.read(cx).value().as_ref()));
+        // C2.9: what else is on at the same time. Never blocks saving.
+        let overlaps = self
+            .editor_preview_draft(cx)
+            .ok()
+            .filter(|draft| !draft.all_day)
+            .map(|draft| {
+                let events = if let Some(range) = self.editor_conflict_range(&draft) {
+                    editor
+                        .conflict_probe
+                        .as_ref()
+                        .filter(|(probe, _)| *probe == range)
+                        .map_or(&[][..], |(_, events)| events.as_slice())
+                } else {
+                    self.occurrences()
+                };
+                overlapping(events, draft.start_utc, draft.end_utc, editor.event_id)
+            })
+            .unwrap_or_default();
 
         let control = |child: AnyElement| {
             div()
@@ -2347,7 +2955,7 @@ impl CalendarWorkspace {
                             .w(px(72.0))
                             .flex_none(),
                     )
-                    .child(style::text("→", TextRole::EventNotes, cx))
+                    .child(style::text("→", prose, cx))
                     .child(
                         control(Input::new(&end).into_any_element())
                             .w(px(72.0))
@@ -2355,15 +2963,158 @@ impl CalendarWorkspace {
                     )
                 })
                 .child(div().flex_1())
-                .child(style::text("All day", TextRole::EventNotes, cx))
+                .child(style::text("All day", prose, cx))
                 .child(self.editor_toggle(
                     "event-all-day",
                     all_day,
-                    |editor| {
-                        editor.all_day = !editor.all_day;
+                    {
+                        let prefs = self.prefs.clone();
+                        move |editor| {
+                            editor.all_day = !editor.all_day;
+                            // A new event swaps to the other default alert (C2.4) unless the
+                            // user already changed them.
+                            if editor.event_id.is_none()
+                                && editor.reminders == prefs.default_alerts(!editor.all_day)
+                            {
+                                editor.reminders = prefs.default_alerts(editor.all_day);
+                            }
+                        }
                     },
                     cx,
                 ))
+                .into_any_element(),
+        );
+
+        let zone_row = (!all_day).then(|| {
+            row(
+                label("Time zone", cx).into_any_element(),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                control(Input::new(&zone).into_any_element())
+                                    .w(px(220.0))
+                                    .flex_none(),
+                            )
+                            .children(other_zones.iter().cloned().enumerate().map(
+                                |(index, other)| {
+                                    let zone = zone.clone();
+                                    div()
+                                        .id(("editor-zone", index))
+                                        .h(px(30.0))
+                                        .px_3()
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(15.0))
+                                        .border_1()
+                                        .border_color(style::color(palette.colors.border_soft))
+                                        .cursor_pointer()
+                                        .hover(|this| this.bg(style::color(palette.colors.sunken)))
+                                        .on_click(cx.listener({
+                                            let other = other.clone();
+                                            move |_this, _, window, cx| {
+                                                zone.update(cx, |input, cx| {
+                                                    input.set_value(other.clone(), window, cx)
+                                                });
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(style::text(
+                                            zone_city(&other),
+                                            TextRole::EventTime,
+                                            cx,
+                                        ))
+                                },
+                            )),
+                    )
+                    .children(
+                        elsewhere
+                            .into_iter()
+                            .map(|line| style::text(line, prose, cx)),
+                    )
+                    .into_any_element(),
+            )
+        });
+
+        let overlap_row = (!overlaps.is_empty()).then(|| {
+            let note = match overlaps.as_slice() {
+                [one] => format!("Overlaps {one}"),
+                [one, two] => format!("Overlaps {one} and {two}"),
+                [one, rest @ ..] => format!("Overlaps {one} and {} more", rest.len()),
+                [] => String::new(),
+            };
+            row(
+                label("", cx).into_any_element(),
+                div()
+                    .flex_1()
+                    .text_color(style::color(palette.colors.home))
+                    .child(style::text(note, prose, cx))
+                    .into_any_element(),
+            )
+        });
+
+        // C2.8: the event's own colour, or its calendar's.
+        let google_colors = self.load.as_ref().is_some_and(|load| {
+            load.calendars
+                .iter()
+                .any(|item| item.id == editor.calendar_id && item.google_colors)
+        });
+        let color_choices = if google_colors { 11..=21 } else { 0..=4 };
+        let color_row = row(
+            label("Colour", cx).into_any_element(),
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .gap_2()
+                .children(
+                    std::iter::once(None)
+                        .chain(color_choices.map(Some))
+                        .map(|choice| {
+                            let selected = event_color == choice;
+                            let swatch =
+                                choice.unwrap_or_else(|| self.swatch_of(editor.calendar_id));
+                            div()
+                                .id(("event-color", choice.map_or(9, usize::from)))
+                                .h(px(26.0))
+                                .px_2()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .rounded(px(13.0))
+                                .border_1()
+                                .border_color(style::color(if selected {
+                                    palette.colors.accent
+                                } else {
+                                    palette.colors.border_soft
+                                }))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(editor) = &mut this.editor {
+                                        editor.color = choice;
+                                        editor.color_changed = true;
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(
+                                    div()
+                                        .size(px(12.0))
+                                        .rounded(px(6.0))
+                                        .bg(swatch_color(swatch, palette)),
+                                )
+                                .when(choice.is_none(), |this| {
+                                    this.child(style::text("Calendar", TextRole::EventTime, cx))
+                                })
+                        }),
+                )
                 .into_any_element(),
         );
 
@@ -2444,7 +3195,7 @@ impl CalendarWorkspace {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(style::text("Ends", TextRole::EventNotes, cx))
+                                .child(style::text("Ends", prose, cx))
                                 .child(
                                     control(Input::new(&repeat_end).into_any_element())
                                         .w(px(130.0))
@@ -2533,103 +3284,144 @@ impl CalendarWorkspace {
                 .into_any_element(),
         );
 
-        let attendee_row =
-            row(
-                label("Attendees", cx).into_any_element(),
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .when(!attendees.is_empty(), |this| {
-                        this.children(attendees.iter().enumerate().map(|(index, item)| {
-                            let mut attendee_row = div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(style::text(
-                                    item.display_name
-                                        .clone()
-                                        .unwrap_or_else(|| item.email.clone()),
-                                    TextRole::EventNotes,
-                                    cx,
-                                ))
-                                .child(style::text(item.status.clone(), TextRole::EventTime, cx))
-                                .child(div().flex_1());
-                            if item.is_self && supports_scheduling {
-                                for (choice, (status, text)) in [
-                                    ("accepted", "Accept"),
-                                    ("tentative", "Maybe"),
-                                    ("declined", "Decline"),
-                                ]
-                                .into_iter()
-                                .enumerate()
-                                {
-                                    attendee_row = attendee_row.child(
-                                        div()
-                                            .id(("rsvp", index * 10 + choice))
-                                            .h(px(26.0))
-                                            .px_2()
-                                            .flex()
-                                            .items_center()
-                                            .rounded(px(palette.radii.button))
-                                            .border_1()
-                                            .border_color(style::color(palette.colors.border_soft))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(editor) = &mut this.editor
-                                                    && let Some(attendee) =
-                                                        editor.attendees.get_mut(index)
-                                                {
-                                                    attendee.status = status.into();
-                                                    cx.notify();
-                                                }
-                                            }))
-                                            .child(style::text(text, TextRole::ButtonLabel, cx)),
-                                    );
-                                }
+        let attendee_row = row(
+            label("Attendees", cx).into_any_element(),
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .when(!attendees.is_empty(), |this| {
+                    this.children(attendees.iter().enumerate().map(|(index, item)| {
+                        let mut attendee_row = div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(style::text(
+                                item.display_name
+                                    .clone()
+                                    .unwrap_or_else(|| item.email.clone()),
+                                prose,
+                                cx,
+                            ))
+                            .child(style::text(item.status.clone(), TextRole::EventTime, cx))
+                            .child(div().flex_1());
+                        if item.is_self && supports_scheduling {
+                            for (choice, (status, text)) in [
+                                ("accepted", "Accept"),
+                                ("tentative", "Maybe"),
+                                ("declined", "Decline"),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                attendee_row = attendee_row.child(
+                                    div()
+                                        .id(("rsvp", index * 10 + choice))
+                                        .h(px(26.0))
+                                        .px_2()
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(palette.radii.button))
+                                        .border_1()
+                                        .border_color(style::color(palette.colors.border_soft))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(editor) = &mut this.editor
+                                                && let Some(attendee) =
+                                                    editor.attendees.get_mut(index)
+                                            {
+                                                attendee.status = status.into();
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(style::text(text, TextRole::ButtonLabel, cx)),
+                                );
                             }
-                            attendee_row.child(
-                                div()
-                                    .id(("remove-attendee", index))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(editor) = &mut this.editor
-                                            && index < editor.attendees.len()
-                                        {
-                                            editor.attendees.remove(index);
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child("×"),
-                            )
-                        }))
-                    })
-                    .child(
+                        }
+                        attendee_row.child(
+                            div()
+                                .id(("remove-attendee", index))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(editor) = &mut this.editor
+                                        && index < editor.attendees.len()
+                                    {
+                                        editor.attendees.remove(index);
+                                        cx.notify();
+                                    }
+                                }))
+                                .child("×"),
+                        )
+                    }))
+                })
+                .when(!held_attendees.is_empty(), |this| {
+                    this.child(
                         div()
                             .flex()
+                            .items_center()
                             .gap_2()
-                            .child(control(Input::new(&attendee).into_any_element()))
+                            .child(style::text(
+                                format!(
+                                    "{} from the original not invited yet",
+                                    people_count(held_attendees.len())
+                                ),
+                                TextRole::EventTime,
+                                cx,
+                            ))
                             .child(
                                 div()
-                                    .id("add-attendee")
-                                    .h(px(34.0))
-                                    .px_3()
+                                    .id("invite-held")
+                                    .h(px(26.0))
+                                    .px_2()
                                     .flex()
                                     .items_center()
                                     .rounded(px(palette.radii.button))
                                     .border_1()
                                     .border_color(style::color(palette.colors.border_soft))
                                     .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.add_attendee(window, cx)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(editor) = &mut this.editor {
+                                            let held = std::mem::take(&mut editor.held_attendees);
+                                            editor.attendees.extend(held);
+                                            cx.notify();
+                                        }
                                     }))
-                                    .child(style::text("Add", TextRole::ButtonLabel, cx)),
+                                    .child(style::text(
+                                        "Invite them too",
+                                        TextRole::ButtonLabel,
+                                        cx,
+                                    )),
                             ),
                     )
-                    .into_any_element(),
-            );
+                })
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(control(Input::new(&attendee).into_any_element()))
+                        .child(
+                            div()
+                                .id("add-attendee")
+                                .h(px(34.0))
+                                .px_3()
+                                .flex()
+                                .items_center()
+                                .rounded(px(palette.radii.button))
+                                .border_1()
+                                .border_color(style::color(palette.colors.border_soft))
+                                .cursor_pointer()
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.add_attendee(window, cx)
+                                    }),
+                                )
+                                .child(style::text("Add", TextRole::ButtonLabel, cx)),
+                        ),
+                )
+                .into_any_element(),
+        );
 
         let location_row = row(
             label("Where", cx).into_any_element(),
@@ -2648,7 +3440,7 @@ impl CalendarWorkspace {
                 .child(
                     Textarea::new(&notes)
                         .size_full()
-                        .font_family(style::family_name(Family::Serif, cx))
+                        .font_family(style::family_name(snail_ui::text::spec(prose).family, cx))
                         .text_size(px(15.0))
                         .font_weight(FontWeight::NORMAL)
                         .line_height(px(25.5)),
@@ -2754,7 +3546,10 @@ impl CalendarWorkspace {
                                 .flex_col()
                                 .gap_4()
                                 .child(calendar_row)
+                                .child(color_row)
                                 .child(when_row)
+                                .when_some(overlap_row, |this, row| this.child(row))
+                                .when_some(zone_row, |this, row| this.child(row))
                                 .child(repeats)
                                 .child(reminder_row)
                                 .child(attendee_row)
@@ -2765,7 +3560,7 @@ impl CalendarWorkspace {
                                     this.child(
                                         div()
                                             .text_color(style::color(palette.colors.danger))
-                                            .child(style::text(error, TextRole::EventNotes, cx)),
+                                            .child(style::text(error, prose, cx)),
                                     )
                                 }),
                         )
@@ -2779,20 +3574,55 @@ impl CalendarWorkspace {
                                 .border_t_1()
                                 .border_color(style::color(palette.colors.border_soft))
                                 .bg(style::color(palette.colors.chrome))
-                                .when(editor.event_id.is_some(), |this| {
+                                .when(editor.event_id.is_some() && !read_only, |this| {
                                     this.child(
                                         div()
                                             .id("event-delete")
                                             .cursor_pointer()
                                             .text_color(style::color(palette.colors.danger))
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.delete_editor(cx)
-                                                }),
-                                            )
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.delete_editor(window, cx)
+                                            }))
                                             .child(style::text(
                                                 "Delete",
                                                 TextRole::ButtonLabel,
+                                                cx,
+                                            )),
+                                    )
+                                })
+                                .when(editor.event_id.is_some(), |this| {
+                                    this.child(
+                                        div()
+                                            .id("event-follow-up")
+                                            .ml_3()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.follow_up_event(cx)
+                                            }))
+                                            .child(style::text(
+                                                "Add a follow-up",
+                                                TextRole::ButtonLabel,
+                                                cx,
+                                            )),
+                                    )
+                                })
+                                .when_some(meeting, |this, meeting| {
+                                    let url = meeting.url.clone();
+                                    this.child(
+                                        div()
+                                            .id("event-join")
+                                            .ml_3()
+                                            .h(px(30.0))
+                                            .px_3()
+                                            .flex()
+                                            .items_center()
+                                            .rounded(px(palette.radii.button))
+                                            .bg(style::color(palette.colors.accent_fill))
+                                            .cursor_pointer()
+                                            .on_click(move |_, _, cx| cx.open_url(&url))
+                                            .child(style::text(
+                                                format!("Join {}", meeting.service),
+                                                TextRole::CalendarButtonLabelFilled,
                                                 cx,
                                             )),
                                     )
@@ -2809,39 +3639,46 @@ impl CalendarWorkspace {
                                         .border_1()
                                         .border_color(style::color(palette.colors.border_soft))
                                         .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                        .on_click(cx.listener(|this, _, window, cx| {
                                             this.editor = None;
+                                            window.focus(&this.focus, cx);
                                             cx.notify();
                                         }))
-                                        .child(style::text("Cancel", TextRole::ButtonLabel, cx)),
-                                )
-                                .child(
-                                    div()
-                                        .id("event-save")
-                                        .h(px(34.0))
-                                        .px_4()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .rounded(px(palette.radii.button))
-                                        .bg(style::color(palette.colors.accent_fill))
-                                        .cursor_pointer()
-                                        .when(!saving, |this| {
-                                            this.on_click(
-                                                cx.listener(|this, _, _, cx| this.save_editor(cx)),
-                                            )
-                                        })
                                         .child(style::text(
-                                            if saving { "Saving…" } else { "Save event" },
-                                            TextRole::CalendarButtonLabelFilled,
-                                            cx,
-                                        ))
-                                        .child(style::text(
-                                            "⌘↵",
-                                            TextRole::CalendarButtonLabelFilled,
+                                            if read_only { "Close" } else { "Cancel" },
+                                            TextRole::ButtonLabel,
                                             cx,
                                         )),
-                                ),
+                                )
+                                .when(!read_only, |this| {
+                                    this.child(
+                                        div()
+                                            .id("event-save")
+                                            .h(px(34.0))
+                                            .px_4()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .rounded(px(palette.radii.button))
+                                            .bg(style::color(palette.colors.accent_fill))
+                                            .cursor_pointer()
+                                            .when(!saving, |this| {
+                                                this.on_click(cx.listener(|this, _, window, cx| {
+                                                    this.save_editor(window, cx)
+                                                }))
+                                            })
+                                            .child(style::text(
+                                                if saving { "Saving…" } else { "Save event" },
+                                                TextRole::CalendarButtonLabelFilled,
+                                                cx,
+                                            ))
+                                            .child(style::text(
+                                                "⌘↵",
+                                                TextRole::CalendarButtonLabelFilled,
+                                                cx,
+                                            )),
+                                    )
+                                }),
                         ),
                 )
                 .into_any_element(),
@@ -2874,6 +3711,7 @@ impl CalendarWorkspace {
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(editor) = &mut this.editor {
                     change(editor);
+                    this.refresh_editor_conflicts(cx);
                     cx.notify();
                 }
             }))
@@ -2884,6 +3722,32 @@ impl CalendarWorkspace {
                     .bg(style::color(palette.colors.card)),
             )
             .into_any_element()
+    }
+
+    /// A small marker on an event that overlaps another accepted event (C2.9).
+    fn has_conflict(&self, event: &CalendarOccurrence) -> bool {
+        !event.rendered.all_day
+            && !event.declined
+            && self.occurrences().iter().any(|other| {
+                conflicts_with(
+                    other,
+                    event.occurrence_start_utc,
+                    event.occurrence_end_utc,
+                    Some(event.event_id),
+                )
+            })
+    }
+
+    fn conflict_dot(&self, cx: &App) -> impl IntoElement {
+        div()
+            .size(px(6.0))
+            .flex_none()
+            .rounded(px(3.0))
+            .bg(style::color(style::palette(cx).colors.danger))
+    }
+
+    fn is_selected(&self, event: &CalendarOccurrence) -> bool {
+        self.keys.selected == Some((event.event_id, event.occurrence_start_utc))
     }
 
     fn occurrences(&self) -> &[CalendarOccurrence] {
@@ -2899,29 +3763,47 @@ impl Render for CalendarWorkspace {
         self.schedule_minute_tick(window, cx);
         let palette = style::palette(cx);
         let main = match self.view {
+            _ if self.reminders_open() => self.reminders_main(cx),
             CalendarView::Month => self.month_view(cx),
             CalendarView::Week => self.time_grid_view(7, GridPitch::Week, cx),
             CalendarView::ThreeDay => self.time_grid_view(3, GridPitch::ThreeDay, cx),
             CalendarView::Day => self.time_grid_view(1, GridPitch::Day, cx),
             CalendarView::Agenda => self.agenda_view(cx),
+            CalendarView::Timeline => self.timeline_view(cx),
         };
         let editor = self.editor_sheet(cx);
         let sheet = self.manage_sheet(cx);
+        let reminder_sheet = self.reminder_sheet(cx);
+        let timeline_sheet = self.timeline_sheet(cx);
+        let toast = self.reminder_toast(cx);
+        let event_toast = self.event_toast(cx);
+        let prompt = self.key_prompt(cx);
+        let cheat_sheet = self.cheat_sheet(cx);
         div()
             .relative()
             .size_full()
             .flex()
-            .bg(style::color(palette.colors.canvas))
-            .key_context(if self.editor.is_some() {
+            .bg(style::ground(palette, palette.colors.canvas))
+            .key_context(if self.has_editor() {
                 "Calendar Editor"
             } else {
                 "Calendar"
             })
             .track_focus(&self.focus)
             .child(self.sidebar(cx))
-            .child(div().flex_1().min_w_0().h_full().child(main))
+            .child(
+                style::content_panel(palette)
+                    .when(palette.panels, |panel| panel.flex().flex_col())
+                    .child(main),
+            )
             .when_some(editor, |this, editor| this.child(editor))
             .when_some(sheet, |this, sheet| this.child(sheet))
+            .when_some(reminder_sheet, |this, sheet| this.child(sheet))
+            .when_some(timeline_sheet, |this, sheet| this.child(sheet))
+            .when_some(toast, |this, toast| this.child(toast))
+            .when_some(event_toast, |this, toast| this.child(toast))
+            .when_some(prompt, |this, prompt| this.child(prompt))
+            .when_some(cheat_sheet, |this, sheet| this.child(sheet))
     }
 }
 
@@ -3088,4 +3970,224 @@ fn calendar_tint(swatch: u8, palette: &snail_ui::theme::Theme) -> Hsla {
         3 => palette.colors.birthdays_tint,
         _ => palette.colors.home_tint,
     })
+}
+
+/// Google Calendar's eleven event colours (the event palette, not calendar IDs).
+fn provider_color(choice: u8) -> Option<Hsla> {
+    const COLORS: [u32; 11] = [
+        0x7986cb, 0x33b679, 0x8e24aa, 0xe67c73, 0xf6bf26, 0xf4511e, 0x039be5, 0x616161, 0x3f51b5,
+        0x0b8043, 0xd50000,
+    ];
+    let index = choice.checked_sub(crate::calendar_model::GOOGLE_COLOR_BASE + 1)?;
+    COLORS
+        .get(usize::from(index))
+        .map(|&rgb_value| rgb(rgb_value).into())
+}
+
+fn swatch_color(choice: u8, palette: &snail_ui::theme::Theme) -> Hsla {
+    provider_color(choice).unwrap_or_else(|| calendar_color(choice, palette))
+}
+
+fn event_accent(event: &CalendarOccurrence, palette: &snail_ui::theme::Theme) -> Hsla {
+    swatch_color(event.event_color.unwrap_or(event.swatch), palette)
+}
+
+fn event_tint(event: &CalendarOccurrence, palette: &snail_ui::theme::Theme) -> Hsla {
+    let swatch = event.event_color.unwrap_or(event.swatch);
+    provider_color(swatch)
+        .map(|mut color| {
+            color.a = 0.16;
+            color
+        })
+        .unwrap_or_else(|| calendar_tint(swatch, palette))
+}
+
+/// The zone the calendar shows: the pinned one from settings, else the system's (C2.4).
+fn zone_setting(prefs: &crate::settings::CalendarSettings) -> String {
+    prefs
+        .timezone
+        .clone()
+        .filter(|zone| zone.parse::<Tz>().is_ok())
+        .unwrap_or_else(CalendarModel::local_timezone)
+}
+
+/// The second time zone beside the hour gutter (C2.5): its abbreviation on `date`, and for each
+/// hour of `date` in `primary`, the wall time in `second` then. `None` when `second` is unset,
+/// unknown, or the same zone.
+fn second_zone_hours(
+    primary: &str,
+    second: Option<&str>,
+    date: CivilDate,
+) -> Option<(String, String, Vec<String>)> {
+    let primary: Tz = primary.parse().ok()?;
+    let second: Tz = second?.parse().ok()?;
+    if primary == second {
+        return None;
+    }
+    let day = date.to_naive();
+    let instant = |hour: u32| {
+        let wall = day.and_hms_opt(hour, 0, 0)?;
+        primary
+            .from_local_datetime(&wall)
+            .earliest()
+            // A spring-forward gap: the hour after it exists.
+            .or_else(|| {
+                primary
+                    .from_local_datetime(&(wall + chrono::Duration::hours(1)))
+                    .earliest()
+            })
+    };
+    let noon = instant(12)?;
+    let hours = (0..24)
+        .map(|hour| {
+            instant(hour)
+                .map(|at| at.with_timezone(&second).format("%H:%M").to_string())
+                .unwrap_or_default()
+        })
+        .collect();
+    Some((
+        noon.format("%Z").to_string(),
+        noon.with_timezone(&second).format("%Z").to_string(),
+        hours,
+    ))
+}
+
+fn conflicts_with(other: &CalendarOccurrence, start: i64, end: i64, event_id: Option<i64>) -> bool {
+    !other.rendered.all_day
+        && other.accepted
+        && Some(other.event_id) != event_id
+        && other.occurrence_start_utc < end
+        && other.occurrence_end_utc > start
+}
+
+/// Titles of accepted timed events that overlap, excluding the event being edited.
+fn overlapping(
+    occurrences: &[CalendarOccurrence],
+    start: i64,
+    end: i64,
+    event_id: Option<i64>,
+) -> Vec<String> {
+    let mut titles: Vec<String> = Vec::new();
+    for other in occurrences {
+        if conflicts_with(other, start, end, event_id) && !titles.contains(&other.title) {
+            titles.push(other.title.clone());
+        }
+    }
+    titles
+}
+
+fn people_count(count: usize) -> String {
+    if count == 1 {
+        "1 person".into()
+    } else {
+        format!("{count} people")
+    }
+}
+
+/// The last part of a zone name, readable: `America/New_York` → `New York`.
+fn zone_city(zone: &str) -> String {
+    zone.rsplit('/').next().unwrap_or(zone).replace('_', " ")
+}
+
+/// An event's times in other zones, one line each (C2.5): "04:00 → 05:00 EST · New York", with
+/// the weekday when the day differs from the event's own.
+fn times_elsewhere(start_utc: i64, end_utc: i64, zones: &[String]) -> Vec<String> {
+    let (Some(start), Some(end)) = (
+        Utc.timestamp_opt(start_utc, 0).single(),
+        Utc.timestamp_opt(end_utc, 0).single(),
+    ) else {
+        return Vec::new();
+    };
+    zones
+        .iter()
+        .filter_map(|zone| zone.parse::<Tz>().ok().map(|tz| (zone, tz)))
+        .map(|(zone, tz)| {
+            let (start, end) = (start.with_timezone(&tz), end.with_timezone(&tz));
+            let end_format = if end.date_naive() == start.date_naive() {
+                "%H:%M"
+            } else {
+                "%a %H:%M"
+            };
+            format!(
+                "{} → {} {} · {}",
+                start.format("%a %-d %b %H:%M"),
+                end.format(end_format),
+                start.format("%Z"),
+                zone_city(zone),
+            )
+        })
+        .collect()
+}
+
+/// The hour gutter is wider with a second time zone in it (C2.5).
+const GUTTER: f32 = 58.0;
+const SECOND_GUTTER: f32 = 50.0;
+
+fn weekday_name(day: chrono::Weekday) -> &'static str {
+    match day {
+        chrono::Weekday::Mon => "Monday",
+        chrono::Weekday::Tue => "Tuesday",
+        chrono::Weekday::Wed => "Wednesday",
+        chrono::Weekday::Thu => "Thursday",
+        chrono::Weekday::Fri => "Friday",
+        chrono::Weekday::Sat => "Saturday",
+        chrono::Weekday::Sun => "Sunday",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CivilDate, second_zone_hours, times_elsewhere, zone_city};
+
+    #[test]
+    fn the_editor_shows_times_in_other_zones() {
+        // 2026-12-04 14:00 → 15:00 UTC.
+        let start = 1_796_392_800;
+        let lines = times_elsewhere(
+            start,
+            start + 3600,
+            &["America/New_York".into(), "Asia/Tokyo".into()],
+        );
+        assert_eq!(
+            lines,
+            [
+                "Fri 4 Dec 09:00 → 10:00 EST · New York",
+                "Fri 4 Dec 23:00 → Sat 00:00 JST · Tokyo",
+            ]
+        );
+        assert_eq!(zone_city("America/Argentina/Buenos_Aires"), "Buenos Aires");
+    }
+
+    #[test]
+    fn a_second_zone_labels_each_hour() {
+        let date = CivilDate {
+            year: 2026,
+            month: 12,
+            day: 4,
+        };
+        let (primary, second, hours) =
+            second_zone_hours("Europe/London", Some("America/New_York"), date).unwrap();
+        assert_eq!((primary.as_str(), second.as_str()), ("GMT", "EST"));
+        assert_eq!(hours[9], "04:00");
+        assert_eq!(hours[0], "19:00");
+        let (_, _, india) = second_zone_hours("Europe/London", Some("Asia/Kolkata"), date).unwrap();
+        assert_eq!(india[9], "14:30");
+        assert!(second_zone_hours("Europe/London", Some("Europe/London"), date).is_none());
+        assert!(second_zone_hours("Europe/London", Some("Mars/Base"), date).is_none());
+        assert!(second_zone_hours("Europe/London", None, date).is_none());
+    }
+
+    #[test]
+    fn the_spring_gap_still_gets_a_label() {
+        let date = CivilDate {
+            year: 2026,
+            month: 3,
+            day: 29,
+        };
+        let (_, _, hours) = second_zone_hours("Europe/London", Some("UTC"), date).unwrap();
+        assert_eq!(hours[0], "00:00");
+        assert_eq!(hours[1], "01:00");
+        assert_eq!(hours[2], "01:00");
+        assert_eq!(hours[13], "12:00");
+    }
 }

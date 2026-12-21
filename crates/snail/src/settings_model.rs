@@ -16,7 +16,7 @@ use snail_services::auth::AccountStore;
 use snail_services::secrets::KeyringStore;
 use snail_services::sync::RepairReport;
 
-use crate::mail_model::MailModel;
+use crate::mail_model::{ContactAccess, ContactSyncState, MailModel};
 
 #[derive(Clone)]
 pub struct SettingsModel {
@@ -33,6 +33,7 @@ pub struct SettingsCollection {
     pub name: String,
     pub color: Option<String>,
     pub enabled: bool,
+    pub mail_notifications: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +60,8 @@ pub struct SettingsAccount {
     pub last_sync: Option<i64>,
     pub collections: Vec<SettingsCollection>,
     pub identities: Vec<SettingsIdentity>,
+    pub contacts: ContactSyncState,
+    pub mail_notifications: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -125,6 +128,23 @@ impl SettingsModel {
         }
     }
 
+    pub fn system_search_folder(&self) -> Result<Option<PathBuf>> {
+        snail_services::system_search::folder(&self.store)
+    }
+
+    pub fn enable_system_search(&self, directory: &Path) -> Result<(Option<PathBuf>, usize)> {
+        let count = snail_services::system_search::enable(&self.store, directory)?;
+        Ok((self.system_search_folder()?, count))
+    }
+
+    pub fn disable_system_search(&self) -> Result<()> {
+        snail_services::system_search::disable(&self.store)
+    }
+
+    pub fn refresh_system_search(&self) -> Result<Option<usize>> {
+        snail_services::system_search::refresh(&self.store)
+    }
+
     pub fn accounts(&self) -> Result<Vec<SettingsAccount>> {
         let mailboxes = self.store.mailboxes()?;
         self.store
@@ -133,6 +153,10 @@ impl SettingsModel {
             .filter(|account| account.kind != "local")
             .map(|account| {
                 let mut collections = Vec::new();
+                let mail_notifications =
+                    snail_core::store::notification_account_kind(&account.kind)
+                        .then(|| self.store.account_notifications(account.id))
+                        .transpose()?;
                 for mailbox in mailboxes
                     .iter()
                     .filter(|mailbox| mailbox.account_id == account.id)
@@ -143,6 +167,10 @@ impl SettingsModel {
                         name: mailbox.name.clone(),
                         color: None,
                         enabled: self.store.mailbox_sync_enabled(mailbox.id)?,
+                        mail_notifications: (mail_notifications.is_some()
+                            && snail_core::store::notification_mailbox_kind(&mailbox.kind))
+                        .then(|| self.store.mailbox_notifications(mailbox.id))
+                        .transpose()?,
                     });
                 }
                 for calendar in self.store.calendars_for_account(account.id)? {
@@ -156,6 +184,7 @@ impl SettingsModel {
                             .unwrap_or_else(|| "Calendar".into()),
                         color: calendar.info.color.clone(),
                         enabled: calendar.visible,
+                        mail_notifications: None,
                     });
                 }
                 let mut identity_rows = self.store.identities(account.id)?;
@@ -195,9 +224,62 @@ impl SettingsModel {
                     last_sync,
                     collections,
                     identities,
+                    contacts: self.store.contact_sync_state(account.id)?,
+                    mail_notifications,
                 })
             })
             .collect()
+    }
+
+    pub fn refresh_contacts(
+        &self,
+        id: i64,
+        access: Option<ContactAccess>,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<()> {
+        let row = self
+            .store
+            .accounts()?
+            .into_iter()
+            .find(|row| row.id == id)
+            .context("That mail account is no longer connected.")?;
+        if let Some(access) = access {
+            snail_services::contacts::grant_google_contacts(&self.accounts, &row, access, cancel)?;
+        }
+        snail_services::contacts::sync_account(
+            &self.accounts,
+            &row,
+            chrono::Utc::now().timestamp(),
+            true,
+        )
+        .map(|_| ())
+    }
+
+    pub fn contact_states(&self) -> Result<Vec<(i64, ContactSyncState)>> {
+        self.store
+            .accounts()?
+            .into_iter()
+            .filter(|row| matches!(row.kind.as_str(), "gmail" | "icloud"))
+            .map(|row| {
+                self.store
+                    .contact_sync_state(row.id)
+                    .map(|state| (row.id, state))
+            })
+            .collect()
+    }
+
+    pub fn set_mail_notifications(
+        &self,
+        account: i64,
+        mailbox: Option<i64>,
+        enabled: bool,
+    ) -> Result<()> {
+        match mailbox {
+            Some(mailbox) => self
+                .store
+                .set_mailbox_notifications(account, mailbox, enabled),
+            None => self.store.set_account_notifications(account, enabled),
+        }
     }
 
     pub fn set_collection_enabled(
@@ -288,7 +370,10 @@ impl SettingsModel {
         let now = chrono::Utc::now().timestamp();
         let mut accounts = Vec::new();
         for account in self.store.accounts()? {
-            if matches!(account.kind.as_str(), "gmail" | "icloud") {
+            if matches!(
+                account.kind.as_str(),
+                "gmail" | "icloud" | "imap" | "microsoft"
+            ) {
                 accounts.push((
                     account.address.clone(),
                     self.store.storage_by_year(account.id)?,

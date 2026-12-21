@@ -60,7 +60,7 @@ fn leave_by(letter: &Newsletter) -> Option<Leave> {
 impl Shell {
     /// Find out whether the open message is a newsletter (R9.1), off the main thread.
     pub(super) fn load_newsletter(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.reading_id.filter(|_| crate::settings::feeds_enabled(cx)) else {
+        let Some(id) = self.reading_id else {
             self.newsletter = None;
             return;
         };
@@ -153,34 +153,32 @@ impl Shell {
     fn follow_newsletter_site(&mut self, candidate: Candidate, cx: &mut Context<Self>) {
         self.set_newsletter_stage(Stage::Working("Subscribing…"), cx);
         let model = self.newsletters.clone();
-        let task = cx.background_executor().spawn(async move {
-            model.subscribe(&candidate.url, candidate.title.clone(), None)
-        });
+        let task = cx
+            .background_executor()
+            .spawn(async move { model.subscribe(&candidate.url, candidate.title.clone(), None) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
-            this.update(cx, |this, cx| {
-                match result {
-                    Ok(_) => {
-                        this.feeds.update(cx, |feeds, cx| feeds.load_sources(cx));
-                        let can_leave = this
-                            .newsletter
-                            .as_ref()
-                            .is_some_and(|banner| leave_by(&banner.letter).is_some());
-                        this.set_newsletter_stage(
-                            if can_leave {
-                                Stage::ConfirmUnsubscribe
-                            } else {
-                                Stage::Done("Subscribed to its feed in Feeds.".into())
-                            },
-                            cx,
-                        );
-                    }
-                    Err(error) => {
-                        this.set_newsletter_stage(
-                            Stage::Done(format!("Couldn't subscribe: {error}")),
-                            cx,
-                        );
-                    }
+            this.update(cx, |this, cx| match result {
+                Ok(_) => {
+                    this.feeds.update(cx, |feeds, cx| feeds.load_sources(cx));
+                    let can_leave = this
+                        .newsletter
+                        .as_ref()
+                        .is_some_and(|banner| leave_by(&banner.letter).is_some());
+                    this.set_newsletter_stage(
+                        if can_leave {
+                            Stage::ConfirmUnsubscribe
+                        } else {
+                            Stage::Done("Subscribed to its feed in Feeds.".into())
+                        },
+                        cx,
+                    );
+                }
+                Err(error) => {
+                    this.set_newsletter_stage(
+                        Stage::Done(format!("Couldn't subscribe: {error}")),
+                        cx,
+                    );
                 }
             })
             .ok();
@@ -190,7 +188,12 @@ impl Shell {
 
     /// Leave the list the way it asks (D5.1): one-click POST, an email to send, or its page.
     fn unsubscribe_newsletter(&mut self, cx: &mut Context<Self>) {
-        let Some(letter) = self.newsletter.as_ref().map(|banner| banner.letter.clone()) else {
+        let Some((message_id, letter)) = self
+            .newsletter
+            .as_ref()
+            .filter(|banner| matches!(banner.stage, Stage::ConfirmUnsubscribe))
+            .map(|banner| (banner.message_id, banner.letter.clone()))
+        else {
             return;
         };
         match leave_by(&letter) {
@@ -203,6 +206,11 @@ impl Shell {
                 cx.spawn(async move |this, cx| {
                     let result = task.await;
                     this.update(cx, |this, cx| {
+                        if this.newsletter.as_ref().map(|banner| banner.message_id)
+                            != Some(message_id)
+                        {
+                            return;
+                        }
                         this.set_newsletter_stage(
                             Stage::Done(match result {
                                 Ok(()) => format!(
@@ -219,7 +227,8 @@ impl Shell {
                 .detach();
             }
             Some(Leave::Mail(target)) => {
-                if let Some(draft) = snail_core::newsletter::mailto_draft(&target) {
+                if let Some(mut draft) = snail_core::newsletter::mailto_draft(&target) {
+                    draft.from_addr = self.reply_sender(message_id);
                     crate::compose::open(self.mail.clone(), draft, cx);
                     self.set_newsletter_stage(
                         Stage::Done("Send the email in Compose to unsubscribe.".into()),
@@ -238,7 +247,12 @@ impl Shell {
         }
     }
 
-    fn open_newsletter_in_feeds(&mut self, feed_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_newsletter_in_feeds(
+        &mut self,
+        feed_id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.workspace = WorkspaceMode::Feeds;
         self.feeds.update(cx, |feeds, cx| {
             feeds.show_source(crate::feeds_view::Source::Feed(feed_id), window, cx)
@@ -258,6 +272,10 @@ impl Shell {
             .filter(|banner| Some(banner.message_id) == self.reading_id)?;
         let letter = &banner.letter;
         let leave = leave_by(letter);
+        let feeds = crate::settings::feeds_enabled(cx);
+        if !feeds && leave.is_none() {
+            return None;
+        }
         let button = |id: &'static str, label: SharedString, primary: bool| {
             div()
                 .id(id)
@@ -266,7 +284,9 @@ impl Shell {
                 .flex()
                 .items_center()
                 .rounded(px(palette.radii.button))
-                .when(primary, |this| this.bg(style::color(palette.colors.accent_fill)))
+                .when(primary, |this| {
+                    this.bg(style::color(palette.colors.accent_fill))
+                })
                 .when(!primary, |this| {
                     this.border_1()
                         .border_color(style::color(palette.colors.border_soft))
@@ -291,9 +311,10 @@ impl Shell {
         let (title, detail): (String, String) = match &banner.stage {
             Stage::Idle => (
                 format!("Newsletter · {}", letter.name),
-                match letter.feed_id {
-                    Some(_) => format!("{issues}. You read it in Feeds."),
-                    None => format!("{issues}. Read it in Feeds, next to your news."),
+                match (feeds, letter.feed_id) {
+                    (false, _) => issues.clone(),
+                    (true, Some(_)) => format!("{issues}. You read it in Feeds."),
+                    (true, None) => format!("{issues}. Read it in Feeds, next to your news."),
                 },
             ),
             Stage::Looking => (
@@ -330,20 +351,22 @@ impl Shell {
         let mut actions = div().flex().flex_wrap().gap_2();
         match &banner.stage {
             Stage::Idle | Stage::Done(_) => {
-                actions = match letter.feed_id {
-                    Some(feed_id) => actions.child(
-                        button("newsletter-open", "Open in Feeds".into(), true).on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                this.open_newsletter_in_feeds(feed_id, window, cx)
-                            }),
+                if feeds {
+                    actions = match letter.feed_id {
+                        Some(feed_id) => actions.child(
+                            button("newsletter-open", "Open in Feeds".into(), true).on_click(
+                                cx.listener(move |this, _, window, cx| {
+                                    this.open_newsletter_in_feeds(feed_id, window, cx)
+                                }),
+                            ),
                         ),
-                    ),
-                    None => actions.child(
-                        button("newsletter-read", "Read in Feeds".into(), true).on_click(
-                            cx.listener(|this, _, _, cx| this.read_newsletter_in_feeds(cx)),
+                        None => actions.child(
+                            button("newsletter-read", "Read in Feeds".into(), true).on_click(
+                                cx.listener(|this, _, _, cx| this.read_newsletter_in_feeds(cx)),
+                            ),
                         ),
-                    ),
-                };
+                    };
+                }
                 if leave.is_some() {
                     actions = actions.child(
                         button("newsletter-unsubscribe", "Unsubscribe".into(), false).on_click(
@@ -385,7 +408,9 @@ impl Shell {
                     )
                     .child(
                         button("newsletter-cancel", "Cancel".into(), false).on_click(
-                            cx.listener(|this, _, _, cx| this.set_newsletter_stage(Stage::Idle, cx)),
+                            cx.listener(|this, _, _, cx| {
+                                this.set_newsletter_stage(Stage::Idle, cx)
+                            }),
                         ),
                     );
             }
@@ -434,7 +459,10 @@ mod tests {
 
     fn letter(unsubscribe: &[&str], one_click: bool) -> Newsletter {
         Newsletter {
-            unsubscribe: unsubscribe.iter().map(|target| target.to_string()).collect(),
+            unsubscribe: unsubscribe
+                .iter()
+                .map(|target| target.to_string())
+                .collect(),
             one_click,
             ..Default::default()
         }
@@ -443,8 +471,14 @@ mod tests {
     #[test]
     fn one_click_first_then_email_then_the_web_page() {
         let both = ["mailto:u@list.test", "https://list.test/u"];
-        assert!(matches!(leave_by(&letter(&both, true)), Some(Leave::OneClick(_))));
-        assert!(matches!(leave_by(&letter(&both, false)), Some(Leave::Mail(_))));
+        assert!(matches!(
+            leave_by(&letter(&both, true)),
+            Some(Leave::OneClick(_))
+        ));
+        assert!(matches!(
+            leave_by(&letter(&both, false)),
+            Some(Leave::Mail(_))
+        ));
         assert!(matches!(
             leave_by(&letter(&["https://list.test/u"], false)),
             Some(Leave::Web(_))

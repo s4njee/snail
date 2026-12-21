@@ -24,7 +24,7 @@ So this is not a list of everything those two do. Each gap gets a verdict:
 installers, onboarding and crash reporting on that basis. Deploying it to others reverses that
 decision. D1 and D11 assume the reversal; if Snail stays personal, most of D1 drops to P2.
 
-**Snail today, in one paragraph.** Gmail (REST) and iCloud (IMAP/SMTP) accounts; local SQLite store
+**Snail when this backlog was written.** Gmail (REST) and iCloud (IMAP/SMTP) accounts; local SQLite store
 with a 30-day backfill; custom HTML renderer with remote images blocked per sender, tracking pixels
 stripped and a link-mismatch (phishing) check; threading, triage with undo, undo send, an offline
 outbox; full-text search; OpenPGP sign/encrypt/verify; a calendar with five views, editor,
@@ -39,30 +39,35 @@ macOS `.app` script and a Windows ZIP script; there is nothing for Linux.
 Apple Mail is the system mail app; Thunderbird ships signed installers, updates itself and offers
 to become the default mail client on first run.
 
-**Snail today:** an unsigned macOS bundle script, a Windows packaging script (E19, unfinished),
-nothing for Linux. No update mechanism. Not registered for `mailto:` links or `.eml` files, so
-clicking an email link elsewhere opens another client.
+**Status.** Desktop activation, the signed update client and distribution recipes are in the tree.
+See [Distributing Snail](docs/DISTRIBUTION.md) for the publishing and clean-machine checks.
 
 **Verdict: Adopt.**
 
-- [ ] **D1.1 — Signed builds.** macOS: Developer ID signing and notarization, shipped as a DMG.
-      Windows: a signed installer (Authenticode) as well as the ZIP. Linux: Flatpak first, with an
-      AppImage as the fallback, and a `.desktop` file and icon.
-- [ ] **D1.2 — Updates.** Check a signed release feed on launch and daily, show what changed, and
-      install on the next quit. macOS can use Sparkle's appcast format; Windows and Linux can reuse
-      the feed. Updates must never touch the store without its migration path (see D11.2).
-- [ ] **D1.3 — Default mail app.** Register for `mailto:` (Info.plist `CFBundleURLTypes`, the
-      Windows `mailto` protocol handler, `x-scheme-handler/mailto` in the `.desktop` file). Offer
-      to become the default once, from onboarding, never nagging. A `mailto:` URL opens Compose
-      with To, Cc, Subject and Body filled in (RFC 6068).
-- [ ] **D1.4 — Open `.eml` files.** Double-clicking a `.eml` in Finder, Explorer or a file manager
-      opens it in a reading window, without importing it into an account.
-- [ ] **D1.5 — Unread badge everywhere.** macOS has it. Add a Windows taskbar overlay icon, and on
-      Linux the launcher count (`com.canonical.Unity.LauncherEntry`), which GNOME and KDE both
-      honour.
+- [ ] **D1.1 — Signed builds.** The release scripts now cover a Developer ID-signed and notarized
+      macOS DMG, an Authenticode-signed Windows installer in addition to the ZIP, and Linux
+      Flatpak and AppImage packages. The first publisher-signed build and clean-machine install
+      are still outstanding. They require the publisher's keys and native release hosts.
+- [x] **D1.2 — Updates.** A build with a release key checks the signed feed on launch and daily.
+      Settings → Advanced shows authenticated release notes and can stage an installer for the
+      next quit. Direct macOS, Windows and AppImage packages support this path. Flatpak and the
+      portable Windows ZIP are updated by their normal distribution route. Installers replace
+      app files only. The next launch uses the normal store migrations. Feed signing, tampered
+      packages, and the Linux replacement helper have fixture coverage. A live signed release
+      and clean-machine update still need to be verified.
+- [x] **D1.3 — Default mail app.** Register for `mailto:` on macOS, Windows and Linux. First-run
+      account setup offers the choice once. A link opens an unsent draft with To, Cc, Subject and
+      Body using RFC 6068 decoding. Verified with the Linux desktop handler.
+- [x] **D1.4 — Open `.eml` files.** A file opens in a separate read-only message window without
+      importing it into an account. Verified through the Linux file association, including a
+      filename with spaces.
+- [x] **D1.5 — Unread badge everywhere.** Use the macOS Dock, a Windows taskbar overlay, or the
+      Unity LauncherEntry signal on Linux. Verified the Linux signal and cross-checked Windows
+      and macOS bindings. The badge is displayed where the OS or launcher supports it.
 
-**Done when** a fresh machine installs Snail without a security warning, Snail updates itself, and
-a `mailto:` link in a browser opens a filled-in Compose window.
+**Release gate still to verify:** a fresh machine installs the publisher-signed package without
+a security warning, Snail updates from a real release feed, and the OS opens a filled-in Compose
+window from a browser's `mailto:` link.
 
 ## D2 — Accounts beyond Gmail and iCloud · **P0 / P1**
 
@@ -70,73 +75,79 @@ Apple Mail and Thunderbird both take any IMAP account, Microsoft 365 / Outlook.c
 others, and both fill in server settings from the address. Thunderbird uses its ISPDB and
 `autoconfig` files; Apple Mail uses its own provider list.
 
-**Snail today:** only Gmail and iCloud. The E4 IMAP/SMTP engine is already generic (it is tested
-against Dovecot), so most of the work is setup and authentication, not sync.
+**Status.** First run and Settings now use the existing IMAP/SMTP sync engine for additional mail
+providers. See [Mail account setup](docs/MAIL_ACCOUNTS.md) for directions and release checks.
 
 **Verdict: Adopt** for generic IMAP and Microsoft; **Decline** for Exchange protocols.
 
-- [ ] **D2.1 — Any IMAP/SMTP account (P0).** Address and password, with settings discovered from
-      RFC 6186 SRV records (done for iCloud), then Mozilla's ISPDB and `autoconfig.<domain>`,
-      then a manual form. Folder mapping uses SPECIAL-USE flags, as iCloud does.
-- [ ] **D2.2 — Microsoft 365 and Outlook.com (P1).** OAuth2 with XOAUTH2 over IMAP and SMTP.
-      `mail-send` already speaks XOAUTH2; `async-imap` needs an `Authenticator`. Basic-auth app
-      passwords are being retired by Microsoft, so OAuth is the only lasting route.
-- [ ] **D2.3 — Fastmail, Yahoo, Proton Bridge (P1).** These are generic IMAP with app passwords,
-      plus one known-provider entry each so setup is one field.
-- [ ] **D2.4 — Account health in Settings (P1).** Last sync, last error and the connection in
-      plain words ("iCloud refused the password: create a new app-specific password"), with a
-      Reconnect button. Much of this exists; make it consistent across account kinds.
-- **Declined: Exchange EWS and ActiveSync.** Microsoft is moving clients to Graph and IMAP/OAuth,
-  and EWS is a large protocol for a shrinking audience.
+- [x] **D2.1 — Any IMAP/SMTP account (P0).** Secure SRV discovery, Mozilla ISPDB and HTTPS
+      autoconfig, with an editable manual form. Setup checks both IMAP and SMTP before saving.
+      Folder mapping prefers SPECIAL-USE flags and does not depend on English folder names.
+- [x] **D2.2 — Microsoft 365 and Outlook.com (P1).** Delegated IMAP/SMTP OAuth2 with browser
+      sign-in, PKCE, refresh-token storage and XOAUTH2. Use a registered Microsoft Entra desktop
+      client ID and a mailbox that allows both protocols. Live personal and work-account consent
+      and send/receive are still release checks.
+- [x] **D2.3 — Fastmail, Yahoo, Proton Bridge (P1).** Presets supply server names, ports and
+      TLS modes. Fastmail and Yahoo use their app passwords. Bridge uses its own password
+      and a one-time import of its public TLS certificate for the local connection.
+- [x] **D2.4 — Account health in Settings (P1).** Show per-account connection state, last
+      successful sync, and a plain-language failure. Reconnect updates credentials in place for
+      Gmail, iCloud, IMAP, Microsoft and calendar-only servers.
+
+**Verified locally.** Dovecot and a disposable SMTP server confirm that setup negotiates STARTTLS
+before authenticating, a wrong password is rejected, and reconnect retains the account
+and mailbox IDs. The hosted providers were not signed into as part of this check.
+
+- **Declined: Exchange EWS and ActiveSync.** Microsoft mail uses IMAP and SMTP with OAuth.
 
 ## D3 — Everyday mail actions · **P1**
 
 The things people do without thinking in Apple Mail and Thunderbird, and stop at in Snail.
 
-- [ ] **D3.1 — All Inboxes and Flagged (Adopt).** Apple Mail's *All Inboxes* and *Flagged*
-      mailboxes, and Thunderbird's unified folders. The sidebar lists each account's Inbox
-      separately today. These two are built-in views, not user-defined smart folders (see Declined).
-- [ ] **D3.2 — Drag and drop (Adopt).** Drag messages onto a mailbox to move them, drag an
-      attachment out to the desktop, and drag files into Compose to attach them.
-- [ ] **D3.3 — Select all and Mark all as read (Adopt).** For a mailbox and for search results,
-      with one undo.
-- [ ] **D3.4 — Open a message in its own window (Adopt).** Double-click, as in both clients, with
-      Reply, Forward and Archive in the window.
-- [ ] **D3.5 — Print and Save as PDF (Adopt).** From the reading pane, with the headers and the
-      rendered body; on macOS, through the system print panel.
-- [ ] **D3.6 — Forward as attachment, Redirect and Edit as new (Adopt).** Both clients have all
-      three. Redirect resends the original with `Resent-*` headers.
-- [ ] **D3.7 — View source (Adopt).** Raw headers and source (Thunderbird's Ctrl+U, Apple Mail's
-      *Raw Source*). Useful for diagnosing delivery problems and spam.
-- [ ] **D3.8 — Save as `.eml` (Adopt).** Save, or drag out, a message as an `.eml` file.
-- [ ] **D3.9 — Manage folders on the server (Adopt).** Create, rename, move and delete IMAP folders
-      and Gmail labels. Today Snail only discovers them.
-- [ ] **D3.10 — Quick filters and sort (Adapt).** Apple Mail's filter button and Thunderbird's quick
-      filter bar: one-click *Unread*, *Flagged*, *Has attachment*, ANDed with the current mailbox,
-      reusing E21's scope plumbing. Sort by date (default), sender or size. No column-picker list
-      view.
-- [ ] **D3.11 — Junk (Adopt).** *Move to Junk* / *Not Junk* actions, a visible Junk mailbox for
-      iCloud and IMAP, and Gmail's `SPAM` label pushed both ways. Snail does not filter spam
-      itself: the provider already does, and a local Bayesian filter is Thunderbird scope.
+**Status.** See [Everyday mail actions](docs/MAIL_ACTIONS.md) for shortcuts and platform details.
+
+- [x] **D3.1 — All Inboxes and Flagged.** Built-in views combine the matching mail across accounts.
+- [ ] **D3.2 — Drag and drop.** Moving messages between folders of the same account and dropping
+      files into Compose are implemented. Native drag-out is wired on macOS and Wayland. Windows
+      and X11 still need an outbound native drag backend. Explicit attachment saving works there.
+- [x] **D3.3 — Select all and Mark all as read.** Select the displayed rows or mark all locally
+      matching messages as read, including collapsed threads, with one undo.
+- [x] **D3.4 — Open a message in its own window.** Double-click a row to open Reply, Forward, and
+      Archive in a standalone reader.
+- [x] **D3.5 — Print and Save as PDF.** Export headers and the sanitized rendered body. Use the
+      macOS system print panel, Linux print portal, or the registered Windows PDF handler.
+- [x] **D3.6 — Forward as attachment, Redirect and Edit as new.** Redirect uses a separate SMTP
+      envelope and adds Resent headers. Gmail REST can forward a message as an attachment instead.
+- [x] **D3.7 — View source.** See raw headers and source, with text copy and the original bytes
+      available through .eml export.
+- [ ] **D3.8 — Save as .eml.** Saving writes the original bytes. Native .eml drag-out uses the
+      same backend as D3.2, so drag-out on X11 and Windows remains open.
+- [x] **D3.9 — Manage folders on the server.** Create, rename, move and delete IMAP folders and
+      Gmail labels. Verified the IMAP operations against Dovecot. Live Gmail still needs testing.
+- [x] **D3.10 — Quick filters and sort.** Unread, Flagged, and Has attachment combine with the
+      current mailbox and query. Sort by date, sender, or original message size.
+- [x] **D3.11 — Junk.** Move messages into and out of IMAP Junk and Gmail Spam. Spam classification
+      stays with the server.
 
 ## D4 — Compose · **P0 / P1**
 
-- [ ] **D4.1 — Spell check (P0, Adopt).** Both clients underline misspellings and suggest fixes;
+- [x] **D4.1 — Spell check (P0, Adopt).** Both clients underline misspellings and suggest fixes;
       Snail's editor has none. Use the platform checker where there is one (`NSSpellChecker` on
       macOS, the Windows spell-checking API) and Hunspell via Enchant on Linux, with the system's
       languages. Underline, suggestions on right-click, *Learn word*.
-- [ ] **D4.2 — Drafts on the server (P1, Adopt).** Drafts are local only today. Save them to
+- [x] **D4.2 — Drafts on the server (P1, Adopt).** Save drafts to
       Gmail's drafts API and to the IMAP Drafts folder, so a draft started on the phone is here and
       the other way round.
-- [ ] **D4.3 — Send Later (P1, Adapt).** Apple Mail has *Send Later*. Gmail's API has no scheduled
+- [x] **D4.3 — Send Later (P1, Adapt).** Apple Mail has *Send Later*. Gmail's API has no scheduled
       send, so Snail holds the message in its outbox until the time comes, and says plainly that
       it sends only while Snail is running.
-- [ ] **D4.4 — Attachment reminder (P1, Adopt).** Thunderbird warns when the text says "attached"
+- [x] **D4.4 — Attachment reminder (P1, Adopt).** Thunderbird warns when the text says "attached"
       but nothing is. Cheap, and saves a follow-up email.
-- [ ] **D4.5 — Quote the selection when replying (P1, Adopt).** Select text in a message, then
+- [x] **D4.5 — Quote the selection when replying (P1, Adopt).** Select text in a message, then
       press Reply, and only that text is quoted.
-- [ ] **D4.6 — Paste and drop images inline (P2, Adopt).** As inline `cid:` parts, with a size
+- [x] **D4.6 — Paste and drop images inline (P2, Adopt).** As inline `cid:` parts, with a size
       warning.
+- **Usage and platform notes:** [Compose](docs/COMPOSE.md).
 - **Declined: Mail Drop.** It is Apple's iCloud service for large attachments and is not available
   to third-party clients. Snail's 20 MB check (E4.20) gives the user the reason instead.
 - **Declined: stationery.** Templates are listed under "Ideas to revisit" instead.
@@ -149,21 +160,20 @@ manageable without writing rules.
 - [x] **D5.1 — Unsubscribe (Adopt).** Show Apple Mail's *Unsubscribe* banner when a message has
       `List-Unsubscribe`. Use RFC 8058 one-click POST where offered, else the `mailto:`, and only
       ever open a web link with confirmation.
-      *(Done with backlog-rss R9: the newsletter banner. One-click POSTs only to a public
+      *(Built with backlog-rss R9, and available with Feeds disabled. One-click POSTs only to a public
       `https:` address; `mailto:` opens a draft with the list's subject and body for you to send;
-      a web link opens only after you confirm. `http:` targets are ignored. Unit-tested, not yet
-      clicked through.)*
-- [ ] **D5.2 — Block sender (Adapt).** Apple Mail moves mail from blocked senders to Trash. Snail
-      keeps a local block list applied as mail arrives, and for Gmail can offer to create a
-      server filter so other devices agree.
-- [ ] **D5.3 — Mute thread (Adopt).** New replies in a muted thread arrive read and send no
+      a web link opens only after you confirm. `http:` targets are ignored.)*
+- [x] **D5.2 — Block sender (Adapt).** Snail puts matching mail in the local Blocked Mail view.
+      Gmail accounts can opt in to a separate server-side Trash filter for future matches.
+- [x] **D5.3 — Mute thread (Adopt).** New replies in a muted thread arrive read and send no
       notification.
-- [ ] **D5.4 — Remind Me (Adapt).** Apple Mail's *Remind Me* brings a message back to the top of the
+- [x] **D5.4 — Remind Me (Adapt).** Apple Mail's *Remind Me* brings a message back to the top of the
       Inbox at a chosen time. Gmail's API does not expose snoozing, so Snail does this locally: hide
       until the time, then resurface it unread. Other devices will not see the snooze, and Snail
       says so.
-- [ ] **D5.5 — Follow up (P2, Adapt).** Apple Mail suggests following up on sent mail that got no
+- [x] **D5.5 — Follow up (P2, Adapt).** Apple Mail suggests following up on sent mail that got no
       reply. This builds on E21's "waiting on" idea and should stay opt-in.
+- **Usage:** [Inbox hygiene](docs/INBOX_HYGIENE.md).
 - **Declined: rules and filters engine.** `plan.md` rules it out. D5.1–D5.3 cover what most people
   use rules for.
 - **Declined: VIPs.** Also ruled out by `plan.md`.
@@ -173,19 +183,21 @@ manageable without writing rules.
 **Snail today:** this is already a strength. Remote images are blocked per sender, tracking pixels
 are stripped, links whose text and target disagree raise a warning, and OpenPGP works.
 
-- [ ] **D6.1 — Show what was blocked (P1, Adapt).** Apple Mail's Mail Privacy Protection hides
+- [x] **D6.1 — Show what was blocked (P1, Adapt).** Apple Mail's Mail Privacy Protection hides
       your IP and loads remote content privately through Apple's relay. Snail has no relay and
       should not run one. Instead, when the user does load remote images, fetch them with no
       cookies or referrer, strip known tracking parameters from links, and show "2 trackers
       blocked" so the protection is visible.
-- [ ] **D6.2 — Show the real link (P1, Adopt).** Thunderbird shows a link's destination in a status
+- [x] **D6.2 — Show the real link (P1, Adopt).** Thunderbird shows a link's destination in a status
       line on hover. Do the same, alongside the existing mismatch warning.
-- [ ] **D6.3 — Sender authentication (P2, Adopt).** Read `Authentication-Results` (DKIM, SPF,
+- [x] **D6.3 — Sender authentication (P2, Adopt).** Read `Authentication-Results` (DKIM, SPF,
       DMARC) written by the receiving server, and mark a failing sender who claims to be a
-      well-known domain. Never claim "verified" from Snail's own checks.
-- [ ] **D6.4 — S/MIME (P2, Adapt).** Both clients support it, and some workplaces require it. If it
-      is added, do it the same way as OpenPGP: verify and decrypt first, then sign and encrypt.
-- [ ] **D6.5 — App lock (P2, Decline for now).** The operating system's account lock covers it.
+      well-known domain. In Snail, warnings are currently limited to Gmail's receiving trace.
+- [x] **D6.4 — S/MIME (P2, Adapt).** Verify and decrypt, then sign and encrypt. Certificates and
+      private keys imported into Snail are session-only.
+- [x] **D6.5 — App lock (P2, Declined).** The operating system's account lock covers it.
+
+See [Mail privacy and security](docs/MAIL_PRIVACY.md) for the behavior and its limits.
 
 ## D7 — Contacts · **P1**
 
@@ -194,16 +206,19 @@ Apple Mail uses the system Contacts app; Thunderbird has an address book with Ca
 **Snail today:** addresses are collected from mail for autocomplete; there is no address book and
 no sync.
 
-**Verdict: Adapt.** Sync contacts read-only for names, autocomplete and avatars; leave editing to
-the provider's own app.
+**Verdict: Adapt.** Snail syncs contacts for names, autocomplete and avatars. Existing contacts
+are edited in the provider's own app.
 
-- [ ] **D7.1 — Read-only sync.** Google People API for Gmail accounts and CardDAV for iCloud (the
-      same discovery as CalDAV), on the same cadence as the calendar.
-- [ ] **D7.2 — Sender card.** Clicking a sender shows the contact (name, other addresses, phone)
+- [x] **D7.1 — Read-only sync.** Google People API for Gmail accounts and CardDAV for iCloud (the
+      same discovery pattern as CalDAV), on the same cadence as the calendar. Google access is
+      opt-in and separate from mail sign-in.
+- [x] **D7.2 — Sender card.** Clicking a sender shows the contact (name, other addresses, phone)
       with *Copy address*, *New message* and, from E21, *Mail with this person*.
-- [ ] **D7.3 — Add to contacts.** Write back only this one action, for Google and iCloud.
+- [x] **D7.3 — Add to contacts.** Write back only this one action, for Google and iCloud.
 - **Declined: a full address book editor.** It is Thunderbird scope, and the providers' own apps
   do it better.
+
+See [Contacts setup and behavior](docs/CONTACTS.md).
 
 ## D8 — Search · **P1**
 
@@ -212,23 +227,27 @@ Thunderbird can search on the server; Apple Mail searches IMAP servers and Spotl
 **Snail today:** local full-text search over the 30-day window, plus E21's one-off Gmail listing
 for a single month.
 
-- [ ] **D8.1 — Search on the server (Adopt).** When local results run out, offer *Search Gmail* (the
+- [x] **D8.1 — Search on the server (Adopt).** When local results run out, offer *Search Gmail* (the
       `q=` syntax maps from Snail's) or *Search iCloud* (IMAP `SEARCH`), and show results as E21.4
       does: listed, not stored, opened on demand. This matters until E20 brings full history.
-- [ ] **D8.2 — Suggestions as you type (Adopt).** Apple Mail suggests people, subjects and
+- [x] **D8.2 — Suggestions as you type (Adopt).** Apple Mail suggests people, subjects and
       mailboxes while you type. Snail's palette already ranks candidates; reuse it.
-- [ ] **D8.3 — System search (P2, Adapt).** Spotlight on macOS and Windows Search, for subject and
-      sender only, so message bodies never leave the store.
+- [x] **D8.3 — System search (P2, Adapt).** Opt-in cards let Spotlight on macOS and Windows Search
+      index subject and sender only. Message bodies and attachments stay in Snail.
+
+See [Mail search](docs/MAIL_SEARCH.md) for setup and provider limits.
 
 ## D9 — Notifications · **P1**
 
-- [ ] **D9.1 — Actions (Adopt).** *Archive*, *Mark as read* and *Reply* in the notification, as Apple
+- [x] **D9.1 — Actions (Adopt).** *Archive*, *Mark as read* and *Reply* in the notification, as Apple
       Mail has. The macOS and Windows notification APIs support actions; Linux supports them through
       the freedesktop spec.
-- [ ] **D9.2 — Per-account and per-mailbox switches (Adopt).** For example, notify for the work
+- [x] **D9.2 — Per-account and per-mailbox switches (Adopt).** For example, notify for the work
       Inbox only.
-- [ ] **D9.3 — Quiet hours (P2, Adapt).** Respect the system's Focus / Do Not Disturb, and add
+- [x] **D9.3 — Quiet hours (P2, Adapt).** Respect the system's Focus / Do Not Disturb, and add
       nothing of Snail's own.
+
+See [New-mail notifications](docs/MAIL_NOTIFICATIONS.md) for defaults and platform behavior.
 
 ## D10 — Accessibility and international use · **P0**
 

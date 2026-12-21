@@ -303,6 +303,274 @@ pub const BLACKBIRD_LIGHT: Colors = Colors {
     syncing: [0x7f, 0x61, 0x1c, 0xff],
 };
 
+/// Xcalibur (E27): the **Dark** theme of xxplorer and the rest of the xcalibur suite, from the
+/// suite's shared kit (`xcalibur/crates/gui/blackbird/src/theme.rs`, `mkit_dark`). Each value names
+/// the kit token it comes from; `xcalibur_tokens` in the tests pins them.
+///
+/// Its shape is OpenCode's, as xxplorer paints it: a near-black window that the titlebar and
+/// sidebar sit on, the content in a rounded grey panel set into it ([`Theme::panels`]), neutral
+/// white-over-grey selections, and a blue accent: a strong fill for buttons and a pale blue for
+/// links and focus. [`xcalibur`] repaints it with one of the suite's accent swatches
+/// ([`ACCENT_PRESETS`]) and background tints ([`Tint`]).
+///
+/// The kit's borders are opaque greys; here they are white at the alpha that lands on the same
+/// grey over `canvas`, like the other themes' borders.
+pub const XCALIBUR: Colors = Colors {
+    desk: [0x08, 0x08, 0x08, 0xff],        // bg-canvas (the window)
+    chrome: [0x08, 0x08, 0x08, 0xff],      // bg-chrome, bg-sidebar (titlebar and sidebar)
+    sunken: [0x1b, 0x1b, 0x1b, 0xff],      // bg-row-alt
+    canvas: [0x16, 0x16, 0x16, 0xff],      // bg-app, bg-panel (the content panel)
+    card: [0x24, 0x24, 0x24, 0xff],        // bg-elevated
+    list_ground: [0x16, 0x16, 0x16, 0xff], // bg-app
+    page_ground: [0x16, 0x16, 0x16, 0xff], // bg-app: Settings sits in the panel too
+
+    ink: [0xfa, 0xfa, 0xfa, 0xff],       // text-primary
+    body_ink: [0xf2, 0xf2, 0xf2, 0xff],  // text-body
+    secondary: [0xdb, 0xdb, 0xdb, 0xff], // text-secondary
+    muted: [0xae, 0xae, 0xae, 0xff],     // text-muted, text-dim
+    soft: [0x96, 0x96, 0x96, 0xff],      // between text-dim and text-faint
+    faint: [0x80, 0x80, 0x80, 0xff],     // text-faint (4.58:1 on canvas)
+
+    accent: [0xa2, 0xbc, 0xff, 0xff],            // accent-text, focus (links, rings)
+    accent_hover: [0xbc, 0xcf, 0xfd, 0xff],      // accent-text, 30% towards text-primary
+    accent_tint: [0x2e, 0x2e, 0x2e, 0xff],       // white at 10% over bg-app (selected)
+    accent_tint_deep: [0x37, 0x37, 0x37, 0xff],  // white at 14% over bg-app
+    accent_text: [0xa2, 0xbc, 0xff, 0xff],       // accent-text
+    accent_fill: [0x3b, 0x5c, 0xf6, 0xff],       // accent
+    accent_fill_hover: [0x4f, 0x6c, 0xf7, 0xff], // accent, 10% towards white
+    on_accent: [0xff, 0xff, 0xff, 0xff],         // on-accent
+
+    border_hairline: [0xff, 0xff, 0xff, 15], // border-row (#242424)
+    border_soft: [0xff, 0xff, 0xff, 21],     // border-subtle (#292929)
+    border: [0xff, 0xff, 0xff, 25],          // border-default (#2d2d2d)
+    border_strong: [0xff, 0xff, 0xff, 51],   // border-strong (#454545)
+    search_fill: [0xff, 0xff, 0xff, 15],     // bg-control (#242424)
+
+    toggle_off: [0x3a, 0x3a, 0x3a, 0xff], // bg-control-selected
+    caret: [0x5c, 0x5c, 0x5c, 0xff],      // text-ghost
+    account_dot_secondary: [0x65, 0xd9, 0xeb, 0xff], // rate-up
+
+    classes: [0xf1, 0x74, 0x71, 0xff],   // status-error
+    personal: [0x76, 0x98, 0xfd, 0xff],  // progress-active
+    work: [0x6b, 0xd5, 0x86, 0xff],      // progress-complete
+    birthdays: [0x9e, 0x99, 0xf7, 0xff], // label-apps
+    home: [0xf2, 0xcf, 0x76, 0xff],      // status-warn
+    offline: [0x80, 0x80, 0x80, 0xff],   // text-faint
+    // The kit's chip tints are 12–14% of the label colour.
+    classes_tint: [0xf1, 0x74, 0x71, 36],
+    personal_tint: [0x76, 0x98, 0xfd, 36],
+    work_tint: [0x6b, 0xd5, 0x86, 36],
+    birthdays_tint: [0x9e, 0x99, 0xf7, 36],
+    home_tint: [0xf2, 0xcf, 0x76, 36],
+
+    danger: [0xf1, 0x74, 0x71, 0xff],  // status-error
+    ok: [0x6b, 0xd5, 0x86, 0xff],      // progress-complete
+    syncing: [0xf2, 0xcf, 0x76, 0xff], // status-warn
+};
+
+/// The accent swatches xxplorer's Settings › Appearance offers (`PRESETS` in its
+/// `settings_pane.rs`: macOS's set, tuned to read on light and dark grounds). Xcalibur's own blue
+/// is the choice before these.
+pub const ACCENT_PRESETS: [(&str, [u8; 3]); 8] = [
+    ("Blue", [0x34, 0x78, 0xf6]),
+    ("Purple", [0x9b, 0x59, 0xd0]),
+    ("Pink", [0xe0, 0x56, 0x9e]),
+    ("Red", [0xe5, 0x48, 0x4d]),
+    ("Orange", [0xf0, 0x8c, 0x2c]),
+    ("Yellow", [0xe7, 0xb4, 0x16]),
+    ("Green", [0x3f, 0xa9, 0x4f]),
+    ("Graphite", [0x8e, 0x8e, 0x93]),
+];
+
+/// The suite's background tints (xxplorer's Settings › Appearance › Background, `BackgroundTint`):
+/// the grounds taken much darker, and leaned by a hair toward a hue.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Tint {
+    /// The theme's own grounds, untouched.
+    #[default]
+    Theme,
+    Neutral,
+    Blue,
+    Violet,
+    Green,
+    Teal,
+    Red,
+    Brown,
+}
+
+impl Tint {
+    pub const ALL: [Tint; 8] = [
+        Tint::Theme,
+        Tint::Neutral,
+        Tint::Blue,
+        Tint::Violet,
+        Tint::Green,
+        Tint::Teal,
+        Tint::Red,
+        Tint::Brown,
+    ];
+
+    /// The value written in settings, the same as xxplorer's `config.toml`.
+    pub fn token(self) -> &'static str {
+        match self {
+            Tint::Theme => "theme",
+            Tint::Neutral => "neutral",
+            Tint::Blue => "blue",
+            Tint::Violet => "violet",
+            Tint::Green => "green",
+            Tint::Teal => "teal",
+            Tint::Red => "red",
+            Tint::Brown => "brown",
+        }
+    }
+
+    pub fn from_token(token: &str) -> Option<Tint> {
+        Self::ALL.into_iter().find(|tint| tint.token() == token)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tint::Theme => "Theme's own",
+            Tint::Neutral => "Neutral",
+            Tint::Blue => "Blue",
+            Tint::Violet => "Violet",
+            Tint::Green => "Green",
+            Tint::Teal => "Teal",
+            Tint::Red => "Red",
+            Tint::Brown => "Brown",
+        }
+    }
+
+    /// The hue leaned toward, in degrees; None for the theme's own and for neutral grey.
+    pub fn hue(self) -> Option<f32> {
+        match self {
+            Tint::Theme | Tint::Neutral => None,
+            Tint::Blue => Some(220.),
+            Tint::Violet => Some(265.),
+            Tint::Green => Some(145.),
+            Tint::Teal => Some(180.),
+            Tint::Red => Some(0.),
+            Tint::Brown => Some(28.),
+        }
+    }
+}
+
+/// How dark a tinted ground goes: this share of the theme's own brightness (xxplorer's
+/// `TINT_DEPTH`). Borders keep theirs, so panes still stand apart.
+const TINT_DEPTH: f32 = 0.45;
+/// How far a tint leans toward its hue: the leading channel at most this share above grey...
+const TINT_SHARE: f32 = 0.25;
+/// ...and never more than 2 levels of 255, so it is barely there.
+const TINT_MOST: f32 = 2. / 255.;
+
+/// A fully saturated, mid-lightness colour of `hue` degrees, as 0..=1 channels.
+fn pure_hue(hue: f32) -> [f32; 3] {
+    let h = hue.rem_euclid(360.) / 60.;
+    let x = 1. - (h % 2. - 1.).abs();
+    match h as u32 {
+        0 => [1., x, 0.],
+        1 => [x, 1., 0.],
+        2 => [0., 1., x],
+        3 => [0., x, 1.],
+        4 => [x, 0., 1.],
+        _ => [1., 0., x],
+    }
+}
+
+/// `color` at `depth` of its brightness, as plain grey (`hue` None) or leaned toward `hue` by a
+/// hair: xxplorer's `tinted`, on bytes.
+fn tinted(color: Color, hue: Option<f32>, depth: f32) -> Color {
+    let grey = (color[0] as f32 + color[1] as f32 + color[2] as f32) / 3. / 255. * depth;
+    let byte = |value: f32| (value.clamp(0., 1.) * 255.).round() as u8;
+    let Some(hue) = hue else {
+        return [byte(grey), byte(grey), byte(grey), color[3]];
+    };
+    let pure = pure_hue(hue);
+    let mean = (pure[0] + pure[1] + pure[2]) / 3.;
+    // A pure primary sits 2/3 above the mean: scaled so that one reaches the amount.
+    let amount = (TINT_SHARE * grey).min(TINT_MOST) * 1.5;
+    let lean = |part: f32| byte(grey + amount * (part - mean));
+    [lean(pure[0]), lean(pure[1]), lean(pure[2]), color[3]]
+}
+
+/// `a` moved `share` of the way to `b`.
+fn mix(a: Color, b: Color, share: f32) -> Color {
+    let part = |i: usize| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * share).round() as u8;
+    [part(0), part(1), part(2), a[3]]
+}
+
+const WHITE: Color = [0xff, 0xff, 0xff, 0xff];
+const BLACK: Color = [0x00, 0x00, 0x00, 0xff];
+
+/// White or black, whichever reads better on `fill` (the kit's `text_on`).
+fn text_on(fill: Color) -> Color {
+    if contrast(BLACK, fill) >= contrast(WHITE, fill) {
+        BLACK
+    } else {
+        WHITE
+    }
+}
+
+/// `color` lightened toward white until it reads at `floor` on `ground`.
+fn lift(color: Color, ground: Color, floor: f32) -> Color {
+    (0..=50)
+        .map(|step| mix(color, WHITE, step as f32 / 50.))
+        .find(|candidate| contrast(*candidate, ground) >= floor)
+        .unwrap_or(WHITE)
+}
+
+/// Xcalibur with an accent swatch (`None`: its own blue) and a background tint.
+///
+/// As in xxplorer, a swatch becomes the accent everywhere: filled controls take it exactly, with
+/// black or white on it, whichever reads; links, rings and accent text take it lifted just enough
+/// to clear AA on their ground. Selections stay neutral. A tint takes every ground to 45% of its
+/// brightness and leans it toward the tint's hue; borders keep their brightness.
+pub fn xcalibur(accent: Option<[u8; 3]>, tint: Tint) -> Theme {
+    let mut theme = XCALIBUR_THEME;
+    let c = &mut theme.colors;
+    if tint != Tint::Theme {
+        let borders = [
+            c.border_hairline,
+            c.border_soft,
+            c.border,
+            c.border_strong,
+        ]
+        .map(|border| composite(border, c.canvas)[0]);
+        let hue = tint.hue();
+        for ground in [
+            &mut c.desk,
+            &mut c.chrome,
+            &mut c.sunken,
+            &mut c.canvas,
+            &mut c.card,
+            &mut c.list_ground,
+            &mut c.page_ground,
+            &mut c.toggle_off,
+        ] {
+            *ground = tinted(*ground, hue, TINT_DEPTH);
+        }
+        // White at the alpha that lands on the border's own grey over the darker canvas.
+        let ground = c.canvas.iter().take(3).map(|&v| v as f32).sum::<f32>() / 3.;
+        let alpha = |grey: u8| ((grey as f32 - ground) / (255. - ground) * 255.).round() as u8;
+        c.border_hairline[3] = alpha(borders[0]);
+        c.border_soft[3] = alpha(borders[1]);
+        c.border[3] = alpha(borders[2]);
+        c.border_strong[3] = alpha(borders[3]);
+        c.accent_tint = composite([0xff, 0xff, 0xff, 26], c.canvas);
+        c.accent_tint_deep = composite([0xff, 0xff, 0xff, 36], c.canvas);
+    }
+    if let Some([r, g, b]) = accent {
+        let swatch = [r, g, b, 0xff];
+        c.accent_fill = swatch;
+        c.accent_fill_hover = mix(swatch, WHITE, 0.1);
+        c.on_accent = text_on(swatch);
+        c.accent = lift(swatch, c.canvas, 4.5);
+        c.accent_hover = mix(c.accent, c.ink, 0.3);
+        c.accent_text = lift(swatch, c.accent_tint, 4.5);
+    }
+    theme
+}
+
 /// Corner radii, mail's scale plus the calendar's surviving micro-radii.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Radii {
@@ -349,6 +617,22 @@ pub const BLACKBIRD_RADII: Radii = Radii {
     token: 20.0,  // pill tokens stay round
     panel: 4.0,   // radius/card
     modal: 6.0,   // radius/window (the console's dialogs)
+};
+
+/// Xcalibur's corners: the kit's Dark (`radius-chip` 4, `radius-control` and `radius-card` 6,
+/// `radius-panel` 10) and xxplorer's 10 px window.
+pub const XCALIBUR_RADII: Radii = Radii {
+    micro: 2.0,
+    label: 4.0,   // radius-chip
+    control: 6.0, // radius-control
+    button: 6.0,  // radius-control
+    chip: 4.0,    // radius-chip
+    card: 6.0,    // radius-card
+    toggle: 11.0, // pill toggles stay round
+    window: 10.0, // xxplorer's window frame
+    token: 20.0,  // pill tokens stay round
+    panel: 10.0,  // radius-panel
+    modal: 10.0,  // radius-panel
 };
 
 /// Window and pane geometry (calendar geometry survives per §1.3).
@@ -406,6 +690,14 @@ pub const BLACKBIRD_FONTS: Fonts = Fonts {
     mono: "IBM Plex Mono",
 };
 
+/// The xcalibur suite's Dark faces: Inter and OpenMono, as the kit cuts and names them, so the
+/// two apps render identically; long-form reading keeps Snail's serif, like Blackbird.
+pub const XCALIBUR_FONTS: Fonts = Fonts {
+    ui: "Xcalibur Inter",
+    serif: "Newsreader",
+    mono: "Xcalibur OpenMono",
+};
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Theme {
     pub mode: Mode,
@@ -415,6 +707,9 @@ pub struct Theme {
     pub metrics: Metrics,
     pub window_shadow: [Shadow; 2],
     pub modal_shadow: Shadow,
+    /// The xcalibur suite's Dark shape (xxplorer's `Palette::panels`): the titlebar and sidebars
+    /// sit on the window (`chrome`), and the content is a rounded `canvas` panel set into it.
+    pub panels: bool,
 }
 
 pub const LIGHT_THEME: Theme = Theme {
@@ -440,6 +735,7 @@ pub const LIGHT_THEME: Theme = Theme {
         blur: 60.0,
         color: [40, 32, 20, 87],
     },
+    panels: false,
 };
 
 pub const DARK_THEME: Theme = Theme {
@@ -466,6 +762,7 @@ pub const DARK_THEME: Theme = Theme {
         blur: 60.0,
         color: [0, 0, 0, 90],
     },
+    panels: false,
 };
 
 pub const BLACKBIRD_THEME: Theme = Theme {
@@ -493,6 +790,7 @@ pub const BLACKBIRD_THEME: Theme = Theme {
         blur: 60.0,
         color: [0, 0, 0, 153],
     },
+    panels: false,
 };
 
 pub const BLACKBIRD_LIGHT_THEME: Theme = Theme {
@@ -519,6 +817,35 @@ pub const BLACKBIRD_LIGHT_THEME: Theme = Theme {
         blur: 60.0,
         color: [16, 22, 34, 87],
     },
+    panels: false,
+};
+
+pub const XCALIBUR_THEME: Theme = Theme {
+    mode: Mode::Dark,
+    colors: XCALIBUR,
+    fonts: XCALIBUR_FONTS,
+    radii: XCALIBUR_RADII,
+    metrics: METRICS,
+    // shadow-window: 0 8px 16px rgba(0, 0, 0, 0.3), over a tight contact shadow.
+    window_shadow: [
+        Shadow {
+            y: 8.0,
+            blur: 16.0,
+            color: [0, 0, 0, 77],
+        },
+        Shadow {
+            y: 2.0,
+            blur: 6.0,
+            color: [0, 0, 0, 64],
+        },
+    ],
+    // shadow-modal: 0 16px 32px rgba(0, 0, 0, 0.3)
+    modal_shadow: Shadow {
+        y: 16.0,
+        blur: 32.0,
+        color: [0, 0, 0, 77],
+    },
+    panels: true,
 };
 
 /// Which palette is showing. `Mode` is only light or dark (for the native chrome and gpui-kit);
@@ -529,14 +856,16 @@ pub enum ThemeId {
     Dark,
     Blackbird,
     BlackbirdLight,
+    Xcalibur,
 }
 
 impl ThemeId {
-    pub const ALL: [ThemeId; 4] = [
+    pub const ALL: [ThemeId; 5] = [
         ThemeId::Light,
         ThemeId::Dark,
         ThemeId::Blackbird,
         ThemeId::BlackbirdLight,
+        ThemeId::Xcalibur,
     ];
 }
 
@@ -554,6 +883,7 @@ impl Theme {
             ThemeId::Dark => &DARK_THEME,
             ThemeId::Blackbird => &BLACKBIRD_THEME,
             ThemeId::BlackbirdLight => &BLACKBIRD_LIGHT_THEME,
+            ThemeId::Xcalibur => &XCALIBUR_THEME,
         }
     }
 }
@@ -593,11 +923,12 @@ pub fn contrast(fg: Color, bg: Color) -> f32 {
 mod tests {
     use super::*;
 
-    const THEMES: [(&Theme, &str); 4] = [
+    const THEMES: [(&Theme, &str); 5] = [
         (&LIGHT_THEME, "light"),
         (&DARK_THEME, "dark"),
         (&BLACKBIRD_THEME, "blackbird"),
         (&BLACKBIRD_LIGHT_THEME, "blackbird light"),
+        (&XCALIBUR_THEME, "xcalibur"),
     ];
 
     /// Text pairs, all of which must clear AA. `faint` and the decorative hairlines are handled by
@@ -653,6 +984,7 @@ mod tests {
             (&DARK_THEME, "dark", 3.0),
             (&BLACKBIRD_THEME, "blackbird", 4.5),
             (&BLACKBIRD_LIGHT_THEME, "blackbird light", 4.5),
+            (&XCALIBUR_THEME, "xcalibur", 4.5),
         ] {
             let ratio = contrast(theme.colors.on_accent, theme.colors.accent_fill);
             assert!(ratio >= floor, "{name} on_accent/accent_fill: {ratio:.2}");
@@ -760,6 +1092,124 @@ mod tests {
         assert_eq!(dark.radii, light.radii);
         assert_eq!(Theme::by_id(ThemeId::Light), Theme::by_mode(Mode::Light));
         assert_eq!(Theme::by_id(ThemeId::Dark), Theme::by_mode(Mode::Dark));
+    }
+
+    /// Xcalibur keeps the kit's Dark values (`mkit_dark` in xcalibur's
+    /// `crates/gui/blackbird/src/theme.rs`); when the kit changes, update both together.
+    #[test]
+    fn xcalibur_tokens() {
+        let c = XCALIBUR;
+        let rgb = |color: Color| [color[0], color[1], color[2]];
+        let hex = |v: u32| [(v >> 16) as u8, (v >> 8) as u8, v as u8];
+        for (name, ours, kit) in [
+            ("bg-canvas", c.desk, 0x080808),
+            ("bg-sidebar", c.chrome, 0x080808),
+            ("bg-row-alt", c.sunken, 0x1b1b1b),
+            ("bg-app", c.canvas, 0x161616),
+            ("bg-elevated", c.card, 0x242424),
+            ("text-primary", c.ink, 0xfafafa),
+            ("text-body", c.body_ink, 0xf2f2f2),
+            ("text-secondary", c.secondary, 0xdbdbdb),
+            ("text-muted", c.muted, 0xaeaeae),
+            ("text-faint", c.faint, 0x808080),
+            ("accent", c.accent_fill, 0x3b5cf6),
+            ("accent-text", c.accent, 0xa2bcff),
+            ("on-accent", c.on_accent, 0xffffff),
+            ("status-error", c.danger, 0xf17471),
+            ("status-warn", c.syncing, 0xf2cf76),
+            ("progress-complete", c.ok, 0x6bd586),
+            ("progress-active", c.personal, 0x7698fd),
+            ("label-apps", c.birthdays, 0x9e99f7),
+            ("rate-up", c.account_dot_secondary, 0x65d9eb),
+        ] {
+            assert_eq!(rgb(ours), hex(kit), "{name}");
+        }
+        // The translucent borders land on the kit's opaque greys over the panel.
+        for (name, ours, kit) in [
+            ("border-row", c.border_hairline, 0x24),
+            ("border-subtle", c.border_soft, 0x29),
+            ("border-default", c.border, 0x2d),
+            ("border-strong", c.border_strong, 0x45),
+            ("bg-control", c.search_fill, 0x24),
+        ] {
+            assert_eq!(composite(ours, c.canvas)[0], kit, "{name}");
+        }
+        // OpenCode's neutral selection: white at 10% over the panel.
+        assert_eq!(c.accent_tint, composite([0xff, 0xff, 0xff, 26], c.canvas));
+        assert_eq!(xcalibur(None, Tint::Theme), XCALIBUR_THEME);
+        assert!(XCALIBUR_THEME.panels);
+        assert!(THEMES.iter().all(|(t, _)| t.panels == (t.colors == XCALIBUR)));
+    }
+
+    #[test]
+    fn xcalibur_sits_its_panel_on_a_near_black_window() {
+        let c = XCALIBUR;
+        assert_eq!(c.desk, c.chrome, "the titlebar and sidebar are the window");
+        assert!(luminance(c.chrome) < luminance(c.canvas));
+        assert!(luminance(c.canvas) < luminance(c.sunken));
+        assert!(luminance(c.sunken) < luminance(c.card));
+        assert!(luminance(c.canvas) < 0.02);
+    }
+
+    #[test]
+    fn every_xcalibur_accent_and_tint_keeps_its_contrast() {
+        let accents = std::iter::once(None).chain(ACCENT_PRESETS.map(|(_, rgb)| Some(rgb)));
+        for accent in accents {
+            for tint in Tint::ALL {
+                let theme = xcalibur(accent, tint);
+                let c = &theme.colors;
+                let name = format!("{accent:?} {tint:?}");
+                for (pair, fg, bg, floor) in text_pairs(c) {
+                    let ratio = contrast(fg, bg);
+                    assert!(ratio >= floor, "{name} {pair}: {ratio:.2}");
+                }
+                let ratio = contrast(c.on_accent, c.accent_fill);
+                assert!(ratio >= 4.5, "{name} on_accent/accent_fill: {ratio:.2}");
+                if let Some([r, g, b]) = accent {
+                    assert_eq!(c.accent_fill, [r, g, b, 0xff], "{name}: the swatch fills");
+                }
+                // Text, the calendar's colours and the theme's shape never change.
+                assert_eq!((c.ink, c.muted, c.work), (XCALIBUR.ink, XCALIBUR.muted, XCALIBUR.work));
+                assert_eq!((theme.fonts, theme.radii), (XCALIBUR_FONTS, XCALIBUR_RADII));
+            }
+        }
+    }
+
+    #[test]
+    fn a_tint_is_barely_there_and_much_darker() {
+        let level = |c: Color| (c[0] as f32 + c[1] as f32 + c[2] as f32) / 3.;
+        let spread = |c: Color| c[..3].iter().max().unwrap() - c[..3].iter().min().unwrap();
+        let own = XCALIBUR;
+        let neutral = xcalibur(None, Tint::Neutral).colors;
+        assert_eq!(neutral.canvas, [0x0a, 0x0a, 0x0a, 0xff]);
+        assert_eq!(spread(neutral.chrome), 0);
+        let mut canvases = Vec::new();
+        for tint in Tint::ALL.into_iter().filter(|t| t.hue().is_some()) {
+            let c = xcalibur(None, tint).colors;
+            for (was, now) in [
+                (own.desk, c.desk),
+                (own.canvas, c.canvas),
+                (own.card, c.card),
+                (own.sunken, c.sunken),
+            ] {
+                assert!((level(now) - level(was) * TINT_DEPTH).abs() <= 0.67, "{tint:?}");
+                assert!(spread(now) <= 3, "{tint:?}: {now:?}");
+                assert!(spread(now) > 0, "{tint:?}: tinted at all");
+            }
+            // Borders keep their own grey, so the panel still stands apart from the window.
+            for (was, now) in [(own.border, c.border), (own.border_strong, c.border_strong)] {
+                let (was, now) = (composite(was, own.canvas), composite(now, c.canvas));
+                assert!((level(was) - level(now)).abs() <= 1.5, "{tint:?}");
+            }
+            assert_eq!(c.accent_tint, composite([0xff, 0xff, 0xff, 26], c.canvas));
+            canvases.push(c.canvas);
+        }
+        canvases.dedup();
+        assert_eq!(canvases.len(), 6, "every tint differs");
+        assert_eq!(xcalibur(None, Tint::Red).colors.card, [0x12, 0x0f, 0x0f, 0xff]);
+        for tint in Tint::ALL {
+            assert_eq!(Tint::from_token(tint.token()), Some(tint));
+        }
     }
 
     #[test]

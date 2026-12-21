@@ -3,20 +3,33 @@
 
 mod archive;
 mod calendars;
+mod contacts;
+mod delivery;
+mod drafts;
 mod episodes;
 mod feeds;
+mod hygiene;
 mod newsletters;
+mod notifications;
 mod offline_history;
+mod reminders;
+mod search_support;
+pub use search_support::{DesktopSearchRow, SuggestionPool};
+pub use notifications::{AlertAction, AlertResponse, MailAlert, NotificationRange, notification_account_kind, notification_mailbox_kind, valid_alert_token};
 pub mod schema;
 
 pub use archive::*;
 pub use calendars::{
     CalendarSubscription, LOCAL_CALENDAR_ADDRESS, LOCAL_PROVIDER, SUBSCRIPTION_PROVIDER,
 };
+pub use delivery::ScheduledSend;
+pub use drafts::*;
 pub use episodes::Episode;
 pub use feeds::*;
+pub use hygiene::{BlockedSender, MessageHygiene};
 pub use newsletters::{MailFeedSync, Newsletter};
 pub use offline_history::*;
+pub use reminders::*;
 
 #[cfg(test)]
 use std::path::Path;
@@ -59,6 +72,8 @@ pub struct NewMessage {
     pub from_addr: Option<String>,
     pub to_json: Option<String>,
     pub date: Option<i64>,
+    /// Server arrival time, independent of the sender's Date header.
+    pub internal_date: Option<i64>,
     pub preview: Option<String>,
     pub unread: bool,
     /// Gmail `STARRED` / IMAP `\Flagged`.
@@ -167,6 +182,13 @@ pub struct SyncState {
     pub last_sync: Option<i64>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccountConnection {
+    pub last_success: Option<i64>,
+    pub last_error: Option<String>,
+    pub needs_sign_in: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AccountRow {
     pub id: i64,
@@ -194,6 +216,9 @@ pub struct EventRow {
     pub event: crate::calendar::CalendarEvent,
     pub server_ical: Option<String>,
     pub conflict_json: Option<String>,
+    /// The event's own colour over its calendar's, kept on this computer (C2.8): one of the
+    /// theme's calendar swatches, `"swatch:<n>"`.
+    pub color: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -228,17 +253,6 @@ pub struct AttendeeRow {
     pub role: String,
     pub status: String,
     pub is_self: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TaskRow {
-    pub id: i64,
-    pub account_id: i64,
-    pub title: String,
-    pub notes: Option<String>,
-    pub due_utc: Option<i64>,
-    pub done: bool,
-    pub created_at: i64,
 }
 
 /// Send-as identities hang off an account (E3.4c), not the other way around.
@@ -279,6 +293,8 @@ pub struct ContactRow {
     pub score: i64,
 }
 
+pub use contacts::{ContactAccess, ContactSyncState};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadRow {
     pub thread_id: i64,
@@ -290,6 +306,24 @@ pub struct ThreadRow {
     pub last_date: Option<i64>,
     pub count: i64,
     pub unread: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SmartMailbox {
+    Inboxes,
+    Flagged,
+    Blocked,
+    Snoozed,
+    FollowUp,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MailSort {
+    #[default]
+    Grouped,
+    Date,
+    Sender,
+    Size,
 }
 
 /// The criteria a search runs against (E9.1/E9.2). The `snail-ui` parser produces the same shape;
@@ -312,6 +346,11 @@ pub struct SearchQuery {
     /// Mail from or to any of these addresses (E21.6: the people at an event). Empty means no
     /// restriction; unlike `from`/`to`, the addresses are alternatives, not all required.
     pub participants: Vec<String>,
+    pub smart: Option<SmartMailbox>,
+    pub quick_unread: bool,
+    pub flagged_only: bool,
+    pub starred: Option<bool>,
+    pub sort: MailSort,
 }
 
 /// Someone the user exchanged mail with, and how often, in a range (E21.5).
@@ -456,6 +495,11 @@ impl Store {
                 ),
                 None => ("unknown", None, None, None, None, None, None),
             };
+        let raw_size = message
+            .raw_hash
+            .as_deref()
+            .and_then(|hash| self.cache.cached_logical_size(hash))
+            .map(|size| size as i64);
         self.with_db(|conn| {
             conn.execute(
                 "INSERT INTO message (
@@ -465,11 +509,11 @@ impl Store {
                     message_id, in_reply_to, references_header,
                     subject, from_name, from_addr, to_json, date,
                     preview, unread, has_attachments, body_hash, raw_hash, labels_json, body_text,
-                    starred
+                    starred, raw_size, internal_date
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
                     ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25,
-                    ?26
+                    ?26, ?27, ?28
                  )",
                 params![
                     message.account_id,
@@ -498,6 +542,8 @@ impl Store {
                     message.labels_json,
                     message.body_text,
                     message.starred as i64,
+                    raw_size,
+                    message.internal_date,
                 ],
             )?;
             let id = conn.last_insert_rowid();
@@ -526,6 +572,19 @@ impl Store {
                 params![account_id, name],
                 |row| row.get(0),
             )?)
+        })
+    }
+
+    /// Apply the server's current folder role without replacing its local ID or sync choice.
+    pub fn register_imap_folder(&self, account_id: i64, name: &str, kind: &str) -> Result<()> {
+        self.with_db(|conn| {
+            conn.execute(
+                "INSERT INTO mailbox (account_id, name, kind) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(account_id, name) DO UPDATE SET kind = excluded.kind
+                 WHERE kind != excluded.kind",
+                params![account_id, name, kind],
+            )?;
+            Ok(())
         })
     }
 
@@ -560,6 +619,112 @@ impl Store {
                 params![account_id, subject],
             )?;
             Ok(conn.last_insert_rowid())
+        })
+    }
+
+    pub fn register_gmail_label(&self, account: i64, key: &str, name: &str) -> Result<i64> {
+        use rusqlite::OptionalExtension as _;
+        self.transaction(|tx| {
+            let existing = tx.query_row(
+                "SELECT id FROM mailbox WHERE account_id = ?1 AND provider_key = ?2",
+                params![account, key], |row| row.get::<_, i64>(0),
+            ).optional()?;
+            if let Some(id) = existing {
+                tx.execute("UPDATE mailbox SET name = ?2 WHERE id = ?1 AND name != ?2", params![id, name])?;
+                return Ok(id);
+            }
+            tx.execute(
+                "INSERT INTO mailbox(account_id,name,kind,provider_key) VALUES(?1,?2,'label',?3)
+                 ON CONFLICT(account_id,name) DO UPDATE SET provider_key = excluded.provider_key, kind = 'label'
+                 WHERE mailbox.kind IN ('other','label')",
+                params![account, name, key],
+            )?;
+            Ok(tx.query_row("SELECT id FROM mailbox WHERE account_id = ?1 AND provider_key = ?2",
+                params![account, key], |row| row.get(0))?)
+        })
+    }
+
+    pub fn gmail_folder_target(
+        &self,
+        account: i64,
+        id: i64,
+    ) -> Result<Option<(String, Option<String>)>> {
+        use rusqlite::OptionalExtension as _;
+        self.with_db(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT kind,provider_key FROM mailbox WHERE account_id = ?1 AND id = ?2",
+                    params![account, id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?)
+        })
+    }
+
+    /// Rename cached IMAP rows and descendants after a successful server RENAME.
+    pub fn rename_imap_folder(
+        &self,
+        account: i64,
+        old: &str,
+        new: &str,
+        delimiter: Option<&str>,
+    ) -> Result<()> {
+        self.transaction(|tx| {
+            let names = {
+                let mut stmt = tx.prepare("SELECT name FROM mailbox WHERE account_id = ?1")?;
+                let rows = stmt.query_map([account], |row| row.get::<_, String>(0))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for name in names {
+                let suffix = name.strip_prefix(old).filter(|suffix| {
+                    suffix.is_empty() || delimiter.is_some_and(|delim| suffix.starts_with(delim))
+                });
+                let Some(suffix) = suffix else { continue; };
+                let moved = format!("{new}{suffix}");
+                tx.execute("UPDATE mailbox SET name=?3 WHERE account_id=?1 AND name=?2", params![account,name,moved])?;
+                tx.execute("UPDATE message SET imap_mailbox=?3 WHERE account_id=?1 AND imap_mailbox=?2", params![account,name,moved])?;
+                tx.execute("UPDATE sync_state SET collection=?3 WHERE account_id=?1 AND collection=?2 AND kind IN ('imap','imap-history')", params![account,name,moved])?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn remove_server_folder(
+        &self,
+        account: i64,
+        folder: &MailboxRow,
+        imap: bool,
+    ) -> Result<()> {
+        self.transaction(|tx| {
+            if imap {
+                tx.execute("DELETE FROM message WHERE account_id=?1 AND (mailbox_id=?2 OR imap_mailbox=?3)",
+                    params![account, folder.id, folder.name])?;
+                tx.execute("DELETE FROM sync_state WHERE account_id=?1 AND collection=?2 AND kind IN ('imap','imap-history')",
+                    params![account, folder.name])?;
+            } else {
+                let archive = resolve_target_mailbox(tx, account, "Archive")?;
+                tx.execute("UPDATE message SET mailbox_id=?3 WHERE account_id=?1 AND mailbox_id=?2", params![account,folder.id,archive])?;
+                recount_touch(tx, archive)?;
+            }
+            tx.execute("DELETE FROM mailbox WHERE account_id=?1 AND id=?2", params![account,folder.id])?;
+            Ok(())
+        })
+    }
+
+    pub fn server_folder_has_pending_mail(
+        &self,
+        account: i64,
+        folder: &MailboxRow,
+        delimiter: Option<&str>,
+    ) -> Result<bool> {
+        self.with_db(|conn| {
+            let descendant = delimiter.map(|delim| format!("{}{delim}", folder.name)).unwrap_or_default();
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pending_op o JOIN message m ON m.id=o.target_id
+                 LEFT JOIN mailbox b ON b.id=m.mailbox_id WHERE o.account_id=?1 AND o.target_kind='message'
+                   AND o.state IN ('pending','failed') AND (m.mailbox_id=?2 OR m.imap_mailbox=?3
+                   OR (?4 <> '' AND (substr(m.imap_mailbox,1,length(?4))=?4 OR substr(b.name,1,length(?4))=?4))))",
+                params![account,folder.id,folder.name,descendant], |row| row.get(0))?)
         })
     }
 
@@ -694,40 +859,69 @@ impl Store {
         key: &str,
         now: i64,
     ) -> Result<i64> {
+        self.transaction(|tx| Self::apply_triage_in(tx, message_id, action, key, now))
+    }
+
+    fn apply_triage_in(
+        tx: &rusqlite::Transaction<'_>,
+        message_id: i64,
+        action: &crate::triage::TriageAction,
+        key: &str,
+        now: i64,
+    ) -> Result<i64> {
         use crate::triage::{Mailbox, TriageAction, TriagePayload};
-        self.transaction(|tx| {
-            let (account_id, mailbox_name, unread, flagged): (i64, Option<String>, i64, i64) = tx
+        use rusqlite::OptionalExtension as _;
+            let (account_id, mailbox_name, kind, unread, flagged): (i64, Option<String>, Option<String>, bool, bool) = tx
                 .query_row(
-                "SELECT m.account_id, b.name, m.unread, m.flagged
+                    "SELECT m.account_id, b.name, b.kind, m.unread, m.starred
                      FROM message m LEFT JOIN mailbox b ON b.id = m.mailbox_id WHERE m.id = ?1",
-                [message_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )?;
+                    [message_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                )?;
             let mailbox_before = mailbox_of(tx, message_id)?;
+            let action = match action {
+                TriageAction::MoveTo { target, source } => TriageAction::MoveTo { target: *target, source: source.or(mailbox_before) },
+                action => action.clone(),
+            };
             let payload = TriagePayload {
                 action: action.clone(),
                 previous_mailbox: mailbox_name,
-                previous_unread: unread != 0,
-                previous_flagged: flagged != 0,
+                previous_unread: unread,
+                previous_flagged: flagged,
             };
 
-            let target = match action {
-                TriageAction::Archive => Some(Mailbox::Archive.name().to_string()),
-                TriageAction::Trash => Some(Mailbox::Trash.name().to_string()),
-                TriageAction::Move { mailbox } => Some(mailbox.clone()),
+            let target = match &action {
+                TriageAction::Archive => Some(resolve_target_mailbox(tx, account_id, Mailbox::Archive.name())?),
+                TriageAction::Trash => Some(resolve_target_mailbox(tx, account_id, Mailbox::Trash.name())?),
+                TriageAction::Move { mailbox } => Some(resolve_target_mailbox(tx, account_id, mailbox)?),
+                TriageAction::NotJunk => {
+                    anyhow::ensure!(kind.as_deref() == Some("junk"), "The message isn’t in Junk.");
+                    Some(resolve_target_mailbox(tx, account_id, Mailbox::Inbox.name())?)
+                }
+                TriageAction::Junk => {
+                    let id = tx.query_row("SELECT id FROM mailbox WHERE account_id = ?1 AND kind = 'junk' ORDER BY id LIMIT 1",
+                        [account_id], |row| row.get::<_, i64>(0)).optional()?
+                        .context("This account has no Junk folder. Create one under Manage folders.")?;
+                    Some(id)
+                }
+                TriageAction::MoveTo { target, .. } => {
+                    let owns: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM mailbox WHERE id = ?1 AND account_id = ?2)",
+                        params![target, account_id], |row| row.get(0))?;
+                    anyhow::ensure!(owns, "Messages can only move to a folder on the same account.");
+                    Some(*target)
+                }
                 _ => None,
             };
-            if let Some(name) = &target {
-                let mailbox_id = resolve_target_mailbox(tx, account_id, name)?;
+            if let Some(mailbox_id) = target {
                 tx.execute(
                     "UPDATE message SET mailbox_id = ?2 WHERE id = ?1",
                     params![message_id, mailbox_id],
                 )?;
             }
-            match action {
+            match &action {
                 TriageAction::MarkRead(read) => {
                     tx.execute(
-                        "UPDATE message SET unread = ?2 WHERE id = ?1",
+                        "UPDATE message SET unread = ?2, local_read_override = 0 WHERE id = ?1",
                         params![message_id, if *read { 0 } else { 1 }],
                     )?;
                 }
@@ -760,6 +954,63 @@ impl Store {
                 [key],
                 |row| row.get(0),
             )?)
+    }
+
+    /// The fast, transactional Undo for a batch of read changes. Preserve later flags and moves.
+    pub fn undo_mail_operations(&self, ids: &[i64], now: i64) -> Result<()> {
+        use crate::triage::{TriageAction, TriagePayload};
+        use rusqlite::OptionalExtension as _;
+        let all_read = self.with_db(|conn| {
+            let mut stmt = conn.prepare("SELECT operation FROM pending_op WHERE id = ?1")?;
+            for id in ids {
+                let operation: Option<String> =
+                    stmt.query_row([id], |row| row.get(0)).optional()?;
+                if operation.as_deref() != Some("mark_read") {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })?;
+        if !all_read {
+            for id in ids.iter().rev() {
+                self.undo_triage(*id, now)?;
+            }
+            return Ok(());
+        }
+        self.transaction(|tx| {
+            let mut touched = std::collections::HashSet::new();
+            for op in ids.iter().rev() {
+                let row = tx.query_row(
+                    "SELECT o.account_id, o.state, o.target_id, o.payload_json, m.mailbox_id
+                     FROM pending_op o JOIN message m ON m.id = o.target_id WHERE o.id = ?1",
+                    [op], |row| Ok((
+                        row.get::<_,i64>(0)?, row.get::<_,String>(1)?, row.get::<_,i64>(2)?,
+                        row.get::<_,Option<String>>(3)?, row.get::<_,Option<i64>>(4)?,
+                    )),
+                ).optional()?;
+                let Some((account, state, message, json, mailbox)) = row else { continue; };
+                if matches!(state.as_str(), "cancelled" | "rolled_back") { continue; }
+                let Some(payload) = json.as_deref().and_then(TriagePayload::from_json) else { continue; };
+                tx.execute("UPDATE message SET unread = ?2 WHERE id = ?1", params![message, payload.previous_unread])?;
+                if let Some(mailbox) = mailbox { touched.insert(mailbox); }
+                if state == "done" {
+                    let before_undo = TriagePayload {
+                        action: TriageAction::MarkRead(!payload.previous_unread),
+                        previous_mailbox: None, previous_unread: !payload.previous_unread,
+                        previous_flagged: payload.previous_flagged,
+                    };
+                    tx.execute(
+                        "INSERT OR IGNORE INTO pending_op(account_id, target_kind, target_id, operation,
+                         payload_json, idempotency_key, attempts, state, created_at, updated_at)
+                         VALUES(?1, 'message', ?2, 'mark_read', ?3, ?4, 0, 'pending', ?5, ?5)",
+                        params![account,message,before_undo.to_json(),format!("undo:{op}"),now],
+                    )?;
+                } else {
+                    tx.execute("UPDATE pending_op SET state='cancelled', updated_at=?2 WHERE id=?1", params![op,now])?;
+                }
+            }
+            for mailbox in touched { recount_touch(tx, mailbox)?; }
+            Ok(())
         })
     }
 
@@ -782,12 +1033,21 @@ impl Store {
             };
             let account_id = restore_triage_row(tx, message_id, &payload)?;
 
-            let inverse = payload.action.toggle_inverse().or_else(|| {
-                payload
-                    .previous_mailbox
-                    .clone()
-                    .map(|mailbox| TriageAction::Move { mailbox })
-            });
+            let inverse = match &payload.action {
+                TriageAction::MoveTo {
+                    target,
+                    source: Some(source),
+                } => Some(TriageAction::MoveTo {
+                    target: *source,
+                    source: Some(*target),
+                }),
+                _ => payload.action.toggle_inverse().or_else(|| {
+                    payload
+                        .previous_mailbox
+                        .clone()
+                        .map(|mailbox| TriageAction::Move { mailbox })
+                }),
+            };
             if state == "pending" {
                 // Still local: cancel it and we are done.
                 tx.execute(
@@ -834,7 +1094,7 @@ impl Store {
                 let mut statement = tx.prepare(
                     "SELECT id, payload_json, target_id FROM pending_op
                      WHERE state IN ('failed', 'dead')
-                       AND operation IN ('archive', 'trash', 'mark_read', 'mark_flagged', 'move')",
+                       AND operation IN ('archive', 'trash', 'junk', 'not_junk', 'mark_read', 'mark_flagged', 'move')",
                 )?;
                 let rows = statement
                     .query_map([], |row| {
@@ -871,87 +1131,7 @@ impl Store {
     /// list can group by mailbox with headers (E9.4). Local only: this never touches a provider.
     pub fn search(&self, query: &SearchQuery, limit: u32) -> Result<Vec<SearchHit>> {
         self.with_db(|conn| {
-            let mut sql = String::from(
-                "SELECT m.id, m.mailbox_id, b.name, m.subject, m.from_name, m.from_addr, m.date,
-                        m.preview, m.unread
-                 FROM message m LEFT JOIN mailbox b ON b.id = m.mailbox_id
-                 WHERE 1 = 1",
-            );
-            let mut values: Vec<Value> = Vec::new();
-
-            if let Some(expression) = fts_match(query) {
-                sql.push_str(
-                    " AND m.id IN (SELECT rowid FROM message_fts WHERE message_fts MATCH ?1)",
-                );
-                values.push(Value::Text(expression));
-            }
-            for value in &query.from {
-                sql.push_str(
-                    " AND (lower(COALESCE(m.from_name, '')) LIKE ? ESCAPE '\\'
-                          OR lower(COALESCE(m.from_addr, '')) LIKE ? ESCAPE '\\')",
-                );
-                let pattern = like_pattern(&value.to_lowercase());
-                values.push(Value::Text(pattern.clone()));
-                values.push(Value::Text(pattern));
-            }
-            for value in &query.to {
-                sql.push_str(
-                    " AND (lower(COALESCE(m.to_json, '')) LIKE ? ESCAPE '\\'
-                          OR lower(COALESCE(m.cc_json, '')) LIKE ? ESCAPE '\\')",
-                );
-                let pattern = like_pattern(&value.to_lowercase());
-                values.push(Value::Text(pattern.clone()));
-                values.push(Value::Text(pattern));
-            }
-            for value in &query.subject {
-                sql.push_str(" AND lower(COALESCE(m.subject, '')) LIKE ? ESCAPE '\\'");
-                values.push(Value::Text(like_pattern(&value.to_lowercase())));
-            }
-            if let Some(mailbox) = &query.mailbox {
-                sql.push_str(" AND lower(COALESCE(b.name, '')) = lower(?)");
-                values.push(Value::Text(mailbox.clone()));
-            }
-            if let Some(mailbox_id) = query.mailbox_id {
-                sql.push_str(" AND m.mailbox_id = ?");
-                values.push(Value::Integer(mailbox_id));
-            }
-            if !query.participants.is_empty() {
-                let mut alternatives = Vec::new();
-                for address in &query.participants {
-                    alternatives.push(
-                        "lower(COALESCE(m.from_addr, '')) = ?
-                         OR lower(COALESCE(m.to_json, '')) LIKE ? ESCAPE '\\'
-                         OR lower(COALESCE(m.cc_json, '')) LIKE ? ESCAPE '\\'",
-                    );
-                    let address = address.to_lowercase();
-                    let pattern = like_pattern(&address);
-                    values.push(Value::Text(address));
-                    values.push(Value::Text(pattern.clone()));
-                    values.push(Value::Text(pattern));
-                }
-                sql.push_str(&format!(" AND ({})", alternatives.join(" OR ")));
-            }
-            match query.unread {
-                Some(true) => sql.push_str(" AND m.unread = 1"),
-                Some(false) => sql.push_str(" AND m.unread = 0"),
-                None => {}
-            }
-            if query.has_attachment {
-                sql.push_str(" AND m.has_attachments = 1");
-            }
-            if let Some(after) = query.after {
-                sql.push_str(" AND m.date >= ?");
-                values.push(Value::Integer(after));
-            }
-            if let Some(before) = query.before {
-                sql.push_str(" AND m.date < ?");
-                values.push(Value::Integer(before));
-            }
-            sql.push_str(
-                " ORDER BY lower(COALESCE(b.name, '')) ASC, m.date DESC, m.id DESC LIMIT ?",
-            );
-            values.push(Value::Integer(limit as i64));
-
+            let (sql, values) = search_sql(query, "m.id, m.mailbox_id, b.name, m.subject, m.from_name, m.from_addr, m.date, m.preview, m.unread", Some(limit));
             let mut statement = conn.prepare(&sql)?;
             let rows = statement.query_map(rusqlite::params_from_iter(values.iter()), |row| {
                 Ok(SearchHit {
@@ -970,6 +1150,82 @@ impl Store {
         })
     }
 
+    /// Every matching unread message, including messages behind a thread row or beyond the search preview.
+    pub fn unread_matching(&self, query: &SearchQuery) -> Result<Vec<i64>> {
+        let mut query = query.clone();
+        query.quick_unread = true;
+        query.sort = MailSort::Date;
+        let (sql, params) = search_sql(&query, "m.id", None);
+        self.with_db(|conn| {
+            let mut stmt = conn.prepare(&sql)?;
+            let rows =
+                stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| row.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<i64>>>()?)
+        })
+    }
+
+    /// Older messages predate the size column. Read only cached object headers and don't decompress.
+    pub fn index_message_sizes(&self) -> Result<()> {
+        let rows: Vec<String> = self.with_db(|conn| {
+            let mut stmt = conn.prepare("SELECT DISTINCT raw_hash FROM message WHERE raw_size IS NULL AND raw_hash IS NOT NULL")?;
+            let rows = stmt.query_map([], |row| row.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        for batch in rows.chunks(512) {
+            let sizes = batch
+                .iter()
+                .filter_map(|hash| {
+                    self.cache
+                        .cached_logical_size(hash)
+                        .map(|size| (hash, size))
+                })
+                .collect::<Vec<_>>();
+            self.transaction(|tx| {
+                let mut stmt = tx.prepare(
+                    "UPDATE message SET raw_size = ?2 WHERE raw_hash = ?1 AND raw_size IS NULL",
+                )?;
+                for (hash, size) in &sizes {
+                    stmt.execute(params![hash, *size as i64])?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Mark the action as one batch, recounting each affected mailbox only once.
+    pub fn mark_read_many(&self, ids: &[i64], key: &str, now: i64) -> Result<Vec<i64>> {
+        use crate::triage::{TriageAction, TriagePayload};
+        use rusqlite::OptionalExtension as _;
+        self.transaction(|tx| {
+            let mut mailboxes = std::collections::HashSet::new();
+            let mut ops = Vec::new();
+            for id in ids {
+                let current: Option<(i64, Option<i64>, Option<String>, bool)> = tx.query_row(
+                    "SELECT m.account_id, m.mailbox_id, b.name, m.starred FROM message m
+                     LEFT JOIN mailbox b ON b.id = m.mailbox_id WHERE m.id = ?1 AND m.unread = 1",
+                     [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                ).optional()?;
+                let Some((account, mailbox, name, starred)) = current else { continue };
+                let payload = TriagePayload {
+                    action: TriageAction::MarkRead(true), previous_mailbox: name,
+                    previous_unread: true, previous_flagged: starred,
+                };
+                tx.execute("UPDATE message SET unread = 0, local_read_override=0 WHERE id = ?1", [id])?;
+                tx.execute(
+                    "INSERT INTO pending_op(account_id, target_kind, target_id, operation, payload_json,
+                     idempotency_key, attempts, state, created_at, updated_at)
+                     VALUES(?1, 'message', ?2, 'mark_read', ?3, ?4, 0, 'pending', ?5, ?5)",
+                     params![account, id, payload.to_json(), format!("{key}:{id}"), now],
+                )?;
+                ops.push(tx.last_insert_rowid());
+                if let Some(mailbox) = mailbox { mailboxes.insert(mailbox); }
+            }
+            for mailbox in mailboxes { recount_touch(tx, mailbox)?; }
+            Ok(ops)
+        })
+    }
+
     /// One row per thread in a mailbox, newest first — the "group by thread" list shape (E8.3).
     pub fn thread_page(&self, mailbox_id: i64, limit: u32) -> Result<Vec<ThreadRow>> {
         // Group by the real thread where there is one, and by the message itself where there is
@@ -982,15 +1238,15 @@ impl Store {
                             date, unread,
                             COUNT(*) OVER (PARTITION BY COALESCE(thread_id, -id)) AS cnt,
                             SUM(unread) OVER (PARTITION BY COALESCE(thread_id, -id)) AS unread_sum,
-                            MAX(date) OVER (PARTITION BY COALESCE(thread_id, -id)) AS last_date,
+                            COALESCE(inbox_returned_at,date) AS sort_date,
                             ROW_NUMBER() OVER (
-                                PARTITION BY COALESCE(thread_id, -id) ORDER BY date DESC, id DESC
+                                PARTITION BY COALESCE(thread_id, -id) ORDER BY COALESCE(inbox_returned_at,date) DESC, id DESC
                             ) AS rank
-                     FROM message WHERE mailbox_id = ?1
+                     FROM message WHERE mailbox_id = ?1 AND local_blocked=0 AND snoozed_until IS NULL
                  )
-                 SELECT grp, id, subject, from_name, from_addr, last_date, cnt, unread_sum
+                 SELECT grp, id, subject, from_name, from_addr, date, cnt, unread_sum
                  FROM ranked WHERE rank = 1
-                 ORDER BY last_date DESC LIMIT ?2",
+                 ORDER BY sort_date DESC,id DESC LIMIT ?2",
             )?;
             let rows = statement.query_map(params![mailbox_id, limit], |row| {
                 Ok(ThreadRow {
@@ -1024,12 +1280,21 @@ impl Store {
 
     /// Every message in a thread, oldest first — the thread view (E8.2) and thread actions (E8.8).
     pub fn messages_in_thread(&self, thread_id: i64) -> Result<Vec<MessageRow>> {
+        self.thread_rows(thread_id, None)
+    }
+
+    pub fn visible_thread_messages(&self, thread_id: i64, opened: i64) -> Result<Vec<MessageRow>> {
+        self.thread_rows(thread_id, Some(opened))
+    }
+
+    fn thread_rows(&self, thread_id: i64, opened: Option<i64>) -> Result<Vec<MessageRow>> {
         self.with_db(|conn| {
             let mut statement = conn.prepare(
                 "SELECT id, subject, from_name, from_addr, date, preview, unread, body_hash
-                 FROM message WHERE thread_id = ?1 ORDER BY date ASC",
+                 FROM message WHERE thread_id = ?1 AND (?2 IS NULL OR id=?2
+                    OR (local_blocked=0 AND snoozed_until IS NULL)) ORDER BY date ASC",
             )?;
-            let rows = statement.query_map([thread_id], |row| {
+            let rows = statement.query_map(params![thread_id, opened], |row| {
                 Ok(MessageRow {
                     id: row.get(0)?,
                     subject: row.get(1)?,
@@ -1162,7 +1427,7 @@ impl Store {
     pub fn set_unread(&self, message_id: i64, unread: bool) -> Result<()> {
         self.with_db(|conn| {
             conn.execute(
-                "UPDATE message SET unread = ?2 WHERE id = ?1",
+                "UPDATE message SET unread = ?2, local_read_override=0 WHERE id = ?1",
                 params![message_id, unread as i64],
             )?;
             Ok(())
@@ -1234,24 +1499,7 @@ impl Store {
         prefix: &str,
         limit: u32,
     ) -> Result<Vec<ContactRow>> {
-        let pattern = format!("{}%", prefix.trim().to_lowercase());
-        self.with_db(|conn| {
-            let mut statement = conn.prepare(
-                "SELECT address, name, (sent * 2 + received) AS score
-                 FROM contact
-                 WHERE account_id = ?1
-                   AND (lower(address) LIKE ?2 OR lower(COALESCE(name, '')) LIKE ?2)
-                 ORDER BY score DESC, last_seen DESC LIMIT ?3",
-            )?;
-            let rows = statement.query_map(params![account_id, pattern, limit], |row| {
-                Ok(ContactRow {
-                    address: row.get(0)?,
-                    name: row.get(1)?,
-                    score: row.get(2)?,
-                })
-            })?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-        })
+        self.contact_suggestions(account_id, prefix, limit)
     }
 
     /// Insert only if this provider id is new; used by backfill so a re-run converges (E4.23).
@@ -1434,6 +1682,58 @@ impl Store {
     }
 
     /// A small value kept in `meta` (bookkeeping that needs no table of its own).
+    /// Server settings are deliberately separate from keychain passwords and refresh tokens.
+    pub fn mail_account_settings(&self, account: i64) -> Result<Option<String>> {
+        use rusqlite::OptionalExtension as _;
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT settings FROM mail_account_settings WHERE account_id = ?1",
+                [account],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_mail_account_settings(&self, account: i64, settings: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO mail_account_settings(account_id, settings) VALUES (?1, ?2)
+             ON CONFLICT(account_id) DO UPDATE SET settings = excluded.settings",
+            rusqlite::params![account, settings],
+        )?;
+        Ok(())
+    }
+
+    pub fn account_connection(&self, account: i64) -> Result<AccountConnection> {
+        use rusqlite::OptionalExtension as _;
+        Ok(self.conn.lock().unwrap().query_row(
+            "SELECT last_success, last_error, needs_sign_in FROM account_connection WHERE account_id = ?1",
+            [account], |row| Ok(AccountConnection {
+                last_success: row.get(0)?,
+                last_error: row.get(1)?,
+                needs_sign_in: row.get(2)?,
+            }),
+        ).optional()?.unwrap_or_default())
+    }
+
+    pub fn record_account_connection(
+        &self,
+        account: i64,
+        success: Option<i64>,
+        error: Option<&str>,
+        needs_sign_in: bool,
+    ) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO account_connection(account_id, last_success, last_error, needs_sign_in) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(account_id) DO UPDATE SET last_success = coalesce(excluded.last_success, last_success),
+                 last_error = excluded.last_error, needs_sign_in = excluded.needs_sign_in",
+            rusqlite::params![account, success, error, needs_sign_in],
+        )?;
+        Ok(())
+    }
+
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
         use rusqlite::OptionalExtension as _;
         self.with_db(|conn| {
@@ -1534,7 +1834,8 @@ impl Store {
     pub fn set_message_flags(&self, message_id: i64, unread: bool, starred: bool) -> Result<()> {
         self.with_db(|conn| {
             conn.execute(
-                "UPDATE message SET unread = ?2, starred = ?3 WHERE id = ?1",
+                "UPDATE message SET unread = CASE local_read_override WHEN -1 THEN 0 WHEN 1 THEN 1 ELSE ?2 END,
+                    starred = ?3 WHERE id = ?1",
                 params![message_id, unread as i64, starred as i64],
             )?;
             Ok(())
@@ -1607,8 +1908,8 @@ impl Store {
         self.with_db(|conn| {
             let mut statement = conn.prepare(
                 "SELECT id, subject, from_name, from_addr, date, preview, unread, body_hash
-                 FROM message WHERE mailbox_id = ?1
-                 ORDER BY date DESC LIMIT ?2 OFFSET ?3",
+                 FROM message WHERE mailbox_id = ?1 AND local_blocked=0 AND snoozed_until IS NULL
+                 ORDER BY COALESCE(inbox_returned_at,date) DESC,id DESC LIMIT ?2 OFFSET ?3",
             )?;
             let rows = statement.query_map(params![mailbox_id, limit, offset], |row| {
                 Ok(MessageRow {
@@ -1648,8 +1949,8 @@ impl Store {
         self.with_db(|conn| {
             conn.execute(
                 "UPDATE mailbox SET
-                    total = (SELECT count(*) FROM message WHERE mailbox_id = ?1),
-                    unread = (SELECT count(*) FROM message WHERE mailbox_id = ?1 AND unread = 1)
+                    total = (SELECT count(*) FROM message WHERE mailbox_id = ?1 AND local_blocked=0 AND snoozed_until IS NULL),
+                    unread = (SELECT count(*) FROM message WHERE mailbox_id = ?1 AND unread = 1 AND local_blocked=0 AND snoozed_until IS NULL)
                  WHERE id = ?1",
                 [mailbox_id],
             )?;
@@ -1662,9 +1963,9 @@ impl Store {
         self.with_db(|conn| {
             conn.execute(
                 "UPDATE mailbox SET
-                    total = (SELECT count(*) FROM message WHERE message.mailbox_id = mailbox.id),
+                    total = (SELECT count(*) FROM message WHERE message.mailbox_id = mailbox.id AND local_blocked=0 AND snoozed_until IS NULL),
                     unread = (SELECT count(*) FROM message
-                              WHERE message.mailbox_id = mailbox.id AND message.unread = 1)
+                              WHERE message.mailbox_id = mailbox.id AND message.unread = 1 AND local_blocked=0 AND snoozed_until IS NULL)
                  WHERE account_id = ?1",
                 [account_id],
             )?;
@@ -1724,7 +2025,8 @@ impl Store {
         let has = |name: &str| labels.iter().any(|label| label == name);
         self.with_db(|conn| {
             conn.execute(
-                "UPDATE message SET labels_json = ?2, mailbox_id = ?3, unread = ?4, starred = ?5
+                "UPDATE message SET labels_json = ?2, mailbox_id = ?3,
+                   unread = CASE local_read_override WHEN -1 THEN 0 WHEN 1 THEN 1 ELSE ?4 END, starred = ?5
                  WHERE id = ?1",
                 params![
                     message_id,
@@ -1834,6 +2136,44 @@ impl Store {
     }
 
     /// The mailbox a message is filed in.
+    pub fn message_account(&self, message_id: i64) -> Result<Option<i64>> {
+        use rusqlite::OptionalExtension as _;
+        self.with_db(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT account_id FROM message WHERE id = ?1",
+                    [message_id],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
+    }
+
+    /// Received Gmail messages have a provider delivery boundary. Local EMLs, IMAP data,
+    /// Drafts and sent stand-ins cannot be treated as Gmail-authored authentication reports.
+    pub fn is_received_gmail(&self, message_id: i64) -> Result<bool> {
+        self.with_db(|conn| Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM message m JOIN account a ON a.id=m.account_id
+             JOIN mailbox b ON b.id=m.mailbox_id
+             WHERE m.id=?1 AND a.kind='gmail' AND m.provider='gmail'
+             AND m.gmail_id IS NOT NULL AND m.gmail_id NOT GLOB 'sent-*'
+             AND b.kind NOT IN ('sent','drafts')
+             AND NOT EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(m.labels_json) THEN m.labels_json END)
+                            WHERE value IN ('SENT','DRAFT')))",
+            [message_id], |row| row.get(0),
+        )?))
+    }
+
+    pub fn message_flagged(&self, message_id: i64) -> Result<bool> {
+        self.with_db(|conn| {
+            Ok(conn.query_row(
+                "SELECT starred FROM message WHERE id = ?1",
+                [message_id],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
     pub fn message_mailbox(&self, message_id: i64) -> Result<Option<i64>> {
         self.with_db(|conn| {
             use rusqlite::OptionalExtension as _;
@@ -1873,6 +2213,8 @@ impl Store {
                         m.body_hash
                  FROM message m JOIN mailbox b ON b.id = m.mailbox_id
                  WHERE m.id > ?1 AND b.kind = 'inbox' AND m.unread = 1 AND coalesce(m.date, 0) >= ?2
+                   AND m.local_blocked=0 AND m.snoozed_until IS NULL AND m.inbox_returned_at IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM muted_thread WHERE thread_id=m.thread_id)
                  ORDER BY m.id LIMIT ?3",
             )?;
             let rows = statement.query_map(params![after_id, since, limit], |row| {
@@ -1896,7 +2238,8 @@ impl Store {
     pub fn oldest_outstanding_op_at(&self) -> Result<Option<i64>> {
         self.with_db(|conn| {
             Ok(conn.query_row(
-                "SELECT min(created_at) FROM pending_op WHERE state IN ('pending', 'failed')",
+                "SELECT min(created_at) FROM pending_op
+                 WHERE state IN ('pending', 'failed') AND not_before IS NULL",
                 [],
                 |row| row.get(0),
             )?)
@@ -1916,7 +2259,8 @@ impl Store {
                 "SELECT id, account_id, target_kind, target_id, operation, payload_json,
                         idempotency_key, attempts, state, last_error
                  FROM pending_op
-                 WHERE account_id = ?1 AND state IN ('pending', 'failed') AND created_at <= ?2
+                 WHERE account_id = ?1 AND operation <> 'send'
+                   AND state IN ('pending', 'failed') AND created_at <= ?2
                  ORDER BY created_at, id LIMIT ?3",
             )?;
             let rows = statement.query_map(params![account_id, created_before, limit], |row| {
@@ -2231,14 +2575,15 @@ impl Store {
                     "INSERT INTO calendar (
                         account_id, provider, remote_id, name, color, selected, read_only,
                         href, access_role, subscribed, ctag, supports_sync_collection,
-                        supports_scheduling
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?12)
+                        supports_scheduling, is_primary
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?12, ?13)
                      ON CONFLICT(account_id, provider, remote_id) DO UPDATE SET
                         name = excluded.name, color = excluded.color, selected = excluded.selected,
                         read_only = excluded.read_only, href = excluded.href,
                         access_role = excluded.access_role, subscribed = 1, ctag = excluded.ctag,
                         supports_sync_collection = excluded.supports_sync_collection,
-                        supports_scheduling = excluded.supports_scheduling",
+                        supports_scheduling = excluded.supports_scheduling,
+                        is_primary = excluded.is_primary",
                     params![
                         account_id,
                         provider,
@@ -2252,6 +2597,7 @@ impl Store {
                         calendar.ctag,
                         calendar.supports_sync_collection as i64,
                         calendar.supports_scheduling as i64,
+                        calendar.primary as i64,
                     ],
                 )?;
             }
@@ -2285,7 +2631,8 @@ impl Store {
                 "SELECT id, provider, remote_id, href, COALESCE(display_name, name), color,
                         selected, read_only, access_role, subscribed, ctag,
                         supports_sync_collection, supports_scheduling, visible,
-                        (SELECT count(*) FROM event WHERE event.calendar_id = calendar.id), swatch
+                        (SELECT count(*) FROM event WHERE event.calendar_id = calendar.id), swatch,
+                        is_primary
                  FROM calendar WHERE account_id = ?1 ORDER BY id",
             )?;
             let rows = statement.query_map([account_id], |row| {
@@ -2305,6 +2652,7 @@ impl Store {
                         ctag: row.get(10)?,
                         supports_sync_collection: row.get::<_, i64>(11)? != 0,
                         supports_scheduling: row.get::<_, i64>(12)? != 0,
+                        primary: row.get::<_, i64>(16)? != 0,
                     },
                     visible: row.get::<_, i64>(13)? != 0,
                     event_count: row.get(14)?,
@@ -2342,7 +2690,7 @@ impl Store {
                         e.recurring_event_id, e.original_start, e.summary, e.location,
                         e.description, e.start_utc, e.end_utc, e.all_day, e.tz, e.rrule,
                         e.rdate, e.exdate, e.status, e.sequence, e.raw_ical, e.server_ical,
-                        e.conflict_json
+                        e.conflict_json, e.color, e.provider_color, e.conference_url
                  FROM event e JOIN calendar c ON c.id = e.calendar_id
                  WHERE c.subscribed = 1 AND (?3 = 0 OR c.visible = 1)
                    AND (e.rrule IS NOT NULL OR e.rdate IS NOT NULL OR
@@ -2376,12 +2724,31 @@ impl Store {
                             attendees: Vec::new(),
                             reminders: Vec::new(),
                             raw_ical: row.get(20)?,
+                            provider_color: row.get(24)?,
+                            conference_url: row.get(25)?,
                         },
                         server_ical: row.get(21)?,
                         conflict_json: row.get(22)?,
+                        color: row.get(23)?,
                     })
                 })?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
+    /// Replacement identities must be known even when the moved instance is now outside the
+    /// visible date range. Otherwise a one-day view can resurrect its original occurrence.
+    pub fn visible_calendar_overrides(&self) -> Result<Vec<(i64, String, String)>> {
+        self.with_db(|conn| {
+            let mut statement = conn.prepare_cached(
+                "SELECT e.calendar_id, e.recurring_event_id, e.original_start
+                 FROM event e JOIN calendar c ON c.id = e.calendar_id
+                 WHERE c.visible = 1 AND c.subscribed = 1
+                   AND e.recurring_event_id IS NOT NULL AND e.original_start IS NOT NULL",
+            )?;
+            Ok(statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?)
         })
     }
 
@@ -2587,7 +2954,8 @@ impl Store {
                     recurring_event_id = ?6, original_start = ?7, summary = ?8, location = ?9,
                     description = ?10, start_utc = ?11, end_utc = ?12, all_day = ?13, tz = ?14,
                     rrule = ?15, rdate = ?16, exdate = ?17, status = ?18, sequence = ?19,
-                    raw_ical = ?20, server_ical = ?20, conflict_json = NULL
+                    raw_ical = ?20, server_ical = ?20, conflict_json = NULL,
+                    provider_color = NULLIF(?21, ''), conference_url = ?22
                  WHERE id = ?1",
                 params![
                     event_id,
@@ -2610,6 +2978,8 @@ impl Store {
                     event.status,
                     event.sequence,
                     event.raw_ical,
+                    event.provider_color,
+                    event.conference_url,
                 ],
             )?;
             Ok(())
@@ -2630,7 +3000,8 @@ impl Store {
                 "SELECT account_id, provider, remote_id, href, COALESCE(display_name, name),
                         color, selected, read_only, access_role, subscribed, ctag,
                         supports_sync_collection, supports_scheduling, visible,
-                        (SELECT count(*) FROM event WHERE event.calendar_id = calendar.id), swatch
+                        (SELECT count(*) FROM event WHERE event.calendar_id = calendar.id), swatch,
+                        is_primary
                  FROM calendar WHERE id = ?1",
                 [calendar_id],
                 |row| {
@@ -2650,6 +3021,7 @@ impl Store {
                             ctag: row.get(10)?,
                             supports_sync_collection: row.get::<_, i64>(11)? != 0,
                             supports_scheduling: row.get::<_, i64>(12)? != 0,
+                            primary: row.get::<_, i64>(16)? != 0,
                         },
                         visible: row.get::<_, i64>(13)? != 0,
                         event_count: row.get(14)?,
@@ -2669,7 +3041,7 @@ impl Store {
                 "SELECT calendar_id, remote_id, href, etag, ical_uid, recurring_event_id,
                         original_start, summary, location, description, start_utc, end_utc,
                         all_day, tz, rrule, rdate, exdate, status, sequence, raw_ical,
-                        server_ical, conflict_json
+                        server_ical, conflict_json, color, provider_color, conference_url
                  FROM event WHERE id = ?1",
                 [event_id],
                 |row| {
@@ -2698,9 +3070,12 @@ impl Store {
                             attendees: Vec::new(),
                             reminders: Vec::new(),
                             raw_ical: row.get(19)?,
+                            provider_color: row.get(23)?,
+                            conference_url: row.get(24)?,
                         },
                         server_ical: row.get(20)?,
                         conflict_json: row.get(21)?,
+                        color: row.get(22)?,
                     })
                 },
             )
@@ -2727,21 +3102,12 @@ impl Store {
 
     pub fn replace_event_reminders(&self, event_id: i64, reminders: &[ReminderKind]) -> Result<()> {
         self.transaction(|tx| {
-            tx.execute("DELETE FROM reminder WHERE event_id = ?1", [event_id])?;
-            for reminder in reminders {
-                let (minutes, absolute, same_day): (Option<i64>, Option<i64>, Option<i64>) =
-                    match reminder {
-                        ReminderKind::MinutesBefore(value) => (Some(*value), None, None),
-                        ReminderKind::SameDayMinute(value) => (None, None, Some(*value as i64)),
-                        ReminderKind::Absolute(value) => (None, Some(*value), None),
-                    };
-                tx.execute(
-                    "INSERT INTO reminder (event_id, minutes_before, absolute_utc, same_day_minute)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![event_id, minutes, absolute, same_day],
-                )?;
-            }
-            Ok(())
+            let alarms = reminders.iter().map(|alarm| match alarm {
+                ReminderKind::MinutesBefore(minutes) => (Some(*minutes), None, None),
+                ReminderKind::SameDayMinute(minute) => (None, None, Some(i64::from(*minute))),
+                ReminderKind::Absolute(at) => (None, Some(*at), None),
+            });
+            reconcile_event_alarms(tx, event_id, alarms)
         })
     }
 
@@ -2799,13 +3165,17 @@ impl Store {
     ) -> Result<Vec<DueReminder>> {
         self.with_db(|conn| {
             let mut statement = conn.prepare(
-                "SELECT d.reminder_id, r.event_id, d.occurrence_start, d.due_utc,
+                "SELECT d.reminder_id, r.event_id, d.occurrence_start,
+                        COALESCE(d.snoozed_until, d.due_utc) effective_due,
                         COALESCE(e.summary, 'Untitled event')
                  FROM reminder_delivery d
                  JOIN reminder r ON r.id = d.reminder_id
                  JOIN event e ON e.id = r.event_id
-                 WHERE d.fired_at IS NULL AND d.due_utc <= ?1 AND d.due_utc >= ?2
-                 ORDER BY d.due_utc LIMIT ?3",
+                 JOIN calendar c ON c.id = e.calendar_id
+                 WHERE d.fired_at IS NULL AND effective_due BETWEEN ?2 AND ?1
+                   AND c.subscribed = 1 AND coalesce(lower(e.status), '') != 'cancelled'
+                   AND (e.rrule IS NOT NULL OR e.rdate IS NOT NULL OR e.start_utc = d.occurrence_start)
+                 ORDER BY effective_due, d.reminder_id, d.occurrence_start LIMIT ?3",
             )?;
             let rows = statement.query_map(params![now, late_after, limit as i64], |row| {
                 Ok(DueReminder {
@@ -2820,19 +3190,50 @@ impl Store {
         })
     }
 
-    pub fn mark_reminder_fired(
-        &self,
-        reminder_id: i64,
-        occurrence_start: i64,
-        fired_at: i64,
-    ) -> Result<()> {
-        self.with_db(|conn| {
-            conn.execute(
-                "UPDATE reminder_delivery SET fired_at = ?3
-                 WHERE reminder_id = ?1 AND occurrence_start = ?2 AND fired_at IS NULL",
-                params![reminder_id, occurrence_start, fired_at],
+    /// Acknowledge the exact delivery that was shown. A notification action may have snoozed
+    /// it before the app finishes acknowledging the original notification.
+    pub fn acknowledge_calendar_reminders(&self, due: &[DueReminder], now: i64) -> Result<()> {
+        self.transaction(|tx| {
+            let mut update = tx.prepare_cached(
+                "UPDATE reminder_delivery SET fired_at = ?4
+                 WHERE reminder_id = ?1 AND occurrence_start = ?2
+                   AND COALESCE(snoozed_until, due_utc) = ?3 AND fired_at IS NULL",
             )?;
+            for item in due {
+                update.execute(params![
+                    item.reminder_id,
+                    item.occurrence_start,
+                    item.due_utc,
+                    now
+                ])?;
+            }
             Ok(())
+        })
+    }
+
+    pub fn snooze_calendar_reminder(
+        &self,
+        item: &DueReminder,
+        now: i64,
+        until: i64,
+    ) -> Result<bool> {
+        if until <= now {
+            return Ok(false);
+        }
+        self.with_db(|conn| {
+            Ok(conn.execute(
+                "UPDATE reminder_delivery AS d SET snoozed_until = ?6, fired_at = NULL
+                 WHERE reminder_id = ?1 AND occurrence_start = ?2
+                   AND COALESCE(snoozed_until, due_utc) = ?3 AND ?3 <= ?5
+                   AND EXISTS (
+                       SELECT 1 FROM reminder r JOIN event e ON e.id = r.event_id
+                       JOIN calendar c ON c.id = e.calendar_id
+                       WHERE r.id = d.reminder_id AND e.id = ?4 AND c.subscribed = 1
+                          AND coalesce(lower(e.status), '') != 'cancelled'
+                          AND (e.rrule IS NOT NULL OR e.rdate IS NOT NULL OR e.start_utc = d.occurrence_start)
+                   )",
+                params![item.reminder_id, item.occurrence_start, item.due_utc, item.event_id, now, until],
+            )? != 0)
         })
     }
 
@@ -2858,6 +3259,91 @@ impl Store {
         })
     }
 
+    /// Give an event its own colour, or `None` for its calendar's (C2.8). Only on this computer:
+    /// sync never touches the column.
+    pub fn set_event_color(&self, event_id: i64, color: Option<&str>) -> Result<()> {
+        self.with_db(|conn| {
+            conn.execute(
+                "UPDATE event SET color = ?2 WHERE id = ?1",
+                params![event_id, color],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Events whose title, location, notes or people match `text` (C2.2), every word as a
+    /// prefix, nearest to `now` first.
+    pub fn search_events(&self, text: &str, now: i64, limit: usize) -> Result<Vec<EventHit>> {
+        self.search_event_fields(text, now, limit, false)
+    }
+
+    pub fn search_event_titles(&self, text: &str, now: i64, limit: usize) -> Result<Vec<EventHit>> {
+        self.search_event_fields(text, now, limit, true)
+    }
+
+    fn search_event_fields(
+        &self,
+        text: &str,
+        now: i64,
+        limit: usize,
+        title_only: bool,
+    ) -> Result<Vec<EventHit>> {
+        let terms: Vec<String> = text
+            .split_whitespace()
+            .filter(|term| term.chars().any(char::is_alphanumeric))
+            .map(|term| format!("{}*", quote_fts(term)))
+            .collect();
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut query = terms.join(" AND ");
+        if title_only {
+            query = format!("title : ({query})");
+        }
+        self.with_db(|conn| {
+            let mut statement = conn.prepare_cached(
+                "SELECT e.id, e.calendar_id, coalesce(e.summary, ''), coalesce(e.location, ''),
+                        e.start_utc, e.end_utc, e.all_day, e.rrule IS NOT NULL OR e.rdate IS NOT NULL
+                 FROM event e JOIN calendar c ON c.id = e.calendar_id
+                 WHERE e.id IN (SELECT rowid FROM event_fts WHERE event_fts MATCH ?1)
+                   AND e.start_utc IS NOT NULL AND c.subscribed = 1
+                   AND coalesce(lower(e.status), '') <> 'cancelled'
+                 ORDER BY abs(e.start_utc - ?2), e.id
+                 LIMIT ?3",
+            )?;
+            let rows = statement.query_map(params![query, now, limit as i64], |row| {
+                Ok(EventHit {
+                    event_id: row.get(0)?,
+                    calendar_id: row.get(1)?,
+                    title: row.get(2)?,
+                    location: row.get(3)?,
+                    start_utc: row.get(4)?,
+                    end_utc: row.get::<_, Option<i64>>(5)?.unwrap_or(row.get(4)?),
+                    all_day: row.get::<_, i64>(6)? != 0,
+                    recurring: row.get::<_, i64>(7)? != 0,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// The user's invitation response, used by show-declined and conflict checks (C2.4, C2.9).
+    pub fn event_responses(&self) -> Result<std::collections::HashMap<i64, String>> {
+        self.with_db(|conn| {
+            let mut statement = conn.prepare_cached(
+                "SELECT a.event_id, lower(a.status) FROM attendee a
+                 JOIN event e ON e.id = a.event_id
+                 JOIN calendar c ON c.id = e.calendar_id
+                 JOIN account owner ON owner.id = c.account_id
+                 WHERE a.is_self = 1
+                    OR (owner.kind = 'icloud' AND a.email = owner.address COLLATE NOCASE)
+                 ORDER BY a.is_self",
+            )?;
+            let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     pub fn attendees_for_event(&self, event_id: i64) -> Result<Vec<AttendeeRow>> {
         self.with_db(|conn| {
             let mut statement = conn.prepare(
@@ -2879,62 +3365,13 @@ impl Store {
         })
     }
 
-    pub fn insert_task(
-        &self,
-        account_id: i64,
-        title: &str,
-        notes: Option<&str>,
-        due_utc: Option<i64>,
-        now: i64,
-    ) -> Result<i64> {
-        self.with_db(|conn| {
-            conn.execute(
-                "INSERT INTO task (account_id, title, notes, due_utc, done, created_at)
-                 VALUES (?1, ?2, ?3, ?4, 0, ?5)",
-                params![account_id, title, notes, due_utc, now],
-            )?;
-            Ok(conn.last_insert_rowid())
-        })
-    }
-
-    pub fn tasks_between(&self, start_utc: i64, end_utc: i64) -> Result<Vec<TaskRow>> {
-        self.with_db(|conn| {
-            let mut statement = conn.prepare(
-                "SELECT id, account_id, title, notes, due_utc, done, created_at
-                 FROM task WHERE due_utc IS NULL OR (due_utc >= ?1 AND due_utc < ?2)
-                 ORDER BY done, due_utc, created_at",
-            )?;
-            let rows = statement.query_map(params![start_utc, end_utc], |row| {
-                Ok(TaskRow {
-                    id: row.get(0)?,
-                    account_id: row.get(1)?,
-                    title: row.get(2)?,
-                    notes: row.get(3)?,
-                    due_utc: row.get(4)?,
-                    done: row.get::<_, i64>(5)? != 0,
-                    created_at: row.get(6)?,
-                })
-            })?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-        })
-    }
-
-    pub fn set_task_done(&self, task_id: i64, done: bool) -> Result<()> {
-        self.with_db(|conn| {
-            conn.execute(
-                "UPDATE task SET done = ?2 WHERE id = ?1",
-                params![task_id, done as i64],
-            )?;
-            Ok(())
-        })
-    }
-
     pub fn stats(&self) -> Result<StoreStats> {
         self.with_db(|conn| {
             Ok(StoreStats {
                 messages: conn.query_row("SELECT count(*) FROM message", [], |row| row.get(0))?,
                 events: conn.query_row("SELECT count(*) FROM event", [], |row| row.get(0))?,
-                tasks: conn.query_row("SELECT count(*) FROM task", [], |row| row.get(0))?,
+                tasks: conn
+                    .query_row("SELECT count(*) FROM reminder_item", [], |row| row.get(0))?,
             })
         })
     }
@@ -3044,7 +3481,8 @@ fn upsert_calendar_event(
                 rrule = ?15, rdate = ?16, exdate = ?17, status = ?18, sequence = ?19,
                 raw_ical = ?20,
                 server_ical = CASE WHEN ?21 THEN ?20 ELSE server_ical END,
-                conflict_json = CASE WHEN ?21 THEN NULL ELSE conflict_json END
+                conflict_json = CASE WHEN ?21 THEN NULL ELSE conflict_json END,
+                provider_color = NULLIF(?22, ''), conference_url = ?23
              WHERE id = ?1",
             params![
                 id,
@@ -3068,6 +3506,8 @@ fn upsert_calendar_event(
                 event.sequence,
                 event.raw_ical,
                 from_server as i64,
+                event.provider_color,
+                event.conference_url,
             ],
         )?;
         replace_event_children_tx(tx, id, event)?;
@@ -3077,10 +3517,10 @@ fn upsert_calendar_event(
         "INSERT INTO event (
             calendar_id, remote_id, href, etag, ical_uid, recurring_event_id, original_start,
             summary, location, description, start_utc, end_utc, all_day, tz, rrule, rdate,
-            exdate, status, sequence, raw_ical, server_ical
+            exdate, status, sequence, raw_ical, server_ical, provider_color, conference_url
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-            ?17, ?18, ?19, ?20, CASE WHEN ?21 THEN ?20 ELSE NULL END
+            ?17, ?18, ?19, ?20, CASE WHEN ?21 THEN ?20 ELSE NULL END, NULLIF(?22, ''), ?23
          )",
         params![
             calendar_id,
@@ -3104,6 +3544,8 @@ fn upsert_calendar_event(
             event.sequence,
             event.raw_ical,
             from_server as i64,
+            event.provider_color,
+            event.conference_url,
         ],
     )?;
     let id = tx.last_insert_rowid();
@@ -3131,21 +3573,52 @@ fn replace_event_children_tx(
             ],
         )?;
     }
-    tx.execute("DELETE FROM reminder WHERE event_id = ?1", [event_id])?;
-    for reminder in &event.reminders {
-        let (minutes, absolute, same_day): (Option<i64>, Option<i64>, Option<i64>) = match reminder
-        {
-            crate::calendar::CalendarReminder::MinutesBefore(value) => (Some(*value), None, None),
-            crate::calendar::CalendarReminder::SameDayMinute(value) => {
-                (None, None, Some(*value as i64))
-            }
-            crate::calendar::CalendarReminder::Absolute(value) => (None, Some(*value), None),
-        };
-        tx.execute(
-            "INSERT INTO reminder (event_id, minutes_before, absolute_utc, same_day_minute)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![event_id, minutes, absolute, same_day],
+    use crate::calendar::CalendarReminder;
+    let alarms = event.reminders.iter().map(|alarm| match alarm {
+        CalendarReminder::MinutesBefore(minutes) => (Some(*minutes), None, None),
+        CalendarReminder::SameDayMinute(minute) => (None, None, Some(i64::from(*minute))),
+        CalendarReminder::Absolute(at) => (None, Some(*at), None),
+    });
+    reconcile_event_alarms(tx, event_id, alarms)
+}
+
+type EventAlarm = (Option<i64>, Option<i64>, Option<i64>);
+
+/// An unchanged alarm keeps its row ID and its delivery history on a provider refresh or
+/// title-only edit. Only removing/changing an alarm clears its pending deliveries.
+fn reconcile_event_alarms(
+    tx: &rusqlite::Transaction,
+    event_id: i64,
+    alarms: impl IntoIterator<Item = EventAlarm>,
+) -> Result<()> {
+    let mut old = {
+        let mut query = tx.prepare_cached(
+            "SELECT id, minutes_before, absolute_utc, same_day_minute FROM reminder
+             WHERE event_id = ?1 ORDER BY id",
         )?;
+        query
+            .query_map([event_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    (row.get(1)?, row.get(2)?, row.get(3)?),
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<(i64, EventAlarm)>>>()?
+    };
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO reminder (event_id, minutes_before, absolute_utc, same_day_minute)
+         VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for alarm in alarms {
+        if let Some(index) = old.iter().position(|(_, value)| *value == alarm) {
+            old.remove(index);
+        } else {
+            insert.execute(params![event_id, alarm.0, alarm.1, alarm.2])?;
+        }
+    }
+    let mut delete = tx.prepare_cached("DELETE FROM reminder WHERE id = ?1")?;
+    for (id, _) in old {
+        delete.execute([id])?;
     }
     Ok(())
 }
@@ -3205,15 +3678,144 @@ fn recount_touched(tx: &rusqlite::Transaction, message_id: i64, before: Option<i
     let mut touched = vec![before, after];
     touched.dedup();
     for mailbox_id in touched.into_iter().flatten() {
-        tx.execute(
-            "UPDATE mailbox SET
-                total = (SELECT count(*) FROM message WHERE mailbox_id = ?1),
-                unread = (SELECT count(*) FROM message WHERE mailbox_id = ?1 AND unread = 1)
-             WHERE id = ?1",
-            [mailbox_id],
-        )?;
+        recount_touch(tx, mailbox_id)?;
     }
     Ok(())
+}
+
+fn recount_touch(tx: &rusqlite::Transaction, mailbox_id: i64) -> Result<()> {
+    tx.execute(
+        "UPDATE mailbox SET
+            total = (SELECT count(*) FROM message WHERE mailbox_id = ?1 AND local_blocked=0 AND snoozed_until IS NULL),
+            unread = (SELECT count(*) FROM message WHERE mailbox_id = ?1 AND unread = 1 AND local_blocked=0 AND snoozed_until IS NULL)
+         WHERE id = ?1",
+        [mailbox_id],
+    )?;
+    Ok(())
+}
+
+fn search_sql(query: &SearchQuery, select: &str, limit: Option<u32>) -> (String, Vec<Value>) {
+    let mut sql = format!(
+        "SELECT {select} FROM message m LEFT JOIN mailbox b ON b.id = m.mailbox_id WHERE 1 = 1"
+    );
+    let mut values: Vec<Value> = Vec::new();
+    match query.smart {
+        Some(SmartMailbox::Blocked) => sql.push_str(" AND m.local_blocked=1"),
+        Some(SmartMailbox::Snoozed) => {
+            sql.push_str(" AND m.local_blocked=0 AND m.snoozed_until IS NOT NULL")
+        }
+        _ => sql.push_str(" AND m.local_blocked=0 AND m.snoozed_until IS NULL"),
+    }
+    if query.smart == Some(SmartMailbox::FollowUp) {
+        sql.push_str(hygiene::FOLLOWUP_WHERE);
+    }
+
+    if let Some(expression) = fts_match(query) {
+        sql.push_str(" AND m.id IN (SELECT rowid FROM message_fts WHERE message_fts MATCH ?1)");
+        values.push(Value::Text(expression));
+    }
+    for value in &query.from {
+        sql.push_str(
+            " AND (lower(COALESCE(m.from_name, '')) LIKE ? ESCAPE '\\'
+                  OR lower(COALESCE(m.from_addr, '')) LIKE ? ESCAPE '\\')",
+        );
+        let pattern = like_pattern(&value.to_lowercase());
+        values.push(Value::Text(pattern.clone()));
+        values.push(Value::Text(pattern));
+    }
+    for value in &query.to {
+        sql.push_str(
+            " AND (lower(COALESCE(m.to_json, '')) LIKE ? ESCAPE '\\'
+                  OR lower(COALESCE(m.cc_json, '')) LIKE ? ESCAPE '\\')",
+        );
+        let pattern = like_pattern(&value.to_lowercase());
+        values.push(Value::Text(pattern.clone()));
+        values.push(Value::Text(pattern));
+    }
+    for value in &query.subject {
+        sql.push_str(" AND lower(COALESCE(m.subject, '')) LIKE ? ESCAPE '\\'");
+        values.push(Value::Text(like_pattern(&value.to_lowercase())));
+    }
+    if let Some(mailbox) = &query.mailbox {
+        sql.push_str(" AND lower(COALESCE(b.name, '')) = lower(?)");
+        values.push(Value::Text(mailbox.clone()));
+    }
+    if let Some(mailbox_id) = query.mailbox_id {
+        sql.push_str(
+            " AND (m.mailbox_id = ? OR EXISTS (
+                 SELECT 1 FROM mailbox label, json_each(m.labels_json) l
+                 WHERE label.id = ? AND label.account_id = m.account_id
+                   AND label.provider_key = l.value
+                   AND NOT EXISTS (
+                     SELECT 1 FROM pending_op op WHERE op.target_id = m.id
+                        AND op.operation = 'move' AND op.state IN ('pending','failed')
+                        AND json_extract(op.payload_json,'$.action.MoveTo.source') = label.id
+                        AND json_extract(op.payload_json,'$.action.MoveTo.target') != label.id
+                   )
+             ))",
+        );
+        values.push(Value::Integer(mailbox_id));
+        values.push(Value::Integer(mailbox_id));
+    }
+    if !query.participants.is_empty() {
+        // Compare addresses, not substrings in serialized names or additional email addresses.
+        sql.push_str(
+            " AND EXISTS (
+                SELECT 1 FROM json_each(?) person
+                WHERE trim(m.from_addr) = person.value COLLATE NOCASE
+                   OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(m.to_json) THEN m.to_json END) recipient
+                              WHERE CASE WHEN recipient.type='object' THEN json_extract(recipient.value,'$.address') END = person.value COLLATE NOCASE)
+                   OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(m.cc_json) THEN m.cc_json END) recipient
+                              WHERE CASE WHEN recipient.type='object' THEN json_extract(recipient.value,'$.address') END = person.value COLLATE NOCASE)
+                   OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(m.bcc_json) THEN m.bcc_json END) recipient
+                              WHERE CASE WHEN recipient.type='object' THEN json_extract(recipient.value,'$.address') END = person.value COLLATE NOCASE)
+              )",
+        );
+        values.push(Value::Text(serde_json::json!(query.participants).to_string()));
+    }
+    if query.smart == Some(SmartMailbox::Inboxes) {
+        sql.push_str(" AND b.kind = 'inbox' AND b.sync_enabled = 1");
+    }
+    if query.smart == Some(SmartMailbox::Flagged) || query.flagged_only {
+        sql.push_str(" AND m.starred = 1");
+    }
+    if let Some(starred) = query.starred {
+        sql.push_str(if starred { " AND m.starred = 1" } else { " AND m.starred = 0" });
+    }
+    if query.quick_unread {
+        sql.push_str(" AND m.unread = 1");
+    }
+    match query.unread {
+        Some(true) => sql.push_str(" AND m.unread = 1"),
+        Some(false) => sql.push_str(" AND m.unread = 0"),
+        None => {}
+    }
+    if query.has_attachment {
+        sql.push_str(" AND m.has_attachments = 1");
+    }
+    if let Some(after) = query.after {
+        sql.push_str(" AND m.date >= ?");
+        values.push(Value::Integer(after));
+    }
+    if let Some(before) = query.before {
+        sql.push_str(" AND m.date < ?");
+        values.push(Value::Integer(before));
+    }
+    sql.push_str(match (query.smart,query.sort) {
+        (Some(SmartMailbox::Snoozed), MailSort::Grouped | MailSort::Date) => " ORDER BY m.snoozed_until ASC,m.id DESC",
+        (Some(SmartMailbox::Inboxes), MailSort::Grouped | MailSort::Date)
+        | (None, MailSort::Date) if query.mailbox_id.is_some() || query.smart == Some(SmartMailbox::Inboxes)
+          => " ORDER BY COALESCE(m.inbox_returned_at,m.date) DESC,m.id DESC",
+        (_, MailSort::Grouped) => " ORDER BY lower(COALESCE(b.name, '')) ASC, m.date DESC, m.id DESC",
+        (_, MailSort::Date) => " ORDER BY m.date DESC, m.id DESC",
+        (_, MailSort::Sender) => " ORDER BY lower(coalesce(nullif(m.from_name,''),m.from_addr,'')), m.date DESC, m.id DESC",
+        (_, MailSort::Size) => " ORDER BY m.raw_size DESC NULLS LAST, m.date DESC, m.id DESC",
+    });
+    if let Some(limit) = limit {
+        sql.push_str(" LIMIT ?");
+        values.push(Value::Integer(i64::from(limit)));
+    }
+    (sql, values)
 }
 
 /// Build the FTS5 MATCH expression (E9.1). Every term is quoted, so punctuation cannot be read as
@@ -3231,6 +3833,19 @@ fn fts_match(query: &SearchQuery) -> Option<String> {
     } else {
         Some(parts.join(" AND "))
     }
+}
+
+/// An event found by [`Store::search_events`] (C2.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EventHit {
+    pub event_id: i64,
+    pub calendar_id: i64,
+    pub title: String,
+    pub location: String,
+    pub start_utc: i64,
+    pub end_utc: i64,
+    pub all_day: bool,
+    pub recurring: bool,
 }
 
 pub(crate) fn quote_fts(value: &str) -> String {
@@ -3256,7 +3871,7 @@ pub(crate) fn like_pattern(value: &str) -> String {
 /// folder called `Trash` that the server has never heard of. Anything else is a folder by name.
 fn resolve_target_mailbox(tx: &rusqlite::Transaction, account_id: i64, name: &str) -> Result<i64> {
     use rusqlite::OptionalExtension as _;
-    const FIXED: [&str; 5] = ["Inbox", "Sent", "Drafts", "Archive", "Trash"];
+    const FIXED: [&str; 6] = ["Inbox", "Sent", "Drafts", "Archive", "Trash", "Junk"];
     if let Some(&fixed) = FIXED.iter().find(|fixed| fixed.eq_ignore_ascii_case(name)) {
         let by_kind: Option<i64> = tx
             .query_row(
@@ -3287,6 +3902,7 @@ fn kind_for_name(name: &str) -> &'static str {
         "drafts" => "drafts",
         "archive" | "all mail" => "archive",
         "trash" | "deleted messages" => "trash",
+        "junk" | "spam" => "junk",
         _ => "other",
     }
 }
@@ -3302,6 +3918,193 @@ fn configure(conn: &Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smart_mail_combines_accounts_and_batch_undo_preserves_flags() {
+        let store = Store::open_in_memory().unwrap();
+        let a = store
+            .insert_account("gmail", "a@example.test", None, 0)
+            .unwrap();
+        let b = store
+            .insert_account("imap", "b@example.test", None, 0)
+            .unwrap();
+        let a_inbox = store.ensure_mailbox(a, "Inbox", "inbox").unwrap();
+        let b_inbox = store.ensure_mailbox(b, "Inbox", "inbox").unwrap();
+        let b_archive = store.ensure_mailbox(b, "Archive", "archive").unwrap();
+        let world = [
+            (a, a_inbox, "Zoe", 100, false),
+            (b, b_inbox, "Adam", 40, true),
+            (b, b_archive, "Bea", 150, true),
+        ];
+        let ids = world
+            .into_iter()
+            .map(|(account, mailbox, from, date, starred)| {
+                let raw = store.cache().put(&vec![b'A'; date]).unwrap();
+                store
+                    .insert_message(&NewMessage {
+                        account_id: account,
+                        mailbox_id: Some(mailbox),
+                        subject: Some("fixture".into()),
+                        from_name: Some(from.into()),
+                        date: Some(date as i64),
+                        has_attachments: starred,
+                        unread: true,
+                        starred,
+                        raw_hash: Some(raw),
+                        ..Default::default()
+                    })
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let inbox = SearchQuery {
+            smart: Some(SmartMailbox::Inboxes),
+            sort: MailSort::Sender,
+            ..Default::default()
+        };
+        assert_eq!(
+            store
+                .search(&inbox, 20)
+                .unwrap()
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            [ids[1], ids[0]]
+        );
+        let flags = SearchQuery {
+            smart: Some(SmartMailbox::Flagged),
+            has_attachment: true,
+            sort: MailSort::Size,
+            ..Default::default()
+        };
+        assert_eq!(
+            store
+                .search(&flags, 20)
+                .unwrap()
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            [ids[2], ids[1]]
+        );
+        let search = SearchQuery {
+            mailbox_id: Some(a_inbox),
+            ..Default::default()
+        };
+        let ops = store
+            .mark_read_many(&store.unread_matching(&search).unwrap(), "batch-test", 100)
+            .unwrap();
+        assert_eq!(ops.len(), 1);
+        assert!(!store.message(ids[0]).unwrap().unwrap().unread);
+        assert!(store.message(ids[1]).unwrap().unwrap().unread);
+        store
+            .apply_triage(
+                ids[0],
+                &crate::triage::TriageAction::MarkFlagged(true),
+                "flag-after",
+                101,
+            )
+            .unwrap();
+        store.undo_mail_operations(&ops, 102).unwrap();
+        assert!(store.message(ids[0]).unwrap().unwrap().unread);
+        assert!(store.message_flagged(ids[0]).unwrap());
+    }
+
+    #[test]
+    fn gmail_label_membership_keeps_real_ids_and_cross_account_moves_are_refused() {
+        let store = Store::open_in_memory().unwrap();
+        let a = store
+            .insert_account("gmail", "a@example.test", None, 0)
+            .unwrap();
+        let b = store
+            .insert_account("imap", "b@example.test", None, 0)
+            .unwrap();
+        let inbox = store.ensure_mailbox(a, "Inbox", "inbox").unwrap();
+        let archive = store.ensure_mailbox(a, "Archive", "archive").unwrap();
+        let foreign = store.ensure_mailbox(b, "Inbox", "inbox").unwrap();
+        let label = store.register_gmail_label(a, "Label_12", "Work").unwrap();
+        assert_eq!(
+            store
+                .register_gmail_label(a, "Label_12", "Projects/Work")
+                .unwrap(),
+            label
+        );
+        let id = store
+            .insert_message(&NewMessage {
+                account_id: a,
+                mailbox_id: Some(inbox),
+                labels_json: Some("[\"Label_12\",\"INBOX\"]".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let query = SearchQuery {
+            mailbox_id: Some(label),
+            ..Default::default()
+        };
+        assert_eq!(store.search(&query, 10).unwrap().len(), 1);
+        assert!(
+            store
+                .apply_triage(
+                    id,
+                    &crate::triage::TriageAction::MoveTo {
+                        target: foreign,
+                        source: None
+                    },
+                    "cross",
+                    1
+                )
+                .is_err()
+        );
+        let op = store
+            .apply_triage(
+                id,
+                &crate::triage::TriageAction::MoveTo {
+                    target: archive,
+                    source: Some(label),
+                },
+                "move",
+                2,
+            )
+            .unwrap();
+        assert!(store.search(&query, 10).unwrap().is_empty());
+        store.undo_triage(op, 3).unwrap();
+        assert_eq!(store.search(&query, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn account_connection_keeps_the_last_good_sync_and_cascades() {
+        let store = Store::open_in_memory().unwrap();
+        let id = store
+            .insert_account("imap", "someone@example.test", None, 0)
+            .unwrap();
+        store.set_mail_account_settings(id, "{}").unwrap();
+        store
+            .record_account_connection(id, Some(123), None, false)
+            .unwrap();
+        store
+            .record_account_connection(id, None, Some("Password refused"), true)
+            .unwrap();
+        assert_eq!(
+            store.account_connection(id).unwrap(),
+            AccountConnection {
+                last_success: Some(123),
+                last_error: Some("Password refused".into()),
+                needs_sign_in: true,
+            }
+        );
+        store
+            .record_account_connection(id, None, None, false)
+            .unwrap();
+        assert_eq!(
+            store.account_connection(id).unwrap().last_success,
+            Some(123)
+        );
+        assert!(store.account_connection(id).unwrap().last_error.is_none());
+        store.delete_account(id).unwrap();
+        assert_eq!(
+            store.account_connection(id).unwrap(),
+            AccountConnection::default()
+        );
+        assert!(store.mail_account_settings(id).unwrap().is_none());
+    }
 
     fn store_with_account() -> Store {
         let store = Store::open_in_memory().unwrap();
@@ -4345,10 +5148,9 @@ mod tests {
         store
             .schedule_reminder_delivery(reminder.id, 10_000, 9_400)
             .unwrap();
-        assert_eq!(store.due_reminders(9_400, 0, 10).unwrap().len(), 1);
-        store
-            .mark_reminder_fired(reminder.id, 10_000, 9_400)
-            .unwrap();
+        let due = store.due_reminders(9_400, 0, 10).unwrap();
+        assert_eq!(due.len(), 1);
+        store.acknowledge_calendar_reminders(&due, 9_400).unwrap();
         assert!(store.due_reminders(20_000, 0, 10).unwrap().is_empty());
 
         store
@@ -4370,12 +5172,18 @@ mod tests {
             "accepted"
         );
 
-        let task = store
-            .insert_task(1, "Submit report", None, Some(12_000), 1)
+        let reminder = store
+            .insert_reminder(
+                &NewReminder {
+                    title: "Submit report".into(),
+                    ..Default::default()
+                },
+                1,
+            )
             .unwrap();
-        assert!(!store.tasks_between(0, 20_000).unwrap()[0].done);
-        store.set_task_done(task, true).unwrap();
-        assert!(store.tasks_between(0, 20_000).unwrap()[0].done);
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+        store.complete_reminder(reminder, 2, today).unwrap();
+        assert!(store.reminder(reminder).unwrap().unwrap().is_done());
     }
 
     #[test]
@@ -4745,6 +5553,7 @@ mod tests {
             ("ana@x.com", "[]"),
             ("me@x.com", r#"[{"address":"bo@x.com"}]"#),
             ("cy@x.com", "[]"),
+            ("cy@x.com", r#"[{"address":"notbo@x.com"},{"name":"bo@x.com","address":"other@x.com"}]"#),
         ] {
             n += 1;
             store

@@ -219,6 +219,7 @@ fn mailbox_kind(name: &str) -> &'static str {
         "draft" | "drafts" => "drafts",
         "archive" | "all mail" => "archive",
         "trash" | "deleted" | "deleted messages" => "trash",
+        "junk" | "spam" => "junk",
         _ => "other",
     }
 }

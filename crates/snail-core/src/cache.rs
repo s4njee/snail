@@ -274,6 +274,13 @@ impl CacheStore {
         self.root.join("aliases").join(prefix).join(rest)
     }
 
+    pub fn cached_logical_size(&self, hash: &str) -> Option<u64> {
+        object_stat(&self.path(hash))
+            .ok()
+            .map(|stat| stat.logical)
+            .or_else(|| self.archive.as_ref()?.logical_size(hash).ok().flatten())
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }

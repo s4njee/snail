@@ -145,6 +145,14 @@ impl ArchiveReader {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// An indexed original size without opening or decompressing its pack.
+    pub fn logical_size(&self, hash: &str) -> Result<Option<u64>> {
+        Ok(self
+            .locate(hash)?
+            .first()
+            .map(|location| u64::from(location.length)))
+    }
+
     /// The message's bytes from a pack, `None` if no pack holds it. A copy that fails its checks
     /// is skipped for another; if every copy fails, the result is [`CorruptObject`].
     pub fn get(&self, hash: &str) -> Result<Option<Vec<u8>>> {

@@ -241,11 +241,58 @@ impl CalendarWorkspace {
                 self.add_menu_open = true;
                 cx.notify();
             }
+            // Views: `month`, `week`, `day`, `agenda`.
+            "month" => self.set_view(snail_ui::calendar::CalendarView::Month, cx),
+            "week" => self.set_view(snail_ui::calendar::CalendarView::Week, cx),
+            "day" => self.set_view(snail_ui::calendar::CalendarView::Day, cx),
+            "timeline" => self.set_view(snail_ui::calendar::CalendarView::Timeline, cx),
+            "agenda" => self.set_view(snail_ui::calendar::CalendarView::Agenda, cx),
+            // A new event at 10:00 today, in Week.
+            "new-event" => {
+                self.set_view(snail_ui::calendar::CalendarView::Week, cx);
+                self.open_new_editor(self.today, 600, window, cx);
+            }
+            // Reminders (C3): `inbox`, `today`, `project:<id>`, `label:<name>`, `edit:<id>`.
+            "inbox" => self.show_reminders(snail_core::store::ReminderList::Inbox, window, cx),
+            "today" => {
+                let today = self.today.to_naive();
+                self.show_reminders(snail_core::store::ReminderList::Today(today), window, cx)
+            }
+            "upcoming" => self.show_upcoming(window, cx),
+            "completed" => self.show_completed(window, cx),
+            other if other.starts_with("find-reminders:") => {
+                self.find_reminders(&other["find-reminders:".len()..], window, cx);
+            }
+            other if other.starts_with("saved-filter:") => {
+                if let Ok(id) = other["saved-filter:".len()..].parse() {
+                    self.show_reminders(snail_core::store::ReminderList::SavedFilter(id), window, cx);
+                }
+            }
+            other if other.starts_with("project:") => {
+                if let Ok(id) = other["project:".len()..].parse() {
+                    self.show_reminders(snail_core::store::ReminderList::Project(id), window, cx)
+                }
+            }
+            other if other.starts_with("label:") => self.show_reminders(
+                snail_core::store::ReminderList::Label(other["label:".len()..].to_string()),
+                window,
+                cx,
+            ),
+            other if other.starts_with("edit:") => {
+                if let Ok(id) = other["edit:".len()..].parse() {
+                    self.show_reminders(snail_core::store::ReminderList::Inbox, window, cx);
+                    self.open_reminder_editor(id, window, cx);
+                }
+            }
             // `sub:<address>` subscribes straight away.
             other if other.starts_with("sub:") => {
                 self.subscribe_to(other["sub:".len()..].to_string(), None, cx);
             }
-            _ => {}
+            // The keyboard's overlays (C2.1): `keys`, `goto:<text>`, `search:<text>`,
+            // `quick-event:<text>`.
+            other => {
+                self.dev_key(other, window, cx);
+            }
         }
     }
 

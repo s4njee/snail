@@ -28,6 +28,9 @@ pub const GOOGLE_SCOPES: &[&str] = &[
     "https://www.googleapis.com/auth/calendar.events",
 ];
 
+pub const GOOGLE_TASKS_SCOPES: &[&str] =
+    &["openid", "email", "https://www.googleapis.com/auth/tasks"];
+
 pub const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 pub const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 pub const GOOGLE_REVOKE_URL: &str = "https://oauth2.googleapis.com/revoke";
@@ -50,6 +53,10 @@ pub enum AuthError {
     WorkspaceBlocked,
     /// The iCloud app-specific password is wrong.
     WrongAppPassword,
+    MailPasswordRefused,
+    MicrosoftSignInRequired,
+    MicrosoftPolicy,
+    MicrosoftClientMissing,
     /// Two-factor auth is not enabled on the Apple Account.
     TwoFactorMissing,
     /// The Apple Account password changed, revoking every app-specific password (E3.4).
@@ -87,13 +94,21 @@ impl AuthError {
                 "iCloud rejected that app-specific password. Generate a new one at account.apple.com \
                  → Sign-In and Security → App-Specific Passwords."
                     .into(),
+            AuthError::MailPasswordRefused =>
+                "The mail server refused the password. Reconnect with the current password or the app password from your provider.".into(),
+            AuthError::MicrosoftSignInRequired =>
+                "Microsoft no longer accepts this sign-in. Reconnect in Settings → Accounts.".into(),
+            AuthError::MicrosoftPolicy =>
+                "Microsoft did not grant mail access. Check that IMAP and Authenticated SMTP are enabled for this mailbox and that your administrator allows Snail.".into(),
+            AuthError::MicrosoftClientMissing =>
+                "No Microsoft app client ID is configured. See the Microsoft setup instructions for Snail.".into(),
             AuthError::TwoFactorMissing =>
                 "Two-factor authentication must be enabled on the Apple Account before \
                  app-specific passwords can be created."
                     .into(),
             AuthError::ServerPasswordRefused =>
-                "The calendar server refused the saved password. Remove the account in Settings → \
-                 Accounts and connect it again with the new one."
+                "The calendar server refused the saved password. Use Reconnect in Settings → \
+                 Accounts to enter the new one."
                     .into(),
             AuthError::AppPasswordRevoked =>
                 "Your Apple Account password changed, which silently revokes every app-specific \
@@ -161,13 +176,24 @@ impl std::error::Error for AuthError {}
 
 // --- Google OAuth (E3.1, E3.3) ----------------------------------------------------------------
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Tokens {
     pub access_token: String,
     pub refresh_token: Option<String>,
     pub expires_at: u64,
     pub scope: String,
     pub token_type: String,
+}
+
+impl std::fmt::Debug for Tokens {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Tokens")
+            .field("expires_at", &self.expires_at)
+            .field("scope", &self.scope)
+            .field("token_type", &self.token_type)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Tokens {
@@ -274,13 +300,23 @@ impl GoogleOAuth {
     /// The consent URL. `code_challenge_method=S256` is explicit: Google silently defaults to
     /// `plain` when a challenge is sent without it (E3.1).
     pub fn authorize_url(&self, redirect_uri: &str, state: &str, code_challenge: &str) -> String {
+        self.authorize_scoped_url(redirect_uri, state, code_challenge, GOOGLE_SCOPES)
+    }
+
+    fn authorize_scoped_url(
+        &self,
+        redirect_uri: &str,
+        state: &str,
+        code_challenge: &str,
+        scopes: &[&str],
+    ) -> String {
         format!(
             "{GOOGLE_AUTH_URL}?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}\
              &code_challenge={code_challenge}&code_challenge_method=S256&access_type=offline\
              &prompt=consent",
             urlencode(&self.client_id),
             urlencode(redirect_uri),
-            urlencode(&GOOGLE_SCOPES.join(" ")),
+            urlencode(&scopes.join(" ")),
             urlencode(state),
         )
     }
@@ -298,62 +334,24 @@ impl GoogleOAuth {
         cancel: &AtomicBool,
         timeout: Duration,
     ) -> Result<Tokens> {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).context("bind loopback redirect")?;
-        listener.set_nonblocking(true)?;
-        let port = listener.local_addr()?.port();
-        let redirect_uri = format!("http://127.0.0.1:{port}/oauth2callback");
+        self.authorize_scoped_loopback(cancel, timeout, GOOGLE_SCOPES)
+    }
 
-        let verifier = pkce_verifier();
-        let challenge = pkce_challenge(&verifier);
-        let state = pkce_verifier();
-
-        let url = self.authorize_url(&redirect_uri, &state, &challenge);
-        open_in_browser(&url)?;
-
-        let deadline = Instant::now() + timeout;
-        let params = loop {
-            if cancel.load(Ordering::Relaxed) {
-                bail!(AuthError::Cancelled);
-            }
-            if Instant::now() >= deadline {
-                bail!(AuthError::Other(
-                    "Timed out waiting for Google. Start sign-in again when you are ready.".into()
-                ));
-            }
-            let mut stream = match listener.accept() {
-                Ok((stream, _)) => stream,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(100));
-                    continue;
-                }
-                Err(error) => return Err(error).context("wait for the redirect"),
-            };
-            stream.set_nonblocking(false)?;
-            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-            let mut buffer = [0u8; 8192];
-            let read = stream.read(&mut buffer).unwrap_or(0);
-            let request = String::from_utf8_lossy(&buffer[..read]).to_string();
-            let target = request
-                .lines()
-                .next()
-                .and_then(|line| line.split_whitespace().nth(1))
-                .unwrap_or("");
-            let (path, query) = target.split_once('?').unwrap_or((target, ""));
-            let params = parse_query(query);
-            // Browsers also ask for /favicon.ico, and a stray request must not end the flow; only
-            // the redirect carrying our state counts.
-            if path != "/oauth2callback" || params.get("state") != Some(&state) {
-                respond(&mut stream, "404 Not Found", "");
-                continue;
-            }
-            let page = if params.contains_key("error") {
-                "<h2>Sign-in was not completed.</h2><p>Return to Snail to try again.</p>"
-            } else {
-                "<h2>Snail is connected.</h2><p>You can close this tab.</p>"
-            };
-            respond(&mut stream, "200 OK", page);
-            break params;
-        };
+    pub fn authorize_scoped_loopback(
+        &self,
+        cancel: &AtomicBool,
+        timeout: Duration,
+        scopes: &[&str],
+    ) -> Result<Tokens> {
+        let (params, redirect_uri, verifier) = loopback(
+            cancel,
+            timeout,
+            "127.0.0.1",
+            "Google",
+            |redirect, state, challenge| {
+                self.authorize_scoped_url(redirect, state, challenge, scopes)
+            },
+        )?;
 
         if let Some(error) = params.get("error") {
             return Err(AuthError::from_google(
@@ -403,6 +401,73 @@ impl GoogleOAuth {
             .send()?;
         parse_token_response(response)
     }
+}
+
+pub(crate) fn loopback(
+    cancel: &AtomicBool,
+    timeout: Duration,
+    redirect_host: &str,
+    provider: &str,
+    authorize: impl FnOnce(&str, &str, &str) -> String,
+) -> Result<(HashMap<String, String>, String, String)> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).context("bind loopback redirect")?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+    let redirect_uri = format!("http://{redirect_host}:{port}/oauth2callback");
+
+    let verifier = pkce_verifier();
+    let challenge = pkce_challenge(&verifier);
+    let state = pkce_verifier();
+
+    let url = authorize(&redirect_uri, &state, &challenge);
+    open_in_browser(&url)?;
+
+    let deadline = Instant::now() + timeout;
+    let params = loop {
+        if cancel.load(Ordering::Relaxed) {
+            bail!(AuthError::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            bail!(AuthError::Other(format!(
+                "Timed out waiting for {provider}. Start sign-in again when you are ready."
+            )));
+        }
+        let mut stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            Err(error) => return Err(error).context("wait for the redirect"),
+        };
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut buffer = [0u8; 8192];
+        let read = stream.read(&mut buffer).unwrap_or(0);
+        let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+        let target = request
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or("");
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let params = parse_query(query);
+        // Browsers also ask for /favicon.ico, and a stray request must not end the flow; only
+        // the redirect carrying our state counts.
+        if path != "/oauth2callback" || params.get("state") != Some(&state) {
+            respond(&mut stream, "404 Not Found", "");
+            continue;
+        }
+        let page = if params.contains_key("error") {
+            "<h2>Sign-in was not completed.</h2><p>Return to Snail to try again.</p>"
+        } else {
+            "<h2>Snail is connected.</h2><p>You can close this tab.</p>"
+        };
+        respond(&mut stream, "200 OK", page);
+        break params;
+    };
+
+    Ok((params, redirect_uri, verifier))
 }
 
 fn parse_token_response(response: reqwest::blocking::Response) -> Result<Tokens> {
@@ -691,6 +756,52 @@ impl AccountStore {
         self.secrets.get(&Self::google_refresh_key(address))
     }
 
+    fn google_tasks_refresh_key(address: &str) -> String {
+        format!("google:tasks-refresh:{address}")
+    }
+
+    pub fn google_tasks_refresh_token(&self, address: &str) -> Result<Option<String>> {
+        self.secrets.get(&Self::google_tasks_refresh_key(address))
+    }
+
+    pub fn set_google_tasks_refresh_token(&self, address: &str, token: &str) -> Result<()> {
+        self.secrets
+            .set(&Self::google_tasks_refresh_key(address), token)
+    }
+
+    fn google_contacts_refresh_key(address: &str) -> String {
+        format!("google:contacts-refresh:{address}")
+    }
+
+    pub(crate) fn google_contacts_refresh_token(&self, address: &str) -> Result<Option<String>> {
+        self.secrets.get(&Self::google_contacts_refresh_key(address))
+    }
+
+    pub(crate) fn set_google_contacts_refresh_token(&self, address: &str, token: &str) -> Result<()> {
+        self.secrets.set(&Self::google_contacts_refresh_key(address), token)
+    }
+
+    /// The import token is available only during this one read-only request. It never goes
+    /// in the application settings, logs, reminder database, or a persistent account.
+    pub fn with_todoist_import_token<T>(
+        &self,
+        token: &str,
+        run: impl FnOnce(&str) -> Result<T>,
+    ) -> Result<T> {
+        let key = format!("todoist:temporary-import:{:032x}", rand::random::<u128>());
+        self.secrets.set(&key, token)?;
+        let outcome = (|| {
+            let token = self
+                .secrets
+                .get(&key)?
+                .context("The temporary Todoist token was not saved.")?;
+            run(&token)
+        })();
+        let deleted = self.secrets.delete(&key);
+        deleted.context("Could not remove the temporary Todoist token from the keychain.")?;
+        outcome
+    }
+
     pub fn set_icloud_app_password(&self, address: &str, password: &str) -> Result<()> {
         self.secrets
             .set(&Self::icloud_password_key(address), password)
@@ -709,10 +820,30 @@ impl AccountStore {
         self.secrets.get(&Self::icloud_imap_username_key(address))
     }
 
+    fn imap_secret_key(kind: &str, address: &str) -> String {
+        format!("{kind}:mail-secret:{address}")
+    }
+
+    pub(crate) fn imap_secret(&self, kind: &str, address: &str) -> Result<Option<String>> {
+        self.secrets.get(&Self::imap_secret_key(kind, address))
+    }
+
+    pub(crate) fn set_imap_secret(&self, kind: &str, address: &str, secret: &str) -> Result<()> {
+        self.secrets
+            .set(&Self::imap_secret_key(kind, address), secret)
+    }
+
     /// Remove every secret for an account (E14.9).
     pub fn forget(&self, kind: &str, address: &str) -> Result<()> {
         match kind {
-            "gmail" | "google" => self.secrets.delete(&Self::google_refresh_key(address)),
+            "gmail" | "google" => {
+                let mail = self.secrets.delete(&Self::google_refresh_key(address));
+                let tasks = self
+                    .secrets
+                    .delete(&Self::google_tasks_refresh_key(address));
+                let contacts = self.secrets.delete(&Self::google_contacts_refresh_key(address));
+                mail.and(tasks).and(contacts)
+            }
             "icloud" => {
                 let password = self.secrets.delete(&Self::icloud_password_key(address));
                 let username = self
@@ -720,6 +851,7 @@ impl AccountStore {
                     .delete(&Self::icloud_imap_username_key(address));
                 password.and(username)
             }
+            "imap" | "microsoft" => self.secrets.delete(&Self::imap_secret_key(kind, address)),
             "caldav" => self.secrets.delete(&Self::caldav_password_key(address)),
             _ => Ok(()),
         }
@@ -898,6 +1030,74 @@ mod tests {
             imap_usernames_to_try("johnappleseed@icloud.com"),
             vec!["johnappleseed@icloud.com", "johnappleseed"]
         );
+    }
+
+    #[test]
+    fn tasks_consent_is_separate_and_todoist_credentials_are_forgotten() {
+        use crate::secrets::MemoryStore;
+        let oauth = GoogleOAuth::new("test", "secret");
+        let url = oauth.authorize_scoped_url(
+            "http://localhost",
+            "state",
+            "challenge",
+            GOOGLE_TASKS_SCOPES,
+        );
+        let scopes = url::Url::parse(&url)
+            .unwrap()
+            .query_pairs()
+            .find(|(key, _)| key == "scope")
+            .unwrap()
+            .1
+            .into_owned();
+        assert!(scopes.contains("https://www.googleapis.com/auth/tasks"));
+        assert!(!scopes.contains("gmail.modify"));
+        let store = snail_core::store::Store::open_in_memory().unwrap();
+        struct AuditSecrets {
+            inner: MemoryStore,
+            keys: std::sync::Mutex<Vec<String>>,
+        }
+        impl SecretStore for AuditSecrets {
+            fn get(&self, key: &str) -> Result<Option<String>> {
+                self.inner.get(key)
+            }
+            fn set(&self, key: &str, value: &str) -> Result<()> {
+                self.keys.lock().unwrap().push(key.to_string());
+                self.inner.set(key, value)
+            }
+            fn delete(&self, key: &str) -> Result<()> {
+                self.inner.delete(key)
+            }
+        }
+        let backing = Arc::new(AuditSecrets {
+            inner: MemoryStore::new(),
+            keys: std::sync::Mutex::new(Vec::new()),
+        });
+        let accounts = AccountStore::new(store, backing.clone());
+        accounts
+            .set_google_tasks_refresh_token("fake@example.test", "fixture-tasks")
+            .unwrap();
+        assert_eq!(
+            accounts.google_refresh_token("fake@example.test").unwrap(),
+            None
+        );
+        assert_eq!(
+            accounts
+                .google_tasks_refresh_token("fake@example.test")
+                .unwrap()
+                .as_deref(),
+            Some("fixture-tasks")
+        );
+        let outcome: Result<()> = accounts.with_todoist_import_token("fixture-todoist", |token| {
+            assert_eq!(token, "fixture-todoist");
+            bail!("simulated network error")
+        });
+        assert_eq!(outcome.unwrap_err().to_string(), "simulated network error");
+        let keys = backing.keys.lock().unwrap();
+        let temporary = keys
+            .iter()
+            .find(|key| key.starts_with("todoist:temporary-import:"))
+            .unwrap();
+        assert_eq!(backing.get(temporary).unwrap(), None);
     }
 
     #[test]

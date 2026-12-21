@@ -25,6 +25,10 @@ pub enum PaletteTarget {
     /// Search mail or articles for what was typed (R6.1).
     SearchMail(String),
     SearchFeeds(String),
+    /// An event found by title (backlog-calendar C2.2): its id and the occurrence to open.
+    Event(i64, i64),
+    Reminder(i64),
+    SearchReminders(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -157,12 +161,12 @@ pub fn candidates_with_feeds(
     matches
 }
 
-fn match_score(query: &str, title: &str, alternate: &str) -> Option<u8> {
+pub(crate) fn match_score(query: &str, title: &str, alternate: &str) -> Option<u8> {
     if query.is_empty() {
         return Some(4);
     }
-    let title = title.to_ascii_lowercase();
-    let alternate = alternate.to_ascii_lowercase();
+    let title = title.to_lowercase();
+    let alternate = alternate.to_lowercase();
     if title == query || alternate == query {
         Some(0)
     } else if title.starts_with(query) || alternate.starts_with(query) {
@@ -178,6 +182,35 @@ fn match_score(query: &str, title: &str, alternate: &str) -> Option<u8> {
         Some(4)
     } else {
         None
+    }
+}
+
+/// An event the palette found by title (backlog-calendar C2.2). The shell places these after
+/// the commands and destinations and before "Search mail for…".
+pub fn event_candidate(title: String, event_id: i64, occurrence_start: i64) -> PaletteCandidate {
+    PaletteCandidate {
+        target: PaletteTarget::Event(event_id, occurrence_start),
+        title,
+        detail: "Event",
+        score: 5,
+    }
+}
+
+pub fn reminder_candidate(title: String, id: i64) -> PaletteCandidate {
+    PaletteCandidate {
+        target: PaletteTarget::Reminder(id),
+        title,
+        detail: "Reminder",
+        score: 5,
+    }
+}
+
+pub fn reminder_search_candidate(query: &str) -> PaletteCandidate {
+    PaletteCandidate {
+        target: PaletteTarget::SearchReminders(query.into()),
+        title: format!("Search reminders for “{query}”"),
+        detail: "Search",
+        score: 6,
     }
 }
 

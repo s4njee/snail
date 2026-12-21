@@ -347,7 +347,39 @@ pub struct RemoteListing {
 
 /// `format=metadata` with only the headers a list row shows: the cheapest per-message read.
 pub fn message_headers_url(id: &str) -> String {
-    format!("{BASE}/messages/{id}?format=metadata&metadataHeaders=Subject&metadataHeaders=From")
+    format!(
+        "{BASE}/messages/{id}?format=metadata&metadataHeaders=Subject&metadataHeaders=From&fields=id%2CinternalDate%2Cpayload(headers)"
+    )
+}
+
+pub fn valid_message_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+fn search_page_url(
+    query: &str,
+    label: Option<&str>,
+    include_trash_spam: bool,
+    page_token: Option<&str>,
+    limit: usize,
+) -> String {
+    let mut url = url::Url::parse(&format!("{BASE}/messages")).expect("fixed Gmail endpoint");
+    let mut pairs = url.query_pairs_mut();
+    pairs
+        .append_pair("q", query)
+        .append_pair("fields", "messages(id),nextPageToken,resultSizeEstimate")
+        .append_pair("maxResults", &limit.clamp(1, 500).to_string());
+    if let Some(label) = label {
+        pairs.append_pair("labelIds", label);
+    }
+    if include_trash_spam {
+        pairs.append_pair("includeSpamTrash", "true");
+    }
+    if let Some(token) = page_token {
+        pairs.append_pair("pageToken", token);
+    }
+    drop(pairs);
+    url.into()
 }
 
 pub fn parse_remote_header(json: &Value) -> RemoteHeader {
@@ -750,6 +782,8 @@ pub struct GmailClient {
     quota: QuotaLimiter,
     concurrency: std::sync::Mutex<AdaptiveConcurrency>,
     retry_seed: u64,
+    #[cfg(test)]
+    test_base: Option<String>,
 }
 
 static NEXT_RETRY_SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -791,6 +825,22 @@ pub struct GmailLabel {
     pub user: bool,
 }
 
+fn parse_label_result(value: &mut Value) -> Result<GmailLabel> {
+    Ok(GmailLabel {
+        id: value
+            .get("id")
+            .and_then(Value::as_str)
+            .context("Gmail returned no label id")?
+            .into(),
+        name: value
+            .get("name")
+            .and_then(Value::as_str)
+            .context("Gmail returned no label name")?
+            .into(),
+        user: value.get("type").and_then(Value::as_str) != Some("system"),
+    })
+}
+
 pub fn parse_labels(json: &Value) -> Vec<GmailLabel> {
     json.get("labels")
         .and_then(Value::as_array)
@@ -807,6 +857,143 @@ pub fn parse_labels(json: &Value) -> Vec<GmailLabel> {
 }
 
 impl GmailClient {
+    pub fn remote_drafts(&self) -> Result<Vec<crate::store::RemoteDraft>> {
+        let mut result = Vec::new();
+        let mut token = None::<String>;
+        let mut pages = std::collections::HashSet::new();
+        loop {
+            let mut url = self.draft_url(None)?;
+            url.query_pairs_mut().append_pair("maxResults", "500");
+            if let Some(token) = &token {
+                url.query_pairs_mut().append_pair("pageToken", token);
+            }
+            let page = self.get_json(url.as_str())?;
+            anyhow::ensure!(
+                page.is_object() && page.get("drafts").is_none_or(Value::is_array),
+                "Gmail returned an invalid draft list"
+            );
+            for value in page["drafts"].as_array().into_iter().flatten() {
+                result.push(draft_descriptor(value)?);
+            }
+            let next = page["nextPageToken"]
+                .as_str()
+                .filter(|token| !token.is_empty())
+                .map(str::to_string);
+            anyhow::ensure!(
+                next.as_ref()
+                    .is_none_or(|token| pages.insert(token.clone())),
+                "Gmail draft pagination stalled"
+            );
+            if next.is_none() {
+                return Ok(result);
+            }
+            token = next;
+        }
+    }
+
+    pub fn remote_draft_raw(&self, draft: &crate::store::RemoteDraft) -> Result<Vec<u8>> {
+        let url = self.draft_url(Some(&draft.id))?;
+        let json = self.get_json(&format!("{url}?format=raw"))?;
+        anyhow::ensure!(
+            draft_descriptor(&json)? == *draft,
+            "Gmail draft changed during sync"
+        );
+        let (_, raw) = parse_raw_message(&json["message"])?;
+        Ok(raw)
+    }
+
+    pub fn put_remote_draft(
+        &self,
+        existing: Option<&crate::store::RemoteDraft>,
+        raw: &[u8],
+    ) -> Result<crate::store::RemoteDraft> {
+        if let Some(draft) = existing {
+            self.verify_remote_draft(draft)?;
+        }
+        // Gmail can reserialize header whitespace. A marker lets us recover an accepted request
+        // even when the HTTP response was lost and the returned octets aren't identical.
+        let mut wire = format!(
+            "X-Snail-Draft-Revision: {}\r\n",
+            crate::cache::hash_bytes(raw)
+        )
+        .into_bytes();
+        wire.extend_from_slice(raw);
+        let payload = serde_json::json!({"message":{"raw":base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(wire)}});
+        let method = if existing.is_some() {
+            reqwest::Method::PUT
+        } else {
+            reqwest::Method::POST
+        };
+        let response = self.mutate_draft(
+            method,
+            existing.map(|draft| draft.id.as_str()),
+            Some(payload),
+        )?;
+        draft_descriptor(&response)
+    }
+
+    pub fn delete_remote_draft(&self, draft: &crate::store::RemoteDraft) -> Result<()> {
+        self.verify_remote_draft(draft)?;
+        self.mutate_draft(reqwest::Method::DELETE, Some(&draft.id), None)?;
+        Ok(())
+    }
+
+    fn verify_remote_draft(&self, draft: &crate::store::RemoteDraft) -> Result<()> {
+        let url = self.draft_url(Some(&draft.id))?;
+        let json = self.get_json(&format!("{url}?format=minimal"))?;
+        anyhow::ensure!(
+            draft_descriptor(&json)? == *draft,
+            "Gmail draft changed during sync"
+        );
+        Ok(())
+    }
+
+    fn mutate_draft(
+        &self,
+        method: reqwest::Method,
+        id: Option<&str>,
+        body: Option<Value>,
+    ) -> Result<Value> {
+        let url = self.draft_url(id)?;
+        self.quota
+            .acquire(quota_cost(method.as_str(), url.as_str()));
+        let token = self.tokens.access_token()?;
+        let mut request = self
+            .http
+            .request(method, url)
+            .bearer_auth(token)
+            .header(reqwest::header::USER_AGENT, USER_AGENT);
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        // Don't replay creates automatically after losing the response. A subsequent sync
+        // first lists and reads unknown drafts, where the exact revision can be recognized.
+        let response = request.send().map_err(|error| GmailError {
+            kind: ApiError::Network,
+            status: 0,
+            message: error.to_string(),
+        })?;
+        Ok(read_json(response)?)
+    }
+
+    fn draft_url(&self, id: Option<&str>) -> Result<reqwest::Url> {
+        let base = self.base();
+        let mut url = reqwest::Url::parse(&format!("{base}/drafts"))?;
+        if let Some(id) = id {
+            url.path_segments_mut()
+                .map_err(|_| anyhow::anyhow!("Invalid Gmail draft URL"))?
+                .push(id);
+        }
+        Ok(url)
+    }
+
+    fn base(&self) -> &str {
+        #[cfg(test)]
+        if let Some(base) = &self.test_base {
+            return base;
+        }
+        BASE
+    }
     pub fn new(tokens: Arc<dyn TokenSource>) -> Result<Self> {
         let http = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(60))
@@ -817,6 +1004,8 @@ impl GmailClient {
             quota: QuotaLimiter::new(USER_UNITS_PER_MINUTE * 0.9),
             concurrency: std::sync::Mutex::new(AdaptiveConcurrency::default()),
             retry_seed: NEXT_RETRY_SEED.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            #[cfg(test)]
+            test_base: None,
         })
     }
 
@@ -932,8 +1121,182 @@ impl GmailClient {
         Ok(parse_labels(&json))
     }
 
+    pub fn create_label(&self, name: &str) -> Result<GmailLabel> {
+        let mut response = self.post_json(
+            &format!("{BASE}/labels"),
+            serde_json::json!({ "name": name }),
+        )?;
+        parse_label_result(&mut response)
+    }
+
+    /// Explicit, one-sender filter. Uses a separately consented settings token.
+    pub fn create_sender_trash_filter(&self, sender: &str) -> Result<String> {
+        let (name, domain) = sender
+            .split_once('@')
+            .context("Enter a full sender address.")?;
+        anyhow::ensure!(
+            !name.is_empty()
+                && !domain.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+                && domain
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b)),
+            "This sender address cannot be used in a Gmail filter."
+        );
+        let url = format!("{}/settings/filters", self.base());
+        let existing = self.get_json(&url)?;
+        anyhow::ensure!(
+            existing.is_object() && existing.get("filter").is_none_or(Value::is_array),
+            "Gmail returned an invalid filter list."
+        );
+        anyhow::ensure!(
+            !existing["filter"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|filter| filter["criteria"]["from"]
+                    .as_str()
+                    .is_some_and(|from| from.eq_ignore_ascii_case(sender))
+                    && filter["action"]["addLabelIds"]
+                        .as_array()
+                        .is_some_and(|ids| ids.iter().any(|id| id == "TRASH"))),
+            "Gmail already has a matching Trash filter. Manage the existing filter in Gmail."
+        );
+        self.quota.acquire(quota_cost("POST", &url));
+        // A create whose response is lost might still succeed, so don't blindly retry the POST.
+        let result = self.post_json_once(
+            &url,
+            serde_json::json!({
+                "criteria": {"from": sender},
+                "action": {"addLabelIds": ["TRASH"]}
+            }),
+        )?;
+        Ok(result["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .context("Gmail returned no filter ID")?
+            .to_owned())
+    }
+
+    pub fn delete_sender_trash_filter(&self, id: &str, sender: &str) -> Result<()> {
+        let mut url = reqwest::Url::parse(&format!("{}/settings/filters", self.base()))?;
+        url.path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("Invalid Gmail filter URL"))?
+            .push(id);
+        let current = match self.get_json(url.as_str()) {
+            Ok(current) => current,
+            Err(error) if error.status == 404 => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let default_field = |value: &Value| {
+            value.is_null()
+                || value.as_bool() == Some(false)
+                || value.as_i64() == Some(0)
+                || value
+                    .as_str()
+                    .is_some_and(|value| matches!(value, "" | "unspecified"))
+                || value.as_array().is_some_and(Vec::is_empty)
+        };
+        anyhow::ensure!(
+            current["criteria"]
+                .as_object()
+                .is_some_and(|criteria| criteria
+                    .iter()
+                    .all(|(key, value)| key == "from" || default_field(value))
+                    && criteria
+                        .get("from")
+                        .and_then(Value::as_str)
+                        .is_some_and(|from| from.eq_ignore_ascii_case(sender)))
+                && current["action"]
+                    .as_object()
+                    .is_some_and(|action| action.get("addLabelIds")
+                        == Some(&serde_json::json!(["TRASH"]))
+                        && action
+                            .iter()
+                            .all(|(key, value)| key == "addLabelIds" || default_field(value))),
+            "This filter was changed in Gmail. Manage it in Gmail to avoid deleting a different rule."
+        );
+        self.quota.acquire(quota_cost("DELETE", url.as_str()));
+        let token = self.tokens.access_token()?;
+        let response = self
+            .http
+            .delete(url)
+            .bearer_auth(token)
+            .header(reqwest::header::USER_AGENT, USER_AGENT)
+            .send()?;
+        // Already removed in Gmail is the desired outcome.
+        if response.status().as_u16() != 404 {
+            read_json(response)?;
+        }
+        Ok(())
+    }
+
+    pub fn rename_label(&self, id: &str, name: &str) -> Result<GmailLabel> {
+        let mut response = self.mutate_label(
+            reqwest::Method::PATCH,
+            id,
+            Some(serde_json::json!({ "name": name })),
+        )?;
+        parse_label_result(&mut response)
+    }
+
+    pub fn delete_label(&self, id: &str) -> Result<()> {
+        self.mutate_label(reqwest::Method::DELETE, id, None)?;
+        Ok(())
+    }
+
+    fn mutate_label(
+        &self,
+        method: reqwest::Method,
+        id: &str,
+        body: Option<Value>,
+    ) -> Result<Value, GmailError> {
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            return Err(GmailError {
+                kind: ApiError::Other,
+                status: 0,
+                message: "Invalid Gmail label id".into(),
+            });
+        }
+        let token = self.tokens.access_token().map_err(|error| GmailError {
+            kind: ApiError::Auth,
+            status: 0,
+            message: error.to_string(),
+        })?;
+        let url = format!("{BASE}/labels/{id}");
+        self.quota.acquire(quota_cost(method.as_str(), &url));
+        let mut request = self
+            .http
+            .request(method, url)
+            .bearer_auth(token)
+            .header(reqwest::header::USER_AGENT, USER_AGENT);
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().map_err(|error| GmailError {
+            kind: ApiError::Network,
+            status: 0,
+            message: error.to_string(),
+        })?;
+        read_json(response)
+    }
+
     pub fn list_ids(&self, query: &str, page_token: Option<&str>) -> Result<MessageList> {
         let mut url = format!("{BASE}/messages?maxResults=500&q={}", urlencode(query));
+        if query.split_ascii_whitespace().any(|term| {
+            matches!(
+                term.trim_matches(['{', '}']),
+                "in:spam" | "in:trash" | "in:anywhere"
+            )
+        }) {
+            url.push_str("&includeSpamTrash=true");
+        }
         if let Some(token) = page_token {
             url.push_str("&pageToken=");
             url.push_str(token);
@@ -949,6 +1312,31 @@ impl GmailClient {
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow::anyhow!("message {id} had no raw field"))?;
         decode_raw(encoded)
+    }
+
+    pub fn search_page(
+        &self,
+        query: &str,
+        label: Option<&str>,
+        include_trash_spam: bool,
+        page_token: Option<&str>,
+        limit: usize,
+    ) -> Result<MessageList> {
+        let url = search_page_url(query, label, include_trash_spam, page_token, limit);
+        Ok(parse_message_list(&self.get_json(&url)?))
+    }
+
+    pub fn search_header(&self, id: &str) -> Result<Option<RemoteHeader>> {
+        anyhow::ensure!(valid_message_id(id), "Invalid Gmail search result.");
+        match self.get_json(&message_headers_url(id)) {
+            Ok(json) => {
+                let header = parse_remote_header(&json);
+                anyhow::ensure!(header.id == id, "Gmail returned the wrong search result.");
+                Ok(Some(header))
+            }
+            Err(error) if error.status == 404 => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// The first `limit` messages matching `query`, headers only, never stored (E21.4: browsing
@@ -1335,6 +1723,10 @@ pub fn import_message(
     meta: &MessageMeta,
     raw: &[u8],
 ) -> Result<bool> {
+    if meta.label_ids.iter().any(|label| label == "DRAFT") {
+        // The Drafts API owns these rows, keyed by stable draft ID instead of message ID.
+        return Ok(false);
+    }
     // Metadata gives the thread and the labels the raw bytes do not carry (E4.7/E8.6).
     let kind = mailbox_kind_for_labels(&meta.label_ids);
     let resolved_mailbox = match mailbox_id {
@@ -1373,6 +1765,20 @@ pub fn import_message(
         ..Default::default()
     };
     store.insert_message_if_new(&message)
+}
+
+fn draft_descriptor(json: &Value) -> Result<crate::store::RemoteDraft> {
+    let field = |value: &Value| {
+        value
+            .as_str()
+            .filter(|field| !field.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| anyhow::anyhow!("Gmail returned an incomplete draft descriptor"))
+    };
+    Ok(crate::store::RemoteDraft {
+        id: field(&json["id"])?,
+        version: field(&json["message"]["id"])?,
+    })
 }
 
 fn urlencode(input: &str) -> String {
@@ -1554,6 +1960,198 @@ impl MailProvider for GmailClient {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn sender_filter_creates_trash_rule_and_refuses_to_remove_a_changed_rule() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!(
+            "http://{}/gmail/v1/users/me",
+            listener.local_addr().unwrap()
+        );
+        let server = std::thread::spawn(move || {
+            let rule = json!({"criteria":{"from":"sender@example.net"},"action":{"addLabelIds":["TRASH"]}});
+            let mut created = rule.clone();
+            created["id"] = json!("generated-filter");
+            let mut changed = created.clone();
+            changed["criteria"]["subject"] = json!("changed remotely");
+            let path = "/gmail/v1/users/me/settings/filters";
+            let id = format!("{path}/generated-filter");
+            for (method, target, status, body) in [
+                ("GET", path, "200 OK", json!({})),
+                ("POST", path, "200 OK", created.clone()),
+                ("GET", &id, "200 OK", changed),
+                ("GET", &id, "200 OK", created),
+                ("DELETE", &id, "204 No Content", Value::Null),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line.trim_end(), format!("{method} {target} HTTP/1.1"));
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                if method == "POST" {
+                    let mut wire = vec![0; length];
+                    reader.read_exact(&mut wire).unwrap();
+                    assert_eq!(serde_json::from_slice::<Value>(&wire).unwrap(), rule);
+                }
+                let body = if status.starts_with("204") {
+                    String::new()
+                } else {
+                    body.to_string()
+                };
+                write!(stream,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+        });
+        let mut client = GmailClient::new(Arc::new(FixedToken("fixture".into()))).unwrap();
+        client.test_base = Some(origin);
+        let id = client
+            .create_sender_trash_filter("sender@example.net")
+            .unwrap();
+        assert_eq!(id, "generated-filter");
+        assert!(
+            client
+                .delete_sender_trash_filter(&id, "sender@example.net")
+                .is_err()
+        );
+        client
+            .delete_sender_trash_filter(&id, "sender@example.net")
+            .unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn draft_requests_use_the_stable_draft_id_and_the_current_message_version() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let mime = raw("Phone draft", "phone@example.com");
+        let base = "/gmail/v1/users/me/drafts";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!(
+            "http://{}/gmail/v1/users/me",
+            listener.local_addr().unwrap()
+        );
+        let received = mime.clone();
+        let server = std::thread::spawn(move || {
+            let revision = |draft: &str, id: &str| json!({"id": draft, "message":{"id": id}});
+            let list = [
+                (
+                    "GET",
+                    format!("{base}?maxResults=500"),
+                    json!({"drafts":[revision("phone", "v1")],"nextPageToken":"next page"}),
+                ),
+                (
+                    "GET",
+                    format!("{base}?maxResults=500&pageToken=next+page"),
+                    json!({"drafts":[revision("other", "v2")]}),
+                ),
+                (
+                    "GET",
+                    format!("{base}/phone?format=raw"),
+                    json!({"id":"phone","message":{"id":"v1","raw":base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&received)}}),
+                ),
+                ("POST", base.into(), revision("snail", "m1")),
+                (
+                    "GET",
+                    format!("{base}/snail?format=minimal"),
+                    revision("snail", "m1"),
+                ),
+                ("PUT", format!("{base}/snail"), revision("snail", "m2")),
+                (
+                    "GET",
+                    format!("{base}/snail?format=minimal"),
+                    revision("snail", "m2"),
+                ),
+                (
+                    "GET",
+                    format!("{base}/snail?format=minimal"),
+                    revision("snail", "m2"),
+                ),
+                ("DELETE", format!("{base}/snail"), Value::Null),
+            ];
+            for (method, path, response) in list {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line.trim_end(), format!("{method} {path} HTTP/1.1"));
+                let mut length = 0;
+                let mut auth = false;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    let header = line.to_ascii_lowercase();
+                    auth |= header.trim() == "authorization: bearer fixture";
+                    if let Some(value) = header.strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                assert!(auth);
+                if matches!(method, "POST" | "PUT") {
+                    let mut body = vec![0; length];
+                    reader.read_exact(&mut body).unwrap();
+                    let json: Value = serde_json::from_slice(&body).unwrap();
+                    let data = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .decode(json["message"]["raw"].as_str().unwrap())
+                        .unwrap();
+                    assert!(data.ends_with(&received));
+                    assert_eq!(
+                        mime::draft_revision(&data).as_deref(),
+                        Some(crate::cache::hash_bytes(&received).as_str())
+                    );
+                }
+                if method == "DELETE" {
+                    write!(
+                        stream,
+                        "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap();
+                } else {
+                    let body = response.to_string();
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                }
+            }
+        });
+        let mut client = GmailClient::new(Arc::new(FixedToken("fixture".into()))).unwrap();
+        client.test_base = Some(origin);
+        let remote = client.remote_drafts().unwrap();
+        assert_eq!(
+            remote
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["phone", "other"]
+        );
+        assert_eq!(client.remote_draft_raw(&remote[0]).unwrap(), mime);
+        let posted = client.put_remote_draft(None, &mime).unwrap();
+        let replaced = client.put_remote_draft(Some(&posted), &mime).unwrap();
+        assert_eq!(posted.id, replaced.id);
+        assert_ne!(posted.version, replaced.version);
+        assert!(client.delete_remote_draft(&posted).is_err());
+        client.delete_remote_draft(&replaced).unwrap();
+        server.join().unwrap();
+    }
 
     fn raw(subject: &str, message_id: &str) -> Vec<u8> {
         format!(
@@ -2267,5 +2865,28 @@ mod tests {
         );
         assert_eq!(range_query(100, 200), "after:100 before:200");
         assert!(message_headers_url("x").contains("format=metadata"));
+    }
+    #[test]
+    fn remote_query_page_requests_only_ids_and_treats_query_and_cursor_as_data() {
+        let url = search_page_url(
+            r#"subject:"A & B" from:"a@example.test""#,
+            Some("Label_72"),
+            true,
+            Some("a&other=value+#"),
+            36,
+        );
+        let url = url::Url::parse(&url).unwrap();
+        let kv = url
+            .query_pairs()
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(kv["q"], r#"subject:"A & B" from:"a@example.test""#);
+        assert_eq!(
+            kv["fields"],
+            "messages(id),nextPageToken,resultSizeEstimate"
+        );
+        assert_eq!(kv["pageToken"], "a&other=value+#");
+        assert_eq!(kv["includeSpamTrash"], "true");
+        assert_eq!(kv["labelIds"], "Label_72");
+        assert!(!valid_message_id("../profile"));
     }
 }

@@ -41,6 +41,7 @@ pub struct ICloudMail {
     imap: ImapConfig,
     smtp: SmtpConfig,
     limits: Limits,
+    auth_error: AuthError,
     budget: ConnectionBudget,
     runtime: tokio::runtime::Runtime,
     conn: Mutex<Option<Connection>>,
@@ -91,11 +92,24 @@ impl ICloudMail {
             imap,
             smtp,
             limits: ICLOUD_LIMITS,
+            auth_error: AuthError::AppPasswordRevoked,
             budget: ConnectionBudget::default(),
             runtime,
             conn: Mutex::new(None),
             backoff: Mutex::new(Backoff::default()),
         })
+    }
+
+    pub fn for_imap(mut self, auth_error: AuthError) -> Self {
+        self.auth_error = auth_error;
+        // Generic providers apply their own account- and message-specific limits.
+        self.limits = Limits {
+            max_message_bytes: usize::MAX,
+            max_recipients_per_message: usize::MAX,
+            max_messages_per_day: usize::MAX,
+            max_recipients_per_day: usize::MAX,
+        };
+        self
     }
 
     pub fn with_limits(mut self, limits: Limits) -> Self {
@@ -119,6 +133,178 @@ impl ICloudMail {
         IdleWatcher::spawn(self.imap.clone(), self.budget.clone(), inbox, on_event)
     }
 
+    /// Read-only search in the matching server folders, without importing rows or bodies.
+    pub fn search_remote(
+        &self,
+        criteria: &snail_core::store::SearchQuery,
+    ) -> Result<crate::remote_search::Listing> {
+        use crate::remote_search as rs;
+        use snail_core::store::SmartMailbox;
+        const MAX_FOLDERS: usize = 48;
+        let query = rs::imap_query(criteria)?;
+        let folders = self
+            .store
+            .mailboxes()?
+            .into_iter()
+            .filter(|f| f.account_id == self.account_id)
+            .collect::<Vec<_>>();
+        let requested = rs::scope_folder(criteria, &folders)
+            .map(|folder| folder.name.as_str())
+            .or(criteria.mailbox.as_deref());
+        if criteria.mailbox_id.is_some() && requested.is_none() {
+            return Ok(rs::Listing::default());
+        }
+        let mut slot = self.conn.lock().unwrap();
+        self.runtime.block_on(async {
+            let conn = self.open(&mut slot).await?;
+            let folders = folder::list_folders(conn).await?;
+            let mut folders = folders.into_iter().filter(|(name, kind)| {
+                if criteria.smart == Some(SmartMailbox::Inboxes) && kind != "inbox" { return false; }
+                if let Some(wanted) = requested { return wanted.eq_ignore_ascii_case(name); }
+                !matches!(kind.as_str(), "trash" | "junk" | "spam" | "drafts")
+            }).collect::<Vec<_>>();
+            folders.sort_by_key(|(_, kind)| !matches!(kind.as_str(), "inbox" | "archive" | "sent"));
+            let mut listing = rs::Listing { limited:folders.len() > MAX_FOLDERS, ..Default::default() };
+            folders.truncate(MAX_FOLDERS);
+            let mut completed = 0;
+            let mut first_error = None;
+            let mut message_ids = std::collections::HashSet::new();
+            for (name, _) in folders {
+                let validity = match conn.examine(&name).await {
+                    Ok(validity) => validity,
+                    Err(error) if error.kind == ImapErrorKind::Rejected => {
+                        listing.limited = true;
+                        first_error.get_or_insert(error);
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                let found = conn.uid_search(&query).await?;
+                completed += 1;
+                let local = self.store.cached_imap_search_uids(self.account_id, &name, validity)?;
+                let mut remaining = found.into_iter().filter(|uid| !local.contains(uid)).collect::<Vec<_>>();
+                if remaining.is_empty() { continue; }
+                remaining.sort_unstable_by(|a,b| b.cmp(a));
+                listing.limited |= remaining.len() > rs::PAGE_SIZE * 2;
+                remaining.truncate(rs::PAGE_SIZE * 2);
+                let items = "(UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (SUBJECT FROM TO CC BCC MESSAGE-ID DATE)]<0.32768>)";
+                let fetched = conn.uid_fetch(&crate::imap::session::uid_set(&remaining), items).await?;
+                for item in fetched {
+                    if remaining.binary_search_by(|uid| item.uid.cmp(uid)).is_err() { continue; }
+                    let Some(mut headers) = item.body else { continue };
+                    headers.extend_from_slice(b"\r\n");
+                    let Ok(parsed) = snail_core::mime::parse_raw(&headers) else { continue };
+                    let epoch = item.internal_date.or(parsed.date);
+                    if !rs::within_dates(criteria, epoch) { continue; }
+                    if !criteria.participants.is_empty() {
+                        let addresses = parsed.from_addr.iter().map(String::as_str)
+                            .chain(parsed.to.iter().chain(&parsed.cc).chain(&parsed.bcc).map(|who| who.address.as_str()));
+                        if !addresses.into_iter().any(|address| criteria.participants.iter().any(|who| who.eq_ignore_ascii_case(address))) { continue; }
+                    }
+                    if let Some(id) = parsed.message_id.filter(|id| !id.is_empty()) {
+                        if !message_ids.insert(id) { continue; }
+                    }
+                    let from = match (parsed.from_name, parsed.from_addr) {
+                        (Some(name),Some(address)) => Some(format!("{name} <{address}>")),
+                        (name,address) => name.or(address),
+                    };
+                    listing.hits.push(rs::Hit {
+                        key: rs::Key::ICloud { folder:name.clone(),uidvalidity:validity, uid:item.uid },
+                        subject:parsed.subject,from,epoch,folder:Some(name.clone()),
+                    });
+                }
+            }
+            if completed == 0 && let Some(error) = first_error {
+                return Err(error.into());
+            }
+            listing.hits.sort_by(|a,b| b.epoch.cmp(&a.epoch));
+            listing.limited |= listing.hits.len() > rs::PAGE_SIZE;
+            listing.hits.truncate(rs::PAGE_SIZE);
+            Ok(listing)
+        })
+    }
+
+    pub fn open_remote(
+        &self,
+        folder: &str,
+        validity: u32,
+        uid: u32,
+    ) -> Result<crate::remote_search::Opened> {
+        use crate::remote_search as rs;
+        anyhow::ensure!(
+            uid != 0 && !folder.chars().any(char::is_control) && folder.len() <= 2048,
+            "Invalid iCloud result."
+        );
+        let mut slot = self.conn.lock().unwrap();
+        self.runtime.block_on(async {
+            let conn = self.open(&mut slot).await?;
+            anyhow::ensure!(
+                conn.examine(folder).await? == validity,
+                "This mailbox changed. Search iCloud again."
+            );
+            let bytes = conn
+                .uid_fetch(
+                    &uid.to_string(),
+                    &format!("(UID BODY.PEEK[]<0.{}>)", rs::MAX_OPEN_BYTES + 1),
+                )
+                .await?
+                .into_iter()
+                .find(|item| item.uid == uid)
+                .and_then(|item| item.body)
+                .ok_or_else(|| anyhow!("This message is no longer on iCloud."))?;
+            anyhow::ensure!(
+                bytes.len() <= rs::MAX_OPEN_BYTES,
+                "This iCloud message is larger than 64 MB."
+            );
+            Ok(rs::Opened {
+                bytes,
+                provider: rs::Provider::ICloud,
+                received_gmail: false,
+            })
+        })
+    }
+
+    pub fn change_mailbox(&self, edit: crate::mailboxes::Edit) -> Result<()> {
+        use crate::mailboxes::Edit;
+        use futures::TryStreamExt as _;
+        let mut slot = self.conn.lock().unwrap();
+        self.runtime.block_on(async {
+            let conn = self.open(&mut slot).await?;
+            let delimiter = {
+                let timeout = conn.config.timeout;
+                with_timeout(timeout, async {
+                    let mut list = conn.session.list(None, Some(r#""""#)).await?;
+                    let some = list.try_next().await?.and_then(|row| row.delimiter().map(str::to_string));
+                    while list.try_next().await?.is_some() {}
+                    Ok::<_, async_imap::error::Error>(some)
+                }, "read mailbox hierarchy").await??
+            };
+            let timeout = conn.config.timeout;
+            match edit {
+                Edit::Create { name } => {
+                    let wire = crate::mailboxes::imap_wire_name(&name);
+                    with_timeout(timeout, conn.session.create(&wire), "create folder").await??;
+                    self.store.register_imap_folder(self.account_id, &wire,
+                        snail_core::labels::map_folder(&name).as_str())?;
+                }
+                Edit::Rename { folder, name } => {
+                    let wire = crate::mailboxes::imap_wire_name(&name);
+                    anyhow::ensure!(!self.store.server_folder_has_pending_mail(self.account_id, &folder, delimiter.as_deref())?,
+                        "This folder has pending mail changes. Sync it before renaming or moving it.");
+                    with_timeout(timeout, conn.session.rename(&folder.name, &wire), "rename folder").await??;
+                    self.store.rename_imap_folder(self.account_id, &folder.name, &wire, delimiter.as_deref())?;
+                }
+                Edit::Delete { folder } => {
+                    anyhow::ensure!(!self.store.server_folder_has_pending_mail(self.account_id, &folder, delimiter.as_deref())?,
+                        "This folder has pending mail changes. Sync it before deleting it.");
+                    with_timeout(timeout, conn.session.delete(&folder.name), "delete folder").await??;
+                    self.store.remove_server_folder(self.account_id, &folder, true)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// One full pass: push, send, pull (E4.13, E4.19, E4.17).
     pub fn sync(
         &self,
@@ -138,7 +324,7 @@ impl ICloudMail {
                     .failed(imap.kind, Instant::now());
             }
         }
-        result.map_err(to_sync_error)
+        result.map_err(|error| to_sync_error(error, &self.auth_error))
     }
 
     fn sync_inner(
@@ -151,12 +337,15 @@ impl ICloudMail {
         let mut report = SyncReport::default();
 
         // 1. Up: settled triage.
-        let pushed = {
+        let (pushed, draft_folder) = {
             let mut slot = self.conn.lock().unwrap();
             self.runtime.block_on(async {
                 let conn = self.open(&mut slot).await?;
-                refresh_folders(conn, store, self.account_id).await?;
-                ops::push_triage(conn, store, self.account_id, now - options.settle_secs, now).await
+                let drafts = refresh_folders(conn, store, self.account_id).await?;
+                let pushed =
+                    ops::push_triage(conn, store, self.account_id, now - options.settle_secs, now)
+                        .await?;
+                Ok::<_, anyhow::Error>((pushed, drafts))
             })?
         };
         report.pushed = pushed.pushed;
@@ -173,10 +362,14 @@ impl ICloudMail {
             .into_iter()
             .filter(|mailbox| mailbox.account_id == self.account_id)
             .collect();
+        let enabled_drafts = folders
+            .iter()
+            .find(|mailbox| mailbox.kind == "drafts")
+            .map(|folder| folder.name.clone());
+        folders.retain(|mailbox| mailbox.kind != "drafts");
         folders.sort_by_key(|mailbox| match mailbox.kind.as_str() {
             "inbox" => 0,
             "sent" => 1,
-            "drafts" => 2,
             "archive" => 3,
             "trash" => 4,
             _ => 5,
@@ -228,6 +421,23 @@ impl ICloudMail {
             report.backfill_more |= folder_report.more;
         }
 
+        if let Some(local) = enabled_drafts {
+            let attempt = || self.sync_drafts(&local, draft_folder.as_deref(), now);
+            let mut result = attempt();
+            if result.as_ref().is_err_and(|error| {
+                error
+                    .downcast_ref::<ImapError>()
+                    .is_some_and(|error| error.kind == ImapErrorKind::Network)
+            }) {
+                self.drop_connection();
+                result = attempt();
+            }
+            match result {
+                Ok(changed) => report.relabelled += changed,
+                Err(error) => log::warn!("IMAP Drafts sync: {error:#}"),
+            }
+        }
+
         // 4. Last and lowest: older mail for All mail (E23.9), with whatever budget is left
         // once every folder's new mail is in.
         if options.history.is_all() {
@@ -263,6 +473,38 @@ impl ICloudMail {
         Ok(report)
     }
 
+    fn sync_drafts(
+        &self,
+        local_folder: &str,
+        remote_folder: Option<&str>,
+        now: i64,
+    ) -> Result<usize> {
+        let store = self.store.as_ref();
+        store.note_draft_sync_attempt(self.account_id, now)?;
+        let mut slot = self.conn.lock().unwrap();
+        let conn = self.runtime.block_on(self.open(&mut slot))?;
+        let folder = if let Some(name) = remote_folder {
+            name
+        } else if store
+            .draft_replicas(self.account_id)?
+            .iter()
+            .any(|draft| draft.message.is_some() && !draft.private)
+        {
+            self.runtime
+                .block_on(conn.command_codes(&format!("CREATE {}", quote(local_folder))))?;
+            local_folder
+        } else {
+            return Ok(0);
+        };
+        let mailbox = store.ensure_mailbox(self.account_id, folder, "drafts")?;
+        let mut provider = crate::drafts::ImapDrafts {
+            conn,
+            runtime: &self.runtime,
+            folder,
+        };
+        crate::drafts::reconcile(store, self.account_id, mailbox, &mut provider, now)
+    }
+
     /// Fetch this account's damaged messages again over IMAP, from every folder that holds a
     /// copy, and rewrite the packs that held them (E23.10). A copy whose UIDVALIDITY has changed
     /// since it was stored is not fetched; such a message is reported as unrepaired.
@@ -286,7 +528,7 @@ impl ICloudMail {
                 Ok(fetched) => Ok(fetched.into_iter().map(|raw| raw.bytes).collect()),
                 Err(error) => {
                     self.drop_connection();
-                    let error = to_sync_error(error);
+                    let error = to_sync_error(error, &self.auth_error);
                     if matches!(error, SyncError::Auth(_)) {
                         return Err(error);
                     }
@@ -374,13 +616,13 @@ impl ICloudMail {
             Err(error) => {
                 return Err(match error.kind {
                     SmtpErrorKind::Quota => TerminalSendError(format!(
-                        "iCloud refused the message as over its sending limit; try again \
+                        "The mail server refused the message as over its sending limit; try again \
                          tomorrow. ({})",
                         error.message
                     ))
                     .into(),
                     SmtpErrorKind::Rejected => TerminalSendError(error.to_string()).into(),
-                    SmtpErrorKind::Auth => AuthError::AppPasswordRevoked.into(),
+                    SmtpErrorKind::Auth => self.auth_error.clone().into(),
                     SmtpErrorKind::Temporary => error.into(),
                 });
             }
@@ -395,14 +637,22 @@ impl ICloudMail {
 }
 
 /// Bring the local mailbox list in line with the server's (new folders appear; E4.18).
-async fn refresh_folders(conn: &mut Connection, store: &Store, account_id: i64) -> Result<()> {
+async fn refresh_folders(
+    conn: &mut Connection,
+    store: &Store,
+    account_id: i64,
+) -> Result<Option<String>> {
+    let mut drafts = None;
     for (name, kind) in folder::list_folders(conn).await? {
-        store.ensure_mailbox(account_id, &name, &kind)?;
+        store.register_imap_folder(account_id, &name, &kind)?;
+        if kind == "drafts" {
+            drafts = Some(name);
+        }
     }
-    Ok(())
+    Ok(drafts)
 }
 
-fn to_sync_error(error: anyhow::Error) -> SyncError {
+fn to_sync_error(error: anyhow::Error, auth_error: &AuthError) -> SyncError {
     if let Some(auth) = error.downcast_ref::<AuthError>() {
         return SyncError::Auth(auth.clone());
     }
@@ -410,7 +660,7 @@ fn to_sync_error(error: anyhow::Error) -> SyncError {
         .downcast_ref::<ImapError>()
         .is_some_and(|error| error.kind == ImapErrorKind::Auth)
     {
-        return SyncError::Auth(AuthError::AppPasswordRevoked);
+        return SyncError::Auth(auth_error.clone());
     }
     SyncError::Other(error)
 }
@@ -497,7 +747,7 @@ impl MailProvider for ICloudMail {
                 },
                 ok: false,
                 terminal: true,
-                error: Some("iCloud triage is pushed from the op queue".into()),
+                error: Some("IMAP triage is pushed from the op queue".into()),
             })
             .collect())
     }

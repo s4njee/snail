@@ -73,7 +73,12 @@ pub async fn push_triage(
             // Whatever the queued action said, the move to make is from where the server has the
             // message to where the row is filed now. Two quick moves therefore collapse into one,
             // and an undo that already put the row back needs no server move at all.
-            TriageAction::Archive | TriageAction::Trash | TriageAction::Move { .. } => {
+            TriageAction::Archive
+            | TriageAction::Trash
+            | TriageAction::Junk
+            | TriageAction::NotJunk
+            | TriageAction::Move { .. }
+            | TriageAction::MoveTo { .. } => {
                 if location.local_folder.is_empty() || location.local_folder == folder {
                     Ok(Moved::Nothing)
                 } else {

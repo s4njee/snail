@@ -19,6 +19,7 @@ use snail_core::store::{NewMessage, ProviderRef, Store};
 use snail_services::auth::GoogleOAuth;
 use std::sync::Arc;
 
+mod account_form;
 mod archive_cli;
 mod calendar_model;
 mod calendar_view;
@@ -32,22 +33,31 @@ mod feeds_model;
 mod feeds_view;
 mod frame_stats;
 mod html_view;
+mod hygiene;
 mod icons;
+mod local_message;
 mod mail_model;
+mod mailboxes;
+mod message_actions;
 mod notify;
 mod onboarding;
+mod pdf_message;
 mod pgp_keys;
 mod player;
+mod quick_add;
 mod reminder_model;
 mod rss;
 mod settings;
 mod settings_model;
 mod settings_view;
 mod shell;
+mod smime_keys;
 mod startup;
 mod style;
 mod sync_model;
+mod system_open;
 mod tracked;
+mod updates;
 
 fn main() {
     startup::begin();
@@ -64,6 +74,34 @@ fn main() {
     );
     startup::mark("paths_and_logging");
 
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let tool_mode = args.first().map(String::as_str) == Some("archive")
+        || args.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "--generate-fixture"
+                    | "--bench-store"
+                    | "--backfill-gmail"
+                    | "--import-eml"
+                    | "--drain-sends"
+            )
+        });
+    let desktop_args = system_open::arguments(std::env::args_os().skip(1));
+    let primary = if tool_mode {
+        None
+    } else {
+        match system_open::elect(&paths.config, &desktop_args) {
+            Ok(system_open::Instance::Primary(primary)) => Some(primary),
+            Ok(system_open::Instance::Forwarded) => return,
+            Err(error) => {
+                eprintln!("Could not start Snail’s desktop instance: {error:#}");
+                return;
+            }
+        }
+    };
     let theme_pref = settings::load(&paths);
     let settings_store = snail_core::settings::SettingsStore::new(&paths);
 
@@ -84,7 +122,6 @@ fn main() {
     snail_core::activity::set_control(settings::load_compression(&paths).control());
 
     // Benchmark and fixture modes never open a window (E0.9, E2.9, E17.1).
-    let args: Vec<String> = std::env::args().skip(1).collect();
     // `snail archive …` looks after the mail archive without a window (E23.10, E23.11).
     if args.first().map(String::as_str) == Some("archive") {
         if let Err(error) = archive_cli::run(&store, &args[1..]) {
@@ -137,145 +174,293 @@ fn main() {
 
     // Without the asset source every gpui-kit icon, including the Windows/Linux window controls,
     // silently paints nothing (plan.md §1.2, E1.1).
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(move |cx| {
-            startup::mark("app_launched");
-            // Windows toast attribution and taskbar grouping require a stable process identity.
-            // Set it before GPUI initialization opens a window or any service posts a notification.
-            cx.set_app_identity(
-                if fixture_mode {
-                    "dev.snail.fixture"
-                } else {
-                    snail_core::paths::APP_ID
-                },
-                if fixture_mode {
-                    "Snail Fixture"
-                } else {
-                    "Snail"
-                },
-            );
-            gpui_kit::init(cx);
-            startup::mark("gpui_init");
+    let native_open = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let forwarded_native = native_open.clone();
+    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
+    app.on_open_urls(move |urls| {
+        forwarded_native
+            .borrow_mut()
+            .extend(urls.into_iter().take(24))
+    });
+    app.run(move |cx| {
+        startup::mark("app_launched");
+        // Windows toast attribution and taskbar grouping require a stable process identity.
+        // Set it before GPUI initialization opens a window or any service posts a notification.
+        cx.set_app_identity(
+            if fixture_mode {
+                "dev.snail.fixture"
+            } else {
+                snail_core::paths::APP_ID
+            },
+            if fixture_mode {
+                "Snail Fixture"
+            } else {
+                "Snail"
+            },
+        );
+        dock::set_app_id(if fixture_mode {
+            "dev.snail.fixture"
+        } else {
+            snail_core::paths::APP_ID
+        });
+        gpui_kit::init(cx);
+        startup::mark("gpui_init");
 
-            // Fonts must be registered before the window opens or the first frame falls back to the
-            // system face (plan.md E1.1). Self-hosted, bundled, no runtime fetch.
-            cx.text_system()
-                .add_fonts(bundled_fonts())
-                .expect("the bundled Instrument Sans / Newsreader / DM Mono load");
-            startup::mark("fonts");
+        // Fonts must be registered before the window opens or the first frame falls back to the
+        // system face (plan.md E1.1). Self-hosted, bundled, no runtime fetch.
+        cx.text_system()
+            .add_fonts(bundled_fonts())
+            .expect("the bundled Instrument Sans / Newsreader / DM Mono load");
+        startup::mark("fonts");
 
-            settings::install(settings_store.clone(), theme_pref, cx);
-            commands::install(cx);
-            startup::mark("component_theme");
-            let mail = mail_model::MailModel::new(store.clone());
-            let calendar = calendar_model::CalendarModel::new(store.clone());
-            let feeds = feeds_model::FeedsModel::new(store.clone(), paths.cache.join("episodes"));
-            let settings_model =
-                settings_model::SettingsModel::new(store.clone(), paths.clone(), mail.clone());
-            // Fixture and benchmark stores hold made-up accounts; never sync those (E0.5).
-            let sync_enabled = !fixture_mode && std::env::var_os("SNAIL_NO_SYNC").is_none();
-            let sync = sync_model::SyncHub::install(store.clone(), sync_enabled, cx);
-            // Before anything posts: GPUI's own permission request leaves out badges.
-            notify::request_permission();
-            let _reminders = reminder_model::ReminderHub::install(store.clone(), cx);
-            // A clicked new-mail notification opens its message (E16.8); the summary just
-            // brings the app forward.
-            cx.on_system_notification_response(|response, cx| {
-                let feed_item = notify::feed_item_from_tag(&response.tag);
-                if feed_item.is_some() || response.tag.as_ref() == notify::FEEDS_SUMMARY_TAG {
-                    let mark_read = response.action_id.as_deref() == Some(notify::MARK_READ_ACTION);
-                    // Marking read from the notification leaves the app where it is.
-                    if !mark_read {
-                        cx.activate(true);
+        settings::install(settings_store.clone(), theme_pref, cx);
+        commands::install(cx);
+        startup::mark("component_theme");
+        let mail = mail_model::MailModel::new(store.clone());
+        let calendar = calendar_model::CalendarModel::new(store.clone());
+        let feeds = feeds_model::FeedsModel::new(store.clone(), paths.cache.join("episodes"));
+        let settings_model =
+            settings_model::SettingsModel::new(store.clone(), paths.clone(), mail.clone());
+        // Fixture and benchmark stores hold made-up accounts; never sync those (E0.5).
+        let sync_enabled = !fixture_mode && std::env::var_os("SNAIL_NO_SYNC").is_none();
+        if !fixture_mode
+            && snail_services::system_search::supported()
+            && std::env::var_os("SNAIL_NO_SYNC").is_none()
+        {
+            let index_store = store.clone();
+            cx.spawn(async move |cx| {
+                loop {
+                    let store = index_store.clone();
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { snail_services::system_search::refresh(&store) })
+                        .await;
+                    if let Err(error) = result {
+                        // The directory and file names may themselves contain mail metadata.
+                        log::warn!(
+                            "System search could not refresh ({})",
+                            error
+                                .downcast_ref::<std::io::Error>()
+                                .map_or("index unavailable", |_| "file access")
+                        );
                     }
-                    if let Some(hub) = sync_model::SyncHub::global(cx) {
-                        hub.update(cx, |hub, cx| {
-                            hub.answer_feed_notification(feed_item, mark_read, cx)
-                        });
-                    }
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(120))
+                        .await;
+                }
+            })
+            .detach();
+        }
+        let sync = sync_model::SyncHub::install(store.clone(), sync_enabled, cx);
+        updates::UpdateHub::install(&paths, sync_enabled, cx);
+        // Before anything posts: GPUI's own permission request leaves out badges.
+        notify::request_permission();
+        let _reminders = reminder_model::ReminderHub::install(store.clone(), cx);
+        // A clicked new-mail notification opens its message (E16.8); the summary just
+        // brings the app forward.
+        let notification_store = store.clone();
+        let notification_mail = mail.clone();
+        cx.on_system_notification_response(move |response, cx| {
+            if let Some(token) = notify::mail_alert_from_tag(&response.tag) {
+                notify::respond_mail_alert(
+                    notification_mail.clone(),
+                    token.to_owned(),
+                    response.action_id.as_deref(),
+                    cx,
+                );
+                return;
+            }
+            if let Some(day) = notify::morning_summary_from_tag(&response.tag) {
+                cx.activate(true);
+                if let Some(hub) = sync_model::SyncHub::global(cx) {
+                    hub.update(cx, |hub, cx| hub.open_timeline_day(day, cx));
+                }
+                return;
+            }
+            if let Some(day) = notify::day_plan_from_tag(&response.tag) {
+                cx.activate(true);
+                if let Some(hub) = sync_model::SyncHub::global(cx) {
+                    hub.update(cx, |hub, cx| hub.open_day_plan(day, cx));
+                }
+                return;
+            }
+            if let Some(delivery) = notify::reminder_item_from_tag(&response.tag) {
+                reminder_model::respond(
+                    notification_store.clone(),
+                    delivery,
+                    response.action_id.as_deref(),
+                    cx,
+                );
+                return;
+            }
+            if let Some((delivery, _)) = notify::event_alert_from_tag(&response.tag) {
+                use snail_services::reminders::EventSnooze;
+                let choice = match response.action_id.as_deref() {
+                    Some(notify::EVENT_SNOOZE_5) => Some(EventSnooze::FiveMinutes),
+                    Some(notify::EVENT_SNOOZE_10) => Some(EventSnooze::TenMinutes),
+                    Some(notify::EVENT_SNOOZE_START) => Some(EventSnooze::UntilStart),
+                    _ => None,
+                };
+                if let Some(choice) = choice {
+                    reminder_model::snooze_event(
+                        notification_store.clone(),
+                        delivery,
+                        choice,
+                        response.tag.clone(),
+                        cx,
+                    );
                     return;
                 }
-                cx.activate(true);
-                if let (Some(id), Some(hub)) = (
-                    notify::message_from_tag(&response.tag),
-                    sync_model::SyncHub::global(cx),
-                ) {
-                    hub.update(cx, |hub, cx| hub.open_message(id, cx));
-                } else if let (Some((event_id, occurrence_start)), Some(hub)) = (
-                    notify::reminder_from_tag(&response.tag),
-                    sync_model::SyncHub::global(cx),
-                ) {
+            }
+            // C2.6: "Join" on a calendar alert opens the meeting, not Snail.
+            if response.action_id.as_deref() == Some(notify::JOIN_ACTION)
+                && let Some((event_id, _)) = notify::reminder_from_tag(&response.tag)
+                && let Some(link) = notification_store
+                    .event_by_id(event_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|row| snail_core::meeting::for_event(&row.event))
+            {
+                cx.open_url(&link.url);
+                return;
+            }
+            let feed_item = notify::feed_item_from_tag(&response.tag);
+            if feed_item.is_some() || response.tag.as_ref() == notify::FEEDS_SUMMARY_TAG {
+                let mark_read = response.action_id.as_deref() == Some(notify::MARK_READ_ACTION);
+                // Marking read from the notification leaves the app where it is.
+                if !mark_read {
+                    cx.activate(true);
+                }
+                if let Some(hub) = sync_model::SyncHub::global(cx) {
                     hub.update(cx, |hub, cx| {
-                        hub.open_calendar_event(event_id, occurrence_start, cx)
+                        hub.answer_feed_notification(feed_item, mark_read, cx)
                     });
                 }
-            });
-            let initial_width = if std::env::var_os("SNAIL_COMPACT_WINDOW").is_some() {
-                760.
-            } else {
-                1240.
-            };
-            let bounds = Bounds::centered(None, size(px(initial_width), px(820.)), cx);
-            cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(680.), px(600.))),
-                    // Otherwise labwc and other compositors draw their own title bar over ours
-                    // (plan.md §1.2, E1.2).
-                    window_decorations: Some(WindowDecorations::Client),
-                    // macOS draws the real traffic lights over a transparent 52px titlebar; the
-                    // shell owns dragging (E1.2). Windows/Linux draw their own controls.
-                    titlebar: Some(TitlebarOptions {
-                        title: None,
-                        appears_transparent: true,
-                        traffic_light_position: Some(point(px(14.0), px(20.0))),
-                        ..Default::default()
-                    }),
-                    app_owns_titlebar_drag: true,
-                    // Wayland has no per-window icon: the compositor finds the desktop entry
-                    // named after the app id (`scripts/install-linux.sh` installs
-                    // `dev.snail.app.desktop`) and shows its icon.
-                    app_id: Some(
-                        if fixture_mode {
-                            "dev.snail.fixture"
-                        } else {
-                            snail_core::paths::APP_ID
-                        }
-                        .into(),
-                    ),
-                    ..Default::default()
-                },
-                |window, cx| {
-                    startup::mark("window_opened");
-                    // `Root` as the shell's parent so popovers, dialogs and context menus have
-                    // somewhere to render (plan.md E1.1).
-                    let shell = cx.new(|cx| {
-                        shell::Shell::new(mail, calendar, feeds, settings_model, sync, window, cx)
-                    });
-                    startup::mark("shell_built");
-                    let root = cx.new(|cx| Root::new(shell, window, cx));
-                    startup::mark("root_built");
-                    // The first real frame, measured off the window rather than guessed.
-                    window.on_next_frame(|_window, _cx| startup::mark("first_frame"));
-                    root
-                },
-            )
-            .expect("the main window opens");
-
+                return;
+            }
             cx.activate(true);
-
-            // `--test-notification`: post one sample notification, to check delivery and the
-            // permission prompt from a bundle (`scripts/bundle.sh`) without waiting for mail.
-            if test_notification {
-                cx.show_system_notification(gpui_kit::SystemNotification {
-                    tag: "test".into(),
-                    title: "Snail".into(),
-                    body: "Notifications are working.".into(),
-                    actions: Vec::new(),
+            if let (Some(id), Some(hub)) = (
+                notify::message_from_tag(&response.tag),
+                sync_model::SyncHub::global(cx),
+            ) {
+                hub.update(cx, |hub, cx| hub.open_message(id, cx));
+            } else if let (Some((event_id, occurrence_start)), Some(hub)) = (
+                notify::reminder_from_tag(&response.tag),
+                sync_model::SyncHub::global(cx),
+            ) {
+                hub.update(cx, |hub, cx| {
+                    hub.open_calendar_event(event_id, occurrence_start, cx)
                 });
             }
         });
+        let external_mail = mail.clone();
+        let initial_width = if std::env::var_os("SNAIL_COMPACT_WINDOW").is_some() {
+            760.
+        } else {
+            1240.
+        };
+        let bounds = Bounds::centered(None, size(px(initial_width), px(820.)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(680.), px(600.))),
+                // Otherwise labwc and other compositors draw their own title bar over ours
+                // (plan.md §1.2, E1.2).
+                window_decorations: Some(WindowDecorations::Client),
+                // macOS draws the real traffic lights over a transparent 52px titlebar; the
+                // shell owns dragging (E1.2). Windows/Linux draw their own controls.
+                titlebar: Some(TitlebarOptions {
+                    title: None,
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(14.0), px(20.0))),
+                    ..Default::default()
+                }),
+                app_owns_titlebar_drag: true,
+                // Wayland has no per-window icon: the compositor finds the desktop entry
+                // named after the app id (`scripts/install-linux.sh` installs
+                // `dev.snail.app.desktop`) and shows its icon.
+                app_id: Some(
+                    if fixture_mode {
+                        "dev.snail.fixture"
+                    } else {
+                        snail_core::paths::APP_ID
+                    }
+                    .into(),
+                ),
+                ..Default::default()
+            },
+            |window, cx| {
+                startup::mark("window_opened");
+                dock::attach(window);
+                // `Root` as the shell's parent so popovers, dialogs and context menus have
+                // somewhere to render (plan.md E1.1).
+                let shell = cx.new(|cx| {
+                    shell::Shell::new(mail, calendar, feeds, settings_model, sync, window, cx)
+                });
+                startup::mark("shell_built");
+                let root = cx.new(|cx| Root::new(shell, window, cx));
+                startup::mark("root_built");
+                // The first real frame, measured off the window rather than guessed.
+                window.on_next_frame(|_window, _cx| startup::mark("first_frame"));
+                root
+            },
+        )
+        .expect("the main window opens");
+
+        system_open::install(
+            primary.expect("GUI instance"),
+            native_open,
+            desktop_args,
+            external_mail,
+            cx,
+        );
+        cx.activate(true);
+
+        // `--test-notification`: post one sample notification, to check delivery and the
+        // permission prompt from a bundle (`scripts/bundle.sh`) without waiting for mail.
+        if test_notification {
+            use notify::NotificationBackend as _;
+            let notes = if fixture_mode && std::env::var_os("SNAIL_CONFIG_DIR").is_some() {
+                // The ordinary test toast never grants actions on real mail. A disposable,
+                // explicitly selected fixture can exercise the native buttons end to end.
+                let through = store.notification_watermark().unwrap_or_default();
+                let ranges = store
+                    .accounts()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|row| snail_core::store::NotificationRange {
+                        account: row.id,
+                        after: 0,
+                        through,
+                    })
+                    .collect::<Vec<_>>();
+                let alerts = store
+                    .collect_mail_alerts(
+                        &ranges,
+                        chrono::Utc::now().timestamp(),
+                        2 * 86400,
+                        3,
+                        notify::MAX_INDIVIDUAL,
+                    )
+                    .unwrap_or_default();
+                notify::new_mail(&alerts)
+            } else {
+                Vec::new()
+            };
+            if notes.is_empty() {
+                cx.post_notification(notify::Note {
+                    tag: "test".into(),
+                    title: "Snail".into(),
+                    body: "Notifications are working.".into(),
+                    join: None,
+                });
+            } else {
+                for note in notes {
+                    cx.post_notification(note);
+                }
+            }
+        }
+    });
 }
 
 /// The fixture generator and store benchmarks, for `--generate-fixture` and `--bench-store`.
@@ -419,7 +604,8 @@ fn run_store_cli(paths: &Paths, args: &[String]) -> anyhow::Result<()> {
 }
 
 /// The bundled faces (plan.md §1.3): Instrument Sans (UI), Newsreader (message and event bodies),
-/// DM Mono (times, dates, counts, labels), and IBM Plex Sans/Mono for the Blackbird theme.
+/// DM Mono (times, dates, counts, labels), IBM Plex Sans/Mono for the Blackbird theme, and the
+/// xcalibur suite's cuts of Inter and OpenMono for the Xcalibur theme (E27).
 /// Self-hosted under the OFL; see `assets/fonts/LICENSES.md`.
 fn bundled_fonts() -> Vec<Cow<'static, [u8]>> {
     vec![
@@ -437,5 +623,10 @@ fn bundled_fonts() -> Vec<Cow<'static, [u8]>> {
         Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexSans-SemiBold.ttf")),
         Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf")),
         Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexMono-Medium.ttf")),
+        // The Xcalibur theme's faces (E27), the same files xxplorer bundles.
+        Cow::Borrowed(include_bytes!("../assets/fonts/XcaliburInter-Regular.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/XcaliburInter-Medium.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/XcaliburInter-SemiBold.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/XcaliburOpenMono-Regular.ttf")),
     ]
 }

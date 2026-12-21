@@ -39,12 +39,11 @@ pub fn drain_sends_for(
     now: i64,
 ) -> Result<SendReport> {
     let mut report = SendReport::default();
-    for op in store
-        .pending_ops(limit)?
-        .into_iter()
-        .filter(|op| op.operation == "send")
-        .filter(|op| account_id.is_none_or(|id| op.account_id == id))
-    {
+    store.mark_interrupted_sends(account_id, now)?;
+    for op in store.due_sends(account_id, limit, now)? {
+        if !store.claim_send(op.id, now)? {
+            continue;
+        }
         let hash = op
             .payload_json
             .as_deref()
@@ -55,11 +54,24 @@ pub fn drain_sends_for(
             report.dead += 1;
             continue;
         };
-        let Some(raw) = store.cache().get(&hash)? else {
-            // We queued it, so a missing object is a real failure, not a re-fetch signal.
-            store.set_op_state(op.id, "failed", Some("raw bytes missing from cache"), now)?;
-            report.failed += 1;
-            continue;
+        let raw = match store.cache().get(&hash) {
+            Ok(Some(raw)) => raw,
+            Ok(None) => {
+                // We queued it, so a missing object is a real failure, not a re-fetch signal.
+                store.set_op_state(op.id, "dead", Some("raw bytes missing from cache"), now)?;
+                report.dead += 1;
+                continue;
+            }
+            Err(error) => {
+                store.set_op_state(
+                    op.id,
+                    "dead",
+                    Some(&format!("Could not read queued message: {error:#}")),
+                    now,
+                )?;
+                report.dead += 1;
+                continue;
+            }
         };
 
         match provider.send(&raw) {
@@ -72,6 +84,11 @@ pub fn drain_sends_for(
                 report.sent += 1;
             }
             Err(error) => {
+                // A disconnected account needs new credentials, not five lost send attempts.
+                if error.downcast_ref::<crate::auth::AuthError>().is_some() {
+                    store.release_send_claim(op.id, &op.state)?;
+                    return Err(error);
+                }
                 let message = format!("{error:#}");
                 let terminal = error
                     .downcast_ref::<snail_core::providers::TerminalSendError>()
@@ -181,6 +198,101 @@ mod tests {
                 now: 0,
             })
             .unwrap();
+    }
+
+    #[test]
+    fn scheduled_delivery_survives_restart_but_never_drains_early_or_for_the_wrong_account() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = snail_core::paths::Paths {
+            config: temp.path().join("config"),
+            cache: temp.path().join("cache"),
+            log: temp.path().join("log"),
+        };
+        let store = Store::open(&paths).unwrap();
+        let scheduled = store
+            .insert_account("gmail", "later@example.com", None, 0)
+            .unwrap();
+        let immediate = store
+            .insert_account("gmail", "now@example.com", None, 0)
+            .unwrap();
+        let hash = store
+            .cache()
+            .put(b"Subject: Scheduled\r\n\r\nMessage")
+            .unwrap();
+        store
+            .enqueue_delivery(scheduled, &hash, None, Some(120), "Scheduled", 100)
+            .unwrap();
+        store
+            .enqueue_delivery(immediate, &hash, None, None, "Now", 101)
+            .unwrap();
+        drop(store);
+        let store = Store::open(&paths).unwrap();
+        let provider = FakeProvider { succeeds: true };
+        assert_eq!(store.scheduled_sends().unwrap()[0].subject, "Scheduled");
+        assert_eq!(
+            drain_sends_for(&store, &provider, Some(immediate), 1, 110)
+                .unwrap()
+                .sent,
+            1
+        );
+        assert_eq!(
+            drain_sends_for(&store, &provider, Some(scheduled), 1, 119)
+                .unwrap()
+                .sent,
+            0
+        );
+        assert_eq!(
+            store.due_scheduled_send_accounts(120).unwrap(),
+            vec![scheduled]
+        );
+        assert_eq!(
+            drain_sends_for(&store, &provider, Some(scheduled), 1, 120)
+                .unwrap()
+                .sent,
+            1
+        );
+        assert_eq!(
+            drain_sends_for(&store, &provider, Some(scheduled), 1, 121)
+                .unwrap()
+                .sent,
+            0
+        );
+    }
+
+    #[test]
+    fn cancelling_a_scheduled_send_restores_its_editable_draft() {
+        let store = Store::open_in_memory().unwrap();
+        let account = store
+            .insert_account("gmail", "later@example.com", None, 0)
+            .unwrap();
+        let raw = b"From: later@example.com\r\nSubject: Scheduled\r\n\r\nEditable";
+        let (id, hash) = store
+            .save_editable_draft(account, None, raw, true, 100)
+            .unwrap();
+        store
+            .enqueue_delivery(
+                account,
+                &hash,
+                Some((id, &hash)),
+                Some(120),
+                "Scheduled",
+                101,
+            )
+            .unwrap();
+        let queue = store.scheduled_sends().unwrap();
+        assert!(store.cancel_scheduled_send(queue[0].id, 110).unwrap());
+        assert!(!store.cancel_scheduled_send(queue[0].id, 111).unwrap());
+        let drafts = store.draft_replicas(account).unwrap();
+        let restored = drafts.iter().find(|draft| draft.message.is_some()).unwrap();
+        assert!(restored.private);
+        assert_eq!(
+            store
+                .raw_bytes(restored.message.unwrap())
+                .unwrap()
+                .as_deref(),
+            Some(raw.as_slice())
+        );
+        assert!(store.due_sends(None, 10, 120).unwrap().is_empty());
     }
 
     #[test]

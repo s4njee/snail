@@ -2483,7 +2483,7 @@ impl FeedsWorkspace {
             .flex_col()
             .bg(style::color(palette.colors.chrome))
             .border_r_1()
-            .border_color(style::color(palette.colors.border_soft))
+            .border_color(style::sidebar_edge(palette))
             .child(
                 div()
                     .flex()
@@ -4022,7 +4022,7 @@ fn article_row(
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             weak.update(cx, |this, cx| this.select_item(id, cx)).ok();
         })
-        .when(selected, |this| {
+        .when(selected && !palette.panels, |this| {
             this.child(
                 div()
                     .absolute()
@@ -4147,6 +4147,7 @@ impl Render for FeedsWorkspace {
         let more = self.more_menu_view(cx);
         let undo = self.undo_view(cx);
         let player_bar = self.player_bar(cx);
+        let palette = style::palette(cx);
         div()
             .id("feeds-workspace")
             .relative()
@@ -4159,9 +4160,16 @@ impl Render for FeedsWorkspace {
                     .flex_1()
                     .min_h_0()
                     .flex()
+                    .when(palette.panels, |row| {
+                        row.bg(style::color(palette.colors.chrome))
+                    })
                     .child(self.sources_column(cx))
-                    .child(self.article_list(cx))
-                    .child(self.reader_pane(cx)),
+                    .child(
+                        style::content_panel(palette)
+                            .flex()
+                            .child(self.article_list(cx))
+                            .child(self.reader_pane(cx)),
+                    ),
             )
             .when_some(player_bar, |this, bar| this.child(bar))
             .when_some(more, |this, more| this.child(more))

@@ -24,6 +24,7 @@ pub enum MailboxKind {
     Drafts,
     Archive,
     Trash,
+    Junk,
     Other,
 }
 
@@ -35,6 +36,7 @@ impl MailboxKind {
             MailboxKind::Drafts => "drafts",
             MailboxKind::Archive => "archive",
             MailboxKind::Trash => "trash",
+            MailboxKind::Junk => "junk",
             MailboxKind::Other => "other",
         }
     }
@@ -47,6 +49,7 @@ impl MailboxKind {
             MailboxKind::Drafts => "Drafts",
             MailboxKind::Archive => "Archive",
             MailboxKind::Trash => "Trash",
+            MailboxKind::Junk => "Junk",
             MailboxKind::Other => "Other",
         }
     }
@@ -68,6 +71,7 @@ pub fn map_folder(name: &str) -> MailboxKind {
         "drafts" | "draft" => MailboxKind::Drafts,
         "archive" | "all mail" => MailboxKind::Archive,
         "trash" | "deleted messages" | "bin" => MailboxKind::Trash,
+        "junk" | "junk e-mail" | "spam" | "bulk mail" => MailboxKind::Junk,
         _ => MailboxKind::Other,
     }
 }
@@ -85,7 +89,8 @@ pub fn special_use(attributes: &[String]) -> Option<MailboxKind> {
             "trash" => return Some(MailboxKind::Trash),
             "drafts" => return Some(MailboxKind::Drafts),
             "archive" => return Some(MailboxKind::Archive),
-            "junk" | "flagged" | "all" | "nospecialuse" => {}
+            "junk" => return Some(MailboxKind::Junk),
+            "flagged" | "all" | "nospecialuse" => {}
             _ => {}
         }
     }
@@ -113,6 +118,7 @@ pub enum Label {
     Drafts,
     Archive,
     Trash,
+    Junk,
     /// The remainder: `Spam`, `Work`, `Receipts`, `Notes`, …
     Named(String),
 }
@@ -125,6 +131,7 @@ impl Label {
             Label::Drafts => MailboxKind::Drafts,
             Label::Archive => MailboxKind::Archive,
             Label::Trash => MailboxKind::Trash,
+            Label::Junk => MailboxKind::Junk,
             Label::Named(_) => MailboxKind::Other,
         }
     }
@@ -150,7 +157,7 @@ pub fn gmail_primary_kind(label_ids: &[String]) -> MailboxKind {
     if has("TRASH") {
         MailboxKind::Trash
     } else if has("SPAM") {
-        MailboxKind::Other
+        MailboxKind::Junk
     } else if has("DRAFT") {
         MailboxKind::Drafts
     } else if has("SENT") {
@@ -175,7 +182,7 @@ pub fn gmail_labels(label_ids: &[String]) -> Vec<Label> {
             "SENT" => (Label::Sent, true),
             "DRAFT" => (Label::Drafts, true),
             "TRASH" => (Label::Trash, true),
-            "SPAM" => (Label::Named("Spam".into()), true),
+            "SPAM" => (Label::Junk, true),
             // Flags, not mailboxes.
             "UNREAD" | "STARRED" | "IMPORTANT" | "CHAT" | "SNOOZED" | "SCHEDULED" => continue,
             other if other.starts_with("CATEGORY_") => continue,
@@ -200,6 +207,7 @@ pub fn imap_label(path: &str) -> Label {
         MailboxKind::Drafts => Label::Drafts,
         MailboxKind::Archive => Label::Archive,
         MailboxKind::Trash => Label::Trash,
+        MailboxKind::Junk => Label::Junk,
         MailboxKind::Other => Label::Named(path.to_string()),
     }
 }
@@ -239,7 +247,7 @@ mod tests {
         assert_eq!(map_folder("Deleted Messages"), MailboxKind::Trash);
         assert_eq!(map_folder("Drafts"), MailboxKind::Drafts);
         assert_eq!(map_folder("Archive"), MailboxKind::Archive);
-        assert_eq!(map_folder("Junk"), MailboxKind::Other);
+        assert_eq!(map_folder("Junk"), MailboxKind::Junk);
         assert_eq!(map_folder("Notes"), MailboxKind::Other);
     }
 
@@ -279,7 +287,7 @@ mod tests {
         );
         assert_eq!(gmail_primary_kind(&labels(&["SENT"])), MailboxKind::Sent);
         assert_eq!(gmail_primary_kind(&labels(&["DRAFT"])), MailboxKind::Drafts);
-        assert_eq!(gmail_primary_kind(&labels(&["SPAM"])), MailboxKind::Other);
+        assert_eq!(gmail_primary_kind(&labels(&["SPAM"])), MailboxKind::Junk);
         assert_eq!(gmail_primary_kind(&labels(&[])), MailboxKind::Archive);
     }
 

@@ -12,6 +12,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use async_imap::imap_proto::{MailboxDatum, Response, Status};
+use async_imap::types::NameAttribute;
 use futures::TryStreamExt;
 use serde::{Deserialize, Serialize};
 
@@ -380,6 +382,7 @@ pub fn import(
         from_addr: parsed.from_addr,
         to_json: Some(serde_json::to_string(&parsed.to)?),
         date: parsed.date.or(internal_date),
+        internal_date,
         preview: parsed.preview,
         unread,
         starred,
@@ -400,6 +403,15 @@ fn now() -> i64 {
 /// Every selectable mailbox on the server, with its kind (E4.18: special-use first, then name).
 pub async fn list_folders(conn: &mut Connection) -> ImapResult<Vec<(String, String)>> {
     let timeout = conn.config.timeout;
+    if conn.caps.special_use {
+        let extended =
+            with_timeout(timeout, list_with_special_use(conn), "LIST SPECIAL-USE").await?;
+        match extended {
+            Ok(folders) => return Ok(resolve_roles(folders)),
+            Err(error) if error.kind == super::session::ImapErrorKind::Rejected => {}
+            Err(error) => return Err(error),
+        }
+    }
     let names = with_timeout(
         timeout,
         async {
@@ -416,31 +428,135 @@ pub async fn list_folders(conn: &mut Connection) -> ImapResult<Vec<(String, Stri
         "LIST",
     )
     .await??;
+    Ok(resolve_roles(
+        names
+            .iter()
+            .filter_map(|name| map_listed(name.name(), name.attributes()))
+            .collect(),
+    ))
+}
+
+async fn list_with_special_use(conn: &mut Connection) -> ImapResult<Vec<ListedFolder>> {
+    use super::session::{ImapError, ImapErrorKind};
+    let tag = conn
+        .session
+        .run_command(r#"LIST "" "*" RETURN (SPECIAL-USE)"#)
+        .await
+        .map_err(|error| classify(error, "LIST SPECIAL-USE"))?;
     let mut folders = Vec::new();
-    for name in names {
-        use async_imap::types::NameAttribute;
-        if name
-            .attributes()
-            .iter()
-            .any(|attribute| matches!(attribute, NameAttribute::NoSelect))
-        {
-            continue;
+    while let Some(response) = conn.session.read_response().await.map_err(|error| {
+        ImapError::new(ImapErrorKind::Network, format!("read folder list: {error}"))
+    })? {
+        match response.parsed() {
+            Response::MailboxData(MailboxDatum::List {
+                name_attributes,
+                name,
+                ..
+            }) => {
+                if let Some(folder) = map_listed(name, name_attributes) {
+                    folders.push(folder);
+                }
+            }
+            Response::Done {
+                tag: response_tag,
+                status,
+                ..
+            } if response_tag == &tag => {
+                if status == &Status::Ok {
+                    return Ok(folders);
+                }
+                return Err(ImapError::new(
+                    ImapErrorKind::Rejected,
+                    "The server did not accept LIST SPECIAL-USE.",
+                ));
+            }
+            _ => {}
         }
-        let attributes: Vec<String> = name
-            .attributes()
-            .iter()
-            .map(|attribute| match attribute {
-                NameAttribute::Sent => "\\Sent".to_string(),
-                NameAttribute::Trash => "\\Trash".to_string(),
-                NameAttribute::Drafts => "\\Drafts".to_string(),
-                NameAttribute::Archive => "\\Archive".to_string(),
-                NameAttribute::Junk => "\\Junk".to_string(),
-                NameAttribute::All => "\\All".to_string(),
-                other => format!("{other:?}"),
-            })
-            .collect();
-        let kind = snail_core::providers::imap::resolve_kind(name.name(), &attributes);
-        folders.push((name.name().to_string(), kind.as_str().to_string()));
     }
-    Ok(folders)
+    Err(ImapError::new(
+        ImapErrorKind::Network,
+        "The mail server closed while listing folders.",
+    ))
+}
+
+struct ListedFolder {
+    name: String,
+    kind: snail_core::labels::MailboxKind,
+    explicit_role: bool,
+}
+
+fn resolve_roles(folders: Vec<ListedFolder>) -> Vec<(String, String)> {
+    let explicit = folders
+        .iter()
+        .filter(|folder| folder.explicit_role)
+        .map(|folder| folder.kind.as_str())
+        .collect::<HashSet<_>>();
+    folders
+        .into_iter()
+        .map(|folder| {
+            let kind = folder.kind.as_str();
+            let kind = if !folder.explicit_role && explicit.contains(kind) {
+                "other"
+            } else {
+                kind
+            };
+            (folder.name, kind.to_string())
+        })
+        .collect()
+}
+
+fn map_listed(name: &str, attributes: &[NameAttribute<'_>]) -> Option<ListedFolder> {
+    if attributes
+        .iter()
+        .any(|attribute| matches!(attribute, NameAttribute::NoSelect))
+    {
+        return None;
+    }
+    let attributes: Vec<String> = attributes
+        .iter()
+        .map(|attribute| match attribute {
+            NameAttribute::Sent => "\\Sent".into(),
+            NameAttribute::Trash => "\\Trash".into(),
+            NameAttribute::Drafts => "\\Drafts".into(),
+            NameAttribute::Archive => "\\Archive".into(),
+            NameAttribute::Junk => "\\Junk".into(),
+            NameAttribute::All => "\\All".into(),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    let kind = snail_core::providers::imap::resolve_kind(name, &attributes);
+    Some(ListedFolder {
+        name: name.to_string(),
+        kind,
+        explicit_role: name.eq_ignore_ascii_case("INBOX")
+            || snail_core::labels::special_use(&attributes).is_some(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn special_use_wins_over_localized_names_and_placeholders_are_skipped() {
+        let folders = resolve_roles(
+            [
+                map_listed("Verzonden", &[NameAttribute::Sent]),
+                map_listed("Sent", &[]),
+                map_listed("Papierkorb", &[NameAttribute::Trash]),
+                map_listed("Folder", &[NameAttribute::NoSelect]),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        );
+        assert_eq!(
+            folders,
+            [
+                ("Verzonden".into(), "sent".into()),
+                ("Sent".into(), "other".into()),
+                ("Papierkorb".into(), "trash".into()),
+            ]
+        );
+    }
 }

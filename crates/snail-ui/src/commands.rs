@@ -8,6 +8,20 @@ pub enum CommandId {
     Compose,
     Reply,
     ReplyAll,
+    SelectAllMail,
+    MarkAllMailRead,
+    ToggleFlagged,
+    OpenMessageWindow,
+    ViewSource,
+    SaveEml,
+    PrintMail,
+    SaveMailPdf,
+    ForwardAttached,
+    EditAsNew,
+    RedirectMessage,
+    Junk,
+    NotJunk,
+    ManageMailboxes,
     Forward,
     Send,
     Trash,
@@ -52,6 +66,35 @@ pub enum CommandId {
     FeedsRefresh,
     FeedsMarkAllRead,
     FeedsAddFeed,
+    /// backlog-calendar C3.3: quick add from anywhere, and `Q` in Calendar.
+    QuickAddReminder,
+    GoToReminder,
+    CalendarQuickAdd,
+    /// C3.9: Add to Reminders on a message.
+    AddToReminders,
+    /// backlog-calendar C2.1: the Calendar workspace's own keys.
+    CalendarNewEvent,
+    CalendarQuickAddEvent,
+    CalendarToday,
+    CalendarPrevious,
+    CalendarNext,
+    CalendarMonthView,
+    CalendarWeekView,
+    CalendarThreeDayView,
+    CalendarDayView,
+    CalendarAgendaView,
+    CalendarTimelineView,
+    CalendarPreviousEvent,
+    CalendarNextEvent,
+    CalendarGoToDate,
+    CalendarSearch,
+    CalendarOpenEvent,
+    CalendarDeleteEvent,
+    CalendarDuplicateEvent,
+    CalendarCopyEvent,
+    CalendarPasteEvent,
+    CalendarUndo,
+    CalendarShortcuts,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -234,6 +277,146 @@ pub const COMMANDS: &[Command] = &[
         Reading,
         Block,
         HasReading
+    ),
+    command!(
+        SelectAllMail,
+        "list.select_all",
+        "Select all messages",
+        "cmd-a",
+        menu(MenuGroup::Edit, 8),
+        List,
+        Block,
+        HasMessages
+    ),
+    command!(
+        MarkAllMailRead,
+        "list.mark_all_read",
+        "Mark all as read",
+        "cmd-shift-u",
+        menu(MenuGroup::Message, 74),
+        List,
+        Block,
+        HasMessages
+    ),
+    command!(
+        ToggleFlagged,
+        "mail.flag",
+        "Toggle flag",
+        "cmd-alt-f",
+        menu(MenuGroup::Message, 75),
+        List,
+        Block,
+        HasSelection
+    ),
+    command!(
+        OpenMessageWindow,
+        "mail.open_message",
+        "Open in new window",
+        "cmd-o",
+        menu(MenuGroup::Message, 32),
+        List,
+        Block,
+        HasSelection
+    ),
+    command!(
+        ViewSource,
+        "mail.view_source",
+        "View source",
+        "cmd-u",
+        menu(MenuGroup::View, 91),
+        Reading,
+        Block,
+        HasSelection
+    ),
+    command!(
+        SaveEml,
+        "mail.save_eml",
+        "Save as .eml",
+        "cmd-shift-s",
+        menu(MenuGroup::File, 49),
+        Reading,
+        Block,
+        HasSelection
+    ),
+    command!(
+        PrintMail,
+        "mail.print",
+        "Print message",
+        "cmd-p",
+        menu(MenuGroup::File, 50),
+        Reading,
+        Block,
+        HasSelection
+    ),
+    command!(
+        SaveMailPdf,
+        "mail.save_pdf",
+        "Save message as PDF",
+        "",
+        menu(MenuGroup::File, 51),
+        Reading,
+        Block,
+        HasSelection
+    ),
+    command!(
+        ForwardAttached,
+        "mail.forward_attachment",
+        "Forward as attachment",
+        "",
+        menu(MenuGroup::Message, 33),
+        Reading,
+        Block,
+        HasSelection
+    ),
+    command!(
+        EditAsNew,
+        "mail.edit_as_new",
+        "Edit as new",
+        "",
+        menu(MenuGroup::Message, 36),
+        Reading,
+        Block,
+        HasSelection
+    ),
+    command!(
+        RedirectMessage,
+        "mail.redirect",
+        "Redirect (SMTP)",
+        "",
+        menu(MenuGroup::Message, 37),
+        Reading,
+        Block,
+        HasSelection
+    ),
+    command!(
+        Junk,
+        "mail.junk",
+        "Move to Junk",
+        "",
+        menu(MenuGroup::Message, 76),
+        List,
+        Block,
+        HasSelection
+    ),
+    command!(
+        NotJunk,
+        "mail.not_junk",
+        "Not Junk",
+        "",
+        menu(MenuGroup::Message, 77),
+        List,
+        Block,
+        HasSelection
+    ),
+    command!(
+        ManageMailboxes,
+        "mail.manage_mailboxes",
+        "Manage folders and labels",
+        "",
+        menu(MenuGroup::Message, 78),
+        List,
+        Block,
+        Always
     ),
     command!(
         Forward,
@@ -506,6 +689,266 @@ pub const COMMANDS: &[Command] = &[
         Experimental
     ),
     command!(
+        QuickAddReminder,
+        "reminders.quick_add",
+        "Quick Add Reminder",
+        "cmd-shift-t",
+        menu(MenuGroup::Calendar, 20),
+        Global,
+        Allow,
+        Always
+    ),
+    command!(
+        GoToReminder,
+        "reminders.search",
+        "Go to reminder…",
+        "cmd-shift-f",
+        None,
+        Global,
+        Block,
+        Always
+    ),
+    command!(
+        CalendarQuickAdd,
+        "calendar.quick_add",
+        "New reminder",
+        "r",
+        None,
+        Calendar,
+        Block,
+        Always
+    ),
+    command!(
+        CalendarNewEvent,
+        "calendar.new_event",
+        "New event",
+        "n",
+        menu(MenuGroup::Calendar, 5),
+        Calendar,
+        Block,
+        Always
+    ),
+    command!(
+        CalendarQuickAddEvent,
+        "calendar.quick_add_event",
+        "Quick add event",
+        "shift-n",
+        menu(MenuGroup::Calendar, 6),
+        Calendar,
+        Block,
+        Always
+    ),
+    command!(
+        CalendarToday,
+        "calendar.today",
+        "Go to today",
+        "t",
+        menu(MenuGroup::Calendar, 30),
+        Calendar,
+        Block,
+        Always
+    ),
+    command!(
+        CalendarPrevious,
+        "calendar.previous",
+        "Previous day, week or month",
+        "k",
+        None,
+        Calendar,
+        Block,
+        Always
+    ),
+    command!(
+        CalendarNext,
+        "calendar.next",
+        "Next day, week or month",
+        "j",
+        None,
+        Calendar,
+        Block,
+        Always
+    ),
+    command!(
+        CalendarMonthView,
+        "calendar.view_month",
+        "Month view",
+        "m",
+        None,
+        Calendar,
+        Block,
+        Always
+    ),
+    command!(
+        CalendarWeekView,
+        "calendar.view_week",
+        "Week view",
+        "w",
+        None,
+        Calendar,
+        Block,
+        Always
+    ),
+    command!(
+        CalendarThreeDayView,
+        "calendar.view_three_day",
+        "3-day view",
+        "3",
+        None,
+        Calendar,
+        Block,
+        Always
+    ),
+    command!(
+        CalendarDayView,
+        "calendar.view_day",
+        "Day view",
+        "d",
+        None,
+        Calendar,
+        Block,
+        Always
+    ),
+    command!(
+        CalendarAgendaView,
+        "calendar.view_agenda",
+        "Agenda view",
+        "a",
+        None,
+        Calendar,
+        Block,
+        Always
+    ),
+    command!(
+        CalendarTimelineView,
+        "calendar.view_timeline",
+        "Timeline view",
+        "l",
+        None,
+        Calendar,
+        Block,
+        Always
+    ),
+    command!(
+        CalendarPreviousEvent,
+        "calendar.previous_event",
+        "Select previous event",
+        "up",
+        None,
+        Calendar,
+        Block,
+        Always
+    ),
+    command!(
+        CalendarNextEvent,
+        "calendar.next_event",
+        "Select next event",
+        "down",
+        None,
+        Calendar,
+        Block,
+        Always
+    ),
+    command!(
+        CalendarGoToDate,
+        "calendar.go_to_date",
+        "Go to date…",
+        "g",
+        menu(MenuGroup::Calendar, 31),
+        Calendar,
+        Block,
+        Always
+    ),
+    command!(
+        CalendarSearch,
+        "calendar.search",
+        "Search events…",
+        "/",
+        menu(MenuGroup::Calendar, 32),
+        Calendar,
+        Block,
+        Always
+    ),
+    command!(
+        CalendarOpenEvent,
+        "calendar.open_event",
+        "Open selected event",
+        "enter",
+        None,
+        Calendar,
+        Block,
+        Always
+    ),
+    command!(
+        CalendarDeleteEvent,
+        "calendar.delete_event",
+        "Delete selected event",
+        "delete",
+        None,
+        Calendar,
+        Block,
+        Always
+    ),
+    command!(
+        CalendarDuplicateEvent,
+        "calendar.duplicate_event",
+        "Duplicate event",
+        "cmd-d",
+        menu(MenuGroup::Calendar, 40),
+        Calendar,
+        Block,
+        Always
+    ),
+    command!(
+        CalendarCopyEvent,
+        "calendar.copy_event",
+        "Copy event",
+        "cmd-c",
+        None,
+        Calendar,
+        Block,
+        Always
+    ),
+    command!(
+        CalendarPasteEvent,
+        "calendar.paste_event",
+        "Paste event",
+        "cmd-v",
+        None,
+        Calendar,
+        Block,
+        Always
+    ),
+    command!(
+        CalendarUndo,
+        "calendar.undo",
+        "Undo in Calendar",
+        "cmd-z",
+        None,
+        Calendar,
+        Block,
+        Always
+    ),
+    command!(
+        CalendarShortcuts,
+        "calendar.shortcuts",
+        "Calendar keyboard shortcuts",
+        "?",
+        menu(MenuGroup::Calendar, 90),
+        Calendar,
+        Block,
+        Always
+    ),
+    command!(
+        AddToReminders,
+        "message.add_to_reminders",
+        "Add to Reminders",
+        "shift-r",
+        menu(MenuGroup::Message, 65),
+        List,
+        Block,
+        HasSelection
+    ),
+    command!(
         ShowFeeds,
         "workspace.feeds",
         "Show Feeds",
@@ -654,6 +1097,17 @@ pub const ALIASES: &[(CommandId, &str)] = &[
     (CommandId::FeedsNextArticle, "down"),
     (CommandId::FeedsToggleRead, "u"),
     (CommandId::FeedsOpenInBrowser, "enter"),
+    // backlog-calendar C2.1: arrows and digits as well as letters.
+    (CommandId::CalendarQuickAdd, "q"),
+    (CommandId::CalendarPrevious, "left"),
+    (CommandId::CalendarNext, "right"),
+    (CommandId::CalendarMonthView, "1"),
+    (CommandId::CalendarWeekView, "2"),
+    (CommandId::CalendarDayView, "4"),
+    (CommandId::CalendarAgendaView, "5"),
+    (CommandId::CalendarTimelineView, "6"),
+    (CommandId::CalendarOpenEvent, "e"),
+    (CommandId::CalendarDeleteEvent, "backspace"),
 ];
 
 /// A command's other keys.
@@ -699,23 +1153,37 @@ pub enum ShortcutPlatform {
 }
 
 pub fn display_binding(binding: &str, platform: ShortcutPlatform) -> String {
+    // Key by key, so "backspace" is not read as "back" + "space".
+    let keys: Vec<&str> = if binding.len() > 1 {
+        binding.split('-').collect()
+    } else {
+        vec![binding]
+    };
+    let shown: Vec<&str> = keys
+        .into_iter()
+        .map(|key| match (platform, key) {
+            (ShortcutPlatform::Mac, "cmd") => "⌘",
+            (ShortcutPlatform::Mac, "shift") => "⇧",
+            (ShortcutPlatform::Mac, "alt") => "⌥",
+            (ShortcutPlatform::Mac, "backspace") => "⌫",
+            (ShortcutPlatform::Mac, "enter") => "↵",
+            (ShortcutPlatform::Mac, "escape") => "Esc",
+            (ShortcutPlatform::Other, "cmd") => "Ctrl",
+            (ShortcutPlatform::Other, "shift") => "Shift",
+            (ShortcutPlatform::Other, "alt") => "Alt",
+            (ShortcutPlatform::Other, "backspace") => "Backspace",
+            (ShortcutPlatform::Other, "delete") => "Delete",
+            (_, "space") => "Space",
+            (_, "up") => "↑",
+            (_, "down") => "↓",
+            (_, "left") => "←",
+            (_, "right") => "→",
+            (_, key) => key,
+        })
+        .collect();
     match platform {
-        ShortcutPlatform::Mac => binding
-            .replace("cmd-", "⌘")
-            .replace("shift-", "⇧")
-            .replace("backspace", "⌫")
-            .replace("enter", "↵")
-            .replace("escape", "Esc")
-            .replace("up", "↑")
-            .replace("down", "↓")
-            .replace("space", "Space"),
-        ShortcutPlatform::Other => binding
-            .replace("cmd-", "Ctrl+")
-            .replace("shift-", "Shift+")
-            .replace('-', "+")
-            .replace("space", "Space")
-            .replace("up", "↑")
-            .replace("down", "↓"),
+        ShortcutPlatform::Mac => shown.concat(),
+        ShortcutPlatform::Other => shown.join("+"),
     }
 }
 
@@ -736,7 +1204,7 @@ mod tests {
                 command.name
             );
             assert!(!command.title.is_empty());
-            assert!(!command.default_binding.is_empty());
+            assert!(!command.default_binding.is_empty() || command.menu.is_some());
             assert!(!context_predicate(command).is_empty());
         }
     }
@@ -790,6 +1258,51 @@ mod tests {
     }
 
     #[test]
+    fn calendar_keys_are_single_letters_outside_inputs() {
+        let binding = |id| command(id).default_binding;
+        assert_eq!(binding(CommandId::CalendarNewEvent), "n");
+        assert_eq!(binding(CommandId::CalendarQuickAdd), "r");
+        assert_eq!(binding(CommandId::CalendarToday), "t");
+        assert_eq!(binding(CommandId::CalendarGoToDate), "g");
+        assert_eq!(binding(CommandId::CalendarSearch), "/");
+        assert_eq!(binding(CommandId::CalendarShortcuts), "?");
+        assert_eq!(
+            bindings_label(command(CommandId::CalendarNext), ShortcutPlatform::Other),
+            "j or →"
+        );
+        assert_eq!(
+            bindings_label(
+                command(CommandId::CalendarMonthView),
+                ShortcutPlatform::Other
+            ),
+            "m or 1"
+        );
+        assert_eq!(
+            bindings_label(
+                command(CommandId::CalendarTimelineView),
+                ShortcutPlatform::Other
+            ),
+            "l or 6"
+        );
+        for command in commands()
+            .iter()
+            .filter(|command| command.context == CommandContext::Calendar)
+        {
+            assert!(context_predicate(command).ends_with("&& !Input"));
+        }
+        // No key means two things in Calendar.
+        let mut seen = HashSet::new();
+        for command in commands()
+            .iter()
+            .filter(|command| command.context == CommandContext::Calendar)
+        {
+            for key in std::iter::once(command.default_binding).chain(aliases(command.id)) {
+                assert!(seen.insert(key), "{key} is bound twice in Calendar");
+            }
+        }
+    }
+
+    #[test]
     fn bindings_render_with_platform_glyphs() {
         assert_eq!(display_binding("cmd-shift-a", ShortcutPlatform::Mac), "⌘⇧a");
         assert_eq!(
@@ -800,5 +1313,14 @@ mod tests {
             display_binding("cmd-enter", ShortcutPlatform::Other),
             "Ctrl+enter"
         );
+        assert_eq!(
+            display_binding("backspace", ShortcutPlatform::Other),
+            "Backspace"
+        );
+        assert_eq!(
+            display_binding("cmd-comma", ShortcutPlatform::Other),
+            "Ctrl+comma"
+        );
+        assert_eq!(display_binding("?", ShortcutPlatform::Mac), "?");
     }
 }

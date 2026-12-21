@@ -9,10 +9,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use chrono::{DateTime, NaiveDate};
+use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use reqwest::StatusCode;
 use reqwest::blocking::{Client, Response};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use url::form_urlencoded::byte_serialize;
 
 use super::gmail::TokenSource;
@@ -22,6 +23,26 @@ use crate::calendar::{
 };
 
 const BASE: &str = "https://www.googleapis.com/calendar/v3";
+const BIRTHDAYS_PREFIX: &str = "snail:google-birthdays:";
+
+/// The provider's current birthday feed or the older shared Contacts birthdays calendar.
+pub fn is_birthday_calendar(remote_id: &str) -> bool {
+    remote_id.starts_with(BIRTHDAYS_PREFIX)
+        || remote_id
+            .to_ascii_lowercase()
+            .ends_with("#contacts@group.v.calendar.google.com")
+}
+
+/// Google accepts caller-supplied base32hex IDs on inserts. Use a deterministic one so a
+/// retry after a lost response cannot create a second event or invite people twice.
+fn insert_id(event: &CalendarEvent) -> Option<String> {
+    if event.remote_id.starts_with("local-") || event.remote_id.contains("#future-") {
+        let hash = Sha256::digest(event.remote_id.as_bytes());
+        Some(format!("snail{hash:x}"))
+    } else {
+        None
+    }
+}
 pub const USER_REQUESTS_PER_MINUTE: usize = 600;
 pub const PROJECT_REQUESTS_PER_MINUTE: usize = 10_000;
 pub const PROJECT_REQUESTS_PER_DAY: usize = 1_000_000;
@@ -69,6 +90,7 @@ impl RequestBudget {
 }
 
 pub struct GoogleCalendarClient {
+    base: String,
     http: Client,
     tokens: Arc<dyn TokenSource>,
     budget: RequestBudget,
@@ -77,6 +99,7 @@ pub struct GoogleCalendarClient {
 impl GoogleCalendarClient {
     pub fn new(tokens: Arc<dyn TokenSource>) -> Result<Self> {
         Ok(Self {
+            base: BASE.into(),
             http: Client::builder()
                 .timeout(Duration::from_secs(30))
                 .user_agent("snail/0.1 (calendar)")
@@ -119,33 +142,101 @@ impl GoogleCalendarClient {
         event: &CalendarEvent,
         base_etag: Option<&str>,
     ) -> Result<Response> {
+        let instance = self.resolve_new_instance(calendar, event)?;
         self.budget.charge()?;
         let token = self.tokens.access_token()?;
-        let mut request = if event.remote_id.is_empty() {
+        let new_id = instance.is_none().then(|| insert_id(event)).flatten();
+        let inserting = event.remote_id.is_empty() || new_id.is_some();
+        let mut patch = event_patch(event);
+        if let Some(id) = &new_id {
+            patch["id"] = json!(id);
+        }
+        let mut request = if inserting {
             self.http
                 .post(format!(
-                    "{BASE}/calendars/{}/events",
+                    "{}/calendars/{}/events",
+                    self.base,
                     encode(&calendar.remote_id)
                 ))
                 .bearer_auth(token)
-                .json(&event_patch(event))
+                .query(&[(
+                    "sendUpdates",
+                    if event.attendees.is_empty() {
+                        "none"
+                    } else {
+                        "all"
+                    },
+                )])
+                .json(&patch)
         } else {
-            let url = format!(
-                "{BASE}/calendars/{}/events/{}",
-                encode(&calendar.remote_id),
-                encode(&event.remote_id)
-            );
-            self.http
-                .patch(url)
-                .bearer_auth(token)
-                .json(&event_patch(event))
+            let id = instance
+                .as_ref()
+                .map_or(event.remote_id.as_str(), |(id, _)| id.as_str());
+            let url = self.event_url(&calendar.remote_id, id);
+            self.http.patch(url).bearer_auth(token).json(&patch)
         };
-        if !event.remote_id.is_empty()
-            && let Some(etag) = base_etag
+        if !inserting
+            && let Some(etag) =
+                base_etag.or_else(|| instance.as_ref().and_then(|(_, etag)| etag.as_deref()))
         {
             request = request.header(reqwest::header::IF_MATCH, etag);
         }
-        Ok(request.send()?)
+        let response = request.send()?;
+        if response.status() == StatusCode::CONFLICT
+            && let Some(id) = new_id
+        {
+            return self.get(&self.event_url(&calendar.remote_id, &id));
+        }
+        Ok(response)
+    }
+
+    /// Offline overrides have a local identity until Google returns the real instance ID.
+    fn resolve_new_instance(
+        &self,
+        calendar: &CalendarInfo,
+        event: &CalendarEvent,
+    ) -> Result<Option<(String, Option<String>)>> {
+        let (Some(series), Some(original)) = (&event.recurring_event_id, &event.original_start)
+        else {
+            return Ok(None);
+        };
+        if event.remote_id != format!("{series}#{original}") {
+            return Ok(None);
+        }
+        let original_start = google_original_start(original)
+            .context("Invalid original time for the recurring event")?;
+        let series = insert_id(&CalendarEvent {
+            remote_id: series.clone(),
+            ..Default::default()
+        })
+        .unwrap_or_else(|| series.clone());
+        let url = format!(
+            "{}/instances?originalStart={}",
+            self.event_url(&calendar.remote_id, &series),
+            encode(&original_start)
+        );
+        let value = Self::checked_json(self.get(&url)?)?;
+        let mut matches = array(&value, "items")
+            .into_iter()
+            .filter(|item| {
+                item["recurringEventId"].as_str() == Some(series.as_str())
+                    && item["status"].as_str() != Some("cancelled")
+                    && item
+                        .get("originalStartTime")
+                        .and_then(event_time_identity)
+                        .and_then(|value| google_original_start(&value))
+                        .as_deref()
+                        == Some(original_start.as_str())
+            })
+            .filter_map(|item| Some((text(&item, "id")?, text(&item, "etag"))));
+        let instance = matches
+            .next()
+            .context("Google Calendar no longer has that occurrence")?;
+        anyhow::ensure!(
+            matches.next().is_none(),
+            "Google Calendar returned more than one matching occurrence"
+        );
+        Ok(Some(instance))
     }
 
     fn delete_event(
@@ -156,11 +247,7 @@ impl GoogleCalendarClient {
     ) -> Result<Response> {
         self.budget.charge()?;
         let token = self.tokens.access_token()?;
-        let url = format!(
-            "{BASE}/calendars/{}/events/{}",
-            encode(&calendar.remote_id),
-            encode(&event.remote_id)
-        );
+        let url = self.event_url(&calendar.remote_id, &event.remote_id);
         let mut request = self.http.delete(url).bearer_auth(token);
         if let Some(etag) = base_etag {
             request = request.header(reqwest::header::IF_MATCH, etag);
@@ -176,12 +263,39 @@ impl GoogleCalendarClient {
         if event.remote_id.is_empty() {
             return Ok(None);
         }
-        let response = self.get(&event_url(&calendar.remote_id, &event.remote_id))?;
+        let instance = self.resolve_new_instance(calendar, event)?;
+        let id = instance
+            .as_ref()
+            .map_or(event.remote_id.as_str(), |(id, _)| id.as_str());
+        let response = self.get(&self.event_url(&calendar.remote_id, id))?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
         Ok(Some(parse_google_event(&Self::checked_json(response)?)))
     }
+
+    fn event_url(&self, calendar_id: &str, event_id: &str) -> String {
+        format!(
+            "{}/calendars/{}/events/{}",
+            self.base,
+            encode(calendar_id),
+            encode(event_id)
+        )
+    }
+}
+
+fn google_original_start(original: &str) -> Option<String> {
+    if NaiveDate::parse_from_str(original, "%Y-%m-%d").is_ok() {
+        return Some(original.into());
+    }
+    let at = if let Ok(seconds) = original.parse::<i64>() {
+        DateTime::<Utc>::from_timestamp(seconds, 0)?
+    } else {
+        DateTime::parse_from_rfc3339(original)
+            .ok()?
+            .with_timezone(&Utc)
+    };
+    Some(at.to_rfc3339_opts(SecondsFormat::Secs, true))
 }
 
 impl CalendarProvider for GoogleCalendarClient {
@@ -189,7 +303,7 @@ impl CalendarProvider for GoogleCalendarClient {
         let mut page_token = None;
         let mut batch = CalendarBatch::default();
         loop {
-            let url = calendar_list_url(cursor, page_token.as_deref());
+            let url = calendar_list_url(&self.base, cursor, page_token.as_deref());
             let response = self.get(&url)?;
             if response.status() == StatusCode::GONE {
                 batch.full_resync_required = true;
@@ -198,9 +312,18 @@ impl CalendarProvider for GoogleCalendarClient {
             let value = Self::checked_json(response)?;
             for item in array(&value, "items") {
                 let calendar = parse_calendar(&item);
+                if calendar.remote_id.is_empty() {
+                    continue;
+                }
                 if calendar.subscribed {
+                    if let Some(birthdays) = birthday_feed(&calendar) {
+                        batch.calendars.push(birthdays);
+                    }
                     batch.calendars.push(calendar);
                 } else {
+                    batch
+                        .unsubscribed
+                        .push(format!("{BIRTHDAYS_PREFIX}{}", calendar.remote_id));
                     batch.unsubscribed.push(calendar.remote_id);
                 }
             }
@@ -223,6 +346,7 @@ impl CalendarProvider for GoogleCalendarClient {
         let mut batch = CalendarBatch::default();
         loop {
             let url = events_url(
+                &self.base,
                 &calendar.remote_id,
                 cursor.sync_token.as_deref(),
                 page_token.as_deref(),
@@ -233,9 +357,11 @@ impl CalendarProvider for GoogleCalendarClient {
                 return Ok(batch);
             }
             let value = Self::checked_json(response)?;
-            batch
-                .changes
-                .extend(array(&value, "items").iter().filter_map(parse_event_change));
+            batch.changes.extend(
+                array(&value, "items")
+                    .iter()
+                    .filter_map(|event| change_for_collection(calendar, event)),
+            );
             page_token = text(&value, "nextPageToken");
             if page_token.is_none() {
                 // Google only returns this on the final page. Never surface an intermediate token.
@@ -250,6 +376,14 @@ impl CalendarProvider for GoogleCalendarClient {
     fn apply(&self, writes: &[CalendarWrite]) -> Result<Vec<WriteOutcome>> {
         let mut outcomes = Vec::with_capacity(writes.len());
         for write in writes {
+            let calendar = match write {
+                CalendarWrite::Put { calendar, .. } | CalendarWrite::Delete { calendar, .. } => {
+                    calendar
+                }
+            };
+            if calendar.read_only || is_birthday_calendar(&calendar.remote_id) {
+                bail!("That calendar is read-only.");
+            }
             match write {
                 CalendarWrite::Put {
                     calendar,
@@ -292,8 +426,8 @@ impl CalendarProvider for GoogleCalendarClient {
     }
 }
 
-pub fn calendar_list_url(sync_token: Option<&str>, page_token: Option<&str>) -> String {
-    let mut url = format!("{BASE}/users/me/calendarList?maxResults=250&showDeleted=true");
+fn calendar_list_url(base: &str, sync_token: Option<&str>, page_token: Option<&str>) -> String {
+    let mut url = format!("{base}/users/me/calendarList?maxResults=250&showDeleted=true");
     if let Some(token) = sync_token {
         url.push_str("&syncToken=");
         url.push_str(&encode(token));
@@ -306,11 +440,20 @@ pub fn calendar_list_url(sync_token: Option<&str>, page_token: Option<&str>) -> 
 }
 
 /// Initial and incremental calls keep every non-cursor parameter identical (E11.5).
-pub fn events_url(calendar_id: &str, sync_token: Option<&str>, page_token: Option<&str>) -> String {
+fn events_url(
+    base: &str,
+    calendar_id: &str,
+    sync_token: Option<&str>,
+    page_token: Option<&str>,
+) -> String {
+    let birthday_source = calendar_id.strip_prefix(BIRTHDAYS_PREFIX);
     let mut url = format!(
-        "{BASE}/calendars/{}/events?maxResults=2500&showDeleted=true&singleEvents=false",
-        encode(calendar_id)
+        "{base}/calendars/{}/events?maxResults=2500&showDeleted=true&singleEvents=false",
+        encode(birthday_source.unwrap_or(calendar_id))
     );
+    if birthday_source.is_some() {
+        url.push_str("&eventTypes=birthday");
+    }
     if let Some(token) = sync_token {
         url.push_str("&syncToken=");
         url.push_str(&encode(token));
@@ -322,32 +465,62 @@ pub fn events_url(calendar_id: &str, sync_token: Option<&str>, page_token: Optio
     url
 }
 
-fn event_url(calendar_id: &str, event_id: &str) -> String {
-    format!(
-        "{BASE}/calendars/{}/events/{}",
-        encode(calendar_id),
-        encode(event_id)
-    )
-}
-
 fn parse_calendar(value: &Value) -> CalendarInfo {
     let access_role = text(value, "accessRole");
+    let remote_id = text(value, "id").unwrap_or_default();
+    let birthdays = is_birthday_calendar(&remote_id);
     CalendarInfo {
-        remote_id: text(value, "id").unwrap_or_default(),
-        name: text(value, "summaryOverride").or_else(|| text(value, "summary")),
+        remote_id,
+        name: if birthdays {
+            Some("Birthdays".into())
+        } else {
+            text(value, "summaryOverride").or_else(|| text(value, "summary"))
+        },
         color: text(value, "backgroundColor"),
         selected: value
             .get("selected")
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        read_only: !matches!(access_role.as_deref(), Some("writer" | "owner")),
+        read_only: birthdays || !matches!(access_role.as_deref(), Some("writer" | "owner")),
         access_role,
-        supports_scheduling: true,
+        supports_scheduling: !birthdays,
+        primary: value["primary"].as_bool() == Some(true),
         subscribed: !value
             .get("deleted")
             .and_then(Value::as_bool)
             .unwrap_or(false),
         ..Default::default()
+    }
+}
+
+fn birthday_feed(calendar: &CalendarInfo) -> Option<CalendarInfo> {
+    calendar.primary.then(|| CalendarInfo {
+        remote_id: format!("{BIRTHDAYS_PREFIX}{}", calendar.remote_id),
+        name: Some("Birthdays".into()),
+        selected: true,
+        read_only: true,
+        subscribed: true,
+        ..Default::default()
+    })
+}
+
+fn change_for_collection(calendar: &CalendarInfo, value: &Value) -> Option<EventChange> {
+    let change = parse_event_change(value)?;
+    match change {
+        EventChange::Upsert(event)
+            if calendar.primary && value["eventType"].as_str() == Some("birthday") =>
+        {
+            // A full pull also removes rows imported before the separate birthday feed.
+            Some(EventChange::Delete(event.identity()))
+        }
+        EventChange::Upsert(_)
+            if calendar.remote_id.starts_with(BIRTHDAYS_PREFIX)
+                && value["eventType"].as_str() != Some("birthday") =>
+        {
+            None
+        }
+        // Google may omit the event type from a cancelled event or recurring exception.
+        change => Some(change),
     }
 }
 
@@ -388,12 +561,27 @@ pub fn parse_google_event(value: &Value) -> CalendarEvent {
         start_utc,
         end_utc,
         all_day,
-        tz,
+        tz: value
+            .pointer("/extendedProperties/private/snailAllDayZone")
+            .and_then(Value::as_str)
+            .filter(|zone| all_day && zone.parse::<chrono_tz::Tz>().is_ok())
+            .map(str::to_owned)
+            .or(tz),
         rrule: recurrence_value(&recurrence, "RRULE:"),
         rdate: recurrence_value(&recurrence, "RDATE:"),
         exdate: recurrence_value(&recurrence, "EXDATE:"),
         status: text(value, "status"),
         sequence: value.get("sequence").and_then(Value::as_i64),
+        provider_color: text(value, "colorId"),
+        conference_url: value
+            .pointer("/conferenceData/entryPoints")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|point| point["entryPointType"].as_str() == Some("video"))
+            .filter_map(|point| text(point, "uri"))
+            .chain(text(value, "hangoutLink"))
+            .find(|uri| crate::meeting::for_uri(uri).is_some()),
         attendees: value
             .get("attendees")
             .and_then(Value::as_array)
@@ -486,6 +674,16 @@ fn recurrence_value(values: &[Value], prefix: &str) -> Option<String> {
 
 fn event_patch(event: &CalendarEvent) -> Value {
     let mut object = serde_json::Map::new();
+    if let Some(color) = &event.provider_color {
+        object.insert(
+            "colorId".into(),
+            if color.is_empty() {
+                Value::Null
+            } else {
+                json!(color)
+            },
+        );
+    }
     for (key, value) in [
         ("summary", event.summary.as_ref()),
         ("location", event.location.as_ref()),
@@ -558,13 +756,16 @@ fn event_patch(event: &CalendarEvent) -> Value {
                         "email": attendee.email,
                         "displayName": attendee.display_name,
                         "optional": attendee.role.eq_ignore_ascii_case("optional"),
-                        "responseStatus": attendee.status,
+                        "responseStatus": match attendee.status.as_str() {
+                            "needs-action" => "needsAction",
+                            status => status,
+                        },
                     }))
                     .collect::<Vec<_>>()
             ),
         );
     }
-    if !event.reminders.is_empty() {
+    if event.raw_ical.is_some() || !event.reminders.is_empty() {
         let overrides: Vec<_> = event
             .reminders
             .iter()
@@ -579,12 +780,15 @@ fn event_patch(event: &CalendarEvent) -> Value {
             "reminders".into(),
             json!({"useDefault": false, "overrides": overrides}),
         );
-        object.insert(
-            "extendedProperties".into(),
-            json!({"private": {
-                "snailReminders": serde_json::to_string(&event.reminders).unwrap_or_default()
-            }}),
-        );
+        let mut private = json!({
+            "snailReminders": serde_json::to_string(&event.reminders).unwrap_or_default()
+        });
+        if event.all_day
+            && let Some(zone) = &event.tz
+        {
+            private["snailAllDayZone"] = json!(zone);
+        }
+        object.insert("extendedProperties".into(), json!({"private": private}));
     }
     Value::Object(object)
 }
@@ -627,9 +831,321 @@ mod tests {
     use super::*;
 
     #[test]
+    fn birthday_events_have_a_separate_read_only_feed() {
+        let value = json!({"id": "me@example.com", "primary": true, "accessRole": "owner"});
+        let primary = parse_calendar(&value);
+        let birthdays = birthday_feed(&primary).unwrap();
+        assert!(!primary.read_only);
+        assert!(birthdays.read_only && !birthdays.supports_scheduling);
+        assert!(is_birthday_calendar(&birthdays.remote_id));
+        let legacy = parse_calendar(&json!({
+            "id": "addressbook#contacts@group.v.calendar.google.com",
+            "accessRole": "owner"
+        }));
+        assert_eq!(legacy.name.as_deref(), Some("Birthdays"));
+        assert!(legacy.read_only && !legacy.supports_scheduling);
+        assert!(birthday_feed(&legacy).is_none());
+        let birthday =
+            json!({"id": "sam", "eventType": "birthday", "start": {"date": "2026-05-01"}});
+        assert!(matches!(change_for_collection(&birthdays, &birthday),
+            Some(EventChange::Upsert(event)) if event.all_day));
+        assert_eq!(
+            change_for_collection(&primary, &birthday),
+            Some(EventChange::Delete(EventIdentity::Event("sam".into())))
+        );
+        let secondary =
+            parse_calendar(&json!({"id": "me-team@example.com", "accessRole": "owner"}));
+        assert!(birthday_feed(&secondary).is_none());
+        assert!(matches!(
+            change_for_collection(&secondary, &birthday),
+            Some(EventChange::Upsert(_))
+        ));
+        let ordinary = json!({"id": "meeting", "eventType": "default"});
+        assert!(change_for_collection(&birthdays, &ordinary).is_none());
+        assert!(matches!(
+            change_for_collection(&legacy, &ordinary),
+            Some(EventChange::Upsert(_))
+        ));
+    }
+
+    #[test]
+    fn birthday_sync_uses_its_own_cursor_and_applies_deletions() {
+        use crate::providers::gmail::FixedToken;
+        use crate::store::Store;
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let birthday = json!({
+            "id": "sam", "eventType": "birthday", "summary": "Sam's birthday",
+            "start": {"date": "2026-05-01"}, "end": {"date": "2026-05-02"},
+            "recurrence": ["RRULE:FREQ=YEARLY"]
+        });
+        let responses = [
+            (
+                "/users/me/calendarList?maxResults=250&showDeleted=true",
+                json!({
+                    "items": [{"id": "me@example.com", "primary": true, "accessRole": "owner"}],
+                    "nextSyncToken": "list"
+                }),
+            ),
+            (
+                "/calendars/me%40example.com/events?maxResults=2500&showDeleted=true&singleEvents=false",
+                json!({
+                    "items": [birthday.clone(), {"id": "meeting", "summary": "Team meeting"}],
+                    "nextSyncToken": "regular"
+                }),
+            ),
+            (
+                "/calendars/me%40example.com/events?maxResults=2500&showDeleted=true&singleEvents=false&eventTypes=birthday",
+                json!({
+                    "items": [birthday.clone()], "nextPageToken": "page 2"
+                }),
+            ),
+            (
+                "/calendars/me%40example.com/events?maxResults=2500&showDeleted=true&singleEvents=false&eventTypes=birthday&pageToken=page+2",
+                json!({
+                    "nextSyncToken": "birthday token"
+                }),
+            ),
+            (
+                "/calendars/me%40example.com/events?maxResults=2500&showDeleted=true&singleEvents=false&eventTypes=birthday&syncToken=birthday+token",
+                json!({
+                    "items": [{"id": "sam", "status": "cancelled"}], "nextSyncToken": "after-delete"
+                }),
+            ),
+        ];
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = GoogleCalendarClient::new(Arc::new(FixedToken("fixture".into()))).unwrap();
+        client.base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for (target, response) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut lines = BufReader::new(&mut stream);
+                let mut line = String::new();
+                lines.read_line(&mut line).unwrap();
+                assert_eq!(line.trim_end(), format!("GET {target} HTTP/1.1"));
+                while !line.trim_end().is_empty() {
+                    line.clear();
+                    assert_ne!(lines.read_line(&mut line).unwrap(), 0);
+                }
+                let body = response.to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let store = Store::open_in_memory().unwrap();
+        let account = store
+            .insert_account("gmail", "me@example.com", None, 0)
+            .unwrap();
+        let discovery = client.discover_calendars(None).unwrap();
+        store
+            .apply_calendar_discovery(account, "google", &discovery, 1)
+            .unwrap();
+        let calendars = store.calendars_for_account(account).unwrap();
+        let primary = calendars.iter().find(|row| row.info.primary).unwrap();
+        let birthdays = calendars.iter().find(|row| row.info.read_only).unwrap();
+        assert!(
+            store
+                .calendar_by_id(primary.id)
+                .unwrap()
+                .unwrap()
+                .info
+                .primary
+        );
+
+        // A pre-split cached birthday must move to the new feed without a duplicate.
+        let old = CalendarBatch {
+            changes: vec![parse_event_change(&birthday).unwrap()],
+            ..Default::default()
+        };
+        store
+            .apply_calendar_batch(account, "google", primary, &old, 1)
+            .unwrap();
+        let pull = |calendar, now| {
+            let cursor = store.calendar_cursor(account, "google", calendar).unwrap();
+            let batch = client.sync_calendar(&calendar.info, &cursor).unwrap();
+            store
+                .apply_calendar_batch(account, "google", calendar, &batch, now)
+                .unwrap();
+        };
+        pull(primary, 2);
+        pull(birthdays, 2);
+        let regular = store.events_in_calendar(primary.id).unwrap();
+        assert_eq!(regular.len(), 1);
+        assert_eq!(regular[0].event.remote_id, "meeting");
+        let recurring = store.events_in_calendar(birthdays.id).unwrap();
+        assert_eq!(recurring.len(), 1);
+        assert!(recurring[0].event.all_day);
+        assert_eq!(recurring[0].event.rrule.as_deref(), Some("FREQ=YEARLY"));
+        let write = CalendarWrite::Delete {
+            calendar: birthdays.info.clone(),
+            event: recurring[0].event.clone(),
+            base_etag: None,
+        };
+        assert_eq!(
+            client.apply(&[write]).unwrap_err().to_string(),
+            "That calendar is read-only."
+        );
+
+        pull(birthdays, 3);
+        assert!(store.events_in_calendar(birthdays.id).unwrap().is_empty());
+        assert_eq!(
+            store
+                .calendar_cursor(account, "google", primary)
+                .unwrap()
+                .sync_token
+                .as_deref(),
+            Some("regular")
+        );
+        assert_eq!(
+            store
+                .calendar_cursor(account, "google", birthdays)
+                .unwrap()
+                .sync_token
+                .as_deref(),
+            Some("after-delete")
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn timeline_override_resolves_an_original_start_then_patches_the_instance() {
+        use crate::providers::gmail::FixedToken;
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = GoogleCalendarClient::new(Arc::new(FixedToken("fixture".into()))).unwrap();
+        client.base = format!("http://{}", listener.local_addr().unwrap());
+        let original = DateTime::parse_from_rfc3339("2026-12-04T15:00:00Z")
+            .unwrap()
+            .timestamp();
+        let local_series = "local-test";
+        let series = insert_id(&CalendarEvent {
+            remote_id: local_series.into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let server = std::thread::spawn(move || {
+            let instance = json!({
+                "id":"canonical-instance", "recurringEventId":series,
+                "originalStartTime":{"dateTime":"2026-12-04T09:00:00-06:00"}, "etag":"\"instance\""
+            });
+            for (first, response) in [
+                (
+                    format!(
+                        "GET /calendars/team/events/{series}/instances?originalStart=2026-12-04T15%3A00%3A00Z HTTP/1.1"
+                    ),
+                    json!({"items":[instance.clone()]}),
+                ),
+                (
+                    "PATCH /calendars/team/events/canonical-instance HTTP/1.1".into(),
+                    instance,
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut lines = BufReader::new(&mut stream);
+                let mut line = String::new();
+                lines.read_line(&mut line).unwrap();
+                assert_eq!(line.trim_end(), first);
+                let mut size = 0;
+                let mut matched = false;
+                loop {
+                    line.clear();
+                    assert!(lines.read_line(&mut line).unwrap() > 0);
+                    let normalized = line.trim().to_ascii_lowercase();
+                    if let Some(value) = normalized.strip_prefix("content-length: ") {
+                        size = value.parse().unwrap();
+                    }
+                    matched |= normalized == "if-match: \"instance\"";
+                    if normalized.is_empty() {
+                        break;
+                    }
+                }
+                if first.starts_with("PATCH") {
+                    assert!(matched);
+                    let mut raw = vec![0; size];
+                    lines.read_exact(&mut raw).unwrap();
+                    let body: Value = serde_json::from_slice(&raw).unwrap();
+                    assert_eq!(body["summary"], "Shifted appointment");
+                    assert_eq!(body["start"]["dateTime"], "2026-12-04T15:15:00+00:00");
+                    assert!(body.get("recurrence").is_none());
+                }
+                let body = response.to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let result = client
+            .apply(&[CalendarWrite::Put {
+                calendar: CalendarInfo {
+                    remote_id: "team".into(),
+                    ..Default::default()
+                },
+                event: CalendarEvent {
+                    remote_id: format!("{local_series}#{original}"),
+                    recurring_event_id: Some(local_series.into()),
+                    original_start: Some(original.to_string()),
+                    start_utc: Some(original + 900),
+                    end_utc: Some(original + 2700),
+                    summary: Some("Shifted appointment".into()),
+                    ..Default::default()
+                },
+                base_etag: None,
+            }])
+            .unwrap();
+        server.join().unwrap();
+        assert!(
+            matches!(&result[..], [WriteOutcome::Applied(event)] if event.remote_id == "canonical-instance")
+        );
+    }
+
+    #[test]
+    fn event_colours_and_video_join_links_round_trip_at_the_wire_boundary() {
+        let mut event = parse_google_event(&json!({
+            "id": "planning",
+            "colorId": "6",
+            "conferenceData": {"entryPoints": [
+                {"entryPointType": "phone", "uri": "tel:+15555550100"},
+                {"entryPointType": "video", "uri": "https://meet.google.com/abc-defg-hij"}
+            ]}
+        }));
+        assert_eq!(event_patch(&event)["colorId"], "6");
+        assert_eq!(
+            crate::meeting::for_event(&event).unwrap().service,
+            "Google Meet"
+        );
+        // Never rewrite or clone the provider's conference details as part of a normal patch.
+        assert!(event_patch(&event).get("conferenceData").is_none());
+        event.provider_color = Some(String::new());
+        assert_eq!(event_patch(&event).get("colorId"), Some(&Value::Null));
+        event.provider_color = None;
+        assert!(event_patch(&event).get("colorId").is_none());
+    }
+
+    #[test]
+    fn optimistic_new_events_get_stable_valid_google_insert_ids() {
+        let event = CalendarEvent {
+            remote_id: "local-some-event".into(),
+            ..Default::default()
+        };
+        let id = insert_id(&event).unwrap();
+        assert_eq!(insert_id(&event).as_deref(), Some(id.as_str()));
+        assert!(
+            id.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'v').contains(&b))
+        );
+        assert!(
+            insert_id(&CalendarEvent {
+                remote_id: id,
+                ..event
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
     fn event_queries_are_master_only_and_cursor_compatible() {
-        let initial = events_url("team@example.com", None, None);
-        let incremental = events_url("team@example.com", Some("sync token"), None);
+        let initial = events_url(BASE, "team@example.com", None, None);
+        let incremental = events_url(BASE, "team@example.com", Some("sync token"), None);
         for url in [&initial, &incremental] {
             assert!(url.contains("singleEvents=false"));
             assert!(url.contains("showDeleted=true"));

@@ -9,6 +9,8 @@ Self-hosted under the SIL Open Font License 1.1. No runtime fetch (plan.md §1.3
 | `DMMono-{Regular,Medium}.ttf` | DM Mono | 400 / 500 | google/fonts `ofl/dmmono` |
 | `IBMPlexSans-{Regular,Medium,SemiBold}.ttf` | IBM Plex Sans | 400 / 500 / 600 | IBM/plex, as bundled by the Blackbird app (Blackbird theme, E22.4) |
 | `IBMPlexMono-{Regular,Medium}.ttf` | IBM Plex Mono | 400 / 500 | IBM/plex, as bundled by the Blackbird app (Blackbird theme, E22.4) |
+| `XcaliburInter-{Regular,Medium,SemiBold}.ttf` | Xcalibur Inter | 440 / 530 / 600 | rsms/inter, as cut by the xcalibur suite's kit (`make-opencode-fonts.py`; Xcalibur theme, E27) |
+| `XcaliburOpenMono-Regular.ttf` | Xcalibur OpenMono | 400 | OpenMono 1.001 (Anomaly, on Iosevka), as subset by the xcalibur suite's kit (Xcalibur theme, E27) |
 
-All are OFL-1.1. The OFL text for each family is in the upstream repository; IBM Plex's, with its
-Reserved Font Name "Plex", is also in `IBMPlex-OFL.txt`. Redistribute the app with those notices.
+All are OFL-1.1. Each family's licence and copyright notice is in this directory and ships with the
+app. IBM Plex's notice includes the Reserved Font Name "Plex".

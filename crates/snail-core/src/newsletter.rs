@@ -38,16 +38,12 @@ pub fn classify(raw: &[u8]) -> Option<ListInfo> {
         })
         .collect();
     let one_click = header("List-Unsubscribe-Post")
-        .is_some_and(|value| value.to_ascii_lowercase().contains("list-unsubscribe=one-click"))
+        .is_some_and(|value| value.eq_ignore_ascii_case("list-unsubscribe=one-click"))
         && unsubscribe
             .iter()
             .any(|target| target.to_ascii_lowercase().starts_with("https://"));
-    let bulk = header("Precedence").is_some_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "bulk" | "list"
-        )
-    });
+    let bulk = header("Precedence")
+        .is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "bulk" | "list"));
     let from = message
         .from()
         .and_then(|from| from.first())
@@ -130,7 +126,15 @@ pub fn site_candidates(key: &str, from_addr: Option<&str>) -> Vec<String> {
     }
     if let Some(domain) = from_addr.and_then(|address| address.rsplit_once('@')) {
         let mut domain = domain.1.trim().to_ascii_lowercase();
-        for prefix in ["mail.", "email.", "e.", "news.", "newsletter.", "newsletters.", "info."] {
+        for prefix in [
+            "mail.",
+            "email.",
+            "e.",
+            "news.",
+            "newsletter.",
+            "newsletters.",
+            "info.",
+        ] {
             if let Some(rest) = domain.strip_prefix(prefix)
                 && rest.contains('.')
             {
@@ -220,22 +224,32 @@ Subject: Issue 1\r\n\r\n<p>Hello</p>";
         assert_eq!(info.name.as_deref(), Some("Jane's Notes"));
         assert_eq!(
             info.unsubscribe,
-            ["mailto:unsub@notes.test?subject=bye", "https://notes.test/u/1"]
+            [
+                "mailto:unsub@notes.test?subject=bye",
+                "https://notes.test/u/1"
+            ]
         );
         assert!(info.one_click);
         assert_eq!(
             site_candidates(&info.key, Some("jane@notes.substack.com")),
-            ["https://janesnotes.substack.com/", "https://notes.substack.com/"]
+            [
+                "https://janesnotes.substack.com/",
+                "https://notes.substack.com/"
+            ]
         );
     }
 
     #[test]
     fn a_mailto_target_becomes_a_draft_to_send() {
-        let draft = mailto_draft("mailto:leave%2Bx@list.test?subject=Remove%20me&body=bye").unwrap();
+        let draft =
+            mailto_draft("mailto:leave%2Bx@list.test?subject=Remove%20me&body=bye").unwrap();
         assert_eq!(draft.to[0].address, "leave+x@list.test");
         assert_eq!(draft.subject, "Remove me");
         assert_eq!(draft.body_text, "bye");
-        assert_eq!(mailto_draft("mailto:a@list.test").unwrap().subject, "Unsubscribe");
+        assert_eq!(
+            mailto_draft("mailto:a@list.test").unwrap().subject,
+            "Unsubscribe"
+        );
         assert!(mailto_draft("https://list.test/u").is_none());
     }
 

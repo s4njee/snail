@@ -25,6 +25,8 @@ use tokio::net::TcpStream;
 pub enum Security {
     /// Implicit TLS (iCloud: 993).
     Tls,
+    /// Mandatory STARTTLS, without plaintext authentication fallback.
+    StartTls,
     /// Implicit TLS without certificate checks. Tests against a self-signed server only.
     TlsAcceptInvalid,
     /// No TLS at all. Tests against the local server only; never offered for a real account.
@@ -39,6 +41,8 @@ pub struct ImapConfig {
     pub security: Security,
     pub username: String,
     pub password: String,
+    pub oauth: Option<Arc<dyn crate::microsoft::AccessToken>>,
+    pub bridge_cert: Option<tokio_rustls::rustls::pki_types::CertificateDer<'static>>,
     /// Per-command timeout. A stalled server must not hang a sync pass forever.
     pub timeout: Duration,
     /// Ignore an advertised `MOVE` and use COPY + STORE + EXPUNGE, as iCloud requires (E4.19).
@@ -67,6 +71,8 @@ impl ImapConfig {
             security: Security::Tls,
             username: username.to_string(),
             password: password.to_string(),
+            oauth: None,
+            bridge_cert: None,
             timeout: Duration::from_secs(60),
             disable_move: false,
         }
@@ -81,6 +87,10 @@ pub enum ImapErrorKind {
     Refused,
     /// Login rejected: the app-specific password was revoked or is wrong.
     Auth,
+    /// The HTTPS token exchange failed temporarily, rather than IMAP rejecting access.
+    TokenUnavailable,
+    /// The server could not establish a trusted TLS session.
+    Tls,
     /// The network or the connection failed; retry later.
     Network,
     /// The server answered `NO`/`BAD` to a command: this request is refused, retrying won't help.
@@ -165,6 +175,7 @@ impl Capabilities {
 pub enum ImapStream {
     Tls(Box<async_native_tls::TlsStream<TcpStream>>),
     Plain(TcpStream),
+    Bridge(Box<tokio_rustls::client::TlsStream<TcpStream>>),
 }
 
 impl AsyncRead for ImapStream {
@@ -176,6 +187,7 @@ impl AsyncRead for ImapStream {
         match self.get_mut() {
             ImapStream::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
             ImapStream::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
+            ImapStream::Bridge(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
         }
     }
 }
@@ -189,6 +201,7 @@ impl AsyncWrite for ImapStream {
         match self.get_mut() {
             ImapStream::Tls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
             ImapStream::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
+            ImapStream::Bridge(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
         }
     }
 
@@ -196,6 +209,7 @@ impl AsyncWrite for ImapStream {
         match self.get_mut() {
             ImapStream::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
             ImapStream::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            ImapStream::Bridge(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
         }
     }
 
@@ -203,6 +217,7 @@ impl AsyncWrite for ImapStream {
         match self.get_mut() {
             ImapStream::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
             ImapStream::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+            ImapStream::Bridge(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
         }
     }
 }
@@ -227,7 +242,119 @@ impl fmt::Debug for Connection {
     }
 }
 
+async fn secure(config: &ImapConfig, tcp: TcpStream) -> ImapResult<ImapStream> {
+    let result = if let Some(cert) = &config.bridge_cert {
+        let connector = crate::bridge_tls::connector(cert.clone()).map_err(|_| {
+            ImapError::new(
+                ImapErrorKind::Tls,
+                "Could not use the saved Bridge certificate.",
+            )
+        })?;
+        if config.host != crate::bridge_tls::HOST {
+            return Err(ImapError::new(
+                ImapErrorKind::Tls,
+                "Bridge must use the local loopback address.",
+            ));
+        }
+        let name =
+            tokio_rustls::rustls::pki_types::ServerName::try_from(crate::bridge_tls::HOST).unwrap();
+        with_timeout(config.timeout, connector.connect(name, tcp), "TLS")
+            .await?
+            .map(|stream| ImapStream::Bridge(Box::new(stream)))
+            .map_err(|error| error.to_string())
+    } else {
+        let connector = async_native_tls::TlsConnector::new()
+            .danger_accept_invalid_certs(config.security == Security::TlsAcceptInvalid);
+        with_timeout(config.timeout, connector.connect(&config.host, tcp), "TLS")
+            .await?
+            .map(|stream| ImapStream::Tls(Box::new(stream)))
+            .map_err(|error| error.to_string())
+    };
+    result.map_err(|_| {
+        ImapError::new(
+            ImapErrorKind::Tls,
+            "Could not verify the IMAP server's TLS connection.",
+        )
+    })
+}
+
+async fn read_greeting<T: AsyncRead + AsyncWrite + Unpin + fmt::Debug + Send>(
+    client: &mut async_imap::Client<T>,
+    timeout: Duration,
+) -> ImapResult<()> {
+    let greeting = with_timeout(timeout, client.read_response(), "greeting")
+        .await?
+        .map_err(|_| {
+            ImapError::new(
+                ImapErrorKind::Refused,
+                "The IMAP server refused the connection.",
+            )
+        })?
+        .ok_or_else(|| {
+            ImapError::new(
+                ImapErrorKind::Refused,
+                "The IMAP server closed before its greeting.",
+            )
+        })?;
+    if matches!(
+        greeting.parsed(),
+        Response::Data {
+            status: Status::Bye | Status::No,
+            ..
+        }
+    ) {
+        return Err(ImapError::new(
+            ImapErrorKind::Refused,
+            "The IMAP server refused the connection.",
+        ));
+    }
+    Ok(())
+}
+
+struct Xoauth2(Option<String>);
+impl Xoauth2 {
+    fn new(user: &str, token: &str) -> Self {
+        Self(Some(format!("user={user}\x01auth=Bearer {token}\x01\x01")))
+    }
+}
+impl async_imap::Authenticator for Xoauth2 {
+    type Response = String;
+    fn process(&mut self, _: &[u8]) -> String {
+        // A second challenge is an OAuth error, not a request to send the token again.
+        self.0.take().unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+    use async_imap::Authenticator as _;
+
+    #[test]
+    fn xoauth2_uses_the_mailbox_and_does_not_resend_the_token_on_error() {
+        let mut auth = Xoauth2::new("user@example.test", "fake-token");
+        assert_eq!(
+            auth.process(b"").as_bytes(),
+            b"user=user@example.test\x01auth=Bearer fake-token\x01\x01"
+        );
+        assert!(auth.process(b"oauth error").is_empty());
+    }
+}
+
 impl Connection {
+    /// Server-search operations use EXAMINE to guarantee read-only selection.
+    pub async fn examine(&mut self, folder: &str) -> ImapResult<u32> {
+        let mailbox = with_timeout(self.config.timeout, self.session.examine(folder), "EXAMINE")
+            .await?
+            .map_err(|error| classify(error, "EXAMINE"))?;
+        mailbox
+            .uid_validity
+            .filter(|validity| *validity != 0)
+            .ok_or_else(|| {
+                ImapError::new(ImapErrorKind::Network, "EXAMINE returned no UIDVALIDITY")
+            })
+    }
+
     /// Open, greet, log in and read the real capabilities. Holds a slot of `budget` for as long
     /// as the connection lives.
     pub async fn open(config: &ImapConfig, budget: &ConnectionBudget) -> ImapResult<Self> {
@@ -247,46 +374,65 @@ impl Connection {
             };
             ImapError::new(kind, format!("connect to {}: {error}", config.host))
         })?;
-        let stream = match config.security {
-            Security::Plain => ImapStream::Plain(tcp),
-            Security::Tls | Security::TlsAcceptInvalid => {
-                let connector = async_native_tls::TlsConnector::new()
-                    .danger_accept_invalid_certs(config.security == Security::TlsAcceptInvalid);
-                let tls = with_timeout(timeout, connector.connect(&config.host, tcp), "TLS")
-                    .await?
-                    .map_err(|error| {
-                        ImapError::new(ImapErrorKind::Network, format!("TLS handshake: {error}"))
-                    })?;
-                ImapStream::Tls(Box::new(tls))
-            }
-        };
-        let mut client = async_imap::Client::new(stream);
-        // A server that closes the connection or says BYE instead of greeting is refusing us,
-        // usually over a connection count: that is not an ordinary network blip (E4.21).
-        let greeting = with_timeout(timeout, client.read_response(), "greeting")
+        let client = if config.security == Security::StartTls {
+            let mut plain = async_imap::Client::new(tcp);
+            read_greeting(&mut plain, timeout).await?;
+            with_timeout(
+                timeout,
+                plain.run_command_and_check_ok("STARTTLS", None),
+                "STARTTLS",
+            )
             .await?
-            .map_err(|error| ImapError::new(ImapErrorKind::Refused, format!("greeting: {error}")))?
-            .ok_or_else(|| ImapError::new(ImapErrorKind::Refused, "closed before its greeting"))?;
-        if let Response::Data {
-            status: Status::Bye | Status::No,
-            information,
-            ..
-        } = greeting.parsed()
-        {
-            return Err(ImapError::new(
-                ImapErrorKind::Refused,
-                format!(
-                    "refused at greeting: {}",
-                    information.as_deref().unwrap_or("")
-                ),
-            ));
+            .map_err(|_| {
+                ImapError::new(
+                    ImapErrorKind::Tls,
+                    "The IMAP server did not accept STARTTLS.",
+                )
+            })?;
+            async_imap::Client::new(secure(config, plain.into_inner()).await?)
+        } else {
+            let stream = if config.security == Security::Plain {
+                ImapStream::Plain(tcp)
+            } else {
+                secure(config, tcp).await?
+            };
+            let mut client = async_imap::Client::new(stream);
+            read_greeting(&mut client, timeout).await?;
+            client
+        };
+        let mut session = if let Some(source) = config.oauth.clone() {
+            let token = tokio::task::spawn_blocking(move || source.token())
+                .await
+                .map_err(|_| {
+                    ImapError::new(
+                        ImapErrorKind::TokenUnavailable,
+                        "Could not refresh Microsoft sign-in.",
+                    )
+                })?
+                .map_err(|error| {
+                    ImapError::new(
+                        if error.downcast_ref::<crate::auth::AuthError>().is_some() {
+                            ImapErrorKind::Auth
+                        } else {
+                            ImapErrorKind::TokenUnavailable
+                        },
+                        "Could not refresh Microsoft sign-in.",
+                    )
+                })?;
+            with_timeout(
+                timeout,
+                client.authenticate("XOAUTH2", Xoauth2::new(&config.username, &token)),
+                "OAuth login",
+            )
+            .await?
+        } else {
+            with_timeout(
+                timeout,
+                client.login(&config.username, &config.password),
+                "login",
+            )
+            .await?
         }
-        let mut session = with_timeout(
-            timeout,
-            client.login(&config.username, &config.password),
-            "login",
-        )
-        .await?
         .map_err(|(error, _)| {
             let kind = match error {
                 async_imap::error::Error::No(_) | async_imap::error::Error::Bad(_) => {
@@ -294,7 +440,7 @@ impl Connection {
                 }
                 _ => ImapErrorKind::Network,
             };
-            ImapError::new(kind, format!("login: {error}"))
+            ImapError::new(kind, "The IMAP sign-in did not complete.")
         })?;
         let capabilities = with_timeout(timeout, session.capabilities(), "CAPABILITY")
             .await?

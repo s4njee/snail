@@ -98,6 +98,7 @@ pub enum TextRole {
     AgendaDate,
     EventTitle,
     EventNotes,
+    TimelineBody,
 
     // Message and event bodies (Newsreader).
     BodySerif,
@@ -147,6 +148,7 @@ pub const ALL_ROLES: &[TextRole] = &[
     TextRole::AgendaDate,
     TextRole::EventTitle,
     TextRole::EventNotes,
+    TextRole::TimelineBody,
     TextRole::BodySerif,
     TextRole::ThreadBodySerif,
 ];
@@ -293,6 +295,10 @@ pub fn spec(role: TextRole) -> TextSpec {
         },
         TextRole::EventTitle => ui(13.0, 400, Ink),
         TextRole::EventNotes => serif(15.0, 1.7, BodyInk),
+        TextRole::TimelineBody => TextSpec {
+            line_height: 1.7,
+            ..ui(15.0, 400, BodyInk)
+        },
 
         TextRole::BodySerif => serif(15.0, 1.7, BodyInk),
         TextRole::ThreadBodySerif => serif(16.0, 1.75, BodyInk),
@@ -340,7 +346,7 @@ mod tests {
         assert_eq!(unique.len(), ALL_ROLES.len(), "duplicate in ALL_ROLES");
         // Every variant that `spec` handles must be in the list: this count is the guard that a
         // newly added role is also added to ALL_ROLES.
-        assert_eq!(ALL_ROLES.len(), 43);
+        assert_eq!(ALL_ROLES.len(), 44);
     }
 
     #[test]
@@ -353,6 +359,16 @@ mod tests {
         ] {
             assert_eq!(spec(role).family, Family::Serif, "{role:?}");
         }
+    }
+
+    #[test]
+    fn timeline_copy_is_sans_without_changing_calendar_notes_elsewhere() {
+        let timeline = spec(TextRole::TimelineBody);
+        let other_notes = spec(TextRole::EventNotes);
+        assert_eq!(timeline.family, Family::Ui);
+        assert_eq!(other_notes.family, Family::Serif);
+        assert_eq!(timeline.size, other_notes.size);
+        assert_eq!(timeline.line_height, other_notes.line_height);
     }
 
     #[test]

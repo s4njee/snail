@@ -14,6 +14,8 @@ use chrono::{DateTime, Datelike, Timelike, Utc};
 use chrono_tz::Tz as ChronoTz;
 
 use crate::calendar::{CalendarAttendee, CalendarEvent, CalendarReminder};
+mod motion;
+pub use motion::caldav_event_motion;
 
 pub const MAX_ICAL_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_EXPANSION_PROBE: usize = 2;
@@ -69,6 +71,7 @@ pub fn expand_event_between(
     }
     let expanded_count = expanded.events.len();
     let last_expanded_start = expanded.events.last().map(|event| event.start.timestamp());
+    let resolver = calendar.build_tz_resolver().with_default(utc);
     let mut occurrences = Vec::new();
     for occurrence in expanded.events {
         let start = occurrence.start.timestamp();
@@ -80,7 +83,12 @@ pub fn expand_event_between(
             occurrences.push(ExpandedOccurrence {
                 start_utc: start,
                 end_utc: end,
-                original_start: start.to_string(),
+                original_start: motion::recurrence_id(
+                    &calendar.components[occurrence.comp_id as usize],
+                    &resolver,
+                )
+                .unwrap_or(start)
+                .to_string(),
             });
         }
     }
@@ -125,6 +133,13 @@ pub fn serialize_event(event: &CalendarEvent) -> Result<String> {
     }
     if let Some(sequence) = event.sequence {
         lines.push(format!("SEQUENCE:{sequence}"));
+    }
+    if let Some(link) = event
+        .conference_url
+        .as_deref()
+        .and_then(crate::meeting::for_uri)
+    {
+        lines.push(format!("CONFERENCE;VALUE=URI:{}", link.url));
     }
     if let Some(original) = event.original_start.as_deref() {
         let value = original
@@ -330,7 +345,19 @@ pub fn parse_event_resource(href: &str, etag: Option<&str>, input: &str) -> Resu
     let component_id = calendar
         .components
         .iter()
-        .position(|component| component.component_type == ICalendarComponentType::VEvent)
+        .position(|component| {
+            component.component_type == ICalendarComponentType::VEvent
+                && !component
+                    .entries
+                    .iter()
+                    .any(|entry| entry.name == ICalendarProperty::RecurrenceId)
+        })
+        .or_else(|| {
+            calendar
+                .components
+                .iter()
+                .position(|component| component.component_type == ICalendarComponentType::VEvent)
+        })
         .context("iCalendar resource contains no VEVENT")? as u32;
     let component = &calendar.components[component_id as usize];
 
@@ -345,7 +372,29 @@ pub fn parse_event_resource(href: &str, etag: Option<&str>, input: &str) -> Resu
         .and_then(|name| resolver.resolve(name))
         .and_then(|tz| tz.name().map(|name| name.into_owned()));
     let utc = Tz::from_str("Etc/UTC").expect("calcard knows UTC");
-    let expanded = calendar.expand_dates(utc, MAX_EXPANSION_PROBE);
+    // An override of the first occurrence must not change the series' normalized DTSTART.
+    let mut just_event = calendar.clone();
+    for (i, item) in just_event.components.iter_mut().enumerate() {
+        if item.component_type == ICalendarComponentType::VEvent {
+            if i == component_id as usize {
+                item.entries.retain(|entry| {
+                    !matches!(
+                        entry.name,
+                        ICalendarProperty::Rrule
+                            | ICalendarProperty::Rdate
+                            | ICalendarProperty::Exdate
+                    )
+                });
+            } else {
+                item.entries.clear();
+            }
+        }
+    }
+    just_event.components[0].component_ids.retain(|id| {
+        *id == component_id
+            || calendar.components[*id as usize].component_type != ICalendarComponentType::VEvent
+    });
+    let expanded = just_event.expand_dates(utc, MAX_EXPANSION_PROBE);
     let dates = expanded
         .events
         .iter()
@@ -358,6 +407,8 @@ pub fn parse_event_resource(href: &str, etag: Option<&str>, input: &str) -> Resu
 
     let uid = text_property(component, ICalendarProperty::Uid);
     let recurrence_id = property_string(component, ICalendarProperty::RecurrenceId);
+    let mut event_details = String::new();
+    just_event.write_to(&mut event_details)?;
     Ok(CalendarEvent {
         // The href is the stable CalDAV resource identity. It is never synthesized from UID.
         remote_id: href.to_string(),
@@ -373,12 +424,15 @@ pub fn parse_event_resource(href: &str, etag: Option<&str>, input: &str) -> Resu
         description: text_property(component, ICalendarProperty::Description),
         start_utc,
         end_utc,
-        all_day: dtstart_is_date(input),
+        all_day: component.entries.iter().find(|entry| entry.name == ICalendarProperty::Dtstart)
+            .is_some_and(|entry| matches!(entry.values.first(), Some(ICalendarValue::PartialDateTime(value)) if value.hour.is_none())),
         tz,
         rrule: property_string(component, ICalendarProperty::Rrule),
-        rdate: property_string(component, ICalendarProperty::Rdate),
-        exdate: property_string(component, ICalendarProperty::Exdate),
+        rdate: date_properties(component, ICalendarProperty::Rdate),
+        exdate: date_properties(component, ICalendarProperty::Exdate),
         status: text_property(component, ICalendarProperty::Status),
+        provider_color: None,
+        conference_url: crate::meeting::ical_conference(&event_details).map(|link| link.url),
         sequence: component
             .entries
             .iter()
@@ -388,8 +442,8 @@ pub fn parse_event_resource(href: &str, etag: Option<&str>, input: &str) -> Resu
                 ICalendarValue::Integer(value) => Some(*value),
                 _ => None,
             }),
-        attendees: parse_attendees(input),
-        reminders: parse_reminders(input),
+        attendees: parse_attendees(&event_details),
+        reminders: parse_reminders(&event_details),
         // Keep the exact canonical body returned by the server. Re-serializing through the parser
         // would make a later server-state comparison partly a comparison with our own formatter.
         raw_ical: Some(input.to_string()),
@@ -487,15 +541,18 @@ fn property_string(
         .map(|value| value.into_owned())
 }
 
-fn dtstart_is_date(input: &str) -> bool {
-    unfold(input).into_iter().any(|line| {
-        let upper = line.to_ascii_uppercase();
-        upper.starts_with("DTSTART;VALUE=DATE:")
-            || (upper.starts_with("DTSTART:")
-                && line.split_once(':').is_some_and(|(_, value)| {
-                    value.len() == 8 && value.bytes().all(|b| b.is_ascii_digit())
-                }))
-    })
+fn date_properties(
+    component: &calcard::icalendar::ICalendarComponent,
+    name: ICalendarProperty,
+) -> Option<String> {
+    let values = component
+        .entries
+        .iter()
+        .filter(|entry| entry.name == name)
+        .flat_map(|entry| &entry.values)
+        .filter_map(|value| value.clone().into_text())
+        .collect::<Vec<_>>();
+    (!values.is_empty()).then(|| values.join("\n"))
 }
 
 fn unfold(input: &str) -> Vec<String> {

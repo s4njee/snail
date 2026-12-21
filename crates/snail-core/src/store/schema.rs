@@ -28,6 +28,25 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("v16", V16),
     ("v17", V17),
     ("v18", V18),
+    ("v19", V19),
+    ("v20", V20),
+    ("v21", V21),
+    ("v22", V22),
+    ("v23", V23),
+    ("v24", V24),
+    ("v25", V25),
+    ("v26", V26),
+    ("v27", V27),
+    ("v28", V28),
+    ("v29", V29),
+    ("v30", V30),
+    ("v31", V31),
+    ("v32", V32),
+    ("v33", V33),
+    ("v34", V34),
+    ("v35", V35),
+    ("v36", V36),
+    ("v37", V37),
 ];
 
 /// Migrations that rebuild a table other tables reference. SQLite cannot change a table
@@ -747,6 +766,90 @@ CREATE INDEX IF NOT EXISTS thread_by_provider_id ON thread (account_id, provider
 CREATE INDEX IF NOT EXISTS message_by_account_message_id ON message (account_id, message_id);
 "#;
 
+/// v19 (backlog-calendar C3.1): reminders replace tasks. `reminder_item` (the name `reminder` is
+/// event alerts') with projects, sections, sub-reminders, priority, labels, a floating due date
+/// with an optional time and zone, duration, deadline, recurrence, alerts and links to a message
+/// or an event. No account: reminders are the user's, not a provider's. Every `task` row moves
+/// across with its id; a due time at local midnight was a date-only task, so it becomes one.
+const V19: &str = r#"
+CREATE TABLE IF NOT EXISTS project (
+    id          INTEGER PRIMARY KEY,
+    name        TEXT    NOT NULL,
+    color       TEXT,
+    parent_id   INTEGER REFERENCES project(id) ON DELETE SET NULL,
+    sort_order  INTEGER NOT NULL DEFAULT 0,
+    archived    INTEGER NOT NULL DEFAULT 0,
+    created_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS section (
+    id          INTEGER PRIMARY KEY,
+    project_id  INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+    name        TEXT    NOT NULL,
+    sort_order  INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS reminder_item (
+    id                      INTEGER PRIMARY KEY,
+    title                   TEXT    NOT NULL,
+    notes                   TEXT,
+    project_id              INTEGER REFERENCES project(id) ON DELETE SET NULL,
+    section_id              INTEGER REFERENCES section(id) ON DELETE SET NULL,
+    parent_id               INTEGER REFERENCES reminder_item(id) ON DELETE CASCADE,
+    sort_order              INTEGER NOT NULL DEFAULT 0,
+    priority                INTEGER NOT NULL DEFAULT 4,
+    due_date                TEXT,
+    due_minute              INTEGER,
+    due_tz                  TEXT,
+    duration_minutes        INTEGER,
+    deadline                TEXT,
+    rrule                   TEXT,
+    repeat_from_completion  INTEGER NOT NULL DEFAULT 0,
+    alerts                  TEXT,
+    collapsed               INTEGER NOT NULL DEFAULT 0,
+    completed_at            INTEGER,
+    created_at              INTEGER NOT NULL,
+    message_id              INTEGER REFERENCES message(id) ON DELETE SET NULL,
+    message_key             TEXT,
+    event_id                INTEGER REFERENCES event(id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS reminder_by_due ON reminder_item (completed_at, due_date);
+CREATE INDEX IF NOT EXISTS reminder_by_project ON reminder_item (project_id, section_id, sort_order);
+CREATE INDEX IF NOT EXISTS reminder_by_parent ON reminder_item (parent_id);
+CREATE INDEX IF NOT EXISTS reminder_by_message ON reminder_item (message_id);
+
+CREATE TABLE IF NOT EXISTS reminder_label (
+    reminder_id INTEGER NOT NULL REFERENCES reminder_item(id) ON DELETE CASCADE,
+    label       TEXT    NOT NULL,
+    PRIMARY KEY (reminder_id, label)
+);
+
+-- One row per completed occurrence of a recurring reminder (C4.5): completing never piles up
+-- copies, but the history is kept.
+CREATE TABLE IF NOT EXISTS reminder_completion (
+    id           INTEGER PRIMARY KEY,
+    reminder_id  INTEGER NOT NULL REFERENCES reminder_item(id) ON DELETE CASCADE,
+    due_date     TEXT,
+    completed_at INTEGER NOT NULL
+);
+
+INSERT INTO reminder_item (id, title, notes, sort_order, due_date, due_minute, completed_at,
+                           created_at)
+SELECT id, title, notes, id,
+       CASE WHEN due_utc IS NULL THEN NULL ELSE date(due_utc, 'unixepoch', 'localtime') END,
+       CASE WHEN due_utc IS NULL OR time(due_utc, 'unixepoch', 'localtime') = '00:00:00'
+            THEN NULL
+            ELSE CAST(strftime('%H', due_utc, 'unixepoch', 'localtime') AS INTEGER) * 60
+                 + CAST(strftime('%M', due_utc, 'unixepoch', 'localtime') AS INTEGER) END,
+       CASE WHEN done THEN created_at ELSE NULL END,
+       created_at
+FROM task;
+
+DROP INDEX IF EXISTS task_by_due;
+DROP TABLE IF EXISTS task;
+"#;
+
 /// The schema version currently recorded, or 0 for an empty store.
 pub fn version(conn: &Connection) -> Result<u32> {
     use rusqlite::OptionalExtension as _;
@@ -770,6 +873,424 @@ pub fn version(conn: &Connection) -> Result<u32> {
         .optional()?;
     Ok(value.and_then(|value| value.parse().ok()).unwrap_or(0))
 }
+
+/// v20 (backlog-calendar C2.2, C2.8): events are searchable by title, location, notes and the
+/// people invited, and carry an optional colour of their own over the calendar's. `event_fts`
+/// keeps its own copy of the text (attendees live in another table), kept current by triggers on
+/// both tables; deleting an event cascades to its attendees, and whichever trigger runs last
+/// finds no event row to copy back.
+const V20: &str = r#"
+ALTER TABLE event ADD COLUMN color TEXT;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS event_fts USING fts5(
+    title, location, notes, people,
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER IF NOT EXISTS event_fts_ai AFTER INSERT ON event BEGIN
+    INSERT INTO event_fts (rowid, title, location, notes, people)
+    VALUES (new.id, coalesce(new.summary, ''), coalesce(new.location, ''),
+            coalesce(new.description, ''), '');
+END;
+
+CREATE TRIGGER IF NOT EXISTS event_fts_ad AFTER DELETE ON event BEGIN
+    DELETE FROM event_fts WHERE rowid = old.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS event_fts_au AFTER UPDATE OF summary, location, description ON event
+BEGIN
+    UPDATE event_fts SET title = coalesce(new.summary, ''), location = coalesce(new.location, ''),
+        notes = coalesce(new.description, '')
+    WHERE rowid = new.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS event_fts_people_ai AFTER INSERT ON attendee BEGIN
+    UPDATE event_fts SET people = (
+        SELECT coalesce(group_concat(email || ' ' || coalesce(display_name, ''), ' '), '')
+        FROM attendee WHERE event_id = new.event_id
+    ) WHERE rowid = new.event_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS event_fts_people_ad AFTER DELETE ON attendee BEGIN
+    UPDATE event_fts SET people = (
+        SELECT coalesce(group_concat(email || ' ' || coalesce(display_name, ''), ' '), '')
+        FROM attendee WHERE event_id = old.event_id
+    ) WHERE rowid = old.event_id;
+END;
+
+INSERT INTO event_fts (rowid, title, location, notes, people)
+SELECT e.id, coalesce(e.summary, ''), coalesce(e.location, ''), coalesce(e.description, ''),
+       coalesce((SELECT group_concat(a.email || ' ' || coalesce(a.display_name, ''), ' ')
+                 FROM attendee a WHERE a.event_id = e.id), '')
+FROM event e;
+"#;
+
+const V21: &str = r#"
+ALTER TABLE event ADD COLUMN provider_color TEXT;
+ALTER TABLE event ADD COLUMN conference_url TEXT;
+CREATE TRIGGER event_fts_people_au AFTER UPDATE OF display_name, email ON attendee BEGIN
+    UPDATE event_fts SET people = (
+        SELECT coalesce(group_concat(email || ' ' || coalesce(display_name, ''), ' '), '')
+        FROM attendee WHERE event_id = new.event_id
+    ) WHERE rowid = new.event_id;
+END;
+-- Pull existing Google events again to populate the new fields without deleting local overrides.
+UPDATE sync_state SET sync_token = NULL WHERE kind = 'calendar:google';
+UPDATE sync_state SET sync_token = NULL, last_sync = NULL WHERE kind = 'calendar-list:google';
+"#;
+
+const V22: &str = r#"
+ALTER TABLE reminder_item ADD COLUMN event_occurrence_start INTEGER;
+-- Undo may restore a reminder after another one is created. Never reuse its ID.
+INSERT INTO meta (key, value)
+SELECT 'reminder_last_id', coalesce(max(id), 0) FROM reminder_item;
+INSERT INTO meta (key, value)
+SELECT 'reminder_section_last_id', coalesce(max(id), 0) FROM section;
+"#;
+
+const V23: &str = r#"
+ALTER TABLE reminder_item ADD COLUMN repeat_anchor TEXT;
+ALTER TABLE reminder_item ADD COLUMN scheduled_date TEXT;
+ALTER TABLE reminder_item ADD COLUMN occurrence_index INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE reminder_item ADD COLUMN repeat_minute INTEGER;
+ALTER TABLE reminder_item ADD COLUMN repeat_tz TEXT;
+ALTER TABLE reminder_item ADD COLUMN absolute_alerts TEXT;
+ALTER TABLE reminder_item ADD COLUMN mute_default_alert INTEGER NOT NULL DEFAULT 0;
+
+ALTER TABLE reminder_completion ADD COLUMN scheduled_date TEXT;
+ALTER TABLE reminder_completion ADD COLUMN occurrence_index INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE reminder_completion ADD COLUMN due_minute INTEGER;
+ALTER TABLE reminder_completion ADD COLUMN due_tz TEXT;
+ALTER TABLE reminder_completion ADD COLUMN title TEXT;
+ALTER TABLE reminder_completion ADD COLUMN notes TEXT;
+ALTER TABLE reminder_completion ADD COLUMN final INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX reminder_completion_by_item ON reminder_completion (reminder_id, id);
+CREATE INDEX reminder_completed_at ON reminder_completion (completed_at DESC, id DESC);
+
+UPDATE reminder_completion AS c SET scheduled_date = c.due_date,
+    occurrence_index = (SELECT count(*) FROM reminder_completion p WHERE p.reminder_id = c.reminder_id AND p.id < c.id),
+    due_minute = (SELECT due_minute FROM reminder_item WHERE id = c.reminder_id),
+    due_tz = (SELECT due_tz FROM reminder_item WHERE id = c.reminder_id),
+    title = (SELECT title FROM reminder_item WHERE id = c.reminder_id),
+    notes = (SELECT notes FROM reminder_item WHERE id = c.reminder_id);
+UPDATE reminder_item AS r SET repeat_anchor = coalesce(
+    (SELECT due_date FROM reminder_completion WHERE reminder_id = r.id ORDER BY id LIMIT 1), r.due_date),
+    scheduled_date = r.due_date,
+    repeat_minute = r.due_minute,
+    repeat_tz = r.due_tz,
+    occurrence_index = (SELECT count(*) FROM reminder_completion WHERE reminder_id = r.id)
+WHERE r.rrule IS NOT NULL;
+
+INSERT INTO reminder_completion (reminder_id, due_date, completed_at, scheduled_date, occurrence_index,
+    due_minute, due_tz, title, notes, final)
+SELECT id, due_date, completed_at, scheduled_date, occurrence_index, due_minute, due_tz, title, notes, 1
+FROM reminder_item WHERE completed_at IS NOT NULL;
+INSERT INTO meta (key, value) SELECT 'reminder_completion_last_id', coalesce(max(id), 0) FROM reminder_completion;
+
+CREATE TABLE saved_reminder_filter (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    query TEXT NOT NULL
+);
+
+CREATE VIRTUAL TABLE reminder_item_fts USING fts5(title, notes, tokenize='unicode61 remove_diacritics 2');
+INSERT INTO reminder_item_fts (rowid, title, notes) SELECT id, title, coalesce(notes, '') FROM reminder_item;
+CREATE TRIGGER reminder_fts_insert AFTER INSERT ON reminder_item BEGIN
+    INSERT INTO reminder_item_fts (rowid, title, notes) VALUES (new.id, new.title, coalesce(new.notes, ''));
+END;
+CREATE TRIGGER reminder_fts_update AFTER UPDATE OF title, notes ON reminder_item BEGIN
+    UPDATE reminder_item_fts SET title = new.title, notes = coalesce(new.notes, '') WHERE rowid = new.id;
+END;
+CREATE TRIGGER reminder_fts_delete AFTER DELETE ON reminder_item BEGIN
+    DELETE FROM reminder_item_fts WHERE rowid = old.id;
+END;
+
+-- Shares the event scheduler's polling, acknowledgement and late-wake rules. The event-delivery
+-- table has an event-alert foreign key, so local reminder deliveries use their own ledger.
+CREATE TABLE reminder_item_delivery (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reminder_id INTEGER NOT NULL REFERENCES reminder_item(id) ON DELETE CASCADE,
+    occurrence_key TEXT NOT NULL,
+    alert_key TEXT NOT NULL,
+    due_utc INTEGER NOT NULL,
+    fired_at INTEGER,
+    snoozed INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (reminder_id, occurrence_key, alert_key)
+);
+CREATE INDEX reminder_item_delivery_due ON reminder_item_delivery (fired_at, due_utc);
+"#;
+
+const V24: &str = r#"
+ALTER TABLE calendar ADD COLUMN is_primary INTEGER NOT NULL DEFAULT 0;
+-- Re-read discovery and refill ordinary Google event caches without wiping them.
+UPDATE sync_state SET sync_token = NULL, last_sync = NULL WHERE kind = 'calendar-list:google';
+UPDATE sync_state SET sync_token = NULL WHERE kind = 'calendar:google'
+    AND collection NOT LIKE 'snail:google-birthdays:%';
+"#;
+
+const V25: &str = r#"
+-- Completed history is a snapshot. Deleting the live reminder or its parent must not erase it.
+ALTER TABLE reminder_completion RENAME TO reminder_completion_old;
+CREATE TABLE reminder_completion (
+    id INTEGER PRIMARY KEY,
+    reminder_id INTEGER NOT NULL,
+    due_date TEXT,
+    completed_at INTEGER NOT NULL,
+    scheduled_date TEXT,
+    occurrence_index INTEGER NOT NULL DEFAULT 0,
+    due_minute INTEGER,
+    due_tz TEXT,
+    title TEXT,
+    notes TEXT,
+    final INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO reminder_completion SELECT * FROM reminder_completion_old;
+DROP TABLE reminder_completion_old;
+CREATE INDEX reminder_completion_by_item ON reminder_completion (reminder_id, id);
+CREATE INDEX reminder_completed_at ON reminder_completion (completed_at DESC, id DESC);
+"#;
+
+const V26: &str = r#"
+CREATE TABLE reminder_time_block (
+    reminder_id INTEGER NOT NULL REFERENCES reminder_item(id) ON DELETE CASCADE,
+    occurrence INTEGER NOT NULL,
+    event_id INTEGER NOT NULL UNIQUE REFERENCES event(id) ON DELETE CASCADE,
+    PRIMARY KEY (reminder_id, occurrence)
+);
+CREATE TABLE day_plan (
+    day TEXT PRIMARY KEY,
+    notified INTEGER NOT NULL DEFAULT 0,
+    opened INTEGER NOT NULL DEFAULT 0
+);
+"#;
+
+const V27: &str = r#"
+-- A planning marker, not the provider's Answered flag (which means a reply was sent).
+CREATE TABLE message_reply_mark (
+    message_id INTEGER PRIMARY KEY REFERENCES message(id) ON DELETE CASCADE
+);
+CREATE INDEX message_planning_date ON message (date) WHERE date IS NOT NULL;
+"#;
+
+// C6: provider bindings and import receipts. Local reminders still have no account ID.
+const V28: &str = r#"
+ALTER TABLE reminder_item ADD COLUMN sync_start_json TEXT;
+CREATE TABLE reminder_import_project (
+  source_key TEXT PRIMARY KEY,
+  project_id INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE
+);
+CREATE TABLE reminder_import_task (
+  source_key TEXT PRIMARY KEY,
+  reminder_id INTEGER NOT NULL REFERENCES reminder_item(id) ON DELETE CASCADE
+);
+CREATE TABLE reminder_sync_list (
+  id INTEGER PRIMARY KEY,
+  account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+  project_id INTEGER NOT NULL UNIQUE REFERENCES project(id) ON DELETE CASCADE,
+  remote_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  last_sync INTEGER,
+  error TEXT,
+  UNIQUE(account_id, remote_id)
+);
+CREATE TABLE reminder_sync_link (
+  list_id INTEGER NOT NULL REFERENCES reminder_sync_list(id) ON DELETE CASCADE,
+  reminder_id INTEGER NOT NULL,
+  uid TEXT NOT NULL,
+  remote_id TEXT,
+  etag TEXT,
+  baseline_json TEXT,
+  conflict TEXT,
+  resolution TEXT CHECK(resolution IN ('local','remote')),
+  creating INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (list_id, reminder_id),
+  UNIQUE (list_id, uid),
+  UNIQUE (list_id, remote_id)
+);
+"#;
+
+const V34: &str = r#"
+ALTER TABLE draft_replica ADD COLUMN encryption TEXT;
+"#;
+
+const V35: &str = r#"
+CREATE TABLE provider_contact (
+  account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+  remote_id TEXT NOT NULL,
+  name TEXT,
+  phones_json TEXT NOT NULL,
+  photo BLOB,
+  PRIMARY KEY (account_id, remote_id)
+);
+CREATE TABLE provider_contact_email (
+  account_id INTEGER NOT NULL,
+  remote_id TEXT NOT NULL,
+  position INTEGER NOT NULL,
+  address TEXT NOT NULL,
+  address_key TEXT NOT NULL,
+  PRIMARY KEY (account_id, remote_id, address_key),
+  FOREIGN KEY (account_id, remote_id) REFERENCES provider_contact(account_id, remote_id) ON DELETE CASCADE
+);
+CREATE INDEX provider_contact_email_lookup
+  ON provider_contact_email(account_id, address_key);
+CREATE TABLE provider_contact_sync (
+  account_id INTEGER PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
+  google_access TEXT CHECK(google_access IN ('read','create')),
+  cursor TEXT,
+  last_success INTEGER,
+  last_attempt INTEGER,
+  last_error TEXT
+);
+"#;
+
+const V36: &str = r#"
+CREATE TABLE desktop_search_entry (
+  message_id INTEGER PRIMARY KEY REFERENCES message(id) ON DELETE CASCADE,
+  token TEXT NOT NULL UNIQUE CHECK(length(token)=32)
+);
+"#;
+
+const V37: &str = r#"
+ALTER TABLE account ADD COLUMN mail_notifications INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE mailbox ADD COLUMN mail_notifications INTEGER;
+
+-- Message rowids may be reused after deletion, so use a monotonic receive watermark.
+CREATE TABLE mail_notification_arrival (
+  sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+  message_id INTEGER NOT NULL UNIQUE REFERENCES message(id) ON DELETE CASCADE
+);
+CREATE INDEX mail_notification_arrival_account ON mail_notification_arrival(account_id,sequence);
+CREATE TRIGGER record_mail_notification_arrival AFTER INSERT ON message
+WHEN NEW.provider IN ('gmail','imap')
+BEGIN
+  INSERT INTO mail_notification_arrival(account_id,message_id) VALUES(NEW.account_id,NEW.id);
+END;
+
+-- Native toasts can outlive a message or the process. Mutating actions use a single-use token,
+-- not the message rowid exposed in old, navigation-only toasts.
+CREATE TABLE mail_notification_action (
+  token TEXT PRIMARY KEY CHECK(length(token)=32),
+  message_id INTEGER NOT NULL UNIQUE REFERENCES message(id) ON DELETE CASCADE,
+  expires INTEGER NOT NULL,
+  used INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX mail_notification_action_expires ON mail_notification_action(expires);
+"#;
+
+const V33: &str = r#"
+CREATE TABLE blocked_sender(
+    account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+    address TEXT NOT NULL COLLATE NOCASE,
+    local_enabled INTEGER NOT NULL DEFAULT 1,
+    gmail_filter TEXT,
+    PRIMARY KEY(account_id,address)
+);
+CREATE TABLE muted_thread(
+    thread_id INTEGER PRIMARY KEY REFERENCES thread(id) ON DELETE CASCADE
+);
+ALTER TABLE message ADD COLUMN local_blocked INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE message ADD COLUMN local_read_override INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE message ADD COLUMN snoozed_until INTEGER;
+ALTER TABLE message ADD COLUMN inbox_returned_at INTEGER;
+CREATE INDEX message_snoozed ON message(snoozed_until,id) WHERE snoozed_until IS NOT NULL;
+CREATE INDEX message_blocked ON message(date DESC,id DESC) WHERE local_blocked=1;
+CREATE INDEX message_hygiene_sender ON message(account_id,from_addr COLLATE NOCASE);
+CREATE INDEX message_inbox_order ON message(mailbox_id,COALESCE(inbox_returned_at,date) DESC,id DESC)
+    WHERE snoozed_until IS NULL AND local_blocked=0;
+CREATE INDEX message_reply_parent ON message(account_id,in_reply_to) WHERE in_reply_to IS NOT NULL;
+CREATE TABLE followup_dismissal(
+    account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+    message_key TEXT NOT NULL,
+    PRIMARY KEY(account_id,message_key)
+);
+CREATE TRIGGER message_inbox_hygiene_new AFTER INSERT ON message
+WHEN (SELECT kind FROM mailbox WHERE id=NEW.mailbox_id) NOT IN ('sent','drafts','trash')
+BEGIN
+    UPDATE message SET local_blocked=1
+    WHERE id=NEW.id AND EXISTS(SELECT 1 FROM blocked_sender
+        WHERE account_id=NEW.account_id AND address=NEW.from_addr AND local_enabled=1);
+    UPDATE message SET unread=0,local_read_override=-1
+    WHERE id=NEW.id AND EXISTS(SELECT 1 FROM muted_thread WHERE thread_id=NEW.thread_id);
+END;
+CREATE TRIGGER message_inbox_hygiene_move AFTER UPDATE OF mailbox_id ON message
+WHEN NEW.mailbox_id IS NOT OLD.mailbox_id
+BEGIN
+    UPDATE message SET local_blocked=COALESCE(
+      (SELECT 1 FROM blocked_sender WHERE account_id=NEW.account_id AND address=NEW.from_addr AND local_enabled=1
+        AND (SELECT kind FROM mailbox WHERE id=NEW.mailbox_id) NOT IN ('sent','drafts','trash')),0),
+      snoozed_until=CASE WHEN (SELECT kind FROM mailbox WHERE id=NEW.mailbox_id)='inbox' THEN NEW.snoozed_until END,
+      inbox_returned_at=CASE WHEN (SELECT kind FROM mailbox WHERE id=NEW.mailbox_id)='inbox' THEN NEW.inbox_returned_at END
+    WHERE id=NEW.id;
+END;
+"#;
+
+const V32: &str = r#"
+ALTER TABLE pending_op ADD COLUMN not_before INTEGER;
+CREATE INDEX pending_send_due ON pending_op(not_before, account_id, created_at)
+ WHERE operation = 'send' AND state IN ('pending', 'failed');
+CREATE TABLE draft_replica (
+    id INTEGER PRIMARY KEY,
+    account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+    message_id INTEGER UNIQUE REFERENCES message(id) ON DELETE SET NULL,
+    remote_id TEXT,
+    remote_version TEXT,
+    synced_hash TEXT,
+    private INTEGER NOT NULL DEFAULT 0,
+    changed_at INTEGER NOT NULL,
+    UNIQUE(account_id,remote_id)
+);
+CREATE INDEX draft_replica_account ON draft_replica(account_id);
+CREATE TABLE draft_sync_attempt (
+    account_id INTEGER PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
+    attempted_at INTEGER NOT NULL
+);
+INSERT INTO draft_replica(account_id,message_id,changed_at)
+ SELECT m.account_id,m.id,COALESCE(m.date,0) FROM message m
+ JOIN mailbox b ON b.id=m.mailbox_id WHERE b.kind='drafts' AND m.provider='local';
+"#;
+
+const V31: &str = r#"
+ALTER TABLE mailbox ADD COLUMN provider_key TEXT;
+ALTER TABLE message ADD COLUMN raw_size INTEGER;
+CREATE INDEX message_flagged ON message(starred, date DESC) WHERE starred = 1;
+CREATE INDEX message_raw_size_source ON message(raw_hash) WHERE raw_size IS NULL AND raw_hash IS NOT NULL;
+CREATE UNIQUE INDEX mailbox_remote_key ON mailbox(account_id, provider_key) WHERE provider_key IS NOT NULL;
+INSERT OR IGNORE INTO mailbox(account_id, name, kind)
+    SELECT id, 'Junk', 'junk' FROM account WHERE kind = 'gmail';
+UPDATE message AS m
+   SET mailbox_id = (SELECT b.id FROM mailbox b WHERE b.account_id = m.account_id AND b.kind = 'junk' LIMIT 1)
+ WHERE m.provider = 'gmail' AND m.account_id IN (SELECT id FROM account WHERE kind = 'gmail')
+   AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(m.labels_json) THEN m.labels_json ELSE '[]' END) WHERE value = 'SPAM')
+   AND NOT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(m.labels_json) THEN m.labels_json ELSE '[]' END) WHERE value = 'TRASH')
+   AND EXISTS (SELECT 1 FROM mailbox b WHERE b.account_id = m.account_id AND b.kind = 'junk');
+UPDATE mailbox AS b
+   SET unread = (SELECT count(*) FROM message WHERE mailbox_id = b.id AND unread = 1),
+       total = (SELECT count(*) FROM message WHERE mailbox_id = b.id)
+ WHERE b.account_id IN (SELECT id FROM account WHERE kind = 'gmail');
+"#;
+
+const V30: &str = r#"
+CREATE TABLE mail_account_settings (
+    account_id INTEGER PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
+    settings TEXT NOT NULL
+);
+CREATE TABLE account_connection (
+    account_id INTEGER PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
+    last_success INTEGER,
+    last_error TEXT,
+    needs_sign_in INTEGER NOT NULL DEFAULT 0
+);
+"#;
+
+const V29: &str = r#"
+ALTER TABLE reminder_delivery ADD COLUMN snoozed_until INTEGER;
+DROP INDEX reminder_delivery_due;
+CREATE INDEX reminder_delivery_due
+ON reminder_delivery (fired_at, COALESCE(snoozed_until, due_utc));
+ALTER TABLE day_plan ADD COLUMN summarized INTEGER NOT NULL DEFAULT 0;
+"#;
 
 /// Apply migrations up to `target` (default: latest). Returns the resulting version.
 pub fn migrate(conn: &mut Connection, target: Option<u32>) -> Result<u32> {
@@ -820,6 +1341,30 @@ mod tests {
 
     fn memory() -> Connection {
         Connection::open_in_memory().expect("in-memory sqlite")
+    }
+
+    #[test]
+    fn d3_upgrade_refiles_cached_gmail_spam_without_moving_trash() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+        migrate(&mut conn, Some(30)).unwrap();
+        conn.execute("INSERT INTO account(id, kind, address, created_at) VALUES (1,'gmail','test@example.test',0)", []).unwrap();
+        conn.execute(
+            "INSERT INTO mailbox(id, account_id, name, kind) VALUES (10,1,'Archive','archive')",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO message(id,account_id,mailbox_id,provider,labels_json,unread) VALUES (1,1,10,'gmail','[\"SPAM\"]',1),(2,1,10,'gmail','[\"SPAM\",\"TRASH\"]',0)", []).unwrap();
+        migrate(&mut conn, None).unwrap();
+        let folder =
+            |id| {
+                conn.query_row(
+            "SELECT b.kind FROM message m JOIN mailbox b ON b.id=m.mailbox_id WHERE m.id=?1",
+            [id], |row| row.get::<_,String>(0),
+        ).unwrap()
+            };
+        assert_eq!(folder(1), "junk");
+        assert_eq!(folder(2), "archive");
     }
 
     #[test]
@@ -1056,5 +1601,74 @@ mod tests {
             )
             .unwrap();
         assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn every_task_moves_into_reminders() {
+        use chrono::{Local, TimeZone};
+        let mut conn = memory();
+        migrate(&mut conn, Some(18)).unwrap();
+        conn.execute(
+            "INSERT INTO account (id, kind, address, created_at) VALUES (1, 'gmail', 'a@b.c', 0)",
+            [],
+        )
+        .unwrap();
+        // Local midnight (date-only), 15:30 local (timed), and a done one with no date.
+        let midnight = Local
+            .with_ymd_and_hms(2026, 12, 4, 0, 0, 0)
+            .earliest()
+            .unwrap()
+            .timestamp();
+        let afternoon = midnight + 15 * 3600 + 30 * 60;
+        for (id, title, due, done) in [
+            (7, "Renew passport", Some(midnight), 0),
+            (8, "Call at half three", Some(afternoon), 0),
+            (9, "Done already", None, 1),
+        ] {
+            conn.execute(
+                "INSERT INTO task (id, account_id, title, due_utc, done, created_at)
+                 VALUES (?1, 1, ?2, ?3, ?4, 50)",
+                rusqlite::params![id, title, due, done],
+            )
+            .unwrap();
+        }
+        migrate(&mut conn, None).unwrap();
+        let rows: Vec<(i64, String, Option<String>, Option<i64>, Option<i64>)> = conn
+            .prepare(
+                "SELECT id, title, due_date, due_minute, completed_at FROM reminder_item ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    7,
+                    "Renew passport".into(),
+                    Some("2026-12-04".into()),
+                    None,
+                    None
+                ),
+                (
+                    8,
+                    "Call at half three".into(),
+                    Some("2026-12-04".into()),
+                    Some(15 * 60 + 30),
+                    None
+                ),
+                (9, "Done already".into(), None, None, Some(50)),
+            ]
+        );
+        let task_table: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = 'task'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(task_table, 0);
     }
 }

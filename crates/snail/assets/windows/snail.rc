@@ -1,10 +1,10 @@
 #include <windows.h>
 
-101 ICON "snail.ico"
+101 ICON "@ICON_PATH@"
 
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION @VERSION_NUMBERS@
+PRODUCTVERSION @VERSION_NUMBERS@
 FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
 #ifdef _DEBUG
 FILEFLAGS VS_FF_DEBUG
@@ -21,12 +21,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Snail contributors\0"
             VALUE "FileDescription", "Snail mail and calendar client\0"
-            VALUE "FileVersion", "0.1.0\0"
+            VALUE "FileVersion", "@VERSION_TEXT@\0"
             VALUE "InternalName", "Snail\0"
             VALUE "LegalCopyright", "MIT OR Apache-2.0\0"
             VALUE "OriginalFilename", "snail.exe\0"
             VALUE "ProductName", "Snail\0"
-            VALUE "ProductVersion", "0.1.0\0"
+            VALUE "ProductVersion", "@VERSION_TEXT@\0"
         END
     END
     BLOCK "VarFileInfo"

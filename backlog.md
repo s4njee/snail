@@ -1239,3 +1239,39 @@ status bar is added later, the icon moves to it unchanged.
 - Charts and history across sessions (the log is the last 2,000 lines of this run).
 - Per-account CPU limits.
 - Controlling Gmail download bandwidth; E20's quota and concurrency rules still govern it.
+
+## E27 — Xcalibur theme: xxplorer's Dark, its accents and its tints
+
+### Summary
+
+Add **Xcalibur**, the Dark theme of xxplorer and the rest of the xcalibur suite, so Snail reads as
+part of that suite. The values come from the suite's shared kit (`mkit_dark` in
+`~/Projects/xcalibur/crates/gui/blackbird/src/theme.rs`); `snail_ui::theme::XCALIBUR` names the
+kit token beside each one, and `xcalibur_tokens` pins them.
+
+### What it is
+
+- **Colours.** A near-black window (`#080808`) that the titlebar and sidebars sit on, the content
+  in a `#161616` panel, `#242424` raised surfaces, text from `#fafafa` down to `#808080` (4.58:1),
+  and grey borders that the kit draws opaque and Snail draws as white at the same strength.
+- **Shape.** OpenCode's, as xxplorer paints it (`Theme::panels`): the list and reader, the calendar
+  grid, the feeds and the Settings page are a rounded 10 px panel set 8 px into the window; the
+  sidebars have no edge; selections are a neutral white-over-grey fill with no accent bar.
+- **Accent.** Its own blue: `#3b5cf6` fills buttons, toggles and today; `#a2bcff` is links and
+  focus. Settings → Appearance also offers xxplorer's eight swatches (Blue, Purple, Pink, Red,
+  Orange, Yellow, Green, Graphite). A swatch fills controls exactly, with black or white on it,
+  whichever reads, and is lifted just enough to clear AA where it is text.
+- **Background tints.** xxplorer's Theme's own, Neutral, Blue, Violet, Green, Teal, Red and Brown:
+  every ground at 45% of its brightness, leaned toward the hue by at most 2 levels; borders keep
+  their strength so the panel still stands apart.
+- **Type.** The suite's cuts of Inter (`Xcalibur Inter`) and OpenMono (`Xcalibur OpenMono`),
+  bundled from the kit; reading keeps Newsreader.
+
+Settings stores the choice as `{"mode": "xcalibur", "accent": "#e5484d", "tint": "red"}`, the
+same spellings xxplorer's `config.toml` uses. Every swatch with every tint is checked against the
+text-contrast floor (`every_xcalibur_accent_and_tint_keeps_its_contrast`).
+
+### Out of scope
+
+- A light Xcalibur, and xxplorer's custom accent field (only its swatches are offered).
+- Applying the swatches and tints to Snail's other themes.
