@@ -98,32 +98,39 @@ owner's to make, and several have lead times, so they come before the work.
 
 ## S0 — Land what exists · **P0**
 
-The largest risk today is not a missing feature. Everything since the last commit on 2026-12-05,
-which is most of `backlog-prod.md`, exists only as uncommitted files on one machine.
+At the time of the review, most of `backlog-prod.md` existed only in the working tree. The work
+landed on `main` in [PR #6](https://github.com/s4njee/snail/pull/6).
 
 - [x] **S0.1 — Commit the working tree.** Split it into reviewable commits by area (accounts,
       mail actions, compose, hygiene, privacy, contacts, search, notifications, reminders sync),
       each building and passing tests. Push, and get CI green on all three platforms.
 - [x] **S0.2 — Add the licence.** `LICENSE-MIT` and `LICENSE-APACHE` to match `Cargo.toml`, and
       include them in every package.
-- [ ] **S0.3 — Run the suite and record it.** About 760 test functions exist. Record the pass count per platform
+- [x] **S0.3 — Run the suite and record it.** Record the pass count per platform
       and the ignored tests (Dovecot, live CalDAV) with how to run them.
 - [x] **S0.4 — Reconcile `plan.md`'s checkboxes.** 47 were open, including E1 shell stories that
       plainly shipped. Tick what is done so the open list is the real list.
-- [ ] **S0.5 — Cut Preview 2** from the landed tree, and bring the README's feature list in line
-      with what that build does.
+- [x] **S0.5 — Cut Preview 2** from the landed tree and update the README's feature list.
+      The four published archives passed their package checks. Their SHA-256 checksums,
+      application licences and font notices were verified after download.
+      [Preview 2](https://github.com/s4njee/snail/releases/tag/v0.1.0-preview.2)
+      · [Release workflow](https://github.com/s4njee/snail/actions/runs/50867226206)
 
 ### Preview 2 test record
 
 `cargo test --workspace --locked` on 2026-12-21, with Rust 1.97.1.
+[GitHub Actions run](https://github.com/s4njee/snail/actions/runs/50861725592)
 
 | Platform | Passed | Failed | Ignored |
 |---|---:|---:|---:|
 | Linux x86-64 (CachyOS) | 729 | 0 | 32 |
+| Linux x86-64 (GitHub Actions) | 729 | 0 | 32 |
+| macOS arm64 (GitHub Actions) | 729 | 0 | 32 |
+| Windows x86-64 (GitHub Actions) | 729 | 0 | 31 |
 
 On Linux, the opt-in Dovecot suite passed all 25 tests, and the disposable IMAP/SMTP setup
-test and live feed check each passed. See [test commands](BUILDING.md#tests) for those suites,
-the live CalDAV probe, audio playback and large-store benchmarks.
+test and live feed check each passed. The live CalDAV probe, audio playback and large-store
+benchmarks were left opt-in. See [test commands](BUILDING.md#tests) for prerequisites and commands.
 
 ## S1 — Install and run · **P0**
 

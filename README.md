@@ -30,14 +30,14 @@ Snail is an offline-first desktop app for reading mail, planning your day, and f
 
 ## Downloads
 
-Download a portable preview from [GitHub Releases](https://github.com/s4njee/snail/releases).
-Each release has ZIPs for Apple Silicon, Intel Macs and x86-64 Windows, a tar.gz for x86-64
+Download [Snail 0.1.0 Preview 2](https://github.com/s4njee/snail/releases/tag/v0.1.0-preview.2).
+The release includes ZIPs for Apple Silicon, Intel Macs and x86-64 Windows, a tar.gz for x86-64
 Linux, and a SHA-256 checksum file. The macOS bundle is ad-hoc signed and requires manual
 approval on some systems. The Windows ZIP is unsigned. Linux requires a working Vulkan driver.
 
 ## Themes
 
-The same calendar week in **Light**, **Dark**, and **Blackbird**. Click any screenshot to open it at full size. Switch themes under **Settings → Appearance**, where **System** and **Blackbird Light** are also available.
+The same calendar week in **Light**, **Dark**, and **Blackbird**. Click any screenshot to open it at full size. Switch themes under **Settings → Appearance**, where **System**, **Blackbird Light**, and **Xcalibur** are also available.
 
 | Light | Dark | Blackbird |
 | --- | --- | --- |
