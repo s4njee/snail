@@ -47,6 +47,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("v35", V35),
     ("v36", V36),
     ("v37", V37),
+    ("v38", V38),
 ];
 
 /// Migrations that rebuild a table other tables reference. SQLite cannot change a table
@@ -1177,6 +1178,39 @@ CREATE TABLE mail_notification_action (
   used INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX mail_notification_action_expires ON mail_notification_action(expires);
+"#;
+
+const V38: &str = r#"
+-- Mail filters (backlogv2 S7.1) and what a From address carries (S7.2).
+CREATE TABLE mail_filter (
+  id INTEGER PRIMARY KEY,
+  account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  from_text TEXT NOT NULL DEFAULT '',
+  to_text TEXT NOT NULL DEFAULT '',
+  subject_text TEXT NOT NULL DEFAULT '',
+  list_text TEXT NOT NULL DEFAULT '',
+  has_attachment INTEGER NOT NULL DEFAULT 0,
+  place TEXT NOT NULL CHECK(place IN ('stay','folder','archive','trash')),
+  folder_id INTEGER REFERENCES mailbox(id) ON DELETE SET NULL,
+  mark_read INTEGER NOT NULL DEFAULT 0,
+  flag INTEGER NOT NULL DEFAULT 0,
+  quiet INTEGER NOT NULL DEFAULT 0,
+  gmail_filter TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX mail_filter_order ON mail_filter(account_id,position);
+-- Messages a filter has handled, so one put back in the Inbox is left there.
+CREATE TABLE mail_filter_handled (
+  account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+  message_key TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  PRIMARY KEY (account_id,message_key)
+) WITHOUT ROWID;
+-- The last mail_notification_arrival the account's filters have seen.
+ALTER TABLE account ADD COLUMN filters_through INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE identity ADD COLUMN reply_to TEXT;
 "#;
 
 const V33: &str = r#"

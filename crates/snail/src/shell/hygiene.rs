@@ -16,6 +16,15 @@ impl Shell {
             } else {
                 "Block sender"
             };
+            let from = sender.clone();
+            actions.push(
+                button("mail-filter-like-this", "Filter messages like this…", cx)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.action_menu = false;
+                        this.new_filter(state.account, from.clone(), window, cx);
+                    }))
+                    .into_any_element(),
+            );
             actions.push(
                 button("mail-block-sender", label, cx)
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -57,6 +66,26 @@ impl Shell {
             );
         }
         actions
+    }
+
+    fn new_filter(
+        &mut self,
+        account: i64,
+        from: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let filter = snail_core::filters::MailFilter {
+            account,
+            enabled: true,
+            from,
+            ..Default::default()
+        };
+        self.workspace = WorkspaceMode::Settings;
+        self.settings_workspace.update(cx, |settings, cx| {
+            settings.show_new_filter(filter, window, cx)
+        });
+        cx.notify();
     }
 
     pub(super) fn hygiene_strip(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -111,15 +140,14 @@ impl Shell {
                             button("mail-compose-followup", "Compose follow-up", cx).on_click(
                                 cx.listener(move |this, _, _, cx| {
                                     if let Some(parsed) = this.mail.parsed(id) {
-                                        let sender = this.reply_sender(id);
-                                        let mut draft = snail_core::compose::reply(
+                                        let mut draft = this.mail.reply_draft(
+                                            this.mail.account_of(id),
                                             &parsed,
-                                            sender.as_deref(),
                                             false,
+                                            None,
                                         );
                                         draft.to = parsed.to;
                                         draft.cc = parsed.cc;
-                                        draft.from_addr = sender;
                                         crate::compose::open(this.mail.clone(), draft, cx);
                                     }
                                 }),

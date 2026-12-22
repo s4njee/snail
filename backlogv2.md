@@ -59,9 +59,7 @@ update client, RSVP from mail, CalDAV tasks.
 | No screen-reader support, no localisation, no text-size setting | no accessibility or i18n code in `crates/`; D10 is entirely open | S4 |
 | No panic capture, no store backup before migration | no `panic::set_hook`, no backup code; D11 is entirely open | S3 |
 | HTML mail is laid out by a deliberate CSS subset, with no escape hatch | `docs/html-css-subset.md`: no `float`, `position`, flexbox or media queries; mail has no "open in browser" | S5 |
-| No message filters | declined in `plan.md`; none in the code | S7 |
 | Nothing imports from Thunderbird | declined in `plan.md`; mbox *export* exists (`archive/export.rs`), import does not | S6 |
-| One fixed From address | Compose shows From as a label (`crates/snail/src/compose.rs:1361`); no identities or aliases | S7 |
 | No tags on IMAP accounts | no IMAP keyword handling in the code | S7 |
 | Contacts are read-only and limited to Google and iCloud | `snail-services/src/contacts.rs:140` | S8 |
 | Self-hosted servers with a private certificate cannot connect | certificate trust exists only for Proton Bridge on loopback (`bridge_tls.rs`) | S7 |
@@ -263,13 +261,13 @@ and a way out.
 
 ## S7 — Mail features Thunderbird users rely on · **P1**
 
-- [ ] **S7.1 — Message filters (Adapt)** *(decision 5)*. Local rules run on arrival and on demand
+- [x] **S7.1 — Message filters (Adapt)** *(decision 5)*. Local rules run on arrival and on demand
       over a folder. Conditions: from, to, subject, list ID, has attachment. Actions: move, mark
       read, flag, tag, delete, skip notification. No scripting, no regular expressions, no
       ordering puzzles: first match wins. Where the server can do it (Gmail filters, which
       Block Sender already uses), offer to create the rule there so it works when Snail is
-      closed.
-- [ ] **S7.2 — Identities.** Several From addresses per account, each with a name, signature and
+      closed. *Done except tagging, which waits for S7.3's tag interface.*
+- [x] **S7.2 — Identities.** Several From addresses per account, each with a name, signature and
       reply-to. A From picker in Compose, across accounts. Reply from the address the message
       was sent to. Read Gmail's send-as list.
 - [ ] **S7.3 — Tags on IMAP (Adapt).** Show and set IMAP keywords through the label interface

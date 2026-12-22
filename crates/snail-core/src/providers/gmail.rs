@@ -1180,6 +1180,35 @@ impl GmailClient {
             .to_owned())
     }
 
+    /// The addresses this account may send from, as set up in Gmail. `gmail.modify` covers it.
+    pub fn send_as(&self) -> Result<Vec<SendAs>> {
+        let json = self.get_json(&format!("{}/settings/sendAs", self.base()))?;
+        Ok(parse_send_as(&json))
+    }
+
+    /// Make a filter in Gmail from `MailFilter::gmail_rule`. Uses a separately consented
+    /// settings token, like the sender filter above.
+    pub fn create_filter(&self, rule: &Value) -> Result<String> {
+        let url = format!("{}/settings/filters", self.base());
+        self.quota.acquire(quota_cost("POST", &url));
+        // A create whose response is lost might still succeed, so don't blindly retry the POST.
+        let result = self.post_json_once(&url, rule.clone())?;
+        Ok(result["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .context("Gmail returned no filter ID")?
+            .to_owned())
+    }
+
+    /// Remove a filter Snail made. One already gone counts as removed.
+    pub fn delete_filter(&self, id: &str) -> Result<()> {
+        let mut url = reqwest::Url::parse(&format!("{}/settings/filters", self.base()))?;
+        url.path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("Invalid Gmail filter URL"))?
+            .push(id);
+        self.delete_url(url.as_str())
+    }
+
     pub fn delete_sender_trash_filter(&self, id: &str, sender: &str) -> Result<()> {
         let mut url = reqwest::Url::parse(&format!("{}/settings/filters", self.base()))?;
         url.path_segments_mut()
@@ -1218,7 +1247,11 @@ impl GmailClient {
                             .all(|(key, value)| key == "addLabelIds" || default_field(value))),
             "This filter was changed in Gmail. Manage it in Gmail to avoid deleting a different rule."
         );
-        self.quota.acquire(quota_cost("DELETE", url.as_str()));
+        self.delete_url(url.as_str())
+    }
+
+    fn delete_url(&self, url: &str) -> Result<()> {
+        self.quota.acquire(quota_cost("DELETE", url));
         let token = self.tokens.access_token()?;
         let response = self
             .http
@@ -1956,10 +1989,59 @@ impl MailProvider for GmailClient {
     }
 }
 
+/// An address Gmail lets the account send from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SendAs {
+    pub address: String,
+    pub name: Option<String>,
+    pub reply_to: Option<String>,
+}
+
+/// Addresses still waiting for their owner to confirm them are left out.
+fn parse_send_as(json: &Value) -> Vec<SendAs> {
+    let text = |value: &Value| {
+        value
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    json["sendAs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| {
+            row["isPrimary"].as_bool() == Some(true)
+                || row["verificationStatus"].as_str() != Some("pending")
+        })
+        .filter_map(|row| {
+            Some(SendAs {
+                address: text(&row["sendAsEmail"])?,
+                name: text(&row["displayName"]),
+                reply_to: text(&row["replyToAddress"]),
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn send_as_leaves_out_unconfirmed_addresses() {
+        let list = parse_send_as(&json!({"sendAs": [
+            {"sendAsEmail": "me@example.com", "displayName": "", "isPrimary": true},
+            {"sendAsEmail": "shop@example.com", "displayName": "Shop",
+             "replyToAddress": "help@example.com", "verificationStatus": "accepted"},
+            {"sendAsEmail": "new@example.com", "verificationStatus": "pending"}
+        ]}));
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].name, None);
+        assert_eq!(list[1].reply_to.as_deref(), Some("help@example.com"));
+        assert!(parse_send_as(&json!({})).is_empty());
+    }
 
     #[test]
     fn sender_filter_creates_trash_rule_and_refuses_to_remove_a_changed_rule() {

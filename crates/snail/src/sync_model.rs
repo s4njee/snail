@@ -867,6 +867,42 @@ impl SyncHub {
         })
     }
 
+    /// Read the addresses Gmail lets this account send from (backlogv2 S7.2). Resolves to the
+    /// addresses added, and those in Snail that Gmail does not have.
+    pub fn read_send_as(
+        &self,
+        account_id: i64,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(Vec<String>, Vec<String>), String>> {
+        let accounts = self.accounts.clone();
+        let store = self.store.clone();
+        let live = self.live.get(&account_id).cloned();
+        cx.background_executor().spawn(async move {
+            let read = || {
+                let account = match live {
+                    Some(account) => account,
+                    None => {
+                        let row = store
+                            .accounts()?
+                            .into_iter()
+                            .find(|row| row.id == account_id)
+                            .ok_or_else(|| anyhow::anyhow!("That account was removed."))?;
+                        let oauth = accounts
+                            .google_client()?
+                            .ok_or_else(|| anyhow::anyhow!("Connect this Gmail account first."))?;
+                        let tokens = GoogleTokens::new(oauth, accounts.clone(), &row.address);
+                        Arc::new(GmailAccount::new(&row, tokens)?)
+                    }
+                };
+                account.read_send_as(&store)
+            };
+            read().map_err(|error| match error.downcast_ref::<AuthError>() {
+                Some(auth) => auth.message(),
+                None => format!("{error:#}"),
+            })
+        })
+    }
+
     /// Connect a CalDAV server for calendars only (backlog-calendar C1.6), then sync it now.
     /// Resolves to how many calendars it has.
     pub fn connect_caldav(
@@ -1680,6 +1716,7 @@ fn run_pass(job: Job, progress: &Mutex<Progress>) -> PassResult {
             progress.total = total;
             progress.batches += 1;
         });
+        filter_new_mail(&store, row.id);
         if first || mail_outcome.is_ok() {
             notification_accounts.push((row.id, !first));
         }
@@ -1793,6 +1830,7 @@ fn run_pass(job: Job, progress: &Mutex<Progress>) -> PassResult {
             progress.total = total;
             progress.batches += 1;
         });
+        filter_new_mail(&store, row.id);
         if first || outcome.is_ok() {
             notification_accounts.push((row.id, !first));
         }
@@ -1806,6 +1844,16 @@ fn run_pass(job: Job, progress: &Mutex<Progress>) -> PassResult {
         attempted,
         outcomes,
         history_only,
+    }
+}
+
+/// Run the account's filters before its new mail is announced (backlogv2 S7.1). Mail stored by a
+/// pass that then failed is filtered too; the server hears about it on the next pass.
+fn filter_new_mail(store: &Store, account: i64) {
+    match store.filter_new_mail(account, current_epoch()) {
+        Ok(0) => {}
+        Ok(count) => log::info!("filters handled {count} new messages for account {account}"),
+        Err(error) => log::warn!("could not run filters for account {account}: {error:#}"),
     }
 }
 

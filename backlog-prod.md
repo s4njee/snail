@@ -295,7 +295,7 @@ What lets other people trust it with their mail, and lets you help them when som
 
 | Feature (who has it) | Why not |
 |---|---|
-| Rules and filters engine (both) | `plan.md`: no rules engine. D5 covers the common cases. |
+| Rules and filters engine (both) | Reversed on 2026-12-22 for simple mail filters: `backlogv2.md` S7.1. Scripting stays out. |
 | User-defined smart mailboxes (both) | `plan.md`: no smart folders. D3.1 adds only All Inboxes and Flagged; E21's stacked scopes are the experiment. |
 | VIPs (Apple Mail) | `plan.md`. |
 | Import from Apple Mail, Thunderbird or mbox (Thunderbird) | `plan.md`: no local-mbox import. The mail is on the server; adding the account brings it back. |

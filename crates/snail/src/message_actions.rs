@@ -190,10 +190,7 @@ pub fn run(action: CommandId, mail: MailModel, id: i64, window: &mut Window, cx:
                     } else {
                         compose::edit_as_new(&original, &raw)
                     };
-                    draft.from_addr = mail
-                        .account_of(id)
-                        .and_then(|id| mail.senders().into_iter().find(|a| a.id == id))
-                        .map(|a| a.address);
+                    draft.from_addr = mail.from_for_message(mail.account_of(id), &original);
                     crate::compose::open(mail, draft, cx);
                 }
                 Err(error) => crate::local_message::show_error(error.to_string(), cx),

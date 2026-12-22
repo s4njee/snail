@@ -25,6 +25,15 @@ pub use snail_core::store::{
     SearchQuery, SmartMailbox,
 };
 
+/// An address the user can send from (backlogv2 S7.2), and the account that sends it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FromAddress {
+    pub account: i64,
+    pub address: String,
+    pub name: Option<String>,
+    pub reply_to: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct MailModel {
     store: Arc<Store>,
@@ -593,12 +602,13 @@ impl MailModel {
             .get(raw_hash)?
             .context("The original message is no longer downloaded.")?;
         let parsed = snail_core::mime::parse_raw(&raw)?;
-        let mut draft = snail_core::compose::reply(&parsed, Some(sender), false);
+        let account = self.sender_id(Some(sender));
+        let mut draft = self.reply_draft(account, &parsed, false, None);
+        self.complete_sender(&mut draft);
         anyhow::ensure!(
             !draft.to.is_empty(),
             "This message doesn’t have a reply address."
         );
-        draft.from_addr = Some(sender.into());
         Ok(draft)
     }
 
@@ -707,15 +717,14 @@ impl MailModel {
             .into_iter()
             .find(|row| row.id == folder && row.kind == "drafts")?
             .account_id;
-        let sender = self
-            .senders()
-            .into_iter()
-            .find(|row| row.id == account)?
-            .address;
+        let addresses = self.account_addresses(account);
         let raw = self.raw(id)?;
         let parsed = snail_core::mime::parse_raw(&raw).ok()?;
         let mut draft = snail_core::compose::resume(&parsed, &raw);
-        draft.from_addr = Some(sender);
+        let kept = draft
+            .from_addr
+            .filter(|from| addresses.iter().any(|own| own.eq_ignore_ascii_case(from)));
+        draft.from_addr = Some(kept.or_else(|| addresses.first().cloned())?);
         let private = self.store.draft_encryption(id).ok()?;
         Some((draft, snail_core::cache::hash_bytes(&raw), private))
     }
@@ -986,14 +995,119 @@ impl MailModel {
         self.enqueue_send_as(raw, None)
     }
 
+    /// Every address the user can send from, by account, each account's default first. An
+    /// address that is an account of its own is sent by that account, not as another's alias.
+    pub fn from_addresses(&self) -> Vec<FromAddress> {
+        let senders = self.senders();
+        let mut choices: Vec<FromAddress> = Vec::new();
+        for account in &senders {
+            let identities = self.store.identities(account.id).unwrap_or_default();
+            let listed = identities
+                .iter()
+                .any(|row| row.address.eq_ignore_ascii_case(&account.address));
+            let own = (!listed).then(|| FromAddress {
+                account: account.id,
+                address: account.address.clone(),
+                name: account.display_name.clone(),
+                reply_to: None,
+            });
+            for choice in own
+                .into_iter()
+                .chain(identities.into_iter().map(|row| FromAddress {
+                    account: account.id,
+                    address: row.address,
+                    name: row.display_name,
+                    reply_to: row.reply_to,
+                }))
+            {
+                let elsewhere = senders.iter().any(|other| {
+                    other.id != account.id && other.address.eq_ignore_ascii_case(&choice.address)
+                });
+                let seen = choices
+                    .iter()
+                    .any(|known| known.address.eq_ignore_ascii_case(&choice.address));
+                if !elsewhere && !seen {
+                    choices.push(choice);
+                }
+            }
+        }
+        choices
+    }
+
+    fn account_addresses(&self, account: i64) -> Vec<String> {
+        self.from_addresses()
+            .into_iter()
+            .filter(|choice| choice.account == account)
+            .map(|choice| choice.address)
+            .collect()
+    }
+
+    /// The address new mail comes from: the first account's default.
+    pub fn default_from(&self) -> Option<String> {
+        self.from_addresses()
+            .into_iter()
+            .next()
+            .map(|choice| choice.address)
+            .or_else(|| self.first_account_address())
+    }
+
+    /// The From address for answering or passing on a message: the one it was sent to, else its
+    /// account's default.
+    pub fn from_for_message(&self, account: Option<i64>, parsed: &ParsedMessage) -> Option<String> {
+        let own = account
+            .map(|id| self.account_addresses(id))
+            .unwrap_or_default();
+        snail_core::compose::addressed_to(parsed, &own)
+            .map(str::to_owned)
+            .or_else(|| own.first().cloned())
+            .or_else(|| self.default_from())
+    }
+
+    /// A reply from the address the message was sent to, that leaves the user's own addresses
+    /// out of a reply-all.
+    pub fn reply_draft(
+        &self,
+        account: Option<i64>,
+        parsed: &ParsedMessage,
+        all: bool,
+        selection: Option<&str>,
+    ) -> snail_core::compose::Draft {
+        let own: Vec<String> = self
+            .from_addresses()
+            .into_iter()
+            .map(|choice| choice.address)
+            .collect();
+        let mut draft = snail_core::compose::reply_selected(parsed, &own, all, selection);
+        draft.from_addr = self.from_for_message(account, parsed);
+        draft
+    }
+
+    /// Fill in the name and reply-to that go with the draft's From address.
+    pub fn complete_sender(&self, draft: &mut snail_core::compose::Draft) {
+        let Some(address) = draft.from_addr.as_deref() else {
+            return;
+        };
+        if let Some(choice) = self
+            .from_addresses()
+            .into_iter()
+            .find(|choice| choice.address.eq_ignore_ascii_case(address))
+        {
+            draft.from_name = choice.name;
+            draft.reply_to = choice.reply_to;
+        }
+    }
+
+    /// The account that sends mail from this address.
+    pub fn sender_account(&self, address: Option<&str>) -> Option<i64> {
+        self.sender_id(address)
+    }
+
     fn sender_id(&self, sender: Option<&str>) -> Option<i64> {
         if let Some(sender) = sender {
-            Some(
-                self.senders()
-                    .into_iter()
-                    .find(|a| a.address.eq_ignore_ascii_case(sender))?
-                    .id,
-            )
+            self.from_addresses()
+                .into_iter()
+                .find(|choice| choice.address.eq_ignore_ascii_case(sender))
+                .map(|choice| choice.account)
         } else {
             self.first_account_id()
         }
@@ -1152,6 +1266,7 @@ mod tests {
                 display_name: Some("Alias".into()),
                 signature: Some("Regards,\nAlias".into()),
                 is_default: true,
+                reply_to: None,
             })
             .unwrap();
         let model = MailModel::new(store);
@@ -1160,6 +1275,59 @@ mod tests {
             Some("Regards,\nAlias")
         );
         assert_eq!(model.signature_for(Some("other@example.com")), None);
+    }
+
+    #[test]
+    fn replies_come_from_the_address_the_mail_was_sent_to() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let gmail = store
+            .insert_account("gmail", "me@example.com", Some("Me"), 0)
+            .unwrap();
+        let work = store
+            .insert_account("imap", "work@example.com", None, 0)
+            .unwrap();
+        store
+            .add_identity(
+                gmail,
+                "shop@example.com",
+                Some("Shop"),
+                Some("help@example.com"),
+            )
+            .unwrap();
+        // An alias that is also an account is sent by that account.
+        store
+            .add_identity(gmail, "work@example.com", None, None)
+            .unwrap();
+        let model = MailModel::new(store);
+        let addresses: Vec<(i64, String)> = model
+            .from_addresses()
+            .into_iter()
+            .map(|choice| (choice.account, choice.address))
+            .collect();
+        assert_eq!(
+            addresses,
+            [
+                (gmail, "me@example.com".to_string()),
+                (gmail, "shop@example.com".into()),
+                (work, "work@example.com".into())
+            ]
+        );
+        assert_eq!(model.sender_id(Some("SHOP@example.com")), Some(gmail));
+        assert_eq!(model.sender_id(Some("work@example.com")), Some(work));
+        assert_eq!(model.sender_id(Some("nobody@example.com")), None);
+
+        let parsed = snail_core::mime::parse_raw(
+            b"From: a@example.net\r\nTo: Shop@example.com, work@example.com\r\n\
+              Cc: b@example.net\r\nSubject: Hi\r\n\r\nHello\r\n",
+        )
+        .unwrap();
+        let mut draft = model.reply_draft(Some(gmail), &parsed, true, None);
+        model.complete_sender(&mut draft);
+        assert_eq!(draft.from_addr.as_deref(), Some("shop@example.com"));
+        assert_eq!(draft.from_name.as_deref(), Some("Shop"));
+        assert_eq!(draft.reply_to.as_deref(), Some("help@example.com"));
+        assert_eq!(draft.cc.len(), 1);
+        assert_eq!(draft.cc[0].address, "b@example.net");
     }
 }
 

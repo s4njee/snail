@@ -8,7 +8,9 @@ mod delivery;
 mod drafts;
 mod episodes;
 mod feeds;
+mod filters;
 mod hygiene;
+mod identities;
 mod newsletters;
 mod notifications;
 mod offline_history;
@@ -27,6 +29,7 @@ pub use drafts::*;
 pub use episodes::Episode;
 pub use feeds::*;
 pub use hygiene::{BlockedSender, MessageHygiene};
+pub use identities::{IdentityRow, NewIdentity};
 pub use newsletters::{MailFeedSync, Newsletter};
 pub use offline_history::*;
 pub use reminders::*;
@@ -253,26 +256,6 @@ pub struct AttendeeRow {
     pub role: String,
     pub status: String,
     pub is_self: bool,
-}
-
-/// Send-as identities hang off an account (E3.4c), not the other way around.
-#[derive(Clone, Debug, PartialEq)]
-pub struct NewIdentity {
-    pub account_id: i64,
-    pub address: String,
-    pub display_name: Option<String>,
-    pub signature: Option<String>,
-    pub is_default: bool,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct IdentityRow {
-    pub id: i64,
-    pub account_id: i64,
-    pub address: String,
-    pub display_name: Option<String>,
-    pub signature: Option<String>,
-    pub is_default: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2514,53 +2497,6 @@ impl Store {
         })
     }
 
-    pub fn insert_identity(&self, identity: &NewIdentity) -> Result<i64> {
-        self.with_db(|conn| {
-            conn.execute(
-                "INSERT INTO identity (account_id, address, display_name, signature, is_default)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    identity.account_id,
-                    identity.address,
-                    identity.display_name,
-                    identity.signature,
-                    identity.is_default as i64,
-                ],
-            )?;
-            Ok(conn.last_insert_rowid())
-        })
-    }
-
-    pub fn identities(&self, account_id: i64) -> Result<Vec<IdentityRow>> {
-        self.with_db(|conn| {
-            let mut statement = conn.prepare(
-                "SELECT id, account_id, address, display_name, signature, is_default
-                 FROM identity WHERE account_id = ?1 ORDER BY is_default DESC, id",
-            )?;
-            let rows = statement.query_map([account_id], |row| {
-                Ok(IdentityRow {
-                    id: row.get(0)?,
-                    account_id: row.get(1)?,
-                    address: row.get(2)?,
-                    display_name: row.get(3)?,
-                    signature: row.get(4)?,
-                    is_default: row.get::<_, i64>(5)? != 0,
-                })
-            })?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-        })
-    }
-
-    pub fn set_identity_signature(&self, identity_id: i64, signature: &str) -> Result<()> {
-        self.with_db(|conn| {
-            conn.execute(
-                "UPDATE identity SET signature = ?2 WHERE id = ?1",
-                params![identity_id, signature],
-            )?;
-            Ok(())
-        })
-    }
-
     /// Merge calendar-list discovery without deleting events when a subscription disappears.
     pub fn apply_calendar_discovery(
         &self,
@@ -4240,6 +4176,7 @@ mod tests {
                 display_name: Some("Me".into()),
                 signature: None,
                 is_default: false,
+                reply_to: None,
             })
             .unwrap();
         let identities = store.identities(1).unwrap();
@@ -4257,6 +4194,7 @@ mod tests {
                 display_name: None,
                 signature: None,
                 is_default: true,
+                reply_to: None,
             })
             .unwrap();
         store.delete_account(1).unwrap();
