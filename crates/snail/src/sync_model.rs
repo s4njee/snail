@@ -9,6 +9,7 @@
 //! [`SyncChanged`].
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -149,6 +150,19 @@ impl EventEmitter<ReminderNotice> for SyncHub {}
 
 pub struct OpenDayPlan(pub chrono::NaiveDate);
 impl EventEmitter<OpenDayPlan> for SyncHub {}
+
+/// A file or link from outside Snail that one of the workspaces handles.
+pub enum OpenExternal {
+    /// An `.ics` file.
+    Calendar(PathBuf),
+    /// A `webcal:` link.
+    CalendarLink(String),
+    /// A `feed:` link, as a web address.
+    Feed(String),
+    /// An OPML file.
+    FeedList(PathBuf),
+}
+impl EventEmitter<OpenExternal> for SyncHub {}
 
 pub struct OpenTimelineDay(pub chrono::NaiveDate);
 impl EventEmitter<OpenTimelineDay> for SyncHub {}
@@ -1547,6 +1561,10 @@ impl SyncHub {
 
     pub fn notify_reminder(&mut self, notice: ReminderNotice, cx: &mut Context<Self>) {
         cx.emit(notice);
+    }
+
+    pub fn open_external(&mut self, target: OpenExternal, cx: &mut Context<Self>) {
+        cx.emit(target);
     }
 
     pub fn open_timeline_day(&mut self, day: chrono::NaiveDate, cx: &mut Context<Self>) {

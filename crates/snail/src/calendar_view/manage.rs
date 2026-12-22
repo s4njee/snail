@@ -1,9 +1,11 @@
 //! Managing calendars from the sidebar (backlog-calendar C1): local calendars, subscriptions,
 //! colours and names, moving events by dropping them on a calendar, ICS import and export.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context as _;
 use chrono::Utc;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
@@ -11,8 +13,11 @@ use gpui_kit::*;
 
 use snail_ui::text::TextRole;
 
+use super::keys::date_for;
 use super::{CalendarDrag, CalendarWorkspace, calendar_color};
-use crate::calendar_model::{CalendarKind, CalendarListItem, ImportPreview, ImportTarget};
+use crate::calendar_model::{
+    CalendarKind, CalendarListItem, ExportRange, ImportPreview, ImportTarget,
+};
 use crate::style;
 
 /// How often the workspace looks for subscriptions that are due. Each subscription keeps its
@@ -63,6 +68,9 @@ pub(super) enum ManageSheet {
         calendar: CalendarListItem,
         name: Entity<InputState>,
         swatch: u8,
+        /// The days to export (C1.4); empty means no limit on that side.
+        export_from: Entity<InputState>,
+        export_to: Entity<InputState>,
         confirm_delete: bool,
         busy: bool,
         error: Option<String>,
@@ -220,9 +228,15 @@ impl CalendarWorkspace {
     }
 
     pub(super) fn open_subscribe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_subscribe_link("", window, cx);
+    }
+
+    /// The Subscribe sheet with an address filled in: a `webcal:` link another app opened. The
+    /// user still chooses to subscribe.
+    pub fn open_subscribe_link(&mut self, link: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.add_menu_open = false;
         self.sheet_subscriptions.clear();
-        let address = self.text_input("webcal:// or https:// address", "", window, cx);
+        let address = self.text_input("webcal:// or https:// address", link, window, cx);
         self.sheet = Some(ManageSheet::Subscribe {
             address,
             busy: false,
@@ -265,7 +279,11 @@ impl CalendarWorkspace {
             }
             other if other.starts_with("saved-filter:") => {
                 if let Ok(id) = other["saved-filter:".len()..].parse() {
-                    self.show_reminders(snail_core::store::ReminderList::SavedFilter(id), window, cx);
+                    self.show_reminders(
+                        snail_core::store::ReminderList::SavedFilter(id),
+                        window,
+                        cx,
+                    );
                 }
             }
             other if other.starts_with("project:") => {
@@ -386,8 +404,12 @@ impl CalendarWorkspace {
         };
         self.sheet_subscriptions.clear();
         let name = self.text_input("Calendar name", &calendar.name, window, cx);
+        let export_from = cx.new(|cx| InputState::new(window, cx).placeholder("First day"));
+        let export_to = cx.new(|cx| InputState::new(window, cx).placeholder("Last day"));
         self.sheet = Some(ManageSheet::Edit {
             swatch: calendar.swatch,
+            export_from,
+            export_to,
             calendar,
             name,
             confirm_delete: false,
@@ -408,8 +430,42 @@ impl CalendarWorkspace {
             cx.notify();
             return;
         };
+        self.open_import_file(path, cx);
+    }
+
+    /// Preview a calendar file the user opened from the file manager (C1.4).
+    pub fn open_import_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.preview_import(move |model| model.read_import(&path), cx);
+    }
+
+    /// Preview a calendar attached to a message (C1.4).
+    pub fn open_import_attachment(
+        &mut self,
+        name: String,
+        raw: Arc<Vec<u8>>,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.preview_import(
+            move |model| {
+                let bytes = snail_core::mime::attachment_bytes(&raw, index)
+                    .context("That attachment is unavailable.")?;
+                model.read_import_bytes(Path::new(&name), &bytes)
+            },
+            cx,
+        );
+    }
+
+    fn preview_import(
+        &mut self,
+        read: impl FnOnce(crate::calendar_model::CalendarModel) -> anyhow::Result<ImportPreview>
+        + Send
+        + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_sheet(cx);
         self.run_then_reload(
-            move |model| model.read_import(&path),
+            read,
             |this, preview, cx| {
                 let target = this.load.as_ref().and_then(|load| {
                     // Import into a calendar of the same name if there is one.
@@ -432,6 +488,16 @@ impl CalendarWorkspace {
     }
 
     pub(super) fn export_calendar(&mut self, calendar: &CalendarListItem, cx: &mut Context<Self>) {
+        let range = match self.export_range(cx) {
+            Ok(range) => range,
+            Err(message) => {
+                if let Some(sheet) = &mut self.sheet {
+                    sheet.set_error(message);
+                }
+                cx.notify();
+                return;
+            }
+        };
         let Some(path) = rfd::FileDialog::new()
             .set_title("Export calendar")
             .set_file_name(format!("{}.ics", calendar.name))
@@ -443,7 +509,7 @@ impl CalendarWorkspace {
         let id = calendar.id;
         let name = calendar.name.clone();
         self.run_then_reload(
-            move |model| model.export_calendar(id, &path),
+            move |model| model.export_calendar(id, range.as_ref(), &path),
             move |this, count, cx| {
                 this.notice = Some(format!(
                     "Exported {count} event{} from {name}.",
@@ -453,6 +519,41 @@ impl CalendarWorkspace {
             },
             cx,
         );
+    }
+
+    /// The days typed in the open calendar sheet, or `None` to export everything.
+    fn export_range(&self, cx: &App) -> Result<Option<ExportRange>, String> {
+        let Some(ManageSheet::Edit {
+            export_from,
+            export_to,
+            ..
+        }) = &self.sheet
+        else {
+            return Ok(None);
+        };
+        let day = |input: &Entity<InputState>| {
+            let text = input.read(cx).value().trim().to_string();
+            if text.is_empty() {
+                return Ok(None);
+            }
+            date_for(&text, self.today)
+                .map(Some)
+                .ok_or_else(|| format!("“{text}” isn't a day Snail understands."))
+        };
+        let (from, to) = (day(export_from)?, day(export_to)?);
+        if from.is_none() && to.is_none() {
+            return Ok(None);
+        }
+        if let (Some(from), Some(to)) = (from, to)
+            && to < from
+        {
+            return Err("The last day is before the first.".into());
+        }
+        Ok(Some(ExportRange {
+            from,
+            to,
+            timezone: self.local_timezone.clone(),
+        }))
     }
 
     /// Every calendar and reminder into a folder the user picks (C1.8).
@@ -971,12 +1072,21 @@ impl CalendarWorkspace {
                     calendar,
                     name,
                     swatch,
+                    export_from,
+                    export_to,
                     confirm_delete,
                     busy,
                     error,
                 } => (
                     "Calendar",
-                    self.edit_body(calendar, name, *swatch, *confirm_delete, cx),
+                    self.edit_body(
+                        calendar,
+                        name,
+                        *swatch,
+                        (export_from, export_to),
+                        *confirm_delete,
+                        cx,
+                    ),
                     "Done",
                     *busy,
                     error.clone(),
@@ -1059,6 +1169,7 @@ impl CalendarWorkspace {
         calendar: &CalendarListItem,
         name: &Entity<InputState>,
         swatch: u8,
+        (export_from, export_to): (&Entity<InputState>, &Entity<InputState>),
         confirm_delete: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1089,6 +1200,27 @@ impl CalendarWorkspace {
             .child(self.field(Input::new(name).into_any_element(), cx))
             .child(self.swatch_picker(swatch, cx))
             .child(style::text(where_text, TextRole::SettingsRowHelper, cx))
+            .child(style::text(
+                "Export only these days, such as 2026-01-01 or 25 dec. Leave empty for \
+                 everything. A repeating event is exported whole.",
+                TextRole::SettingsRowHelper,
+                cx,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(self.field(Input::new(export_from).into_any_element(), cx)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(self.field(Input::new(export_to).into_any_element(), cx)),
+                    ),
+            )
             .child(
                 div()
                     .flex()

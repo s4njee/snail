@@ -47,6 +47,22 @@ pub fn normalize_input(input: &str) -> Option<String> {
         .then(|| url.to_string())
 }
 
+/// The address in a `feed:` or `feeds:` link that another app asked Snail to open (R2.6).
+pub fn subscribe_link(link: &str) -> Option<String> {
+    let (scheme, _) = link.split_once(':')?;
+    if !["feed", "feeds"]
+        .iter()
+        .any(|known| scheme.eq_ignore_ascii_case(known))
+    {
+        return None;
+    }
+    normalize_input(&format!(
+        "{}{}",
+        scheme.to_ascii_lowercase(),
+        &link[scheme.len()..]
+    ))
+}
+
 /// The feed URL for well-known sites, from the address alone (R2.2). `None` when the site is
 /// not one of them, or when its feed can only be found from the page (a YouTube `@handle`).
 pub fn site_feed(url: &str) -> Option<String> {
@@ -76,6 +92,7 @@ pub fn site_feed(url: &str) -> Option<String> {
         ("github.com", [owner, repo, "commits", ..]) => {
             Some(format!("https://github.com/{owner}/{repo}/commits.atom"))
         }
+        ("bsky.app", ["profile", name, ..]) => Some(format!("https://bsky.app/profile/{name}/rss")),
         // Mastodon (and compatible) profiles: https://host/@name has a feed at /@name.rss.
         (host, [profile])
             if !host.ends_with("youtube.com")
@@ -231,6 +248,25 @@ mod tests {
     }
 
     #[test]
+    fn subscribe_links_carry_only_web_addresses() {
+        assert_eq!(
+            subscribe_link("FEED://example.com/rss").as_deref(),
+            Some("https://example.com/rss")
+        );
+        assert_eq!(
+            subscribe_link("feed:https://example.com/rss").as_deref(),
+            Some("https://example.com/rss")
+        );
+        assert_eq!(
+            subscribe_link("feeds://example.com/rss").as_deref(),
+            Some("https://example.com/rss")
+        );
+        assert_eq!(subscribe_link("https://example.com/rss"), None);
+        assert_eq!(subscribe_link("feed:file:///etc/passwd"), None);
+        assert_eq!(subscribe_link("feed://localhost/rss"), None);
+    }
+
+    #[test]
     fn well_known_sites_map_to_their_feeds() {
         assert_eq!(
             site_feed("https://www.youtube.com/channel/UC123").as_deref(),
@@ -252,6 +288,16 @@ mod tests {
             site_feed("https://mastodon.social/@Gargron").as_deref(),
             Some("https://mastodon.social/@Gargron.rss")
         );
+        for page in [
+            "https://bsky.app/profile/alice.bsky.social",
+            "https://bsky.app/profile/alice.bsky.social/post/3k",
+            "https://bsky.app/profile/alice.bsky.social/rss",
+        ] {
+            assert_eq!(
+                site_feed(page).as_deref(),
+                Some("https://bsky.app/profile/alice.bsky.social/rss")
+            );
+        }
         // A YouTube handle's channel id is only on its page: discovery reads it from there.
         assert_eq!(site_feed("https://www.youtube.com/@handle"), None);
         assert_eq!(site_feed("https://example.com/blog"), None);

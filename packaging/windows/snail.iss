@@ -2,6 +2,9 @@
 #define AppName "Snail"
 #define AppProg "Snail.Mailto"
 #define MessageProg "Snail.Message"
+#define SubscribeProg "Snail.Subscribe"
+#define CalendarProg "Snail.Calendar"
+#define FeedsProg "Snail.Feeds"
 
 [Setup]
 AppId={{D1FBF277-11BE-4C18-BC83-C01A13237392}
@@ -47,6 +50,24 @@ Root: HKCU; Subkey: "Software\Classes\{#MessageProg}"; ValueType: string; ValueD
 Root: HKCU; Subkey: "Software\Classes\{#MessageProg}\DefaultIcon"; ValueType: string; ValueData: "{app}\snail.exe,0"
 Root: HKCU; Subkey: "Software\Classes\{#MessageProg}\shell\open\command"; ValueType: string; ValueData: """{app}\snail.exe"" ""%1"""
 Root: HKCU; Subkey: "Software\Classes\.eml\OpenWithProgids"; ValueType: string; ValueName: "{#MessageProg}"; ValueData: ""; Flags: uninsdeletevalue
+
+Root: HKCU; Subkey: "Software\Snail\Capabilities\URLAssociations"; ValueType: string; ValueName: "webcal"; ValueData: "{#SubscribeProg}"
+Root: HKCU; Subkey: "Software\Snail\Capabilities\URLAssociations"; ValueType: string; ValueName: "feed"; ValueData: "{#SubscribeProg}"
+Root: HKCU; Subkey: "Software\Snail\Capabilities\URLAssociations"; ValueType: string; ValueName: "feeds"; ValueData: "{#SubscribeProg}"
+Root: HKCU; Subkey: "Software\Snail\Capabilities\FileAssociations"; ValueType: string; ValueName: ".ics"; ValueData: "{#CalendarProg}"
+Root: HKCU; Subkey: "Software\Classes\.ics\OpenWithProgids"; ValueType: string; ValueName: "{#CalendarProg}"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Snail\Capabilities\FileAssociations"; ValueType: string; ValueName: ".opml"; ValueData: "{#FeedsProg}"
+Root: HKCU; Subkey: "Software\Classes\.opml\OpenWithProgids"; ValueType: string; ValueName: "{#FeedsProg}"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\{#SubscribeProg}"; ValueType: string; ValueData: "URL:Snail Subscribe Link"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\{#SubscribeProg}"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\{#SubscribeProg}\DefaultIcon"; ValueType: string; ValueData: "{app}\snail.exe,0"
+Root: HKCU; Subkey: "Software\Classes\{#SubscribeProg}\shell\open\command"; ValueType: string; ValueData: """{app}\snail.exe"" ""%1"""
+Root: HKCU; Subkey: "Software\Classes\{#CalendarProg}"; ValueType: string; ValueData: "Calendar file"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\{#CalendarProg}\DefaultIcon"; ValueType: string; ValueData: "{app}\snail.exe,0"
+Root: HKCU; Subkey: "Software\Classes\{#CalendarProg}\shell\open\command"; ValueType: string; ValueData: """{app}\snail.exe"" ""%1"""
+Root: HKCU; Subkey: "Software\Classes\{#FeedsProg}"; ValueType: string; ValueData: "Feed subscriptions"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\{#FeedsProg}\DefaultIcon"; ValueType: string; ValueData: "{app}\snail.exe,0"
+Root: HKCU; Subkey: "Software\Classes\{#FeedsProg}\shell\open\command"; ValueType: string; ValueData: """{app}\snail.exe"" ""%1"""
 
 Root: HKCU; Subkey: "Software\Classes\snail-mail"; ValueType: string; ValueData: "URL:Snail Search Result"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\snail-mail"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""

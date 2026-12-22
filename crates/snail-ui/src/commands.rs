@@ -65,6 +65,8 @@ pub enum CommandId {
     FeedsFullArticle,
     FeedsRefresh,
     FeedsMarkAllRead,
+    FeedsMarkAboveRead,
+    FeedsMarkBelowRead,
     FeedsAddFeed,
     /// backlog-calendar C3.3: quick add from anywhere, and `Q` in Calendar.
     QuickAddReminder,
@@ -1073,6 +1075,26 @@ pub const COMMANDS: &[Command] = &[
         "feeds.mark_all_read",
         "Mark all as read",
         "shift-a",
+        None,
+        Feeds,
+        Block,
+        FeedsEnabled
+    ),
+    command!(
+        FeedsMarkAboveRead,
+        "feeds.mark_above_read",
+        "Mark articles above as read",
+        "shift-k",
+        None,
+        Feeds,
+        Block,
+        FeedsEnabled
+    ),
+    command!(
+        FeedsMarkBelowRead,
+        "feeds.mark_below_read",
+        "Mark articles below as read",
+        "shift-j",
         None,
         Feeds,
         Block,

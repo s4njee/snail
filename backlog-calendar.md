@@ -155,15 +155,16 @@ Calendar.
       local and subscribed calendars take the new name, provider calendars keep it as a local
       display override (`calendar.display_name`, `calendar.swatch`, migration v15). Not done:
       writing the name or colour back to Google or iCloud, and creating calendars on Google.)*
-- [ ] **C1.4 — Import and export ICS.** Import a `.ics` file (or several events from one) into
+- [x] **C1.4 — Import and export ICS.** Import a `.ics` file (or several events from one) into
       a chosen calendar, with a preview and duplicate detection by `UID`. Export a calendar or a
       date range to `.ics`. Opening a `.ics` from the file manager or a mail attachment offers
       the same import.
-      *(Partly done. Import from the sidebar's + menu: preview (event count, unreadable
+      *(Done. Import from the sidebar's + menu: preview (event count, unreadable
       events), pick a calendar or a new one named after the file, duplicates skipped by `UID`;
-      moved occurrences keep their series. Export a whole calendar from its sheet. Round trip
-      tested. Not done: exporting a date range, and opening an `.ics` from the file manager or
-      a mail attachment.)*
+      moved occurrences keep their series. Export a calendar, or a range of days, from its
+      sheet; a series with an occurrence in the range is exported whole. Opening an `.ics` from
+      the file manager or a mail attachment shows the same preview. Importing into a provider
+      calendar leaves out the guests, or the server would email them all an invitation.)*
 - [x] **C1.5 — Subscribe to a calendar URL.** `webcal://` and `https://` ICS feeds (public
       holidays, sports fixtures, school terms, a shared team calendar), read-only, refreshed on
       the feed's own `REFRESH-INTERVAL` or daily, with the same polite fetching as Feeds (ETag,

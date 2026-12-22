@@ -375,6 +375,8 @@ pub struct Shell {
     reading_id: Option<i64>,
     reading_selection: String,
     reading_reply_marked: bool,
+    /// What *Save all* did, shown beside the attachment count.
+    attachments_status: Option<String>,
     /// Set when the user clicks "Load images" for the current message (E6.2), independent of the
     /// global switch and the per-sender allowance.
     forced_message: Option<i64>,
@@ -397,6 +399,7 @@ pub struct Shell {
     _day_plan_notice_sub: Subscription,
     _timeline_notice_sub: Subscription,
     _glance_sub: Option<Subscription>,
+    _external_sub: Subscription,
     _badge_prefs_sub: Subscription,
     _show_mail_sub: Subscription,
     _feed_note_sub: Subscription,
@@ -604,6 +607,13 @@ impl Shell {
                     calendar.go_to_date(snail_ui::calendar::CivilDate::from_naive(notice.0), cx);
                 });
                 cx.notify();
+            },
+        );
+        let external_sub = cx.subscribe_in(
+            &sync,
+            window,
+            |this, _, target: &crate::sync_model::OpenExternal, window, cx| {
+                this.open_external(target, window, cx);
             },
         );
         let glance_sub = crate::reminder_model::ReminderHub::global(cx).map(|hub| {
@@ -842,6 +852,7 @@ impl Shell {
             reading_id: None,
             reading_selection: String::new(),
             reading_reply_marked: false,
+            attachments_status: None,
             forced_message: None,
             html_width: None,
             html_relayout: None,
@@ -855,6 +866,7 @@ impl Shell {
             _day_plan_notice_sub: day_plan_notice_sub,
             _timeline_notice_sub: timeline_notice_sub,
             _glance_sub: glance_sub,
+            _external_sub: external_sub,
             _badge_prefs_sub: badge_prefs_sub,
             _show_mail_sub: show_mail_sub,
             _feed_note_sub: feed_note_sub,
@@ -1757,6 +1769,8 @@ impl Shell {
             | CommandId::FeedsScrollOrNextUnread
             | CommandId::FeedsRefresh
             | CommandId::FeedsMarkAllRead
+            | CommandId::FeedsMarkAboveRead
+            | CommandId::FeedsMarkBelowRead
             | CommandId::FeedsAddFeed => {
                 if !settings::feeds_enabled(cx) {
                     return false;
@@ -1784,6 +1798,7 @@ impl Shell {
         self.sender_card_open = false;
         self.sender_card_busy = false;
         self.sender_card_status = None;
+        self.attachments_status = None;
         self.link_status.update(cx, |status, cx| status.clear(cx));
         self.reading_selection.clear();
         self.generation = self.generation.wrapping_add(1);
@@ -2473,9 +2488,22 @@ impl Shell {
     /// Decode only the requested MIME part, persist it in a scoped temporary directory, then ask
     /// the OS to open it with the user's default application (E5.7).
     fn open_attachment(&mut self, index: usize, filename: String, cx: &mut Context<Self>) {
-        let Some(raw) = self.reading.as_ref().map(|reading| reading.raw.clone()) else {
+        let Some(reading) = &self.reading else {
             return;
         };
+        let raw = reading.raw.clone();
+        if reading
+            .attachments
+            .get(index)
+            .is_some_and(crate::message_actions::is_calendar)
+        {
+            self.workspace = WorkspaceMode::Calendar;
+            self.calendar.update(cx, |calendar, cx| {
+                calendar.open_import_attachment(filename, raw, index, cx)
+            });
+            cx.notify();
+            return;
+        }
         let safe = safe_attachment_name(&filename);
         let task = cx.background_executor().spawn(async move {
             let bytes = snail_core::mime::attachment_bytes(raw.as_slice(), index)
@@ -2518,6 +2546,119 @@ impl Shell {
                 }
             })
             .detach();
+    }
+
+    /// Save every attachment into one folder (S5.4), leaving files already there alone.
+    fn save_all_attachments(&mut self, cx: &mut Context<Self>) {
+        let Some(reading) = &self.reading else {
+            return;
+        };
+        let raw = reading.raw.clone();
+        let names: Vec<String> = reading
+            .attachments
+            .iter()
+            .enumerate()
+            .map(|(index, attachment)| attachment_name(index, attachment))
+            .collect();
+        let mut dialog = rfd::FileDialog::new().set_title("Save all attachments");
+        if let Some(downloads) = dirs::download_dir() {
+            dialog = dialog.set_directory(downloads);
+        }
+        let Some(folder) = dialog.pick_folder() else {
+            return;
+        };
+        let generation = self.generation;
+        let task = cx
+            .background_executor()
+            .spawn(async move { crate::message_actions::save_attachments(&raw, &names, &folder) });
+        cx.spawn(async move |this, cx| {
+            let status = match task.await {
+                Ok(count) => format!("Saved {count} files"),
+                Err(error) => {
+                    log::warn!("could not save all attachments: {error:#}");
+                    format!("Couldn't save them all: {error}")
+                }
+            };
+            this.update(cx, |this, cx| {
+                // Another message may be open by now.
+                if this.generation == generation {
+                    this.attachments_status = Some(status);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// A calendar or feed that was opened from outside Snail (C1.4, R2.6).
+    fn open_external(
+        &mut self,
+        target: &crate::sync_model::OpenExternal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::sync_model::OpenExternal;
+        match target {
+            OpenExternal::Calendar(path) => {
+                self.workspace = WorkspaceMode::Calendar;
+                let path = path.clone();
+                self.calendar
+                    .update(cx, |calendar, cx| calendar.open_import_file(path, cx));
+            }
+            OpenExternal::CalendarLink(link) => {
+                self.workspace = WorkspaceMode::Calendar;
+                self.calendar.update(cx, |calendar, cx| {
+                    calendar.open_subscribe_link(link, window, cx)
+                });
+            }
+            OpenExternal::Feed(_) | OpenExternal::FeedList(_) if !settings::feeds_enabled(cx) => {
+                crate::local_message::show_error(
+                    "Feeds is turned off. Turn on Show Feeds in Settings → Feeds, then open this \
+                     again."
+                        .into(),
+                    cx,
+                );
+            }
+            OpenExternal::Feed(url) => {
+                self.workspace = WorkspaceMode::Feeds;
+                self.feeds.update(cx, |feeds, cx| {
+                    feeds.activate(window, cx);
+                    feeds.open_add_address(url, window, cx);
+                });
+            }
+            OpenExternal::FeedList(path) => {
+                let path = path.clone();
+                // Only the name: Linux's fallback dialog is narrow and does not wrap.
+                let detail = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                let answer = window.prompt(
+                    PromptLevel::Info,
+                    "Import these subscriptions?",
+                    Some(&detail),
+                    &[PromptButton::ok("Import"), PromptButton::cancel("Cancel")],
+                    cx,
+                );
+                cx.spawn_in(window, async move |this, cx| {
+                    if answer.await.ok() != Some(0) {
+                        return;
+                    }
+                    this.update_in(cx, |this, window, cx| {
+                        this.workspace = WorkspaceMode::Feeds;
+                        this.feeds.update(cx, |feeds, cx| {
+                            feeds.import_opml_file(path, window, cx);
+                        });
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+        }
+        cx.notify();
     }
 
     fn palette_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -4919,7 +5060,11 @@ impl Shell {
                 }))
                 // An svg is painted with its own text colour, not the parent's.
                 .child(icon(Icon::Plus).text_color(style::color(palette.colors.accent)))
-                .child(style::text("New message", TextRole::SidebarItemSelected, cx))
+                .child(style::text(
+                    "New message",
+                    TextRole::SidebarItemSelected,
+                    cx,
+                ))
                 .child(div().flex_1())
                 .child(style::text(shortcut, TextRole::Kbd, cx)),
         )
@@ -5698,10 +5843,7 @@ impl Shell {
         attachment: &snail_core::mime::Attachment,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let filename = attachment
-            .filename
-            .clone()
-            .unwrap_or_else(|| format!("attachment-{}", index + 1));
+        let filename = attachment_name(index, attachment);
         let open_name = filename.clone();
         let drag = everyday::AttachmentDrag {
             raw: self.reading.as_ref().map(|reading| reading.raw.clone()),
@@ -6195,19 +6337,47 @@ impl Shell {
                                         .flex()
                                         .flex_col()
                                         .gap_2()
-                                        .child(style::text(
-                                            format!(
-                                                "{} attachment{}",
-                                                reading.attachments.len(),
-                                                if reading.attachments.len() == 1 {
-                                                    ""
-                                                } else {
-                                                    "s"
-                                                }
-                                            ),
-                                            TextRole::ReadingMeta,
-                                            cx,
-                                        ))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_3()
+                                                .child(style::text(
+                                                    format!(
+                                                        "{} attachment{}",
+                                                        reading.attachments.len(),
+                                                        if reading.attachments.len() == 1 {
+                                                            ""
+                                                        } else {
+                                                            "s"
+                                                        }
+                                                    ),
+                                                    TextRole::ReadingMeta,
+                                                    cx,
+                                                ))
+                                                .when(reading.attachments.len() > 1, |this| {
+                                                    this.child(
+                                                        crate::message_actions::button(
+                                                            "save-all-attachments",
+                                                            "Save all…",
+                                                            cx,
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.save_all_attachments(cx)
+                                                        })),
+                                                    )
+                                                })
+                                                .when_some(
+                                                    self.attachments_status.clone(),
+                                                    |this, status| {
+                                                        this.child(style::text(
+                                                            status,
+                                                            TextRole::ReadingMeta,
+                                                            cx,
+                                                        ))
+                                                    },
+                                                ),
+                                        )
                                         .child(div().flex().flex_wrap().gap_2().children(
                                             reading.attachments.iter().enumerate().map(
                                                 |(index, attachment)| {
@@ -6588,6 +6758,13 @@ fn human_bytes(bytes: usize) -> String {
     }
 }
 
+fn attachment_name(index: usize, attachment: &snail_core::mime::Attachment) -> String {
+    attachment
+        .filename
+        .clone()
+        .unwrap_or_else(|| format!("attachment-{}", index + 1))
+}
+
 pub(crate) fn safe_attachment_name(name: &str) -> String {
     let basename = std::path::Path::new(name)
         .file_name()
@@ -6858,15 +7035,13 @@ impl Render for Shell {
                     .child(self.settings_workspace.clone()),
                 WorkspaceMode::Mail => match onboarding {
                     Some(onboarding) => div().flex().flex_1().min_h_0().child(onboarding),
-                    None if compact_mail && self.reading.is_some() => div()
-                        .flex()
-                        .flex_1()
-                        .min_h_0()
-                        .child(
+                    None if compact_mail && self.reading.is_some() => {
+                        div().flex().flex_1().min_h_0().child(
                             style::content_panel(palette)
                                 .flex()
                                 .child(self.reading_pane(palette, cx)),
-                        ),
+                        )
+                    }
                     None if compact_mail => div()
                         .flex()
                         .flex_1()

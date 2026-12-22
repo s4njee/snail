@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, ensure};
 
 use snail_core::store::Store;
 use snail_services::feeds::{self as service, Fetcher};
@@ -309,6 +309,23 @@ impl FeedsModel {
         if let Err(error) = self.store.set_feed_settings(id, settings) {
             log::warn!("feeds: could not save settings for {id}: {error}");
         }
+    }
+
+    /// Move a subscription to the feed at the address the user typed (R2.5), after checking there
+    /// is one, and fetch it.
+    pub fn change_address(&self, id: i64, input: &str) -> Result<()> {
+        let mut found = self.discover(input)?;
+        ensure!(
+            found.len() == 1,
+            "That page has several feeds. Paste the address of the one you want."
+        );
+        let url = found.remove(0).url;
+        ensure!(
+            self.store.set_feed_url(id, &url)?,
+            "You already follow the feed at that address."
+        );
+        service::refresh_one(&self.store, self.fetcher()?, id, now_epoch());
+        Ok(())
     }
 
     /// Whether a feed's site is known to keep its articles behind a paywall (R5.4).

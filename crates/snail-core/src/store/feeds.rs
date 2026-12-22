@@ -625,6 +625,32 @@ impl Store {
         })
     }
 
+    /// Point a subscription at another address (R2.5), keeping its articles, name and settings.
+    /// What the old address said about caching, errors and its schedule no longer applies.
+    /// Returns `false`, changing nothing, when another subscription already has that address.
+    pub fn set_feed_url(&self, id: i64, url: &str) -> Result<bool> {
+        self.transaction(|tx| {
+            let taken: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM feed WHERE url = ?1 AND id != ?2",
+                    params![url, id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if taken.is_some() {
+                return Ok(false);
+            }
+            tx.execute(
+                "UPDATE feed SET url = ?2, etag = NULL, last_modified = NULL, body_hash = NULL,
+                     hints_json = NULL, icon_url = NULL, next_fetch_at = 0, error_count = 0,
+                     unchanged_streak = 0, last_error = NULL, http_status = NULL, dead = 0
+                 WHERE id = ?1 AND url != ?2 AND mail_list IS NULL",
+                params![id, url],
+            )?;
+            Ok(true)
+        })
+    }
+
     /// Move a feed into a folder, or out of every folder.
     pub fn set_feed_folder(&self, id: i64, folder_id: Option<i64>) -> Result<()> {
         self.with_db(|conn| {
@@ -1960,5 +1986,50 @@ mod tests {
         settings.notify = false;
         store.set_feed_settings(feed, &settings).unwrap();
         assert!(store.feed_items_to_notify(NOW, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn changing_the_address_keeps_articles_and_starts_fetching_afresh() {
+        let store = store();
+        let add = |url: &str| {
+            let feed = NewFeed {
+                url: url.into(),
+                ..Default::default()
+            };
+            store.insert_feed(&feed, NOW).unwrap().0
+        };
+        let id = add("https://old.example/rss");
+        add("https://taken.example/rss");
+        let article = NewFeedItem {
+            key: "1".into(),
+            title: Some("Kept".into()),
+            ..Default::default()
+        };
+        store.apply_feed_items(id, &[article], NOW).unwrap();
+        let fetched = FetchRecord {
+            now: NOW,
+            etag: Some("abc".into()),
+            state: FetchState {
+                next_fetch_at: NOW + 9000,
+                dead: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        store.record_feed_fetch(id, &fetched).unwrap();
+
+        assert!(!store.set_feed_url(id, "https://taken.example/rss").unwrap());
+        assert_eq!(
+            store.feed(id).unwrap().unwrap().url,
+            "https://old.example/rss"
+        );
+        assert!(store.set_feed_url(id, "https://new.example/rss").unwrap());
+        let due = store.due_feed(id).unwrap().unwrap();
+        assert_eq!(due.url, "https://new.example/rss");
+        assert_eq!(due.etag, None);
+        assert!(!due.state.dead);
+        assert_eq!(due.state.next_fetch_at, 0);
+        let query = FeedItemQuery::new(FeedScope::Feed(id));
+        assert_eq!(store.feed_items(&query, 10).unwrap().len(), 1);
     }
 }

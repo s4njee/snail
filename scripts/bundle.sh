@@ -143,6 +143,11 @@ cat > "$APP/Contents/Info.plist" <<PLIST
         <key>CFBundleURLName</key><string>dev.snail.app.search</string>
         <key>CFBundleTypeRole</key><string>Viewer</string>
         <key>CFBundleURLSchemes</key><array><string>snail-mail</string></array>
+    </dict><dict>
+        <key>CFBundleURLName</key><string>dev.snail.app.subscribe</string>
+        <key>CFBundleTypeRole</key><string>Viewer</string>
+        <key>CFBundleURLSchemes</key>
+        <array><string>feed</string><string>feeds</string><string>webcal</string></array>
     </dict></array>
     <key>CFBundleDocumentTypes</key>
     <array><dict>
@@ -151,6 +156,17 @@ cat > "$APP/Contents/Info.plist" <<PLIST
         <key>LSHandlerRank</key><string>Alternate</string>
         <key>LSItemContentTypes</key><array><string>public.email-message</string></array>
         <key>CFBundleTypeExtensions</key><array><string>eml</string></array>
+    </dict><dict>
+        <key>CFBundleTypeName</key><string>Calendar file</string>
+        <key>CFBundleTypeRole</key><string>Viewer</string>
+        <key>LSHandlerRank</key><string>Alternate</string>
+        <key>LSItemContentTypes</key><array><string>com.apple.ical.ics</string></array>
+        <key>CFBundleTypeExtensions</key><array><string>ics</string></array>
+    </dict><dict>
+        <key>CFBundleTypeName</key><string>Feed subscriptions</string>
+        <key>CFBundleTypeRole</key><string>Viewer</string>
+        <key>LSHandlerRank</key><string>Alternate</string>
+        <key>CFBundleTypeExtensions</key><array><string>opml</string></array>
     </dict></array>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.productivity</string>
