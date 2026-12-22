@@ -227,7 +227,7 @@ and a way out.
 
 - [x] **S5.1 — Escape hatch (P0).** *Open in browser* for the current message: write the
       sanitised HTML to a temporary file with remote content still blocked unless the user has
-      allowed that sender. Feeds already has this command; mail does not.
+      allowed that sender. *(It was already there: the reader's Open in browser button.)*
 - [ ] **S5.2 — Measure fidelity (P0).** Run the renderer over a corpus of real mail (whatever the
       owner's store has downloaded of an account `BENCH.md` puts at about 670,000 messages) and
       report how many messages use each unsupported feature and how many of those degrade
@@ -254,7 +254,7 @@ and a way out.
       S8.2.
 - [ ] **S6.4 — Filter import.** Read `msgFilterRules.dat` into S7.1's rules, and list what could
       not be translated.
-- [ ] **S6.5 — Calendar import (C1.4).** `.ics` import and export.
+- [x] **S6.5 — Calendar import (C1.4).** `.ics` import and export.
 - [ ] **S6.6 — "Coming from Thunderbird" guide.** One page mapping concepts (tags, Local Folders,
       unified folders, quick filter, saved searches, the shortcuts that differ) and stating
       plainly what Snail does not do.
