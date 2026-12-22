@@ -172,6 +172,7 @@ struct AddSheet {
 struct SettingsSheet {
     feed: FeedRow,
     title: Entity<InputState>,
+    address: Entity<InputState>,
     new_folder: Entity<InputState>,
     folder_id: Option<i64>,
     refresh_minutes: Option<u32>,
@@ -186,6 +187,40 @@ struct SettingsSheet {
     paywalled: bool,
     mute_input: Entity<InputState>,
     confirm_unsubscribe: bool,
+}
+
+/// Which side of the current article to mark read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    Above,
+    Below,
+}
+
+/// The unread articles on one side of `items[cursor]`. `all` is the whole source in the same
+/// order, when the list shows only its start: what comes after the list's last article is below.
+fn unread_beside(
+    items: &[FeedItemRow],
+    cursor: usize,
+    side: Side,
+    all: Option<&[FeedItemRow]>,
+) -> Vec<i64> {
+    let listed = match side {
+        Side::Above => &items[..cursor],
+        Side::Below => &items[cursor + 1..],
+    };
+    let last = items.last().map(|item| item.id);
+    let beyond = all
+        .and_then(|all| {
+            let at = all.iter().position(|item| Some(item.id) == last)?;
+            Some(&all[at + 1..])
+        })
+        .unwrap_or_default();
+    listed
+        .iter()
+        .chain(beyond)
+        .filter(|item| !item.read)
+        .map(|item| item.id)
+        .collect()
 }
 
 struct FolderSheet {
@@ -1181,6 +1216,56 @@ impl FeedsWorkspace {
         cx.notify();
     }
 
+    /// Mark what is listed above or below the current article as read (R4.4). The article itself
+    /// keeps its state.
+    fn mark_beside_read(&mut self, side: Side, cx: &mut Context<Self>) {
+        self.mark_menu = false;
+        let Some(cursor) = self.cursor_index() else {
+            self.status = Some("Pick an article first".into());
+            cx.notify();
+            return;
+        };
+        let items = self.items.clone();
+        // The list holds a limited number of articles; the rest of a long source is below it.
+        let rest =
+            (side == Side::Below && items.len() >= LIST_LIMIT as usize).then(|| self.query());
+        let model = self.model.clone();
+        let task = cx.background_executor().spawn(async move {
+            let all = rest.map(|query| model.items(&query, u32::MAX));
+            let ids = unread_beside(&items, cursor, side, all.as_deref());
+            model.set_read(&ids, true);
+            ids
+        });
+        cx.spawn(async move |this, cx| {
+            let ids = task.await;
+            this.update(cx, |this, cx| {
+                let place = match side {
+                    Side::Above => "above",
+                    Side::Below => "below",
+                };
+                if ids.is_empty() {
+                    this.status = Some(format!("Nothing unread {place}"));
+                } else {
+                    let noun = if ids.len() == 1 {
+                        "article"
+                    } else {
+                        "articles"
+                    };
+                    this.undo = Some(UndoBar {
+                        label: format!("Marked {} {noun} {place} as read", ids.len()),
+                        ids,
+                        at: Instant::now(),
+                    });
+                }
+                this.reload(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn undo_mark_all(&mut self, cx: &mut Context<Self>) {
         let Some(undo) = self.undo.take() else { return };
         let model = self.model.clone();
@@ -1214,6 +1299,8 @@ impl FeedsWorkspace {
             CommandId::FeedsFullArticle => self.load_full_article(cx),
             CommandId::FeedsRefresh => self.refresh_now(cx),
             CommandId::FeedsMarkAllRead => self.mark_all_read(None, cx),
+            CommandId::FeedsMarkAboveRead => self.mark_beside_read(Side::Above, cx),
+            CommandId::FeedsMarkBelowRead => self.mark_beside_read(Side::Below, cx),
             CommandId::FeedsAddFeed => self.open_add(window, cx),
             CommandId::FocusSearch => {
                 self.search_input
@@ -1256,8 +1343,16 @@ impl FeedsWorkspace {
     // ----- add feed (R2.1, R2.8) -----------------------------------------------------------
 
     pub fn open_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_add_address("", window, cx);
+    }
+
+    /// The Add Feed sheet with an address filled in: a `feed:` link another app opened (R2.6).
+    /// The user still chooses to subscribe.
+    pub fn open_add_address(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Website or feed address, e.g. bbc.co.uk")
+            InputState::new(window, cx)
+                .placeholder("Website or feed address, e.g. bbc.co.uk")
+                .default_value(url)
         });
         let sub = cx.subscribe_in(
             &input,
@@ -1373,6 +1468,11 @@ impl FeedsWorkspace {
             state.set_value(feed.title.clone(), window, cx);
             state
         });
+        let address = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Feed address")
+                .default_value(feed.url.clone())
+        });
         let new_folder = cx.new(|cx| InputState::new(window, cx).placeholder("New folder"));
         let mute_input = cx.new(|cx| InputState::new(window, cx).placeholder("A word or phrase"));
         self.settings = Some(SettingsSheet {
@@ -1389,6 +1489,7 @@ impl FeedsWorkspace {
             confirm_unsubscribe: false,
             feed,
             title,
+            address,
             new_folder,
         });
         self.load_mutes(cx);
@@ -1466,6 +1567,13 @@ impl FeedsWorkspace {
         };
         let title = sheet.title.read(cx).value().trim().to_string();
         let new_folder = sheet.new_folder.read(cx).value().trim().to_string();
+        let address = sheet.address.read(cx).value().trim().to_string();
+        let new_address =
+            (sheet.feed.mail_list.is_none() && !address.is_empty() && address != sheet.feed.url)
+                .then_some(address);
+        if new_address.is_some() {
+            self.status = Some("Checking the new address…".into());
+        }
         // An empty name, or the feed's own name left as it was, means "use the feed's name".
         let custom_title = if title.is_empty()
             || (title == sheet.feed.title && sheet.feed.custom_title.is_none())
@@ -1495,11 +1603,20 @@ impl FeedsWorkspace {
                 settings.folder_id = model.create_folder(&new_folder).ok();
             }
             model.set_settings(id, &settings);
-            archive.map(|on| model.set_mail_archive(id, on))
+            let moved = archive.map(|on| model.set_mail_archive(id, on));
+            let address = new_address.map(|address| model.change_address(id, &address));
+            (moved, address)
         });
         cx.spawn(async move |this, cx| {
-            let moved = task.await;
+            let (moved, address) = task.await;
             this.update(cx, |this, cx| {
+                match address {
+                    None => {}
+                    Some(Ok(())) => this.status = Some("Changed the feed's address".into()),
+                    Some(Err(error)) => {
+                        this.status = Some(format!("Couldn't change the address: {error}"))
+                    }
+                }
                 match moved {
                     Some(Ok(0)) | None => {}
                     Some(Ok(count)) => {
@@ -1723,7 +1840,7 @@ impl FeedsWorkspace {
         cx.notify();
     }
 
-    fn import_opml(&mut self, cx: &mut Context<Self>) {
+    fn import_opml(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.more_menu = false;
         let Some(path) = rfd::FileDialog::new()
             .set_title("Import subscriptions")
@@ -1732,13 +1849,25 @@ impl FeedsWorkspace {
         else {
             return;
         };
+        self.import_opml_file(path, window, cx);
+    }
+
+    /// Import an OPML file, then show Feeds. Importing comes first so that a list opened before
+    /// Feeds ever was replaces the default feeds (R2.7).
+    pub fn import_opml_file(
+        &mut self,
+        path: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let model = self.model.clone();
         let task = cx
             .background_executor()
             .spawn(async move { model.import_opml(&path) });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            this.update(cx, |this, cx| {
+            this.update_in(cx, |this, window, cx| {
+                this.activate(window, cx);
                 this.status = Some(match result {
                     Ok(report) => {
                         let mut text = format!("Imported {} feed(s)", report.added);
@@ -2787,6 +2916,17 @@ impl FeedsWorkspace {
                     .on_click(cx.listener(move |this, _, _, cx| this.mark_all_read(older, cx)))
                     .child(style::text(label, TextRole::SidebarItem, cx))
             };
+        let beside = |id: &'static str, label: &'static str, side: Side, cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .px_3()
+                .py_2()
+                .rounded(px(palette.radii.button))
+                .cursor_pointer()
+                .hover(|this| this.bg(style::color(palette.colors.sunken)))
+                .on_click(cx.listener(move |this, _, _, cx| this.mark_beside_read(side, cx)))
+                .child(style::text(label, TextRole::SidebarItem, cx))
+        };
         div()
             .absolute()
             .top(px(48.0))
@@ -2808,6 +2948,10 @@ impl FeedsWorkspace {
                 Some(7 * 86_400),
                 cx,
             ))
+            .when(self.cursor_index().is_some(), |this| {
+                this.child(beside("mark-above", "Above this article", Side::Above, cx))
+                    .child(beside("mark-below", "Below this article", Side::Below, cx))
+            })
             .into_any_element()
     }
 
@@ -3406,11 +3550,10 @@ impl FeedsWorkspace {
         let palette = style::palette(cx);
         let feed = &sheet.feed;
         let is_mail = feed.mail_list.is_some();
-        let mut facts = vec![if is_mail {
-            "A newsletter from your mail".to_string()
-        } else {
-            feed.url.clone()
-        }];
+        let mut facts = Vec::new();
+        if is_mail {
+            facts.push("A newsletter from your mail".to_string());
+        }
         if let Some(at) = feed.last_success_at {
             facts.push(format!("Last updated {}", ago(at)));
         }
@@ -3462,6 +3605,16 @@ impl FeedsWorkspace {
                     .child(label("Name", cx))
                     .child(div().flex_1().child(self.input_box(&sheet.title, cx))),
             )
+            .when(!is_mail, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(label("Address", cx))
+                        .child(div().flex_1().child(self.input_box(&sheet.address, cx))),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -3912,7 +4065,7 @@ impl FeedsWorkspace {
                 )))
                 .child(
                     entry("more-import", "Import OPML…")
-                        .on_click(cx.listener(|this, _, _, cx| this.import_opml(cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.import_opml(window, cx))),
                 )
                 .child(
                     entry("more-export", "Export OPML…")
@@ -4175,5 +4328,57 @@ impl Render for FeedsWorkspace {
             .when_some(more, |this, more| this.child(more))
             .when_some(undo, |this, undo| this.child(undo))
             .when_some(overlay, |this, overlay| this.child(overlay))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FeedItemRow, Side, unread_beside};
+
+    fn item(id: i64, read: bool) -> FeedItemRow {
+        FeedItemRow {
+            id,
+            feed_id: 1,
+            feed_title: "Feed".into(),
+            title: None,
+            author: None,
+            link: None,
+            published: 100 - id,
+            summary: None,
+            thumbnail_url: None,
+            read,
+            starred: false,
+            updated_after_read: false,
+            has_enclosures: false,
+        }
+    }
+
+    #[test]
+    fn marking_beside_an_article_leaves_it_and_the_other_side_alone() {
+        let list = [
+            item(1, false),
+            item(2, true),
+            item(3, false),
+            item(4, false),
+        ];
+        assert_eq!(unread_beside(&list, 2, Side::Above, None), [1]);
+        assert_eq!(unread_beside(&list, 2, Side::Below, None), [4]);
+        assert!(unread_beside(&list, 0, Side::Above, None).is_empty());
+        assert!(unread_beside(&list, 3, Side::Below, None).is_empty());
+    }
+
+    #[test]
+    fn marking_below_reaches_past_the_end_of_the_list() {
+        let list = [item(1, false), item(2, false), item(3, false)];
+        // An article that arrived since the list loaded sits above it, and is left alone.
+        let all = [
+            item(0, false),
+            item(1, false),
+            item(2, false),
+            item(3, false),
+            item(4, true),
+            item(5, false),
+        ];
+        assert_eq!(unread_beside(&list, 1, Side::Below, Some(&all)), [3, 5]);
     }
 }

@@ -29,7 +29,7 @@ use snail_ui::calendar::{CivilDate, RangePlan, RenderedInterval, render_in_zone}
 
 mod standalone;
 
-pub use standalone::{CalendarKind, ImportPreview, ImportTarget};
+pub use standalone::{CalendarKind, ExportRange, ImportPreview, ImportTarget};
 use standalone::{calendar_attendee, calendar_reminder};
 
 #[derive(Clone)]

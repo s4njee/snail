@@ -21,6 +21,10 @@ assert any('snail-mail' in kind['CFBundleURLSchemes'] for kind in meta['CFBundle
 assert 'public.email-message' in meta['CFBundleDocumentTypes'][0]['LSItemContentTypes']
 desktop=Path("packaging/linux/dev.snail.app.desktop").read_text()
 assert "MimeType=x-scheme-handler/mailto;message/rfc822;" in desktop
+for kind in ('text/calendar', 'text/x-opml', 'x-scheme-handler/feed', 'x-scheme-handler/webcal'):
+    assert kind + ';' in desktop, kind
+assert any('webcal' in kind['CFBundleURLSchemes'] for kind in meta['CFBundleURLTypes'])
+assert {'eml', 'ics', 'opml'} <= {ext for kind in meta['CFBundleDocumentTypes'] for ext in kind['CFBundleTypeExtensions']}
 assert "Exec=snail %U" in desktop
 manifest=json.loads(Path('packaging/linux/dev.snail.app.json').read_bytes())
 assert manifest['app-id']=='dev.snail.app'
@@ -28,6 +32,8 @@ assert any(source.get('path')=='snail' for source in manifest['modules'][0]['sou
 installer=Path("packaging/windows/snail.iss").read_text()
 assert 'RegisteredApplications' in installer and 'URL Protocol' in installer
 assert r'Software\Classes\snail-mail\shell\open\command' in installer
+for name in ('.ics', '.opml', 'webcal', 'feed'):
+    assert f'ValueName: "{name}"' in installer, name
 assert 'UserChoice' not in '\n'.join(line for line in installer.splitlines() if not line.startswith(';'))
 PY
 openssl genpkey -algorithm ED25519 -out "$stage/test-key.pem"

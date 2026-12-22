@@ -12,6 +12,8 @@ Double-click a message to read it in a separate window with Reply, Forward, and 
 - **Redirect** preserves the original visible headers and body and adds a fresh Resent block. It is available through an SMTP account, which can deliver to a separate set of recipients. Gmail's API doesn't expose that separate envelope. An SMTP provider can still reject a redirect under its sending policy. [RFC 5322 resent fields](https://www.rfc-editor.org/rfc/rfc5322.html#section-3.6.6)
 - **Move to Junk** and **Not Junk** use the IMAP server's Junk folder or Gmail's Spam label. Snail doesn't run its own spam classifier.
 
+When a message has several attachments, **Save all…** writes them into one folder and never replaces a file that is already there. Selecting a calendar (`.ics`) attachment previews its events so you can add them to a calendar.
+
 Drop local files into Compose to attach them. On macOS and Wayland, drag a message row or attachment out of Snail to export it through the native desktop. On X11 and Windows, use **Save .eml** or the attachment's download button for outbound copies.
 
 Open **Manage folders** in the mail sidebar to create, rename, move, or delete IMAP folders or Gmail labels. Use a complete path to move a folder or nest a label. Snail confirms server deletion and protects built-in folders. Deleting a Gmail label leaves messages in Gmail. Deleting an IMAP folder can delete its messages on the server. [Gmail label methods](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.labels)

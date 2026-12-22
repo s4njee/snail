@@ -87,7 +87,7 @@ owner's to make, and several have lead times, so they come before the work.
 4. **Signing identities.** An Apple Developer ID and a Windows code-signing certificate, both in
    the name people will see in the security prompt. *Recommended: yes; D1.1 is otherwise done.*
 5. **Message filters.** `plan.md` says no rules engine. Thunderbird users sort mail with filters
-   more than with any other feature. *Recommended: Adapt, as S7.1 describes.*
+   more than with any other feature. *Recommended: Adapt, as S7.1 describes.* **Decided 2026-12-22 (owner): yes.**
 6. **Import and local-only mail.** `plan.md` says no mbox import because "the mail is on the
    server". For Thunderbird users it often is not: Local Folders and POP accounts hold mail that
    exists nowhere else. *Recommended: Adapt, as S6.2 describes.*
@@ -225,7 +225,7 @@ Thunderbird renders mail with a browser engine, so it shows everything. Snail's 
 deliberate subset, which is a security strength and a fidelity risk. The risk needs a number
 and a way out.
 
-- [ ] **S5.1 — Escape hatch (P0).** *Open in browser* for the current message: write the
+- [x] **S5.1 — Escape hatch (P0).** *Open in browser* for the current message: write the
       sanitised HTML to a temporary file with remote content still blocked unless the user has
       allowed that sender. Feeds already has this command; mail does not.
 - [ ] **S5.2 — Measure fidelity (P0).** Run the renderer over a corpus of real mail (whatever the
@@ -236,8 +236,7 @@ and a way out.
       image-beside-text layouts, `max-width` media queries so responsive newsletters take their
       narrow layout, and `@media (prefers-color-scheme)` or a dark-mode adaptation for HTML mail.
 - [ ] **S5.4 — Attachments (P1).** Save all, open with the default app, and inline preview for
-      images and PDFs. Confirm what exists before building; the search for this review found
-      per-attachment saving only.
+      images and PDFs. *(Save all and opening are done; inline preview is not.)*
 - [ ] **S5.5 — Odd mail (P1).** A fixture set for `multipart/related` nesting, TNEF
       (`winmail.dat`), `message/rfc822` attachments, calendar invitations from Outlook and
       Google, broken charsets, and very large messages.

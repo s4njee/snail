@@ -123,11 +123,11 @@ inherits the titlebar and theme work (E22) and the Linux menu fixes for free.
       discover its feeds from `<link rel="alternate">` tags, then common paths (`/feed`,
       `/rss.xml`, `/atom.xml`, `/index.xml`), and let the user pick when there are several.
       *(Done; pasting only — dropping a URL on the window is not wired yet.)*
-- [ ] **R2.2 — Site helpers.** Turn a YouTube channel or playlist URL, a subreddit, a Mastodon
+- [x] **R2.2 — Site helpers.** Turn a YouTube channel or playlist URL, a subreddit, a Mastodon
       profile, a GitHub repository (releases, commits) or a Bluesky profile into its public feed
       URL, so "add this page" just works for them.
-      *(Partly: YouTube channel and playlist, subreddits and users, GitHub releases and commits, and
-      Mastodon profiles work. Bluesky is not done.)*
+      *(Done; YouTube channels and playlists, subreddits and users, GitHub releases and commits,
+      Mastodon and Bluesky profiles.)*
 - [x] **R2.3 — OPML import and export.** Import with folders, skipping duplicates and reporting
       the ones that failed. Export everything, or one folder. This is how people move in from
       NetNewsWire, Reeder or Feedly.
@@ -135,14 +135,14 @@ inherits the titlebar and theme work (E22) and the Linux menu fixes for free.
 - [x] **R2.4 — Folders.** Create, rename and delete folders; drag feeds between them; one level of
       nesting, as NetNewsWire does.
       *(Done; drop a feed on a folder, or on the area under the folders to take it out.)*
-- [ ] **R2.5 — Feed settings.** Rename, change URL, folder, refresh interval, images on/off,
+- [x] **R2.5 — Feed settings.** Rename, change URL, folder, refresh interval, images on/off,
       full article on/off (R5), notifications on/off (R7), retention, and Unsubscribe.
-      *(Partly: rename, folder, refresh interval, images, oldest first, retention and Unsubscribe
-      are in the feed sheet. Changing the URL is not; full article and notifications wait for R5 and
-      R7.)*
-- [ ] **R2.6 — System integration.** Handle `feed:` and `feeds:` URLs and `.opml` files from the
+      *(Done; a changed address is checked for a feed first, and the articles are kept.)*
+- [x] **R2.6 — System integration.** Handle `feed:` and `feeds:` URLs and `.opml` files from the
       OS, so a browser's subscribe link opens the Add Feed sheet.
-      *(Not done.)*
+      *(Done; a link fills in the Add Feed sheet and a file asks before importing, so nothing is
+      subscribed to without a click. Seen on Linux; the macOS and Windows registrations are only
+      checked by `scripts/test-distribution.sh`.)*
 - [x] **R2.7 — Default feeds.** On the first open of Feeds, subscribe to a starter set in a *News*
       folder:
 
@@ -234,7 +234,8 @@ inherits the titlebar and theme work (E22) and the Linux menu fixes for free.
       unread; *Mark all as read* for a feed, folder or view, with *older than a day / a week*
       choices and one undo; *Mark above / below as read*.
       *(Partly: mark read on open, toggle with `U`, and Mark all as read with the older-than choices
-      and one undo are done. Mark on scroll past and Mark above / below are not.)*
+      one undo, and Mark above / below (`Shift+K`, `Shift+J`) are done. Mark on scroll past is
+      not.)*
 - [x] **R4.5 — Stars.** Star and unstar; starred items are never pruned.
       *(Done.)*
 - [x] **R4.6 — Images and media inside articles.** Images load per decision 2 and are cached on
@@ -428,9 +429,8 @@ Feeds* and *Unsubscribe* clicked through, and a newsletter whose site has a feed
 | **M4 — Sync** | FreshRSS, Inoreader, Miniflux, Feedbin. | R10 |
 
 **M1 status (2026-12-04):** usable behind the flag. 18 of 26 stories are done. What is left:
-Bluesky (R2.2), changing a feed's URL (R2.5), OS `feed:` and `.opml` handling (R2.6), fixture
-copies of the defaults (R2.9), the offline pause and battery slow-down (R3.3), favicons (R4.1),
-text size and width and Share (R4.3), and mark on scroll and above / below (R4.4).
+Fixture copies of the defaults (R2.9), the offline pause and battery slow-down (R3.3), favicons (R4.1),
+text size and width and Share (R4.3), and mark on scroll (R4.4).
 
 **M2 status (2026-12-04):** done, and the flag is off. Feeds shows by default; Settings → Feeds
 can hide it, add feed articles to the badge, stop pictures and hold the muted phrases for every

@@ -12,6 +12,7 @@ use std::{
 use url::Url;
 
 use crate::mail_model::MailModel;
+use crate::sync_model::{OpenExternal, SyncHub};
 
 const MAX_QUEUE_FILE: u64 = 256 * 1024;
 const MAX_TARGETS: usize = 24;
@@ -22,6 +23,27 @@ enum Target {
     Message(PathBuf),
     IndexedMessage(String),
     MailAlert(String, Option<&'static str>),
+    Calendar(PathBuf),
+    CalendarLink(String),
+    Feed(String),
+    FeedList(PathBuf),
+}
+
+/// The kinds of file Snail opens, by extension.
+fn file_target(path: PathBuf) -> Option<Target> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    match extension.as_str() {
+        "eml" => Some(Target::Message(path)),
+        "ics" | "ical" => Some(Target::Calendar(path)),
+        "opml" => Some(Target::FeedList(path)),
+        _ => None,
+    }
+}
+
+fn has_scheme(value: &str, scheme: &str) -> bool {
+    value
+        .split_once(':')
+        .is_some_and(|(found, _)| found.eq_ignore_ascii_case(scheme))
 }
 
 fn parse(target: &str) -> Result<Target> {
@@ -37,13 +59,23 @@ fn parse(target: &str) -> Result<Target> {
         );
         return Ok(Target::IndexedMessage(token.to_owned()));
     }
-    if target
-        .get(..7)
-        .is_some_and(|s| s.eq_ignore_ascii_case("mailto:"))
-    {
+    if has_scheme(target, "mailto") {
         return snail_core::mailto::parse(target).map(Target::Compose);
     }
-    let url = Url::parse(target).context("Not a local message file or mailto link")?;
+    if has_scheme(target, "feed") || has_scheme(target, "feeds") {
+        return snail_core::feeds::discover::subscribe_link(target)
+            .map(Target::Feed)
+            .context("That feed link has no web address Snail can open.");
+    }
+    if has_scheme(target, "webcal") || has_scheme(target, "webcals") {
+        let url = Url::parse(target).context("Not a calendar link")?;
+        ensure!(
+            url.host_str().is_some_and(|host| !host.is_empty()),
+            "That calendar link has no web address."
+        );
+        return Ok(Target::CalendarLink(target.to_owned()));
+    }
+    let url = Url::parse(target).context("Not a file or link Snail can open")?;
     ensure!(
         url.scheme() == "file"
             && url
@@ -51,18 +83,12 @@ fn parse(target: &str) -> Result<Target> {
                 .is_none_or(|host| host.eq_ignore_ascii_case("localhost"))
             && url.query().is_none()
             && url.fragment().is_none(),
-        "Only local message files can be opened"
+        "Only files on this computer can be opened"
     );
     let path = url
         .to_file_path()
         .map_err(|_| anyhow::anyhow!("Invalid local file URL"))?;
-    ensure!(
-        path.extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("eml")),
-        "Not an .eml file"
-    );
-    Ok(Target::Message(path))
+    file_target(path).context("Snail opens .eml, .ics and .opml files")
 }
 
 pub fn arguments(args: impl IntoIterator<Item = std::ffi::OsString>) -> Vec<String> {
@@ -77,23 +103,23 @@ pub fn arguments(args: impl IntoIterator<Item = std::ffi::OsString>) -> Vec<Stri
                 if value.starts_with('-') {
                     return None;
                 }
-                if value
-                    .get(..7)
-                    .is_some_and(|part| part.eq_ignore_ascii_case("mailto:"))
-                    || value.starts_with("file:")
-                    || value.starts_with("snail-mail:")
+                if [
+                    "mailto",
+                    "feed",
+                    "feeds",
+                    "webcal",
+                    "webcals",
+                    "file",
+                    "snail-mail",
+                ]
+                .iter()
+                .any(|scheme| has_scheme(value, scheme))
                 {
                     return (value.len() as u64 <= MAX_QUEUE_FILE).then(|| value.to_string());
                 }
             }
             let path = PathBuf::from(arg);
-            if !path
-                .extension()
-                .and_then(|v| v.to_str())
-                .is_some_and(|v| v.eq_ignore_ascii_case("eml"))
-            {
-                return None;
-            }
+            file_target(path.clone())?;
             let path = if path.is_absolute() {
                 path
             } else {
@@ -240,6 +266,13 @@ pub fn install(
     .detach();
 }
 
+/// Calendars and feeds open in the main window, which listens to the sync hub.
+fn hand_over(target: OpenExternal, cx: &mut App) {
+    if let Some(hub) = SyncHub::global(cx) {
+        hub.update(cx, |hub, cx| hub.open_external(target, cx));
+    }
+}
+
 fn dispatch(args: Vec<String>, mail: &MailModel, cx: &mut App) {
     if args.is_empty() {
         cx.activate(true);
@@ -257,6 +290,10 @@ fn dispatch(args: Vec<String>, mail: &MailModel, cx: &mut App) {
                     Target::IndexedMessage(token) => {
                         crate::local_message::open_indexed(mail.clone(), token, cx)
                     }
+                    Target::Calendar(path) => hand_over(OpenExternal::Calendar(path), cx),
+                    Target::CalendarLink(link) => hand_over(OpenExternal::CalendarLink(link), cx),
+                    Target::Feed(url) => hand_over(OpenExternal::Feed(url), cx),
+                    Target::FeedList(path) => hand_over(OpenExternal::FeedList(path), cx),
                     Target::MailAlert(_, _) => unreachable!(),
                 }
             }
@@ -284,6 +321,40 @@ mod tests {
             .join("Message with a space.EML");
         let url = Url::from_file_path(&path).unwrap();
         assert_eq!(parse(url.as_str()).unwrap(), Target::Message(path));
+    }
+
+    #[test]
+    fn calendars_and_feeds_open_from_files_and_links() {
+        let file = |name: &str| std::env::current_dir().unwrap().join(name);
+        let url = |name: &str| Url::from_file_path(file(name)).unwrap();
+        assert_eq!(
+            parse(url("Team.ICS").as_str()).unwrap(),
+            Target::Calendar(file("Team.ICS"))
+        );
+        assert_eq!(
+            parse(url("feeds.opml").as_str()).unwrap(),
+            Target::FeedList(file("feeds.opml"))
+        );
+        assert!(parse(url("notes.txt").as_str()).is_err());
+        assert!(parse("file://server/share/team.ics").is_err());
+        assert_eq!(
+            parse("feed://example.com/rss").unwrap(),
+            Target::Feed("https://example.com/rss".into())
+        );
+        assert!(parse("feed:javascript:alert(1)").is_err());
+        assert_eq!(
+            parse("webcal://example.com/team.ics").unwrap(),
+            Target::CalendarLink("webcal://example.com/team.ics".into())
+        );
+        assert_eq!(
+            super::arguments(
+                ["feeds.opml", "notes.txt", "webcal://example.com/a.ics"].map(Into::into)
+            ),
+            [
+                url("feeds.opml").to_string(),
+                "webcal://example.com/a.ics".into()
+            ]
+        );
     }
 
     #[test]

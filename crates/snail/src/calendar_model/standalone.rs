@@ -1,7 +1,7 @@
 //! Calendar without an account (backlog-calendar C1): local calendars, subscriptions, moving and
 //! copying events between calendars, ICS import and export, and exporting everything.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -13,11 +13,14 @@ use snail_core::calendar::{
     CalendarAttendee, CalendarEvent, CalendarReminder, CalendarWrite, EventEditScope,
     scoped_event_delete,
 };
-use snail_core::ical::{ParsedCalendar, parse_calendar_file, serialize_calendar, serialize_event};
+use snail_core::ical::{
+    ParsedCalendar, expand_event_between, parse_calendar_file, serialize_calendar, serialize_event,
+};
 use snail_core::store::{
     AttendeeRow, CalendarRow, EventRow, LOCAL_PROVIDER, ReminderKind, SUBSCRIPTION_PROVIDER,
 };
 use snail_services::calendar_subscriptions::{self, SubscriptionReport};
+use snail_ui::calendar::CivilDate;
 
 use super::{CalendarListItem, CalendarModel};
 
@@ -72,6 +75,35 @@ impl ImportPreview {
                 .map(|stem| stem.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "Imported".into())
         })
+    }
+}
+
+/// The days an export covers, both included. A missing side is open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportRange {
+    pub from: Option<CivilDate>,
+    pub to: Option<CivilDate>,
+    /// Where the days begin and end for events with a time.
+    pub timezone: String,
+}
+
+impl ExportRange {
+    fn bounds(&self, all_day: bool) -> Result<(i64, i64)> {
+        // All-day events are stored on UTC midnights, wherever the user is.
+        let zone = if all_day {
+            chrono_tz::UTC
+        } else {
+            self.timezone.parse().unwrap_or(chrono_tz::UTC)
+        };
+        let start = match self.from {
+            Some(date) => super::local_midnight(date, zone)?,
+            None => i64::MIN,
+        };
+        let end = match self.to {
+            Some(date) => super::local_midnight(date.add_days(1), zone)?,
+            None => i64::MAX,
+        };
+        Ok((start, end))
     }
 }
 
@@ -567,9 +599,18 @@ impl CalendarModel {
         }
         let bytes = std::fs::read(path)
             .with_context(|| format!("Snail couldn't read {}", path.display()))?;
-        let parsed = parse_calendar_file(&String::from_utf8_lossy(&bytes))?;
+        self.read_import_bytes(path, &bytes)
+    }
+
+    /// The same preview for a calendar that is already in memory, such as a mail attachment.
+    /// `name` is only its file name; nothing is read from disk.
+    pub fn read_import_bytes(&self, name: &Path, bytes: &[u8]) -> Result<ImportPreview> {
+        if bytes.len() > snail_core::ical::MAX_CALENDAR_FILE_BYTES {
+            bail!("That file is too large to be a calendar.");
+        }
+        let parsed = parse_calendar_file(&String::from_utf8_lossy(bytes))?;
         Ok(ImportPreview {
-            path: path.to_path_buf(),
+            path: name.to_path_buf(),
             parsed,
         })
     }
@@ -616,6 +657,11 @@ impl CalendarModel {
         if calendar.provider != LOCAL_PROVIDER {
             // A provider makes its own identities; the UIDs stay so the events stay themselves.
             fresh_identities(&mut events, false, now);
+            // Google and CalDAV servers email the guests of an event they are given. Importing a
+            // file is not inviting anyone.
+            for event in &mut events {
+                event.attendees.clear();
+            }
         }
         let reminders: Vec<Vec<ReminderKind>> = events
             .iter()
@@ -633,22 +679,48 @@ impl CalendarModel {
         })
     }
 
-    /// One calendar as an ICS file. Returns how many events it holds.
-    pub fn export_calendar(&self, calendar_id: i64, path: &Path) -> Result<usize> {
-        let (text, count) = self.calendar_ics(calendar_id)?;
+    /// One calendar as an ICS file, or only what happens in `range`. Returns how many events it
+    /// holds.
+    pub fn export_calendar(
+        &self,
+        calendar_id: i64,
+        range: Option<&ExportRange>,
+        path: &Path,
+    ) -> Result<usize> {
+        let (text, count) = self.calendar_ics(calendar_id, range)?;
         std::fs::write(path, text)
             .with_context(|| format!("Snail couldn't write {}", path.display()))?;
         Ok(count)
     }
 
-    fn calendar_ics(&self, calendar_id: i64) -> Result<(String, usize)> {
+    /// A repeating event with any occurrence in the range is exported as its whole series: cutting
+    /// the rule would change what the event is.
+    fn calendar_ics(
+        &self,
+        calendar_id: i64,
+        range: Option<&ExportRange>,
+    ) -> Result<(String, usize)> {
         let calendar = self
             .store
             .calendar_by_id(calendar_id)?
             .context("That calendar no longer exists.")?;
-        let events: Vec<CalendarEvent> = self
-            .store
-            .events_in_calendar(calendar_id)?
+        let mut rows = self.store.events_in_calendar(calendar_id)?;
+        if let Some(range) = range {
+            // A series counts if its rule, or an occurrence moved into the range, falls inside.
+            let mut kept = HashSet::new();
+            for row in &rows {
+                let (start, end) = range.bounds(row.event.all_day)?;
+                if !expand_event_between(&row.event, start, end)?.is_empty() {
+                    let series = row.event.recurring_event_id.as_ref();
+                    kept.insert(series.unwrap_or(&row.event.remote_id).clone());
+                }
+            }
+            rows.retain(|row| {
+                let series = row.event.recurring_event_id.as_ref();
+                kept.contains(series.unwrap_or(&row.event.remote_id))
+            });
+        }
+        let events: Vec<CalendarEvent> = rows
             .into_iter()
             .filter(|row| {
                 !row.event
@@ -702,7 +774,7 @@ impl CalendarModel {
         let mut events = 0;
         let calendars = self.store.all_calendars()?;
         for calendar in &calendars {
-            let (text, count) = self.calendar_ics(calendar.id)?;
+            let (text, count) = self.calendar_ics(calendar.id, None)?;
             let base = file_name(calendar.info.name.as_deref().unwrap_or("Calendar"));
             let seen = used.entry(base.to_lowercase()).or_insert(0);
             *seen += 1;
@@ -977,6 +1049,98 @@ mod tests {
     }
 
     #[test]
+    fn a_date_range_export_keeps_whole_series_that_touch_it() {
+        const DAY: i64 = 86_400;
+        let model = model();
+        let home = model.create_calendar("Home", None, 0).unwrap();
+        model
+            .save_event(&draft(home, "Before", MONDAY_9AM - DAY), 1)
+            .unwrap();
+        model
+            .save_event(&draft(home, "Inside", MONDAY_9AM), 1)
+            .unwrap();
+        model
+            .save_event(&draft(home, "After", MONDAY_9AM + DAY), 1)
+            .unwrap();
+        // Starts long before the range, and one occurrence falls in it.
+        let mut weekly = draft(home, "Weekly", MONDAY_9AM - 14 * DAY);
+        weekly.rrule = Some("FREQ=WEEKLY;COUNT=3".into());
+        model.save_event(&weekly, 1).unwrap();
+        // Over before the range begins.
+        let mut ended = draft(home, "Ended", MONDAY_9AM - 14 * DAY);
+        ended.rrule = Some("FREQ=WEEKLY;COUNT=2".into());
+        model.save_event(&ended, 1).unwrap();
+
+        let monday = CivilDate::from_naive(
+            DateTime::<Utc>::from_timestamp(MONDAY_9AM, 0)
+                .unwrap()
+                .date_naive(),
+        );
+        let names = |from, to| {
+            let range = ExportRange {
+                from,
+                to,
+                timezone: "Europe/London".into(),
+            };
+            let (text, count) = model.calendar_ics(home, Some(&range)).unwrap();
+            let mut names: Vec<String> = parse_calendar_file(&text)
+                .unwrap()
+                .events
+                .into_iter()
+                .filter_map(|event| event.summary)
+                .collect();
+            names.sort();
+            assert_eq!(names.len(), count);
+            names
+        };
+        assert_eq!(names(Some(monday), Some(monday)), ["Inside", "Weekly"]);
+        assert_eq!(names(Some(monday), None), ["After", "Inside", "Weekly"]);
+        assert_eq!(
+            names(None, Some(monday.add_days(-1))),
+            ["Before", "Ended", "Weekly"]
+        );
+    }
+
+    #[test]
+    fn importing_into_a_provider_calendar_invites_nobody() {
+        let model = model();
+        let account = model
+            .store
+            .insert_account("gmail", "me@example.com", None, 0)
+            .unwrap();
+        let discovered = snail_core::calendar::CalendarBatch {
+            calendars: vec![snail_core::calendar::CalendarInfo {
+                remote_id: "work".into(),
+                name: Some("Work".into()),
+                subscribed: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        model
+            .store
+            .apply_calendar_discovery(account, "google", &discovered, 0)
+            .unwrap();
+        let work = model.store.calendars_for_account(account).unwrap()[0].id;
+        let file = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:planning@example.com\r\n\
+            DTSTART:20261221T090000Z\r\nDTEND:20261221T100000Z\r\nSUMMARY:Planning\r\n\
+            ORGANIZER:mailto:host@example.com\r\nATTENDEE:mailto:guest@example.com\r\n\
+            END:VEVENT\r\nEND:VCALENDAR\r\n";
+        let preview = model
+            .read_import_bytes(Path::new("invite.ics"), file.as_bytes())
+            .unwrap();
+        assert_eq!(preview.parsed.events[0].attendees.len(), 1);
+        model
+            .import(&preview, &ImportTarget::Calendar(work), 1)
+            .unwrap();
+        let queued = model.store.pending_ops(10).unwrap();
+        assert_eq!(queued.len(), 1);
+        let payload = queued[0].payload_json.as_deref().unwrap();
+        assert!(payload.contains("Planning"));
+        assert!(!payload.contains("guest@example.com"), "{payload}");
+    }
+
+    #[test]
     fn export_then_import_is_lossless_and_import_twice_adds_nothing() {
         let model = model();
         let home = model.create_calendar("Home", None, 0).unwrap();
@@ -986,7 +1150,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("snail-calendar-test-{}", fresh_id(0)));
         std::fs::create_dir_all(&folder).unwrap();
         let file = folder.join("home.ics");
-        assert_eq!(model.export_calendar(home, &file).unwrap(), 1);
+        assert_eq!(model.export_calendar(home, None, &file).unwrap(), 1);
 
         let preview = model.read_import(&file).unwrap();
         assert_eq!(preview.event_count(), 1);

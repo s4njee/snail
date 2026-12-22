@@ -1,4 +1,7 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::{Context as _, Result};
 use gpui_kit::component::{
@@ -66,6 +69,51 @@ pub fn drag_attachment(
     Some(ExternalDragPayload::Files(FileDragPaths::new([(
         path, false,
     )])))
+}
+
+/// Whether an attachment is a calendar file, by its type or its name.
+pub fn is_calendar(attachment: &snail_core::mime::Attachment) -> bool {
+    let kind = attachment.content_type.as_deref().unwrap_or_default();
+    let kind = kind.split(';').next().unwrap_or_default().trim();
+    kind.eq_ignore_ascii_case("text/calendar")
+        || kind.eq_ignore_ascii_case("application/ics")
+        || attachment
+            .filename
+            .as_deref()
+            .and_then(|name| Path::new(name).extension())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("ics"))
+}
+
+/// Write every attachment into `folder`, one name per attachment in message order. A name that is
+/// taken, by a file already there or by another attachment, gets a number. Returns how many.
+pub fn save_attachments(raw: &[u8], names: &[String], folder: &Path) -> Result<usize> {
+    for (index, name) in names.iter().enumerate() {
+        let bytes = snail_core::mime::attachment_bytes(raw, index)
+            .with_context(|| format!("{name} is unavailable"))?;
+        let path = free_path(folder, &crate::shell::safe_attachment_name(name));
+        snail_core::atomic_file::atomic_write(&path, &bytes)
+            .with_context(|| format!("{name} could not be written"))?;
+    }
+    Ok(names.len())
+}
+
+fn free_path(folder: &Path, name: &str) -> PathBuf {
+    let path = folder.join(name);
+    if !path.exists() {
+        return path;
+    }
+    let stem = Path::new(name)
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let extension = Path::new(name)
+        .extension()
+        .map(|extension| format!(".{}", extension.to_string_lossy()))
+        .unwrap_or_default();
+    (2..)
+        .map(|number| folder.join(format!("{stem} ({number}){extension}")))
+        .find(|path| !path.exists())
+        .expect("some number is free")
 }
 
 fn save_file(name: &str, bytes: Vec<u8>, cx: &mut App) {
@@ -372,4 +420,47 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, cx: &App
         .border_1()
         .border_color(style::color(palette.colors.border_soft))
         .child(style::text(label.into(), TextRole::ButtonLabel, cx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_calendar, save_attachments};
+
+    #[test]
+    fn saving_every_attachment_overwrites_nothing() {
+        let raw = b"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=X\r\n\r\n\
+            --X\r\nContent-Type: text/plain\r\n\r\nHello\r\n\
+            --X\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=a.txt\r\n\r\none\r\n\
+            --X\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=a.txt\r\n\r\ntwo\r\n\
+            --X--\r\n";
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("a.txt"), "mine").unwrap();
+        let names = ["a.txt".to_string(), "../a.txt".to_string()];
+        assert_eq!(save_attachments(raw, &names, folder.path()).unwrap(), 2);
+        let read = |name: &str| std::fs::read_to_string(folder.path().join(name)).unwrap();
+        assert_eq!(read("a.txt"), "mine");
+        assert_eq!(read("a (2).txt").trim(), "one");
+        assert_eq!(read("a (3).txt").trim(), "two");
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn calendar_files_are_known_by_type_or_name() {
+        let attachment = |kind: Option<&str>, name: Option<&str>| snail_core::mime::Attachment {
+            filename: name.map(Into::into),
+            content_type: kind.map(Into::into),
+            content_id: None,
+            size: 1,
+        };
+        assert!(is_calendar(&attachment(
+            Some("text/calendar; method=REQUEST"),
+            None
+        )));
+        assert!(is_calendar(&attachment(
+            Some("application/octet-stream"),
+            Some("Team.ICS")
+        )));
+        assert!(!is_calendar(&attachment(Some("text/plain"), Some("a.txt"))));
+        assert!(!is_calendar(&attachment(None, None)));
+    }
 }
