@@ -77,6 +77,7 @@ These features describe Snail 0.1.0 Preview 2.
 
 - **Read on your schedule.** Follow RSS and Atom subscriptions, group sources into folders, and star articles for later. Use Today to catch up or All Unread to work through the backlog.
 - **Bring your subscriptions with you.** Import or export an OPML file, or start with the bundled BBC and New York Times feeds. Podcast episodes can be played in Snail. Feeds works without a mail account.
+- **Keep your place on your phone.** Sync feeds, read articles, and stars with FreshRSS, Miniflux, Feedbin, The Old Reader, BazQux, or another server with the Google Reader API. See [feed services](docs/FEED_SERVICES.md).
 
 ### Settings
 

@@ -292,11 +292,11 @@ impl FiltersPane {
         parts.join(" · ")
     }
 
-    fn chip(
+    pub(super) fn chip(
         id: impl Into<ElementId>,
         label: String,
         selected: bool,
-        cx: &mut Context<Self>,
+        cx: &App,
     ) -> Stateful<Div> {
         let palette = style::palette(cx);
         div()
@@ -490,10 +490,14 @@ impl FiltersPane {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().min_w_0().when_some(
-                        self.note.clone(),
-                        |this, note| this.child(style::text(note, TextRole::ReadingMeta, cx)),
-                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .when_some(self.note.clone(), |this, note| {
+                                this.child(style::text(note, TextRole::ReadingMeta, cx))
+                            }),
+                    )
                     .child(
                         labelled_button("filter-cancel".into(), "Cancel", palette, cx).on_click(
                             cx.listener(|this, _, _, cx| {

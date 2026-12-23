@@ -10,6 +10,8 @@ pub mod calendar_subscriptions;
 pub mod calendar_sync;
 pub mod contacts;
 pub mod drafts;
+pub mod feed_service;
+pub mod feed_sync;
 pub mod feeds;
 pub mod hygiene;
 pub mod icloud_account;
