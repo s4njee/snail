@@ -59,7 +59,7 @@ These features describe Snail 0.1.0 Preview 2.
 - **Write now, send later.** Compose with formatting, inline images, signatures and attachments.
   Resume server drafts, use Undo Send, or schedule a message for when Snail is running and online.
 - **Triage and share.** Filter unread, flagged or attached mail. Snooze messages, mute threads,
-  block senders, unsubscribe, or find messages that need a follow-up. Save original messages as
+  block senders, file new mail with filters, unsubscribe, or find messages that need a follow-up. Save original messages as
   EML, print them or export the reader view as PDF.
 - **See who's writing.** Sync Google or iCloud contacts for sender cards and address completion.
   Choose which incoming folders can notify you and act on supported desktop notifications.
@@ -80,7 +80,7 @@ These features describe Snail 0.1.0 Preview 2.
 
 ### Settings
 
-Manage accounts, offline history, signatures, appearance, keyboard shortcuts, and storage. OpenPGP has its own settings pane, and the Mail sidebar has an S/MIME certificate manager.
+Manage accounts, offline history, From addresses and signatures, mail filters, appearance, keyboard shortcuts, and storage. OpenPGP has its own settings pane, and the Mail sidebar has an S/MIME certificate manager.
 
 | Calendar and reminders | Feeds | Settings |
 | --- | --- | --- |

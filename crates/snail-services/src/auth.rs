@@ -891,6 +891,7 @@ impl AccountStore {
                 display_name: display_name.map(str::to_string),
                 signature: None,
                 is_default: true,
+                reply_to: None,
             })?;
         Ok(id)
     }

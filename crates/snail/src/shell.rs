@@ -5610,37 +5610,16 @@ impl Shell {
         let Some(parsed) = self.mail.parsed(id) else {
             return;
         };
-        let self_addr = self.reply_sender(id);
         let selected = gpui_kit::base::TextSelection::selected_text(window, cx);
         let selected = if mouse && selected.is_empty() {
             &self.reading_selection
         } else {
             &selected
         };
-        let mut draft =
-            snail_core::compose::reply_selected(&parsed, self_addr.as_deref(), all, Some(selected));
-        draft.from_addr = self_addr.clone();
-        if let Some(signature) = self
+        let draft = self
             .mail
-            .signature_for(self_addr.as_deref())
-            .or_else(|| crate::settings::signature_for(self_addr.as_deref(), cx))
-        {
-            draft.body_text = snail_core::compose::with_signature(&draft.body_text, &signature);
-        }
+            .reply_draft(self.mail.account_of(id), &parsed, all, Some(selected));
         crate::compose::open(self.mail.clone(), draft, cx);
-    }
-
-    fn reply_sender(&self, id: i64) -> Option<String> {
-        self.mail
-            .account_of(id)
-            .and_then(|id| {
-                self.mail
-                    .senders()
-                    .into_iter()
-                    .find(|account| account.id == id)
-            })
-            .map(|account| account.address)
-            .or_else(|| self.mail.first_account_address())
     }
 
     fn compose_forward(&mut self, cx: &mut Context<Self>) {
@@ -5650,7 +5629,10 @@ impl Shell {
         let Some(parsed) = self.mail.parsed(id) else {
             return;
         };
-        let draft = snail_core::compose::forward(&parsed);
+        let mut draft = snail_core::compose::forward(&parsed);
+        draft.from_addr = self
+            .mail
+            .from_for_message(self.mail.account_of(id), &parsed);
         crate::compose::open(self.mail.clone(), draft, cx);
     }
 
@@ -6531,14 +6513,14 @@ impl Shell {
     fn inline_reply_draft(&self, cx: &App) -> Option<snail_core::compose::Draft> {
         let id = self.selection.cursor()?;
         let parsed = self.mail.parsed(id)?;
-        let self_addr = self.reply_sender(id);
-        let mut draft = snail_core::compose::reply_selected(
+        let mut draft = self.mail.reply_draft(
+            self.mail.account_of(id),
             &parsed,
-            self_addr.as_deref(),
             false,
             Some(&self.reading_selection),
         );
-        draft.from_addr = self_addr.clone();
+        self.mail.complete_sender(&mut draft);
+        let self_addr = draft.from_addr.clone();
         if let Some(signature) = self
             .mail
             .signature_for(self_addr.as_deref())

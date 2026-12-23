@@ -337,6 +337,7 @@ mod tests {
                 display_name: None,
                 signature: None,
                 is_default: true,
+                reply_to: None,
             })
             .unwrap();
         let fake = Fake {

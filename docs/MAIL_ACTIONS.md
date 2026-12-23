@@ -14,6 +14,16 @@ Double-click a message to read it in a separate window with Reply, Forward, and 
 
 When a message has several attachments, **Save all…** writes them into one folder and never replaces a file that is already there. Selecting a calendar (`.ics`) attachment previews its events so you can add them to a calendar.
 
+## Filters
+
+**Settings → Filters** holds each account's filters. **More → Filter messages like this…** starts one from the open message. A filter matches when everything filled in is found: part of the sender, the To or Cc line, the subject or the mailing list's name or List-ID, and whether there is an attachment. It can move the message to a folder, archive it, move it to Trash, mark it read, flag it, or skip its notification. Filters are tried from the top, and only the first that matches is used.
+
+Filters run in Snail on mail that reaches the Inbox after the filter is added, so Snail has to be open. A message you put back in the Inbox stays there. **Run on a folder…** applies them to mail you already have, with Undo. For a Gmail account, **Also create in Gmail…** makes the same filter on the server. Google asks for permission each time, and Gmail matches whole words where Snail matches any part of the text. Remove a filter from Gmail before editing or deleting it.
+
+## From addresses
+
+**Settings → From addresses** lists every address each account can send from, with its own name, reply-to address and signature. **Read from Gmail** adds the addresses set up in Gmail. For other accounts, add them by hand; the mail provider decides whether to accept them. Click the From line in Compose to change it. A reply starts from the address the message was sent to.
+
 Drop local files into Compose to attach them. On macOS and Wayland, drag a message row or attachment out of Snail to export it through the native desktop. On X11 and Windows, use **Save .eml** or the attachment's download button for outbound copies.
 
 Open **Manage folders** in the mail sidebar to create, rename, move, or delete IMAP folders or Gmail labels. Use a complete path to move a folder or nest a label. Snail confirms server deletion and protects built-in folders. Deleting a Gmail label leaves messages in Gmail. Deleting an IMAP folder can delete its messages on the server. [Gmail label methods](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.labels)

@@ -19,7 +19,7 @@ use snail_core::store::ContactRow;
 use snail_ui::text::TextRole;
 
 use crate::commands::RunCommand;
-use crate::mail_model::{DraftEncryption, MailModel};
+use crate::mail_model::{DraftEncryption, FromAddress, MailModel};
 use crate::style;
 use snail_ui::commands::CommandId;
 
@@ -30,23 +30,22 @@ const AUTOSAVE: Duration = Duration::from_millis(1000);
 const MAX_SUGGESTIONS: u32 = 5;
 
 pub fn open(mail: MailModel, mut draft: Draft, cx: &mut App) {
-    let sender = draft
-        .from_addr
-        .clone()
-        .or_else(|| mail.first_account_address());
     if draft.from_addr.is_none() {
-        draft.from_addr = sender.clone();
+        draft.from_addr = mail.default_from();
     }
-    if let Some(signature) = mail
-        .signature_for(sender.as_deref())
-        .or_else(|| crate::settings::signature_for(sender.as_deref(), cx))
-    {
+    mail.complete_sender(&mut draft);
+    if let Some(signature) = signature_for(&mail, draft.from_addr.as_deref(), cx) {
         let marker = format!("-- \n{}", signature.trim());
         if !draft.body_text.contains(&marker) {
             draft.body_text = compose::with_signature(&draft.body_text, &signature);
         }
     }
     open_window(mail, draft, None, cx);
+}
+
+fn signature_for(mail: &MailModel, address: Option<&str>, cx: &App) -> Option<String> {
+    mail.signature_for(address)
+        .or_else(|| crate::settings::signature_for(address, cx))
 }
 
 pub fn resume(
@@ -96,6 +95,8 @@ fn open_window(
 struct Compose {
     mail: MailModel,
     draft: Draft,
+    /// The From choices, while they are showing.
+    from_choices: Option<Vec<FromAddress>>,
     to_tokens: Vec<Recipient>,
     cc_tokens: Vec<Recipient>,
     to_input: Entity<InputState>,
@@ -242,6 +243,7 @@ impl Compose {
         let mut this = Self {
             mail,
             draft,
+            from_choices: None,
             to_tokens,
             cc_tokens,
             to_input,
@@ -295,6 +297,59 @@ impl Compose {
         self.dirty = true;
         self.last_edit = Some(Instant::now());
         cx.notify();
+    }
+
+    fn toggle_from_choices(&mut self, cx: &mut Context<Self>) {
+        self.from_choices = match self.from_choices {
+            Some(_) => None,
+            None => Some(self.mail.from_addresses()),
+        };
+        cx.notify();
+    }
+
+    /// Send from another address: its name, reply-to and signature come with it, and so does the
+    /// draft when another account sends it.
+    fn choose_from(&mut self, choice: FromAddress, window: &mut Window, cx: &mut Context<Self>) {
+        self.from_choices = None;
+        if self.preparing_pgp || self.send_at.is_some() {
+            return;
+        }
+        let old = self.draft.from_addr.clone();
+        if old
+            .as_deref()
+            .is_some_and(|old| old.eq_ignore_ascii_case(&choice.address))
+        {
+            cx.notify();
+            return;
+        }
+        let same_account = self.mail.sender_account(old.as_deref()) == Some(choice.account);
+        if !self.rich {
+            let body = self.body.read(cx).value().to_string();
+            let swapped = compose::swap_signature(
+                &body,
+                signature_for(&self.mail, old.as_deref(), cx).as_deref(),
+                signature_for(&self.mail, Some(&choice.address), cx).as_deref(),
+            );
+            if swapped != body {
+                self.body
+                    .update(cx, |state, cx| state.set_value(swapped, window, cx));
+            }
+        }
+        self.draft.from_addr = Some(choice.address);
+        self.draft.from_name = choice.name;
+        self.draft.reply_to = choice.reply_to;
+        if !same_account && let Some(old_id) = self.draft_id {
+            // The draft lives in the old account's Drafts. Save it in the new one's first.
+            let old_hash = self.saved_hash.take();
+            self.draft_id = None;
+            if self.autosave(cx) {
+                self.mail.discard_draft(old_id);
+            } else {
+                self.draft_id = Some(old_id);
+                self.saved_hash = old_hash;
+            }
+        }
+        self.mark_dirty(cx);
     }
 
     /// On a `To`/`Cc` change: a trailing `,`/`;` commits a token, otherwise refresh suggestions.
@@ -1359,17 +1414,63 @@ impl Render for Compose {
             })
             .child(field(
                 "From",
-                style::text(
-                    self.draft
-                        .from_addr
-                        .clone()
-                        .unwrap_or_else(|| "choose account".into()),
-                    TextRole::ComposeSubject,
-                    cx,
-                )
-                .into_any_element(),
+                div()
+                    .id("compose-from")
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_from_choices(cx)))
+                    .child(style::text(
+                        from_label(
+                            self.draft.from_name.as_deref(),
+                            self.draft.from_addr.as_deref().unwrap_or("choose account"),
+                        ),
+                        TextRole::ComposeSubject,
+                        cx,
+                    ))
+                    .child(style::text("Change", TextRole::ReadingMeta, cx))
+                    .into_any_element(),
                 cx,
             ))
+            .when_some(self.from_choices.clone(), |this, choices| {
+                this.child(
+                    div()
+                        .id("compose-from-choices")
+                        .max_h(px(180.))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .px_5()
+                        .py_1()
+                        .bg(style::color(palette.colors.card))
+                        .border_b_1()
+                        .border_color(style::color(palette.colors.border_soft))
+                        .children(choices.into_iter().enumerate().map(|(index, choice)| {
+                            div()
+                                .id(("compose-from-choice", index))
+                                .px_2()
+                                .py_1()
+                                .rounded(px(palette.radii.control))
+                                .cursor_pointer()
+                                .hover(|this| this.bg(style::color(palette.colors.accent_tint)))
+                                .child(style::text(
+                                    from_label(choice.name.as_deref(), &choice.address),
+                                    TextRole::ButtonLabel,
+                                    cx,
+                                ))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.choose_from(choice.clone(), window, cx)
+                                }))
+                        }))
+                        .child(style::text(
+                            "Add addresses in Settings, under From addresses.",
+                            TextRole::ReadingMeta,
+                            cx,
+                        )),
+                )
+            })
             .when_some(self.pgp_error.clone(), |this, error| {
                 this.child(
                     div()
@@ -1726,6 +1827,13 @@ fn compose_button(
         .border_color(style::color(palette.colors.border_strong))
         .on_mouse_down(MouseButton::Left, click)
         .child(style::text(label, TextRole::ButtonLabel, cx))
+}
+
+fn from_label(name: Option<&str>, address: &str) -> String {
+    match name.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => format!("{name} <{address}>"),
+        None => address.to_owned(),
+    }
 }
 
 pub(crate) fn schedule_epoch<T: chrono::TimeZone>(

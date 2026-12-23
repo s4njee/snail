@@ -1,6 +1,8 @@
 //! In-window Settings workspace (plan.md E14): a 236px navigation rail and card-and-row panes.
 
+mod addresses_pane;
 mod calendar_pane;
+pub mod filters_pane;
 mod reminders_exchange;
 mod storage;
 
@@ -10,13 +12,13 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use snail_ui::commands::{CommandId, ShortcutPlatform, commands, display_binding};
-use snail_ui::text::{Family, TextRole};
+use snail_ui::text::TextRole;
 use snail_ui::theme::{self, Tint};
 
 use crate::feeds_model::{FeedMute, FeedsModel, MuteAction};
@@ -36,7 +38,8 @@ use snail_core::store::{
 enum Pane {
     Accounts,
     General,
-    Signature,
+    Addresses,
+    Filters,
     Pgp,
     Appearance,
     Calendar,
@@ -47,10 +50,11 @@ enum Pane {
 }
 
 impl Pane {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Accounts,
         Self::General,
-        Self::Signature,
+        Self::Addresses,
+        Self::Filters,
         Self::Pgp,
         Self::Appearance,
         Self::Calendar,
@@ -64,7 +68,8 @@ impl Pane {
         match self {
             Self::Accounts => "Accounts",
             Self::General => "General",
-            Self::Signature => "Signature",
+            Self::Addresses => "From addresses",
+            Self::Filters => "Filters",
             Self::Pgp => "PGP",
             Self::Appearance => "Appearance",
             Self::Calendar => "Calendar",
@@ -79,7 +84,12 @@ impl Pane {
         match self {
             Self::Accounts => "Mail and calendars stay readable offline in the local store.",
             Self::General => "Shared mail and calendar behaviour.",
-            Self::Signature => "A separate signature for each sending identity.",
+            Self::Addresses => {
+                "The addresses you send from, each with its own name, reply-to and signature."
+            }
+            Self::Filters => {
+                "File, flag or quieten mail as it arrives. The first filter that matches is the one used."
+            }
             Self::Pgp => "Keys, passphrases and defaults for OpenPGP mail.",
             Self::Appearance => "Choose how Snail follows the desktop appearance.",
             Self::Calendar => "Weeks, working hours, new-event defaults and time zones.",
@@ -114,6 +124,12 @@ pub struct SettingsWorkspace {
     pgp: PgpSettings,
     selected_identity: Option<i64>,
     signature: Entity<TextareaState>,
+    identity_name: Entity<InputState>,
+    identity_reply_to: Entity<InputState>,
+    new_address: Entity<InputState>,
+    /// The account whose Gmail addresses are being read.
+    reading_addresses: Option<i64>,
+    filters: Entity<filters_pane::FiltersPane>,
     icloud_address: Entity<InputState>,
     icloud_password: Entity<InputState>,
     icloud_username: Entity<InputState>,
@@ -191,6 +207,33 @@ impl SettingsWorkspace {
                         .unwrap_or_default(),
                 )
         });
+        let identity_name = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Name people see")
+                .default_value(
+                    first_identity
+                        .as_ref()
+                        .and_then(|identity| identity.display_name.clone())
+                        .unwrap_or_default(),
+                )
+        });
+        let identity_reply_to = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Same as the From address")
+                .default_value(
+                    first_identity
+                        .as_ref()
+                        .and_then(|identity| identity.reply_to.clone())
+                        .unwrap_or_default(),
+                )
+        });
+        let new_address = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("name@example.com")
+                .clean_on_escape()
+        });
+        let filters =
+            cx.new(|cx| filters_pane::FiltersPane::new(model.clone(), sync.clone(), window, cx));
         let address = cx.new(|cx| InputState::new(window, cx).placeholder("name@icloud.com"));
         let password = cx.new(|cx| {
             InputState::new(window, cx)
@@ -251,6 +294,11 @@ impl SettingsWorkspace {
             accounts,
             selected_identity: first_identity.map(|identity| identity.id),
             signature,
+            identity_name,
+            identity_reply_to,
+            new_address,
+            reading_addresses: None,
+            filters,
             icloud_address: address,
             icloud_password: password,
             icloud_username: username,
@@ -722,46 +770,6 @@ impl SettingsWorkspace {
         cx.notify();
     }
 
-    fn select_identity(
-        &mut self,
-        identity_id: i64,
-        signature: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.selected_identity = Some(identity_id);
-        self.signature
-            .update(cx, |state, cx| state.set_value(signature, window, cx));
-        self.notice = None;
-        self.error = None;
-        cx.notify();
-    }
-
-    fn save_signature(&mut self, cx: &mut Context<Self>) {
-        let Some(identity_id) = self.selected_identity else {
-            return;
-        };
-        let signature = self.signature.read(cx).value().to_string();
-        let address = self
-            .accounts
-            .iter()
-            .flat_map(|account| account.identities.iter())
-            .find(|identity| identity.id == identity_id)
-            .map(|identity| identity.address.clone());
-        match self.model.set_signature(identity_id, &signature) {
-            Ok(()) => {
-                if let Some(address) = address {
-                    settings::set_signature(&address, signature, cx);
-                }
-                self.reload();
-                self.notice = Some("Signature saved".into());
-                self.error = None;
-            }
-            Err(error) => self.error = Some(format!("Could not save signature: {error:#}")),
-        }
-        cx.notify();
-    }
-
     fn toggle_collection(&mut self, collection: SettingsCollection, cx: &mut Context<Self>) {
         match self
             .model
@@ -774,6 +782,23 @@ impl SettingsWorkspace {
             }
             Err(error) => self.error = Some(format!("Could not update collection: {error:#}")),
         }
+        cx.notify();
+    }
+
+    /// Open on a new filter with these conditions filled in.
+    pub fn show_new_filter(
+        &mut self,
+        filter: snail_core::filters::MailFilter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pane = Pane::Filters;
+        self.notice = None;
+        self.error = None;
+        self.filters.update(cx, |filters, cx| {
+            filters.reload(cx);
+            filters.edit(filter, window, cx);
+        });
         cx.notify();
     }
 
@@ -1487,6 +1512,9 @@ impl SettingsWorkspace {
                         this.pane = pane;
                         this.notice = None;
                         this.error = None;
+                        if pane == Pane::Filters {
+                            this.filters.update(cx, |filters, cx| filters.reload(cx));
+                        }
                         if pane == Pane::Calendar {
                             this.ensure_zone_inputs(window, cx);
                         }
@@ -1548,7 +1576,8 @@ impl SettingsWorkspace {
         let content = match self.pane {
             Pane::Accounts => self.accounts_pane(cx),
             Pane::General => self.general_pane(cx),
-            Pane::Signature => self.signature_pane(cx),
+            Pane::Addresses => self.addresses_pane(cx),
+            Pane::Filters => self.filters.clone().into_any_element(),
             Pane::Pgp => self.pgp_pane(cx),
             Pane::Appearance => self.appearance_pane(cx),
             Pane::Calendar => self.calendar_pane(cx),
@@ -2161,65 +2190,6 @@ impl SettingsWorkspace {
         cx.notify();
     }
 
-    fn signature_pane(&self, cx: &mut Context<Self>) -> AnyElement {
-        let palette = style::palette(cx);
-        let mut identities = div().flex().flex_wrap().gap_2();
-        for identity in self
-            .accounts
-            .iter()
-            .flat_map(|account| account.identities.iter())
-            .cloned()
-        {
-            let selected = self.selected_identity == Some(identity.id);
-            let signature = identity.signature.clone();
-            identities = identities.child(
-                div()
-                    .id(("signature-identity", identity.id as usize))
-                    .h(px(32.0))
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .rounded(px(palette.radii.button))
-                    .border_1()
-                    .border_color(style::color(palette.colors.border_soft))
-                    .cursor_pointer()
-                    .when(selected, |this| {
-                        this.bg(style::color(palette.colors.accent_tint))
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_identity(identity.id, signature.clone(), window, cx)
-                    }))
-                    .child(style::text(identity.address, TextRole::ButtonLabel, cx)),
-            );
-        }
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(identities)
-            .child(
-                div()
-                    .h(px(180.0))
-                    .rounded(px(palette.radii.card))
-                    .border_1()
-                    .border_color(style::color(palette.colors.border_soft))
-                    .child(
-                        Textarea::new(&self.signature)
-                            .size_full()
-                            .font_family(style::family_name(Family::Serif, cx))
-                            .text_size(px(15.0))
-                            .line_height(px(25.5)),
-                    ),
-            )
-            .child(
-                div().flex().justify_end().child(
-                    primary_button("Save signature", palette, cx)
-                        .on_click(cx.listener(|this, _, _, cx| this.save_signature(cx))),
-                ),
-            )
-            .into_any_element()
-    }
-
     fn pgp_pane(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = style::palette(cx);
         let keys = self.model.pgp_keys();
@@ -2423,7 +2393,11 @@ impl SettingsWorkspace {
                 .items_center()
                 .gap_2()
                 .children(swatches)
-                .child(div().ml_2().child(style::text(chosen, TextRole::ReadingMeta, cx)))
+                .child(
+                    div()
+                        .ml_2()
+                        .child(style::text(chosen, TextRole::ReadingMeta, cx)),
+                )
                 .into_any_element(),
             cx,
         )
@@ -2456,7 +2430,9 @@ impl SettingsWorkspace {
                 } else {
                     palette.colors.border_soft
                 }))
-                .when(chosen, |chip| chip.bg(style::color(palette.colors.accent_tint)))
+                .when(chosen, |chip| {
+                    chip.bg(style::color(palette.colors.accent_tint))
+                })
                 .cursor_pointer()
                 .on_click(cx.listener(move |_this, _, _, cx| {
                     settings::set_xcalibur_look(style::XcaliburLook { tint, ..look }, cx);

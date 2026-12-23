@@ -7,6 +7,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 
 use snail_core::archive::pack::PackCodec;
+use snail_core::filters::MailFilter;
 use snail_core::paths::Paths;
 use snail_core::store::{
     ArchiveStatus, DamagedMessage, ExportFilter, ExportReport, HistoryBackfill, ObjectMigration,
@@ -48,6 +49,7 @@ pub struct SettingsIdentity {
     pub address: String,
     pub display_name: Option<String>,
     pub signature: String,
+    pub reply_to: Option<String>,
     pub is_default: bool,
 }
 
@@ -196,6 +198,7 @@ impl SettingsModel {
                             display_name: account.display_name.clone(),
                             signature: None,
                             is_default: true,
+                            reply_to: None,
                         })?;
                     identity_rows = self.store.identities(account.id)?;
                 }
@@ -206,6 +209,7 @@ impl SettingsModel {
                         address: identity.address,
                         display_name: identity.display_name,
                         signature: identity.signature.unwrap_or_default(),
+                        reply_to: identity.reply_to,
                         is_default: identity.is_default,
                     })
                     .collect();
@@ -295,6 +299,72 @@ impl SettingsModel {
 
     pub fn set_signature(&self, identity_id: i64, signature: &str) -> Result<()> {
         self.store.set_identity_signature(identity_id, signature)
+    }
+
+    pub fn add_identity(&self, account: i64, address: &str) -> Result<i64> {
+        let (id, new) = self.store.add_identity(account, address, None, None)?;
+        anyhow::ensure!(new, "That address is already here.");
+        Ok(id)
+    }
+
+    pub fn update_identity(&self, id: i64, name: &str, reply_to: &str) -> Result<()> {
+        self.store.update_identity(id, Some(name), Some(reply_to))
+    }
+
+    pub fn set_default_identity(&self, id: i64) -> Result<()> {
+        self.store.set_default_identity(id)
+    }
+
+    pub fn delete_identity(&self, id: i64) -> Result<()> {
+        self.store.delete_identity(id)
+    }
+
+    /// The accounts that can have mail filters.
+    pub fn mail_accounts(&self) -> Vec<crate::mail_model::AccountRow> {
+        self.mail.senders()
+    }
+
+    pub fn folders(&self) -> Result<Vec<crate::mail_model::MailboxRow>> {
+        self.store.mailboxes()
+    }
+
+    pub fn filters(&self) -> Result<Vec<MailFilter>> {
+        self.store.mail_filters()
+    }
+
+    pub fn save_filter(&self, filter: &MailFilter) -> Result<i64> {
+        self.store
+            .save_mail_filter(filter, chrono::Utc::now().timestamp())
+    }
+
+    pub fn set_filter_enabled(&self, id: i64, enabled: bool) -> Result<()> {
+        self.store.set_mail_filter_enabled(id, enabled)
+    }
+
+    pub fn delete_filter(&self, id: i64) -> Result<()> {
+        self.store.delete_mail_filter(id)
+    }
+
+    pub fn raise_filter(&self, id: i64) -> Result<()> {
+        self.store.raise_mail_filter(id)
+    }
+
+    /// Run an account's filters over one of its folders. Can take a while on a large one.
+    pub fn filter_folder(&self, mailbox: i64) -> Result<(usize, Vec<i64>)> {
+        self.store
+            .filter_folder(mailbox, chrono::Utc::now().timestamp())
+    }
+
+    pub fn undo_filters(&self, operations: &[i64]) -> Result<()> {
+        self.mail.undo_ops(operations)
+    }
+
+    pub fn edit_gmail_rule(
+        &self,
+        filter: i64,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<()> {
+        snail_services::hygiene::edit_gmail_rule(&self.store, &self.accounts, filter, cancel)
     }
 
     pub fn pgp_keys(&self) -> Vec<snail_core::pgp::KeySummary> {

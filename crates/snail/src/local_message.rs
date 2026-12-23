@@ -253,21 +253,14 @@ impl Reader {
         let Some((mail, id)) = &message.stored else {
             return;
         };
-        let sender = mail
-            .account_of(*id)
-            .and_then(|id| mail.senders().into_iter().find(|account| account.id == id))
-            .map(|account| account.address);
-        let mut draft = if forward {
-            snail_core::compose::forward(&message.parsed)
+        let account = mail.account_of(*id);
+        let draft = if forward {
+            let mut draft = snail_core::compose::forward(&message.parsed);
+            draft.from_addr = mail.from_for_message(account, &message.parsed);
+            draft
         } else {
-            snail_core::compose::reply_selected(
-                &message.parsed,
-                sender.as_deref(),
-                false,
-                Some(&self.selected),
-            )
+            mail.reply_draft(account, &message.parsed, false, Some(&self.selected))
         };
-        draft.from_addr = sender;
         crate::compose::open(mail.clone(), draft, cx);
     }
 

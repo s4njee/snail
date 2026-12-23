@@ -63,6 +63,7 @@ pub struct ParsedMessage {
     pub subject: Option<String>,
     pub from_name: Option<String>,
     pub from_addr: Option<String>,
+    pub reply_to: Vec<Recipient>,
     pub to: Vec<Recipient>,
     pub cc: Vec<Recipient>,
     pub bcc: Vec<Recipient>,
@@ -136,6 +137,7 @@ pub fn parse_raw_with_preference(
             })
             .unwrap_or_default()
     };
+    let reply_to = recipients(message.reply_to());
     let to = recipients(message.to());
     let cc = recipients(message.cc());
     let bcc = recipients(message.bcc());
@@ -227,6 +229,7 @@ pub fn parse_raw_with_preference(
         subject: message.subject().map(str::to_string),
         from_name,
         from_addr,
+        reply_to,
         to,
         cc,
         bcc,

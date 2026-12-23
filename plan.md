@@ -4,7 +4,7 @@ A lightweight mail and calendar client for macOS, Linux and Windows, built in Ru
 `design_handoff_email_client` and `design_handoff_almanac_calendar` specs.
 
 The premise, from the mail handoff and restated as the project's governing constraint: **fewer
-features.** No rules engine, no smart folders, no VIPs, no plugin system, no local-mbox import.
+features.** No rules engine (simple mail filters came later, `backlogv2.md` S7.1), no smart folders, no VIPs, no plugin system, no local-mbox import.
 Thunderbird is the anti-goal. What is in scope is the loop you actually run all day — sync, read,
 triage, reply, and see your week — done fast enough that opening it never feels like a decision.
 

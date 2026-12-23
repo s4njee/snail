@@ -12,6 +12,8 @@ pub struct Draft {
     pub message_id: Option<String>,
     pub from_name: Option<String>,
     pub from_addr: Option<String>,
+    /// Where answers should go, when not to the From address.
+    pub reply_to: Option<String>,
     pub to: Vec<Recipient>,
     pub cc: Vec<Recipient>,
     pub bcc: Vec<Recipient>,
@@ -89,6 +91,9 @@ fn build(draft: &Draft, editable: bool) -> Result<Vec<u8>> {
         ))
         .to(addresses(&draft.to))
         .subject(draft.subject.clone());
+    if let Some(reply_to) = draft.reply_to.as_deref().filter(|to| !to.is_empty()) {
+        builder = builder.reply_to(reply_to.to_owned());
+    }
     if let Some(id) = draft.message_id.as_deref() {
         builder = builder.message_id(id.to_owned());
     }
@@ -341,6 +346,7 @@ pub fn resume(original: &ParsedMessage, raw: &[u8]) -> Draft {
     draft.message_id = original.message_id.clone();
     draft.from_addr = original.from_addr.clone();
     draft.from_name = original.from_name.clone();
+    draft.reply_to = original.reply_to.first().map(|to| to.address.clone());
     draft.bcc = original.bcc.clone();
     draft.in_reply_to = original.in_reply_to.clone();
     draft.references = original.references.clone();
@@ -377,14 +383,32 @@ pub fn resume(original: &ParsedMessage, raw: &[u8]) -> Draft {
     draft
 }
 
+/// The user's address this message was sent to, or was sent from, in the order the user keeps
+/// them; what a reply should come from.
+pub fn addressed_to<'a>(original: &ParsedMessage, own: &'a [String]) -> Option<&'a str> {
+    own.iter()
+        .find(|own| {
+            original
+                .to
+                .iter()
+                .chain(&original.cc)
+                .chain(&original.bcc)
+                .map(|recipient| recipient.address.as_str())
+                .chain(original.from_addr.as_deref())
+                .any(|address| address.eq_ignore_ascii_case(own))
+        })
+        .map(String::as_str)
+}
+
 /// Derive a reply. `self_addr` excludes the user's own address from a reply-all.
 pub fn reply(original: &ParsedMessage, self_addr: Option<&str>, all: bool) -> Draft {
-    reply_selected(original, self_addr, all, None)
+    let own: Vec<String> = self_addr.into_iter().map(str::to_owned).collect();
+    reply_selected(original, &own, all, None)
 }
 
 pub fn reply_selected(
     original: &ParsedMessage,
-    self_addr: Option<&str>,
+    own: &[String],
     all: bool,
     selection: Option<&str>,
 ) -> Draft {
@@ -395,7 +419,12 @@ pub fn reply_selected(
         ..Default::default()
     };
 
-    if let Some(address) = &original.from_addr {
+    let is_own = |address: &str| own.iter().any(|own| own.eq_ignore_ascii_case(address));
+    // The sender's Reply-To says where answers belong.
+    draft.to = original.reply_to.clone();
+    if draft.to.is_empty()
+        && let Some(address) = &original.from_addr
+    {
         draft.to.push(Recipient {
             name: original.from_name.clone(),
             address: address.clone(),
@@ -403,14 +432,15 @@ pub fn reply_selected(
     }
 
     if all {
-        let reply_to = original.from_addr.as_deref();
-        for recipient in &original.to {
-            if Some(recipient.address.as_str()) == self_addr
-                || Some(recipient.address.as_str()) == reply_to
-            {
-                continue;
+        for recipient in original.to.iter().chain(&original.cc) {
+            let known = draft
+                .to
+                .iter()
+                .chain(&draft.cc)
+                .any(|known| known.address.eq_ignore_ascii_case(&recipient.address));
+            if !known && !is_own(&recipient.address) {
+                draft.cc.push(recipient.clone());
             }
-            draft.cc.push(recipient.clone());
         }
     }
 
@@ -461,7 +491,12 @@ fn quote_text(original: &ParsedMessage, selection: Option<&str>) -> String {
         .unwrap_or_else(|| "someone".into());
     let when = original
         .date
-        .map(|epoch| format!("{epoch}"))
+        .and_then(|epoch| chrono::DateTime::from_timestamp(epoch, 0))
+        .map(|at| {
+            at.with_timezone(&chrono::Local)
+                .format("%a, %b %-d, %Y at %H:%M")
+                .to_string()
+        })
         .unwrap_or_else(|| "an earlier date".into());
     let mut out = format!("\n\nOn {when}, {from} wrote:\n");
     for line in selection
@@ -494,6 +529,29 @@ pub fn with_signature(body: &str, signature: &str) -> String {
             &body[index..]
         ),
         None => format!("{}\n\n-- \n{signature}\n", body.trim_end()),
+    }
+}
+
+/// Exchange the signature in a draft when its From address changes. The user's own edits to it
+/// are kept: only an untouched `old` is taken out.
+pub fn swap_signature(body: &str, old: Option<&str>, new: Option<&str>) -> String {
+    let marker = |signature: &str| format!("\n\n-- \n{}\n", signature.trim_end());
+    let old = old.filter(|text| !text.trim().is_empty());
+    let new = new.filter(|text| !text.trim().is_empty());
+    if let Some(at) = old.and_then(|old| body.find(&marker(old)).map(|at| (at, marker(old).len())))
+    {
+        let (start, len) = at;
+        return format!(
+            "{}{}{}",
+            &body[..start],
+            new.map(marker).unwrap_or_default(),
+            &body[start + len..]
+        );
+    }
+    match (old, new) {
+        // It was edited or removed, so leave the text alone.
+        (Some(_), _) | (None, None) => body.to_owned(),
+        (None, Some(new)) => with_signature(body, new),
     }
 }
 
@@ -546,6 +604,7 @@ mod tests {
             subject: Some("Almanac geometry".into()),
             from_name: Some("Maya".into()),
             from_addr: Some("maya@example.com".into()),
+            reply_to: Vec::new(),
             to: vec![
                 Recipient {
                     name: Some("Me".into()),
@@ -640,6 +699,53 @@ mod tests {
     }
 
     #[test]
+    fn replies_follow_reply_to_keep_cc_and_leave_out_every_own_address() {
+        let message = crate::mime::parse_raw(
+            b"From: Maya <maya@example.com>\r\nReply-To: desk@example.com\r\n\
+              To: ME+shop@example.com, other@example.com\r\n\
+              Cc: me@example.com, desk@example.com, third@example.com\r\n\
+              Date: Tue, 1 Dec 2026 13:00:00 +0000\r\nSubject: Hi\r\n\r\nHello\r\n",
+        )
+        .unwrap();
+        let own = ["me@example.com".to_string(), "me+shop@example.com".into()];
+        let draft = reply_selected(&message, &own, true, None);
+        assert_eq!(draft.to[0].address, "desk@example.com");
+        let cc: Vec<&str> = draft.cc.iter().map(|r| r.address.as_str()).collect();
+        assert_eq!(cc, ["other@example.com", "third@example.com"]);
+        assert!(draft.body_text.contains("2026 at "), "a date people read");
+        assert_eq!(addressed_to(&message, &own[1..]), Some(own[1].as_str()));
+        assert_eq!(addressed_to(&message, &["x@example.com".into()]), None);
+    }
+
+    #[test]
+    fn reply_to_is_written_and_kept_in_a_draft() {
+        let draft = Draft {
+            from_addr: Some("shop@example.com".into()),
+            reply_to: Some("help@example.com".into()),
+            ..Default::default()
+        };
+        let raw = build_raw(&draft).unwrap();
+        let resumed = resume(&crate::mime::parse_raw(&raw).unwrap(), &raw);
+        assert_eq!(resumed.reply_to.as_deref(), Some("help@example.com"));
+    }
+
+    #[test]
+    fn changing_the_from_address_exchanges_only_an_untouched_signature() {
+        let body = with_signature("Hello\n\nOn Monday, Maya wrote:\n> Hi", "Me");
+        let swapped = swap_signature(&body, Some("Me"), Some("The shop"));
+        assert_eq!(
+            swapped,
+            with_signature("Hello\n\nOn Monday, Maya wrote:\n> Hi", "The shop")
+        );
+        assert_eq!(
+            swap_signature(&swapped, Some("The shop"), None),
+            "Hello\n\nOn Monday, Maya wrote:\n> Hi"
+        );
+        assert_eq!(swap_signature("Edited", Some("Me"), Some("Shop")), "Edited");
+        assert!(swap_signature("Hello", None, Some("Shop")).contains("-- \nShop"));
+    }
+
+    #[test]
     fn attachments_and_html_round_trip() {
         let mut draft = Draft {
             to: vec![Recipient {
@@ -723,12 +829,12 @@ mod tests {
     #[test]
     fn reply_quotes_the_selected_text_and_only_it() {
         let message = original();
-        let selected = reply_selected(&message, None, true, Some("grid checks\nSecond"));
+        let selected = reply_selected(&message, &[], true, Some("grid checks\nSecond"));
         assert!(selected.body_text.ends_with("> grid checks\n> Second\n"));
         assert!(!selected.body_text.contains("Second line."));
         assert_eq!(selected.in_reply_to, message.message_id);
         assert_eq!(
-            reply_selected(&message, None, false, Some(" \n")),
+            reply_selected(&message, &[], false, Some(" \n")),
             reply(&message, None, false)
         );
     }

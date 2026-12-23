@@ -228,7 +228,10 @@ impl Shell {
             }
             Some(Leave::Mail(target)) => {
                 if let Some(mut draft) = snail_core::newsletter::mailto_draft(&target) {
-                    draft.from_addr = self.reply_sender(message_id);
+                    draft.from_addr = self.mail.parsed(message_id).and_then(|parsed| {
+                        self.mail
+                            .from_for_message(self.mail.account_of(message_id), &parsed)
+                    });
                     crate::compose::open(self.mail.clone(), draft, cx);
                     self.set_newsletter_stage(
                         Stage::Done("Send the email in Compose to unsubscribe.".into()),

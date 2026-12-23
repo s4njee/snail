@@ -12,6 +12,7 @@ pub mod compose;
 pub mod contacts;
 pub mod disk;
 pub mod feeds;
+pub mod filters;
 pub mod fixture;
 pub mod html;
 pub mod ical;

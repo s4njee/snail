@@ -540,6 +540,40 @@ impl GmailAccount {
 
     /// Discover the account's selectable collections without pulling message bodies or events.
     /// This is the boundary between successful OAuth and the user's first-sync choices.
+    /// Add the addresses Gmail lets this account send from (backlogv2 S7.2). Names and reply-to
+    /// addresses already set in Snail stay. Returns the addresses added, and those Snail has that
+    /// Gmail does not: Gmail replaces such a From with the account's own address.
+    pub fn read_send_as(&self, store: &Store) -> Result<(Vec<String>, Vec<String>)> {
+        let listed = self.client.send_as();
+        if let Some(auth) = self.tokens.failure() {
+            return Err(auth.into());
+        }
+        let listed = listed?;
+        let mut added = Vec::new();
+        for row in &listed {
+            let (_, new) = store.add_identity(
+                self.account_id,
+                &row.address,
+                row.name.as_deref(),
+                row.reply_to.as_deref(),
+            )?;
+            if new {
+                added.push(row.address.clone());
+            }
+        }
+        let unknown = store
+            .identities(self.account_id)?
+            .into_iter()
+            .map(|row| row.address)
+            .filter(|address| {
+                !listed
+                    .iter()
+                    .any(|row| row.address.eq_ignore_ascii_case(address))
+            })
+            .collect();
+        Ok((added, unknown))
+    }
+
     pub fn discover_collections(&self, store: &Store, now: i64) -> Result<()> {
         for (name, kind) in [
             ("Inbox", "inbox"),
