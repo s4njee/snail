@@ -21,6 +21,8 @@
   &nbsp;·&nbsp;
   <a href="#build-from-source">Build from source</a>
   &nbsp;·&nbsp;
+  <a href="docs/README.md">Documentation</a>
+  &nbsp;·&nbsp;
   <a href="docs/SCREENSHOTS.md">Screenshot gallery</a>
 </p>
 
@@ -47,7 +49,8 @@ See the [full Dark and Blackbird comparison](docs/SCREENSHOTS.md#dark-themes) fo
 
 ## What you can do
 
-These features describe Snail 0.1.0 Preview 2.
+These features describe the current source. The [changelog](CHANGELOG.md) lists what isn’t in
+Preview 2. If you use Thunderbird now, see [Coming from Thunderbird](docs/FROM_THUNDERBIRD.md).
 
 ### Mail
 
@@ -118,13 +121,11 @@ cargo test --workspace --locked
 
 ## Documentation
 
-- [Platform build prerequisites](BUILDING.md) and [Windows setup](docs/WINDOWS.md)
-- [Mail account setup](docs/MAIL_ACCOUNTS.md) and [local and server search](docs/MAIL_SEARCH.md)
-- [What Snail deletes on a server](docs/DELETING.md)
-- [Keyboard and screen readers](docs/ACCESSIBILITY.md)
-- [Mail actions](docs/MAIL_ACTIONS.md), [Compose](docs/COMPOSE.md), and [contacts](docs/CONTACTS.md)
-- [Reminder sync and provider support](docs/REMINDER_SYNC.md)
-- [Packaging and distribution](docs/DISTRIBUTION.md)
+- [Your first hour](docs/FIRST_HOUR.md) and [Coming from Thunderbird](docs/FROM_THUNDERBIRD.md)
+- [All documentation](docs/README.md)
+- [Changelog](CHANGELOG.md)
+- [Security policy](SECURITY.md) and how to report a vulnerability
+- [Report a problem or ask for a feature](https://github.com/s4njee/snail/issues/new/choose)
 
 ## Licence
 

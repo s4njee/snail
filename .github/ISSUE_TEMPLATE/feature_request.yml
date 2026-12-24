@@ -1,0 +1,25 @@
+name: Something is missing
+description: A feature or a change you'd like
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What are you trying to do?
+      description: The task matters more than the design. An example from your day is ideal.
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: How do you do it today?
+      description: In Snail, in another app, or not at all.
+  - type: input
+    id: from
+    attributes:
+      label: Which mail app are you coming from?
+      placeholder: Thunderbird
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like Snail to do?
