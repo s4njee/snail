@@ -1025,6 +1025,31 @@ impl Store {
         Ok(report)
     }
 
+    /// The ids of the stored messages matching `filter`, oldest first. Read each with
+    /// [`Store::raw_bytes`].
+    pub fn stored_message_ids(&self, filter: &ExportFilter) -> Result<Vec<i64>> {
+        self.with_db(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT id FROM message
+                 WHERE raw_hash IS NOT NULL
+                   AND (?1 IS NULL OR account_id = ?1) AND (?2 IS NULL OR mailbox_id = ?2)
+                   AND (?3 IS NULL OR date >= ?3) AND (?4 IS NULL OR date < ?4)
+                 ORDER BY date, id",
+            )?;
+            Ok(statement
+                .query_map(
+                    params![
+                        filter.account_id,
+                        filter.mailbox_id,
+                        filter.since,
+                        filter.until
+                    ],
+                    |row| row.get(0),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
     /// Every stored message matching `filter`, oldest first, with its original bytes (E23.11).
     pub fn export_messages(
         &self,

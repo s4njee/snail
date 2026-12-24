@@ -2179,7 +2179,14 @@ impl Shell {
         use snail_ui::layout::{document_width, width_changed};
         let width = document_width(content_width);
         let previous = self.html_width.replace(width);
-        if previous.is_some_and(|previous| !width_changed(previous, width)) {
+        let theme_changed = matches!(
+            &self.reading,
+            Some(Reading { body: BodyKind::Html { view, .. }, .. }) if view.theme_changed(cx)
+        );
+        if theme_changed && self.html_relayout.is_some() {
+            return;
+        }
+        if !theme_changed && previous.is_some_and(|previous| !width_changed(previous, width)) {
             // Unchanged since the last frame: leave any pending relayout to fire. Re-arming it
             // here would let a steady stream of frames postpone it forever.
             return;
@@ -2187,14 +2194,14 @@ impl Shell {
         let stale = matches!(
             &self.reading,
             Some(Reading { body: BodyKind::Html { view, .. }, .. })
-                if width_changed(view.width(), width)
+                if theme_changed || width_changed(view.width(), width)
         );
         if !stale {
             // Resized back to the width already laid out: nothing to do.
             self.html_relayout = None;
             return;
         }
-        let delay = if previous.is_some() {
+        let delay = if previous.is_some() && !theme_changed {
             HTML_RELAYOUT_DEBOUNCE
         } else {
             std::time::Duration::ZERO
@@ -2231,7 +2238,7 @@ impl Shell {
         else {
             return;
         };
-        if !snail_ui::layout::width_changed(view.width(), width) {
+        if !snail_ui::layout::width_changed(view.width(), width) && !view.theme_changed(cx) {
             return;
         }
         let selection = view.selection();
@@ -2245,7 +2252,10 @@ impl Shell {
             cx,
         ) {
             Ok(updated) => *view = updated,
-            Err(error) => log::warn!("could not re-lay out the message at {width}px: {error:?}"),
+            Err(error) => {
+                log::warn!("could not re-lay out the message at {width}px: {error:?}");
+                view.keep_colors(cx);
+            }
         }
     }
 
@@ -4785,9 +4795,16 @@ impl Shell {
                 // Two lines with an ellipsis, measured on the shaped text — including a long URL,
                 // which wraps at character boundaries rather than overflowing (E5.3).
                 .child(
-                    style::text(preview, TextRole::RowPreview, cx)
-                        .line_clamp(2)
-                        .text_ellipsis(),
+                    // GPUI wraps right-to-left text from its end, so that gets a single line.
+                    if snail_ui::html::first_strong_is_rtl(&preview) == Some(true) {
+                        style::text(preview, TextRole::RowPreview, cx)
+                            .truncate()
+                            .text_right()
+                    } else {
+                        style::text(preview, TextRole::RowPreview, cx)
+                            .line_clamp(2)
+                            .text_ellipsis()
+                    },
                 ),
         )
         .into_any_element()

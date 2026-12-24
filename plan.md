@@ -993,9 +993,11 @@ corpus plus NYT/LinkedIn regressions is checked in as deterministic box-tree sna
       (px and %), `min-height`, `display: block|inline|inline-block|table*|none`, `vertical-align`,
       `list-style`. `@font-face` web fonts load only with remote images (they are remote content
       that reveals the open), decoded and renamed to a private family per message
-      (`snail_core::webfont`). **Not supported and deliberately so:** float, position, flex, grid,
-      transforms, media queries, pseudo-elements. Anything unsupported is dropped, never
-      approximated.
+      (`snail_core::webfont`). **Not supported and deliberately so:** position, flex, grid,
+      transforms, pseudo-elements. Anything unsupported is dropped, never approximated.
+      *(Owner, 2026-12-24: `float`, `clear` and media queries, including the sender's own dark
+      colours, are now supported. See backlogv2 S5.3; `docs/html-css-subset.md` has the full
+      subset.)*
 - [x] 6.5 — Layout engine in `snail-ui`: block and inline formatting over the subset, producing
       positioned boxes from a `FontMetrics` trait (so tests use a fake metrics impl and GPUI
       supplies the real one). Inline layout must handle line breaking, whitespace collapsing, and

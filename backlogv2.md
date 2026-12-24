@@ -58,7 +58,7 @@ update client, RSVP from mail, CalDAV tasks.
 | Linux needs a Vulkan driver, with no fallback | `BUILDING.md`; no software path in the code | S1 |
 | No screen-reader support, no localisation, no text-size setting | no accessibility or i18n code in `crates/`; D10 is entirely open | S4 |
 | No panic capture, no store backup before migration | no `panic::set_hook`, no backup code; D11 is entirely open | S3 |
-| HTML mail is laid out by a deliberate CSS subset, with no escape hatch | `docs/html-css-subset.md`: no `float`, `position`, flexbox or media queries; mail has no "open in browser" | S5 |
+| HTML mail is laid out by a deliberate CSS subset | `docs/html-css-subset.md`: no `position`, flexbox or grid | S5 |
 | Nothing imports from Thunderbird | declined in `plan.md`; mbox *export* exists (`archive/export.rs`), import does not | S6 |
 | No tags on IMAP accounts | no IMAP keyword handling in the code | S7 |
 | Contacts are read-only and limited to Google and iCloud | `snail-services/src/contacts.rs:140` | S8 |
@@ -215,7 +215,10 @@ this is the section most dependent on code Snail does not own.
       to prove the pipeline. German and French are a sensible first pair given where
       Thunderbird's users are (my assumption; check download statistics).
 - [ ] **S4.7 — Right-to-left mail (P1).** Bidi text and `dir="rtl"` in the reader and Compose.
-      Interface mirroring can wait for an RTL translation.
+      Interface mirroring can wait for an RTL translation. *(Done in the reader, for HTML and
+      plain-text mail. In Compose the subject aligns right and sent HTML carries `dir="auto"`; the
+      message body still aligns left and its caret is misplaced in right-to-left text, because the
+      pinned GPUI's multi-line editor supports neither.)*
 
 ## S5 — Every message is readable · **P0 / P1**
 
@@ -229,10 +232,13 @@ and a way out.
 - [ ] **S5.2 — Measure fidelity (P0).** Run the renderer over a corpus of real mail (whatever the
       owner's store has downloaded of an account `BENCH.md` puts at about 670,000 messages) and
       report how many messages use each unsupported feature and how many of those degrade
-      visibly. Publish the number and pick a target.
-- [ ] **S5.3 — Close the largest gaps the corpus shows (P1).** Likely candidates: `float` for
+      visibly. Publish the number and pick a target. *(The tool is built: `snail render-report`,
+      see `docs/html-css-subset.md`. It still has to be run on the owner's store.)*
+- [x] **S5.3 — Close the largest gaps the corpus shows (P1).** Likely candidates: `float` for
       image-beside-text layouts, `max-width` media queries so responsive newsletters take their
       narrow layout, and `@media (prefers-color-scheme)` or a dark-mode adaptation for HTML mail.
+      *(All three candidates are done, confirmed by the owner 2026-12-24. The width queries already worked. Mail without dark colours
+      of its own stays on white. S5.2's numbers may add more.)*
 - [ ] **S5.4 — Attachments (P1).** Save all, open with the default app, and inline preview for
       images and PDFs. *(Save all and opening are done; inline preview is not.)*
 - [ ] **S5.5 — Odd mail (P1).** A fixture set for `multipart/related` nesting, TNEF
