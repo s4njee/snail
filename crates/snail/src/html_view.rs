@@ -12,6 +12,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
+use crate::style::message_px as px;
 use snail_core::html::{HtmlNode as CoreNode, SanitizedDocument};
 use snail_ui::html::{
     DEFAULT_FONT_FAMILY, Element, FontSpec, Node, Style, apply_inline_style, font_stack,
@@ -1853,11 +1854,11 @@ impl TextMeasure for GpuiMeasure<'_> {
     /// the rule 0.618 of the descent below the baseline.
     fn underline_offset(&self, font: &FontSpec, line_height: f32) -> f32 {
         let id = self.text_system.resolve_font(&gpui_font(font));
-        let size = px(font.size);
+        let size = gpui_kit::px(font.size);
         let descent: f32 = self.text_system.descent(id, size).into();
         let baseline: f32 = self
             .text_system
-            .baseline_offset(id, size, px(line_height))
+            .baseline_offset(id, size, gpui_kit::px(line_height))
             .into();
         baseline + descent.abs() * 0.618
     }
@@ -1872,9 +1873,12 @@ impl TextMeasure for GpuiMeasure<'_> {
             underline: None,
             strikethrough: None,
         };
-        let line =
-            self.text_system
-                .shape_line(text.to_string().into(), px(font.size), &[run], None);
+        let line = self.text_system.shape_line(
+            text.to_string().into(),
+            gpui_kit::px(font.size),
+            &[run],
+            None,
+        );
         line.width().into()
     }
 }

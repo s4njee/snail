@@ -5,6 +5,7 @@
 //! 6), so switching the experimental flag on contacts no site by itself.
 
 use crate::crash::SpawnGuarded as _;
+use crate::style::px;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -1070,9 +1071,9 @@ impl FeedsWorkspace {
         }
         let offset = self.reader_scroll.offset();
         let max = self.reader_scroll.max_offset().y;
-        let page: f32 = self.reader_scroll.bounds().size.height.into();
-        let top: f32 = (-offset.y).into();
-        let bottom: f32 = max.into();
+        let page = style::units(self.reader_scroll.bounds().size.height);
+        let top = style::units(-offset.y);
+        let bottom = style::units(max);
         if top + 1.0 >= bottom {
             self.next_unread(cx);
             return;
@@ -2992,8 +2993,8 @@ impl FeedsWorkspace {
         }
         meta.push(reading_time(row.published));
         let has_link = row.link.is_some();
-        let view_height: f32 = self.reader_scroll.bounds().size.height.into();
-        let visible_top: f32 = (-self.reader_scroll.offset().y).into();
+        let view_height = style::message_units(self.reader_scroll.bounds().size.height);
+        let visible_top = style::message_units(-self.reader_scroll.offset().y);
         let weak = cx.entity().downgrade();
 
         let full_label = match reader.full {
@@ -3271,7 +3272,7 @@ impl FeedsWorkspace {
                         canvas(
                             move |bounds, _window, cx| {
                                 weak.update(cx, |this, cx| {
-                                    this.note_width(bounds.size.width.into(), cx)
+                                    this.note_width(style::message_units(bounds.size.width), cx)
                                 })
                                 .ok();
                             },

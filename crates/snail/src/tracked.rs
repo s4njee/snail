@@ -10,6 +10,7 @@
 //! **Hard-scoped to short, single-line, non-editable labels.** One element per character is right
 //! for "MAILBOXES" and catastrophic for a message list (plan.md §1.3).
 
+use crate::style::px;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 

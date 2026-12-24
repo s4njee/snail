@@ -1,6 +1,7 @@
 //! Read a local .eml in a separate window. No account, cache entry, or import is involved.
 
 use crate::crash::SpawnGuarded as _;
+use crate::style::px;
 use anyhow::{Context as _, Result, ensure};
 use gpui_kit::component::{Root, TitleBar};
 use gpui_kit::prelude::*;
@@ -304,7 +305,8 @@ impl Render for Reader {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = style::palette(cx);
         let body = if let Some(message) = &self.message {
-            let width = (crate::shell::content_width(window) - 48.).max(240.);
+            let width =
+                style::message_units(px((crate::shell::content_width(window) - 48.).max(240.)));
             if let Some(doc) = &message.html
                 && self
                     .laid_out
@@ -319,8 +321,8 @@ impl Render for Reader {
                 html_view::paint_mail(
                     view,
                     &message.images,
-                    (-f32::from(self.scroll.offset().y)).max(0.),
-                    f32::from(window.viewport_size().height),
+                    style::message_units(-self.scroll.offset().y).max(0.),
+                    style::message_units(window.viewport_size().height),
                     &self.link_status,
                     message.linked_plain.then_some(palette),
                 )
@@ -340,7 +342,7 @@ impl Render for Reader {
                 )
                 .selectable(true)
                 .scrollable(false)
-                .text_size(px(15.0))
+                .text_size(style::message_px(15.0))
                 .into_any_element()
             };
             let from = match (&message.parsed.from_name, &message.parsed.from_addr) {

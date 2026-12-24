@@ -7,6 +7,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use snail_ui::text::{self, Family, TextColor, TextRole};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use snail_ui::theme::{self, Color, Mode, ThemeId, Tint};
@@ -88,6 +89,49 @@ pub fn apply(pref: ThemePref, cx: &mut App) {
         }
     });
     cx.refresh_windows();
+}
+
+/// The sizes Settings offers and the shortcuts step through, in percent (backlogv2 S4.2).
+pub const TEXT_SIZES: [u32; 8] = [80, 90, 100, 110, 125, 150, 175, 200];
+
+/// The interface's size and, on top of it, the size of message and article text, in percent.
+static INTERFACE_SIZE: AtomicU32 = AtomicU32::new(100);
+static MESSAGE_SIZE: AtomicU32 = AtomicU32::new(100);
+
+/// Paint at these sizes from the next frame. [`apply`] refreshes the windows.
+pub fn set_text_sizes(interface: u32, message: u32) {
+    let allowed = |size: u32| size.clamp(TEXT_SIZES[0], TEXT_SIZES[TEXT_SIZES.len() - 1]);
+    INTERFACE_SIZE.store(allowed(interface), Ordering::Relaxed);
+    MESSAGE_SIZE.store(allowed(message), Ordering::Relaxed);
+}
+
+fn interface_scale() -> f32 {
+    INTERFACE_SIZE.load(Ordering::Relaxed) as f32 / 100.0
+}
+
+fn message_scale() -> f32 {
+    interface_scale() * MESSAGE_SIZE.load(Ordering::Relaxed) as f32 / 100.0
+}
+
+/// A length in the interface's own units, on screen. Views import this in place of GPUI's `px`,
+/// so everything grows together: a row stays tall enough for its text.
+pub fn px(units: f32) -> Pixels {
+    gpui_kit::px(units * interface_scale())
+}
+
+/// The other way: a measured length, such as a pointer's position, in the interface's units.
+pub fn units(length: Pixels) -> f32 {
+    f32::from(length) / interface_scale()
+}
+
+/// [`px`] for what is inside a message or an article, which has a size of its own.
+pub fn message_px(units: f32) -> Pixels {
+    gpui_kit::px(units * message_scale())
+}
+
+/// [`units`] for what is inside a message or an article.
+pub fn message_units(length: Pixels) -> f32 {
+    f32::from(length) / message_scale()
 }
 
 /// The active Snail palette, as a GPUI global, so `text` and `palette` need no plumbing.

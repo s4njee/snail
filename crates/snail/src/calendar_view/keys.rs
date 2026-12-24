@@ -6,6 +6,7 @@
 //! is it deleted for real (and on the server). Undo just puts it back, so nothing is sent twice.
 
 use crate::crash::SpawnGuarded as _;
+use crate::style::px;
 use std::sync::Arc;
 use std::time::Duration;
 

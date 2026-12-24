@@ -4,6 +4,7 @@
 //! paints the shared focused date into month, time-grid and agenda presentations.
 
 use crate::crash::SpawnGuarded as _;
+use crate::style::px;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -1817,7 +1818,7 @@ impl CalendarWorkspace {
                             move |this, event: &DragMoveEvent<CalendarDrag>, _, cx| {
                                 let payload = event.drag(cx).0.clone();
                                 let relative_y =
-                                    f32::from(event.event.position.y - event.bounds.top());
+                                    style::units(event.event.position.y - event.bounds.top());
                                 let target = payload.start_minute
                                     + (relative_y / pitch.pixels() * 60.0) as i32;
                                 this.drag_preview =
@@ -1934,12 +1935,12 @@ impl CalendarWorkspace {
             .on_drag_move(
                 cx.listener(move |this, event: &DragMoveEvent<CalendarDrag>, _, cx| {
                     let payload = event.drag(cx).0.clone();
-                    let scroll_y = -f32::from(time_scroll.offset().y);
+                    let scroll_y = -style::units(time_scroll.offset().y);
                     let relative_y =
-                        f32::from(event.event.position.y - event.bounds.top()) + scroll_y;
+                        style::units(event.event.position.y - event.bounds.top()) + scroll_y;
                     let target = (relative_y / drag_pitch.pixels() * 60.0) as i32;
-                    let available_width = (f32::from(event.bounds.size.width) - gutter).max(1.0);
-                    let relative_x = (f32::from(event.event.position.x - event.bounds.left())
+                    let available_width = (style::units(event.bounds.size.width) - gutter).max(1.0);
+                    let relative_x = (style::units(event.event.position.x - event.bounds.left())
                         - gutter)
                         .clamp(0.0, available_width - 1.0);
                     this.drag_preview_day = Some(
@@ -2266,7 +2267,7 @@ impl CalendarWorkspace {
             .on_drag_move(
                 cx.listener(move |this, event: &DragMoveEvent<CalendarDrag>, _, cx| {
                     let payload = event.drag(cx).0.clone();
-                    let relative_y = f32::from(event.event.position.y - event.bounds.top());
+                    let relative_y = style::units(event.event.position.y - event.bounds.top());
                     let delta = (relative_y / pitch.pixels() * 60.0) as i32;
                     this.drag_preview = Some(apply_drag(&payload, delta));
                     this.drag_preview_day = Some(day_index);
@@ -2297,7 +2298,8 @@ impl CalendarWorkspace {
                     .on_drag_move(cx.listener(
                         move |this, event: &DragMoveEvent<CalendarDrag>, _, cx| {
                             let payload = event.drag(cx).0.clone();
-                            let relative_y = f32::from(event.event.position.y - event.bounds.top());
+                            let relative_y =
+                                style::units(event.event.position.y - event.bounds.top());
                             let delta = (relative_y / pitch.pixels() * 60.0) as i32;
                             this.drag_preview = Some(apply_drag(&payload, delta));
                             this.drag_preview_day = Some(day_index);
@@ -2320,7 +2322,8 @@ impl CalendarWorkspace {
                     .on_drag_move(cx.listener(
                         move |this, event: &DragMoveEvent<CalendarDrag>, _, cx| {
                             let payload = event.drag(cx).0.clone();
-                            let relative_y = f32::from(event.event.position.y - event.bounds.top());
+                            let relative_y =
+                                style::units(event.event.position.y - event.bounds.top());
                             let delta = (relative_y / pitch.pixels() * 60.0) as i32;
                             this.drag_preview = Some(apply_drag(&payload, delta));
                             this.drag_preview_day = Some(day_index);

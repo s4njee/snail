@@ -1,5 +1,6 @@
 //! S/MIME certificates for the current session. Private keys are never saved by Snail.
 use crate::crash::SpawnGuarded as _;
+use crate::style::px;
 use gpui_kit::{
     component::{
         Root, TitleBar,

@@ -3,6 +3,7 @@
 //! Verify and Repair, and Export.
 
 use crate::crash::SpawnGuarded as _;
+use crate::style::px;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 

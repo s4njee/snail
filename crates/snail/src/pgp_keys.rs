@@ -3,6 +3,7 @@
 //! intentionally absent in v1.
 
 use crate::crash::SpawnGuarded as _;
+use crate::style::px;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Root, TitleBar};
 use gpui_kit::prelude::*;

@@ -2,6 +2,7 @@
 //! working hours, a new event's length and alerts, declined events, the time zone and a second
 //! time zone.
 
+use crate::style::px;
 use chrono::Timelike;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;

@@ -7,6 +7,7 @@
 //! up by hash for the lines on show, kept in this window's memory, and never written anywhere.
 
 use crate::crash::SpawnGuarded as _;
+use crate::style::px;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -448,7 +449,9 @@ impl CompressionPanel {
             let state = self.scroll.0.borrow();
             match state.deferred_scroll_to_item {
                 Some(deferred) => deferred.item_index,
-                None => (-f32::from(state.base_handle.offset().y) / ROW_HEIGHT).max(0.0) as usize,
+                None => {
+                    (-style::units(state.base_handle.offset().y) / ROW_HEIGHT).max(0.0) as usize
+                }
             }
         };
         let page = 20;

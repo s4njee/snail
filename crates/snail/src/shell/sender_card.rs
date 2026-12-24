@@ -1,6 +1,6 @@
 use super::*;
-use crate::crash::SpawnGuarded as _;
 use crate::mail_model::ContactAccess;
+use crate::style::px;
 
 pub(super) struct PersonScope {
     pub(super) name: String,

@@ -1,6 +1,7 @@
 //! In-window Settings workspace (plan.md E14): a 236px navigation rail and card-and-row panes.
 
 use crate::crash::SpawnGuarded as _;
+use crate::style::px;
 mod addresses_pane;
 mod calendar_pane;
 mod feed_service_pane;
@@ -2356,11 +2357,95 @@ impl SettingsWorkspace {
             .flex_col()
             .gap_6()
             .child(themes)
+            .child(self.text_size_card(cx))
             .when(settings::pref(cx) == ThemePref::Xcalibur, |pane| {
                 pane.child(self.xcalibur_accents(cx))
                     .child(self.xcalibur_tints(cx))
             })
             .into_any_element()
+    }
+
+    /// Interface and message text size (backlogv2 S4.2).
+    fn text_size_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let palette = style::palette(cx);
+        let size = settings::text_size(cx);
+        let interface = self.text_size_row(
+            "interface-size",
+            "Interface size",
+            "Everything in the window: lists, buttons, menus and messages.",
+            size.interface,
+            |size, interface| settings::TextSize { interface, ..size },
+            cx,
+        );
+        let message = self.text_size_row(
+            "message-size",
+            "Message text size",
+            if cfg!(target_os = "macos") {
+                "Messages and articles only, on top of the interface size. Also ⌘+, ⌘− and ⌘0."
+            } else {
+                "Messages and articles only, on top of the interface size. Also Ctrl +, Ctrl − and Ctrl 0."
+            },
+            size.message,
+            |size, message| settings::TextSize { message, ..size },
+            cx,
+        );
+        div()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .rounded(px(palette.radii.card))
+            .border_1()
+            .border_color(style::color(palette.colors.border_soft))
+            .child(interface)
+            .child(message)
+            .into_any_element()
+    }
+
+    fn text_size_row(
+        &self,
+        id: &'static str,
+        title: &'static str,
+        helper: &'static str,
+        current: u32,
+        with: fn(settings::TextSize, u32) -> settings::TextSize,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let palette = style::palette(cx);
+        let choices = style::TEXT_SIZES.map(|percent| {
+            let selected = percent == current;
+            div()
+                .id((id, percent as usize))
+                .px_3()
+                .py(px(6.0))
+                .rounded(px(palette.radii.button))
+                .border_1()
+                .border_color(style::color(if selected {
+                    palette.colors.accent
+                } else {
+                    palette.colors.border_soft
+                }))
+                .when(selected, |this| {
+                    this.bg(style::color(palette.colors.accent_tint))
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    settings::set_text_size(with(settings::text_size(cx), percent), cx);
+                    cx.notify();
+                }))
+                .child(style::text(
+                    format!("{percent}%"),
+                    TextRole::ButtonLabel,
+                    cx,
+                ))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(style::text(title, TextRole::EventTitle, cx))
+            .child(style::text(helper, TextRole::ReadingMeta, cx))
+            .child(div().flex().flex_wrap().gap_2().children(choices))
     }
 
     /// Xcalibur's accent (E27): its own blue, then the suite's swatches, as xxplorer offers them.

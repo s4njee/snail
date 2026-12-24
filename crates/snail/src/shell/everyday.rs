@@ -1,6 +1,6 @@
 use super::*;
-use crate::crash::SpawnGuarded as _;
 use crate::mail_model::{MailSort, SearchQuery, SmartMailbox};
+use crate::style::px;
 use gpui_kit::prelude::*;
 
 #[derive(Clone, Copy, Default)]

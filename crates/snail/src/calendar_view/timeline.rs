@@ -1,5 +1,6 @@
 //! The day as a single, compressed planning line, with a tray for work not yet placed.
 
+use crate::style::px;
 use std::sync::Arc;
 
 use gpui_kit::prelude::*;
@@ -366,7 +367,7 @@ impl CalendarWorkspace {
                             })
                             .on_drop(cx.listener(move |this, drag: &Drag, window, cx| {
                                 let scroll = &this.timeline.scroll;
-                                let y = f32::from(
+                                let y = style::units(
                                     window.mouse_position().y
                                         - scroll.bounds().top()
                                         - scroll.offset().y,

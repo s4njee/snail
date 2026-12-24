@@ -353,6 +353,55 @@ pub fn load(paths: &Paths) -> ThemePref {
     SettingsStore::new(paths).load::<Section>("theme").mode
 }
 
+/// How large text is painted, in percent (backlogv2 S4.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TextSize {
+    /// Everything: lists, buttons, menus and messages.
+    pub interface: u32,
+    /// Message and article text, on top of the interface's size.
+    pub message: u32,
+}
+
+impl Default for TextSize {
+    fn default() -> Self {
+        Self {
+            interface: 100,
+            message: 100,
+        }
+    }
+}
+
+pub fn text_size(cx: &App) -> TextSize {
+    cx.global::<ThemeSettings>().0.load("text_size")
+}
+
+/// Persist the sizes and repaint every window with them.
+pub fn set_text_size(size: TextSize, cx: &mut App) {
+    if let Err(error) = cx.global::<ThemeSettings>().0.save("text_size", &size) {
+        log::warn!("could not save the text size: {error}");
+    }
+    style::set_text_sizes(size.interface, size.message);
+    style::apply(pref(cx), cx);
+}
+
+/// The message text one step larger (1) or smaller (-1), or back to normal (0).
+pub fn step_message_size(step: i32, cx: &mut App) {
+    let mut size = text_size(cx);
+    size.message = stepped(size.message, step);
+    set_text_size(size, cx);
+}
+
+fn stepped(size: u32, step: i32) -> u32 {
+    let sizes = style::TEXT_SIZES;
+    match step {
+        1.. => sizes.into_iter().find(|next| *next > size),
+        0 => Some(100),
+        _ => sizes.into_iter().rev().find(|next| *next < size),
+    }
+    .unwrap_or(size)
+}
+
 pub fn install(store: SettingsStore, pref: ThemePref, cx: &mut App) {
     cx.set_global(store.load::<QuickAddShortcut>("quick_add_shortcut"));
     let calendar: CalendarSettings = store.load("calendar");
@@ -361,6 +410,8 @@ pub fn install(store: SettingsStore, pref: ThemePref, cx: &mut App) {
     cx.set_global(ExperimentalState(store.load("experimental")));
     cx.set_global(FeedsState(store.load("feeds")));
     style::set_xcalibur_look(store.load::<Section>("theme").look(), cx);
+    let size: TextSize = store.load("text_size");
+    style::set_text_sizes(size.interface, size.message);
     cx.set_global(ThemeSettings(store));
     cx.set_global(ThemeState { pref });
     style::apply(pref, cx);
@@ -878,6 +929,17 @@ mod tests {
     };
     use crate::style::{ThemePref, XcaliburLook};
     use snail_ui::theme::Tint;
+
+    #[test]
+    fn message_text_steps_through_the_sizes_and_stops_at_the_ends() {
+        assert_eq!(super::stepped(100, 1), 110);
+        assert_eq!(super::stepped(100, -1), 90);
+        assert_eq!(super::stepped(175, 0), 100);
+        assert_eq!(super::stepped(200, 1), 200);
+        assert_eq!(super::stepped(80, -1), 80);
+        // A size typed into the settings file by hand.
+        assert_eq!(super::stepped(130, 1), 150);
+    }
 
     #[test]
     fn xcaliburs_accent_and_tint_round_trip_as_xxplorer_writes_them() {

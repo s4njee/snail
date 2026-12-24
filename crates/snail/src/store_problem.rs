@@ -1,6 +1,7 @@
 //! The window shown when the store cannot be opened (backlogv2 S3.1). An empty mailbox in its
 //! place would look as if the mail were gone, and anything written there would be lost.
 
+use crate::style::px;
 use gpui_kit::component::TitleBar;
 use gpui_kit::prelude::*;
 use gpui_kit::*;

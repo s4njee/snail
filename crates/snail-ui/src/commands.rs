@@ -40,6 +40,10 @@ pub enum CommandId {
     SaveEvent,
     Cancel,
     CycleAppearance,
+    /// backlogv2 S4.2: the size of message and article text.
+    TextLarger,
+    TextSmaller,
+    TextActualSize,
     ToggleDiagnostics,
     /// E26.3: the Compression window.
     ShowCompressionActivity,
@@ -601,6 +605,36 @@ pub const COMMANDS: &[Command] = &[
         Always
     ),
     command!(
+        TextLarger,
+        "view.text_larger",
+        "Larger message text",
+        "cmd-=",
+        menu(MenuGroup::View, 71),
+        Global,
+        Allow,
+        Always
+    ),
+    command!(
+        TextSmaller,
+        "view.text_smaller",
+        "Smaller message text",
+        "cmd--",
+        menu(MenuGroup::View, 72),
+        Global,
+        Allow,
+        Always
+    ),
+    command!(
+        TextActualSize,
+        "view.text_actual_size",
+        "Normal message text",
+        "cmd-0",
+        menu(MenuGroup::View, 73),
+        Global,
+        Allow,
+        Always
+    ),
+    command!(
         ToggleDiagnostics,
         "view.diagnostics",
         "Toggle diagnostics",
@@ -1115,6 +1149,8 @@ pub const COMMANDS: &[Command] = &[
 /// Further keys for a command, beside its default binding (backlog-rss R6.3: arrows and `j`/`k`
 /// both move through articles, as in other feed readers).
 pub const ALIASES: &[(CommandId, &str)] = &[
+    // The same key with Shift, which is how it is labelled.
+    (CommandId::TextLarger, "cmd-+"),
     (CommandId::FeedsPreviousArticle, "up"),
     (CommandId::FeedsNextArticle, "down"),
     (CommandId::FeedsToggleRead, "u"),
@@ -1176,7 +1212,10 @@ pub enum ShortcutPlatform {
 
 pub fn display_binding(binding: &str, platform: ShortcutPlatform) -> String {
     // Key by key, so "backspace" is not read as "back" + "space".
-    let keys: Vec<&str> = if binding.len() > 1 {
+    let keys: Vec<&str> = if let Some(modifiers) = binding.strip_suffix("--") {
+        // The last key is the minus itself.
+        modifiers.split('-').chain(["-"]).collect()
+    } else if binding.len() > 1 {
         binding.split('-').collect()
     } else {
         vec![binding]

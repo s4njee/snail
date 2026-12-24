@@ -4,6 +4,7 @@
 //! The SVGs are Lucide (ISC), 24×24, `stroke="currentColor"`. Drawn at 16px, which scales the 2px
 //! stroke to ~1.33 — close to the handoff's 1.4–1.5. Tint with `.text_color(..)`.
 
+use crate::style::px;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 

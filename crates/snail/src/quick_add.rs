@@ -9,6 +9,7 @@
 //! for the next one; `Esc` closes it.
 
 use crate::crash::SpawnGuarded as _;
+use crate::style::px;
 use std::ops::Range;
 use std::sync::Arc;
 

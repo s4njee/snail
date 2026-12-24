@@ -1,5 +1,6 @@
 //! Reminder layers shared by Month and the time grids (C4.9).
 use super::*;
+use crate::style::px;
 
 pub(super) type ReminderDays<'a> =
     HashMap<CivilDate, Vec<(&'a Reminder, snail_core::reminders::Due)>>;

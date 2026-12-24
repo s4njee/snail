@@ -1,6 +1,7 @@
 //! Settings → Feeds: the feed service Snail syncs with (backlog-rss R10).
 
 use crate::crash::SpawnGuarded as _;
+use crate::style::px;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;

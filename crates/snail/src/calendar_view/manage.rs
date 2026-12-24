@@ -2,6 +2,7 @@
 //! colours and names, moving events by dropping them on a calendar, ICS import and export.
 
 use crate::crash::SpawnGuarded as _;
+use crate::style::px;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;

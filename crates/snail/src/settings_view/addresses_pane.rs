@@ -1,6 +1,7 @@
 //! Settings → From addresses (backlogv2 S7.2): every address each account can send from, with
 //! its own name, reply-to and signature.
 
+use crate::style::px;
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::prelude::*;
 use gpui_kit::*;

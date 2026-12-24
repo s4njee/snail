@@ -1,7 +1,7 @@
 //! Project/section management and drag-and-drop in the reminders pane.
 
 use super::*;
-use crate::crash::SpawnGuarded as _;
+use crate::style::px;
 
 #[derive(Clone, Copy)]
 pub(super) enum DragItem {

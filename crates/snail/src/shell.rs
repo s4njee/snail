@@ -4,6 +4,7 @@
 //! E5.12's job.
 
 use crate::crash::SpawnGuarded as _;
+use crate::style::px;
 mod everyday;
 mod hygiene;
 mod newsletter;
@@ -452,11 +453,11 @@ const COMPACT_BELOW: f32 = 900.0;
 /// bounds include the invisible shadow inset on each untiled side, so comparing the raw bounds
 /// against `COMPACT_BELOW` left the full layout on in a window 40px too narrow for it.
 pub(crate) fn content_width(window: &Window) -> f32 {
-    let mut width: f32 = window.bounds().size.width.into();
+    let mut width = style::units(window.bounds().size.width);
     if let (Some(inset), Decorations::Client { tiling }) =
         (window.client_inset(), window.window_decorations())
     {
-        let inset: f32 = inset.into();
+        let inset = style::units(inset);
         if !tiling.left {
             width -= inset;
         }
@@ -1696,6 +1697,9 @@ impl Shell {
                 let next = settings::pref(cx).next();
                 settings::set(next, cx);
             }
+            CommandId::TextLarger => settings::step_message_size(1, cx),
+            CommandId::TextSmaller => settings::step_message_size(-1, cx),
+            CommandId::TextActualSize => settings::step_message_size(0, cx),
             CommandId::ToggleDiagnostics => self.overlay.toggle(),
             CommandId::ShowCompressionActivity => self.open_compression(window, cx),
             CommandId::QuickAddReminder | CommandId::CalendarQuickAdd => {
@@ -6255,7 +6259,10 @@ impl Shell {
                             move |bounds, _window, cx| {
                                 shell
                                     .update(cx, |this, cx| {
-                                        this.note_html_pane_width(bounds.size.width.into(), cx)
+                                        this.note_html_pane_width(
+                                            style::message_units(bounds.size.width),
+                                            cx,
+                                        )
                                     })
                                     .ok();
                             },
@@ -6276,9 +6283,11 @@ impl Shell {
                                     linked_plain,
                                     ..
                                 } => {
-                                    let visible_top: f32 = (-self.reading_scroll.offset().y).into();
-                                    let visible_height: f32 =
-                                        self.reading_scroll.bounds().size.height.into();
+                                    let visible_top =
+                                        style::message_units(-self.reading_scroll.offset().y);
+                                    let visible_height = style::message_units(
+                                        self.reading_scroll.bounds().size.height,
+                                    );
                                     crate::html_view::paint_mail(
                                         view,
                                         images,
@@ -6309,8 +6318,8 @@ impl Shell {
                                     .selectable(true)
                                     .scrollable(false)
                                     .font_family(style::family_name(Family::Serif, cx))
-                                    .text_size(px(15.0))
-                                    .line_height(px(25.5))
+                                    .text_size(style::message_px(15.0))
+                                    .line_height(style::message_px(25.5))
                                     .into_any_element()
                                 }
                             })
@@ -6997,6 +7006,9 @@ impl Render for Shell {
                             | CommandId::PaletteConfirm
                             | CommandId::Cancel
                             | CommandId::CycleAppearance
+                            | CommandId::TextLarger
+                            | CommandId::TextSmaller
+                            | CommandId::TextActualSize
                             | CommandId::ToggleDiagnostics
                             | CommandId::ShowCompressionActivity
                             | CommandId::ShowMail

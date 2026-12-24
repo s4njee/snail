@@ -1,5 +1,6 @@
 use crate::crash::SpawnGuarded as _;
 use crate::mail_model::{AccountRow, MailboxRow};
+use crate::style::px;
 use gpui_kit::{
     component::{
         Root, TitleBar,

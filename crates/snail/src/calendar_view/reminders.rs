@@ -7,6 +7,7 @@
 //! undoes, `Esc` leaves the list.
 
 use crate::crash::SpawnGuarded as _;
+use crate::style::px;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};

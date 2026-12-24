@@ -6,6 +6,7 @@
 
 //! Snail's GPUI app: views, models, theme application, actions/keymap (plan.md §2).
 
+use crate::style::px;
 use crate::crash::SpawnGuarded as _;
 use std::borrow::Cow;
 use std::time::Instant;

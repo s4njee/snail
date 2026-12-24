@@ -6,6 +6,7 @@
 //! resumes there. Video still opens in the system's player.
 
 use crate::crash::SpawnGuarded as _;
+use crate::style::px;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;

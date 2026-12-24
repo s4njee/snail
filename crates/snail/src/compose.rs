@@ -2,6 +2,7 @@
 //! attachments (7.7), a minimal rich-text mode (7.8), draft autosave (7.6) and undo send (7.10).
 
 use crate::crash::SpawnGuarded as _;
+use crate::style::px;
 use std::{
     cell::RefCell,
     ops::Range,

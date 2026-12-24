@@ -206,10 +206,14 @@ this is the section most dependent on code Snail does not own.
       (`gpui-pre 0.3.5`) exposes to VoiceOver, NVDA and Orca, and what upstream plans. Output: a
       dated decision for decision 7, and either a labelling plan or a stated limitation in the
       README.
-- [ ] **S4.2 — Text size (P0, D10.2).** A setting for interface and message text, and
+- [x] **S4.2 — Text size (P0, D10.2).** A setting for interface and message text, and
       Cmd/Ctrl `+` / `-` in the reading pane. There is no such setting today.
-- [ ] **S4.3 — Contrast (P0, D10.3).** Fix the two pinned failures and delete the exceptions in
+      *(Done: Settings, Appearance has an interface size and a message text size, 80% to 200%.
+      Checked at 150% in Mail and Calendar on Linux.)*
+- [x] **S4.3 — Contrast (P0, D10.3).** Fix the two pinned failures and delete the exceptions in
       `snail-ui/src/theme.rs`.
+      *(Done, for the timestamp and label tones of Light and Dark on every ground too, not only
+      the two pinned pairs.)*
 - [ ] **S4.4 — Keyboard reach and focus ring (P1, D10.4, C8.4, R11.6).** Every control reachable
       and visibly focused, in all three workspaces.
 - [ ] **S4.5 — Input methods (P0 to verify).** Confirm that CJK IME composition, dead keys and

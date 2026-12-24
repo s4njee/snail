@@ -257,11 +257,13 @@ screen-reader support and dozens of languages.
 - [ ] **D10.1 — Screen reader (P0).** GPUI's platform accessibility support is limited; check
       where it stands upstream and expose roles and labels for the list, reading pane, buttons and
       Compose. Without this, Snail is unusable for screen-reader users.
-- [ ] **D10.2 — Text size (P0, Adopt).** A setting for interface and message text size, plus
+- [x] **D10.2 — Text size (P0, Adopt).** A setting for interface and message text size, plus
       Cmd/Ctrl `+` / `-` in the reading pane, as Apple Mail has.
-- [ ] **D10.3 — Contrast fixes found this session (P0).** Dark's filled buttons are 3.29:1 (white on
+      *(Done with backlogv2 S4.2.)*
+- [x] **D10.3 — Contrast fixes found this session (P0).** Dark's filled buttons are 3.29:1 (white on
       `#5b8ee0`), below AA for 12 px text; the theme test pins it. Light's `soft` timestamp grey is
       3.52:1 on its ground. Fix both and remove the pinned exceptions.
+      *(Done with backlogv2 S4.3.)*
 - [ ] **D10.4 — Focus visibility (P1).** A visible focus ring on every control reachable by keyboard.
 - [ ] **D10.5 — Localization (P1).** Move strings out of the views, then format dates, times and
       numbers for the locale. Add right-to-left layout in the renderer for Arabic and Hebrew mail
