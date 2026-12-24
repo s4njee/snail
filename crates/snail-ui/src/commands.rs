@@ -29,6 +29,7 @@ pub enum CommandId {
     ArchiveConversation,
     ToggleRead,
     MoveToMailbox,
+    TagMessages,
     ToggleThreadGrouping,
     ToggleRemoteImages,
     ToggleBodyPreference,
@@ -490,6 +491,16 @@ pub const COMMANDS: &[Command] = &[
         "Move to mailbox",
         "m",
         menu(MenuGroup::Message, 80),
+        List,
+        Block,
+        HasSelection
+    ),
+    command!(
+        TagMessages,
+        "mail.tag",
+        "Tag messages",
+        "t",
+        menu(MenuGroup::Message, 82),
         List,
         Block,
         HasSelection

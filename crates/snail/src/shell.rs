@@ -10,6 +10,7 @@ mod hygiene;
 mod newsletter;
 mod search_panel;
 mod sender_card;
+mod tags;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -37,6 +38,7 @@ use crate::dev_overlay::DevOverlay;
 use crate::feeds_model::FeedsModel;
 use crate::feeds_view::{FeedsEvent, FeedsWorkspace};
 use crate::icons::{Icon, icon};
+use crate::mail_model::Tag;
 use crate::mail_model::{
     CountScope, MailModel, MailReadingSource, MailboxRow, MessageRow, MonthDetail, SearchHit,
     SenderContact, YearStats,
@@ -341,6 +343,9 @@ pub struct Shell {
     group_threads: bool,
     /// The open "move to mailbox" picker, if any (E8.4).
     move_picker: Option<MovePicker>,
+    tag_picker: Option<tags::TagPicker>,
+    /// Tags of the rows in the list or the search results.
+    row_tags: Arc<std::collections::HashMap<i64, Vec<Tag>>>,
     /// E21 (experimental): the month the list is narrowed to, and the picker for choosing one.
     time_scope: Option<TimeScope>,
     month_picker: Option<MonthPicker>,
@@ -827,6 +832,8 @@ impl Shell {
             undo: None,
             group_threads: general.group_by_thread && !mail_scroll_bench,
             move_picker: None,
+            tag_picker: None,
+            row_tags: Default::default(),
             time_scope: None,
             month_picker: None,
             picker_generation: 0,
@@ -1091,6 +1098,9 @@ impl Shell {
                     .map(|mailbox| mailbox.unread)
                     .sum();
                 this.update_badge(cx);
+                if this.search.is_none() {
+                    this.row_tags = Arc::new(snapshot.tags);
+                }
                 this.rows = Arc::new(snapshot.rows);
                 this.row_ids = Arc::new(this.rows.iter().map(|row| row.id).collect());
                 log::info!(
@@ -1574,6 +1584,9 @@ impl Shell {
             cx.notify();
             return true;
         }
+        if self.tag_picker.is_some() {
+            return self.tag_picker_command(id, window, cx);
+        }
         if !self.command_enabled(id, cx) {
             return false;
         }
@@ -1636,6 +1649,7 @@ impl Shell {
             CommandId::ArchiveConversation => self.archive_thread(window, cx),
             CommandId::ToggleRead => self.toggle_read(window, cx),
             CommandId::MoveToMailbox => self.open_move_picker(cx),
+            CommandId::TagMessages => self.open_tag_picker(cx),
             CommandId::ToggleThreadGrouping => {
                 self.group_threads = !self.group_threads;
                 self.reload(cx);
@@ -4019,11 +4033,21 @@ impl Shell {
                     this.drop_mail_on_folder(drag.row, target, window, cx);
                 }),
             )
-            .child(icon(glyph).text_color(style::color(icon_color)))
+            .child(match mailbox.colour.filter(|_| mailbox.kind == "tag") {
+                Some(colour) => div()
+                    .w(px(16.0))
+                    .flex()
+                    .justify_center()
+                    .child(tags::dot(colour))
+                    .into_any_element(),
+                None => icon(glyph)
+                    .text_color(style::color(icon_color))
+                    .into_any_element(),
+            })
             .child(
                 div().flex_1().min_w_0().child(
                     style::text(
-                        if mailbox.kind == "label" {
+                        if matches!(mailbox.kind.as_str(), "label" | "tag") {
                             mailbox.name
                         } else {
                             snail_services::mailboxes::display_imap_name(&mailbox.name)
@@ -4449,7 +4473,7 @@ impl Shell {
         {
             self.scope_empty_state(palette, search, cx)
         } else if let Some(search) = &self.search {
-            Self::search_results(palette, search, selection, weak, cx)
+            Self::search_results(palette, search, self.row_tags.clone(), selection, weak, cx)
         } else if self.rows.is_empty() {
             let state = if self.list_loading || self.sync.read(cx).is_first_sync() {
                 EmptyState::FirstSync
@@ -4463,6 +4487,7 @@ impl Shell {
         } else {
             let rows = self.rows.clone();
             let row_ids = self.row_ids.clone();
+            let tags = self.row_tags.clone();
             let count = self.rows.len();
             div()
                 .flex_1()
@@ -4475,6 +4500,7 @@ impl Shell {
                                 Self::row(
                                     palette,
                                     &rows[index],
+                                    tags.get(&rows[index].id).map_or(&[], Vec::as_slice),
                                     selection.is_selected(rows[index].id),
                                     weak.clone(),
                                     row_ids.clone(),
@@ -4519,6 +4545,7 @@ impl Shell {
     fn search_results(
         _palette: &snail_ui::theme::Theme,
         search: &SearchResults,
+        tags: Arc<std::collections::HashMap<i64, Vec<Tag>>>,
         selection: Selection,
         weak: WeakEntity<Self>,
         cx: &App,
@@ -4586,6 +4613,7 @@ impl Shell {
                                 Self::row(
                                     palette,
                                     &row,
+                                    tags.get(&row.id).map_or(&[], Vec::as_slice),
                                     selection.is_selected(row.id),
                                     weak.clone(),
                                     ids.clone(),
@@ -4639,6 +4667,7 @@ impl Shell {
     fn row(
         palette: &snail_ui::theme::Theme,
         row: &MessageRow,
+        tags: &[Tag],
         selected: bool,
         weak: WeakEntity<Self>,
         ids: Arc<Vec<i64>>,
@@ -4783,16 +4812,30 @@ impl Shell {
                         ))),
                 )
                 .child(
-                    style::text(
-                        subject,
-                        if unread {
-                            TextRole::RowSubjectUnread
-                        } else {
-                            TextRole::RowSubjectRead
-                        },
-                        cx,
-                    )
-                    .truncate(),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                style::text(
+                                    subject,
+                                    if unread {
+                                        TextRole::RowSubjectUnread
+                                    } else {
+                                        TextRole::RowSubjectRead
+                                    },
+                                    cx,
+                                )
+                                .truncate(),
+                            ),
+                        )
+                        // One name fits beside a subject; the others are their colours.
+                        .children(
+                            tags.first()
+                                .map(|tag| tags::chip(tag, cx).max_w(px(90.0)).flex_none()),
+                        )
+                        .children(tags.iter().skip(1).take(3).map(|tag| tags::dot(tag.colour))),
                 )
                 // Two lines with an ellipsis, measured on the shaped text — including a long URL,
                 // which wraps at character boundaries rather than overflowing (E5.3).
@@ -5496,10 +5539,13 @@ impl Shell {
         let account_id = self.count_scope().account_id;
         let task = cx.background_executor().spawn_guarded(async move {
             let coverage = range.map(|(start, end)| mail.coverage_for(start, end, account_id));
-            (mail.search(&criteria, limit), coverage)
+            let hits = mail.search(&criteria, limit);
+            let ids: Vec<i64> = hits.iter().map(|hit| hit.id).collect();
+            let tags = mail.row_tags(&ids, criteria.mailbox_id);
+            (hits, coverage, tags)
         });
         cx.spawn(async move |this, cx| {
-            let (hits, coverage) = task.await;
+            let (hits, coverage, tags) = task.await;
             this.update(cx, |this, cx| {
                 if this.search_generation != generation {
                     return;
@@ -5507,6 +5553,7 @@ impl Shell {
                 let Some(mut search) = this.search.take() else {
                     return;
                 };
+                this.row_tags = Arc::new(tags);
                 search.hits = hits;
                 search.running = false;
                 search.coverage = coverage;
@@ -5538,7 +5585,7 @@ impl Shell {
         let mailboxes: Vec<(i64, String)> = self
             .mailboxes
             .iter()
-            .filter(|mailbox| Some(mailbox.id) != current)
+            .filter(|mailbox| Some(mailbox.id) != current && mailbox.kind != "tag")
             .map(|mailbox| (mailbox.id, mailbox.name.clone()))
             .collect();
         if mailboxes.is_empty() {
@@ -6053,6 +6100,7 @@ impl Shell {
                         cx,
                     ))
                     .child(self.sender_header(reading, avatar_identity, cx))
+                    .children(self.reading_tags(cx))
                     .when(self.sender_card_open, |this| {
                         this.child(self.sender_contact_card(reading, cx))
                     })
@@ -6952,6 +7000,7 @@ impl Render for Shell {
                 .justify_center()
                 .child(card)
         });
+        let tag_picker = self.tag_picker_overlay(cx);
         let command_palette = self.palette_overlay(cx);
         let fallback_menu = self.fallback_menu_overlay(cx);
         let month_picker = if self.workspace == WorkspaceMode::Mail {
@@ -6989,6 +7038,7 @@ impl Render for Shell {
                 if this.quick_add.is_some()
                     || this.palette_open
                     || this.move_picker.is_some()
+                    || this.tag_picker.is_some()
                     || this.calendar.read(cx).has_editor()
                     || this.search.is_some()
                 {
@@ -7112,6 +7162,7 @@ impl Render for Shell {
                 )
             })
             .when_some(move_picker, |this, picker| this.child(picker))
+            .children(tag_picker)
             .when_some(command_palette, |this, palette| this.child(palette))
             .when_some(
                 self.compression.as_ref().map(|(panel, _)| panel.clone()),

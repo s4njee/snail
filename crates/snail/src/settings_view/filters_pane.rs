@@ -16,7 +16,7 @@ use snail_core::filters::{FilterPlace, MailFilter};
 use snail_ui::text::TextRole;
 
 use super::{clickable_toggle, confirm_block, labelled_button, primary_button};
-use crate::mail_model::{AccountRow, MailboxRow};
+use crate::mail_model::{AccountRow, MailboxRow, Tag};
 use crate::settings_model::SettingsModel;
 use crate::style;
 use crate::sync_model::SyncHub;
@@ -32,6 +32,7 @@ pub struct FiltersPane {
     sync: Entity<SyncHub>,
     accounts: Vec<AccountRow>,
     folders: Vec<MailboxRow>,
+    tags: Vec<Tag>,
     filters: Vec<MailFilter>,
     editing: Option<MailFilter>,
     from: Entity<InputState>,
@@ -83,6 +84,7 @@ impl FiltersPane {
             sync,
             accounts: Vec::new(),
             folders: Vec::new(),
+            tags: Vec::new(),
             filters: Vec::new(),
             editing: None,
             choosing_folder: None,
@@ -97,12 +99,37 @@ impl FiltersPane {
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.accounts = self.model.mail_accounts();
         self.folders = self.model.folders().unwrap_or_default();
+        self.load_tags();
         match self.model.filters() {
             Ok(filters) => self.filters = filters,
             Err(error) => self.note = Some(format!("Could not load filters. {error:#}")),
         }
         self.confirm = None;
         cx.notify();
+    }
+
+    fn load_tags(&mut self) {
+        self.tags = self
+            .accounts
+            .iter()
+            .flat_map(|account| self.model.tags(account.id))
+            .collect();
+    }
+
+    fn choose_tag(&mut self, tag: &Tag, cx: &mut Context<Self>) {
+        match self.model.tag_id(tag) {
+            Ok(id) => {
+                self.load_tags();
+                self.change(
+                    |filter| filter.tag = (filter.tag != Some(id)).then_some(id),
+                    cx,
+                );
+            }
+            Err(error) => {
+                self.note = Some(format!("{error:#}"));
+                cx.notify();
+            }
+        }
     }
 
     pub fn edit(&mut self, filter: MailFilter, window: &mut Window, cx: &mut Context<Self>) {
@@ -288,6 +315,12 @@ impl FiltersPane {
                 parts.push(text.into());
             }
         }
+        if let Some(tag) = filter
+            .tag
+            .and_then(|id| self.tags.iter().find(|tag| tag.id == id))
+        {
+            parts.push(format!("Tag {}", tag.name));
+        }
         if filter.gmail_filter.is_some() {
             parts.push("Also a Gmail filter".into());
         }
@@ -393,6 +426,25 @@ impl FiltersPane {
                     })),
                 );
         }
+        let mut tags = div().flex().flex_wrap().items_center().gap_2();
+        for (index, tag) in self
+            .tags
+            .iter()
+            .filter(|tag| tag.account_id == filter.account)
+            .cloned()
+            .enumerate()
+        {
+            tags = tags.child(
+                Self::chip(
+                    ("filter-tag", index),
+                    tag.name.clone(),
+                    tag.id != 0 && filter.tag == Some(tag.id),
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.choose_tag(&tag, cx))),
+            );
+        }
+        let has_tags = self.tags.iter().any(|tag| tag.account_id == filter.account);
         let mut accounts = div().flex().flex_wrap().gap_2();
         if filter.id == 0 && self.accounts.len() > 1 {
             for account in &self.accounts {
@@ -409,6 +461,7 @@ impl FiltersPane {
                             |filter| {
                                 if filter.account != id {
                                     filter.account = id;
+                                    filter.tag = None;
                                     // Folders belong to one account.
                                     if !matches!(
                                         filter.place,
@@ -460,6 +513,10 @@ impl FiltersPane {
             ))
             .child(style::text("Do this:", TextRole::ReadingMeta, cx))
             .child(places)
+            .when(has_tags, |this| {
+                this.child(style::text("Add a tag:", TextRole::ReadingMeta, cx))
+                    .child(tags)
+            })
             .child(
                 div()
                     .flex()

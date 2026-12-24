@@ -277,13 +277,16 @@ and a way out.
       read, flag, tag, delete, skip notification. No scripting, no regular expressions, no
       ordering puzzles: first match wins. Where the server can do it (Gmail filters, which
       Block Sender already uses), offer to create the rule there so it works when Snail is
-      closed. *Done except tagging, which waits for S7.3's tag interface.*
+      closed. *Done.*
 - [x] **S7.2 — Identities.** Several From addresses per account, each with a name, signature and
       reply-to. A From picker in Compose, across accounts. Reply from the address the message
       was sent to. Read Gmail's send-as list.
-- [ ] **S7.3 — Tags on IMAP (Adapt).** Show and set IMAP keywords through the label interface
+- [x] **S7.3 — Tags on IMAP (Adapt).** Show and set IMAP keywords through the label interface
       Gmail accounts already use, including Thunderbird's `$label1`–`$label5` so existing tags
       appear with their names.
+      *(Done. The picker (T) also puts Gmail labels on a message without moving it, and a filter
+      can tag, which finishes S7.1. A server that keeps no keywords refuses the tag and it comes
+      off again.)*
 - [ ] **S7.4 — Keep working when the window is closed.** An option to close to the tray or menu
       bar and to start at login, so Send Later, snooze and notifications do not depend on a
       visible window. The Send Later text already admits this limitation.

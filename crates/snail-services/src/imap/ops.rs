@@ -70,6 +70,10 @@ pub async fn push_triage(
             TriageAction::MarkFlagged(flagged) => {
                 store_flag(conn, folder, uidvalidity, uid, "\\Flagged", *flagged).await
             }
+            TriageAction::Tag { tag, on } => match store.tag_keyword(*tag)? {
+                Some(keyword) => store_tag(conn, folder, uidvalidity, uid, &keyword, *on).await,
+                None => Ok(Moved::Nothing),
+            },
             // Whatever the queued action said, the move to make is from where the server has the
             // message to where the row is filed now. Two quick moves therefore collapse into one,
             // and an undo that already put the row back needs no server move at all.
@@ -135,9 +139,56 @@ enum Moved {
     Unknown,
 }
 
+/// Whether a folder whose `PERMANENTFLAGS` are these keeps a keyword for good.
+fn keeps_keyword<'a>(permanent: impl IntoIterator<Item = &'a str>, keyword: &str) -> bool {
+    let mut any = false;
+    for flag in permanent {
+        any = true;
+        if flag == "\\*" || flag.eq_ignore_ascii_case(keyword) {
+            return true;
+        }
+    }
+    // RFC 3501 6.3.1: without PERMANENTFLAGS every flag is assumed to be kept.
+    !any
+}
+
+async fn store_tag(
+    conn: &mut Connection,
+    folder: &str,
+    uidvalidity: u32,
+    uid: u32,
+    keyword: &str,
+    set: bool,
+) -> ImapResult<Moved> {
+    let mailbox = select_for(conn, folder, uidvalidity).await?;
+    let permanent: Vec<String> = mailbox
+        .permanent_flags
+        .iter()
+        .map(|flag| match flag {
+            async_imap::types::Flag::MayCreate => "\\*".to_owned(),
+            async_imap::types::Flag::Custom(name) => name.to_string(),
+            _ => String::new(),
+        })
+        .collect();
+    if set && !keeps_keyword(permanent.iter().map(String::as_str), keyword) {
+        return Err(ImapError::new(
+            ImapErrorKind::Rejected,
+            "This mail server does not keep tags.",
+        ));
+    }
+    let sign = if set { "+" } else { "-" };
+    conn.command_codes(&format!("UID STORE {uid} {sign}FLAGS.SILENT ({keyword})"))
+        .await?;
+    Ok(Moved::Nothing)
+}
+
 /// Select a folder for writing, refusing if the UID we hold belongs to an older epoch (E4.14):
 /// acting on it would touch whatever message now carries that number.
-async fn select_for(conn: &mut Connection, folder: &str, uidvalidity: u32) -> ImapResult<()> {
+async fn select_for(
+    conn: &mut Connection,
+    folder: &str,
+    uidvalidity: u32,
+) -> ImapResult<async_imap::types::Mailbox> {
     let mailbox = conn.select(folder).await?;
     if mailbox.uid_validity != Some(uidvalidity) {
         return Err(ImapError::new(
@@ -145,7 +196,7 @@ async fn select_for(conn: &mut Connection, folder: &str, uidvalidity: u32) -> Im
             format!("{folder} changed UIDVALIDITY; the stored UID no longer names this message"),
         ));
     }
-    Ok(())
+    Ok(mailbox)
 }
 
 async fn store_flag(

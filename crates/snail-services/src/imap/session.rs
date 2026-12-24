@@ -587,6 +587,8 @@ pub struct Fetched {
     pub uid: u32,
     pub seen: bool,
     pub flagged: bool,
+    /// The tags among the other keywords, normalized and sorted.
+    pub keywords: Vec<String>,
     pub body: Option<Vec<u8>>,
     /// `INTERNALDATE` as epoch seconds.
     pub internal_date: Option<i64>,
@@ -644,8 +646,12 @@ impl Connection {
                                     message.seen = true;
                                 } else if flag.eq_ignore_ascii_case("\\Flagged") {
                                     message.flagged = true;
+                                } else if snail_core::tags::is_tag(flag) {
+                                    message.keywords.push(snail_core::tags::normalize(flag));
                                 }
                             }
+                            message.keywords.sort();
+                            message.keywords.dedup();
                         }
                         AttributeValue::BodySection {
                             data: Some(data), ..

@@ -77,7 +77,13 @@ pub fn edit_gmail_rule(
                 .and_then(|(_, label)| label),
             _ => None,
         };
-        Some(filter.gmail_rule(label.as_deref())?)
+        let tag = match filter.tag {
+            Some(id) => store
+                .gmail_folder_target(account.id, id)?
+                .and_then(|(_, label)| label),
+            None => None,
+        };
+        Some(filter.gmail_rule(label.as_deref(), tag.as_deref())?)
     } else {
         None
     };

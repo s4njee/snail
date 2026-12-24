@@ -324,6 +324,19 @@ impl SettingsModel {
         self.mail.senders()
     }
 
+    /// The tags a filter can put on mail in this account.
+    pub fn tags(&self, account: i64) -> Vec<snail_core::store::Tag> {
+        self.store.tags(account).unwrap_or_default()
+    }
+
+    /// A tag's id, made now if no message had the tag yet.
+    pub fn tag_id(&self, tag: &snail_core::store::Tag) -> Result<i64> {
+        if tag.id != 0 {
+            return Ok(tag.id);
+        }
+        self.store.ensure_tag(tag.account_id, &tag.key)
+    }
+
     pub fn folders(&self) -> Result<Vec<crate::mail_model::MailboxRow>> {
         self.store.mailboxes()
     }

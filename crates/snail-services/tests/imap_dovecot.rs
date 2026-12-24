@@ -1552,3 +1552,96 @@ fn notification_archive_and_mark_read_use_the_imap_undo_queue() {
         0
     );
 }
+
+#[test]
+#[ignore = "needs the Dovecot test server: scripts/imap-test/run.sh"]
+fn tags_come_from_and_go_to_the_servers_keywords() {
+    let user = unique_user("tags");
+    let account = account(&user, None);
+    let mut other = Other::new(&user);
+    other.append(
+        "INBOX",
+        &message("Tagged elsewhere", "tag-1@example.com"),
+        "($label1 $Forwarded NonJunk)",
+        None,
+    );
+    other.append("INBOX", &message("Plain", "tag-2@example.com"), "()", None);
+    sync(&account);
+    let names = |message: i64| -> Vec<String> {
+        account
+            .store
+            .message_tags(&[message])
+            .unwrap()
+            .remove(&message)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|tag| tag.name)
+            .collect()
+    };
+    let tagged = message_by_subject(&account, "Tagged elsewhere");
+    let plain = message_by_subject(&account, "Plain");
+    assert_eq!(names(tagged), ["Important"]);
+    assert!(names(plain).is_empty());
+
+    // Tagged here, seen there; and another client's change comes back.
+    let trip = account
+        .store
+        .ensure_tag(account.id, "trip_to_rome")
+        .unwrap();
+    let tag = |on| TriageAction::Tag { tag: trip, on };
+    account
+        .store
+        .apply_triage(plain, &tag(true), "tag-on", now())
+        .unwrap();
+    assert_eq!(names(plain), ["Trip to rome"]);
+    assert_eq!(sync(&account).pushed, 1);
+    let uids = other.uids("INBOX");
+    let found = other
+        .runtime
+        .block_on(async { other.conn.uid_search("KEYWORD trip_to_rome").await })
+        .unwrap();
+    assert_eq!(found, HashSet::from([uids[1]]));
+    other.command(
+        Some("INBOX"),
+        &format!("UID STORE {} +FLAGS ($Label3)", uids[1]),
+    );
+    other.command(
+        Some("INBOX"),
+        &format!("UID STORE {} -FLAGS ($label1)", uids[0]),
+    );
+    sync(&account);
+    let mut both = names(plain);
+    both.sort();
+    assert_eq!(both, ["Personal", "Trip to rome"]);
+    assert!(names(tagged).is_empty());
+
+    // A tag lists its mail from every folder, and Undo takes it off the server again.
+    let op = account
+        .store
+        .apply_triage(tagged, &tag(true), "tag-too", now())
+        .unwrap();
+    sync(&account);
+    let query = snail_core::store::SearchQuery {
+        mailbox_id: Some(trip),
+        ..Default::default()
+    };
+    assert_eq!(account.store.search(&query, 10).unwrap().len(), 2);
+    account.store.undo_triage(op, now()).unwrap();
+    sync(&account);
+    let found = other
+        .runtime
+        .block_on(async { other.conn.uid_search("KEYWORD trip_to_rome").await })
+        .unwrap();
+    assert_eq!(found.len(), 1);
+
+    // Moving keeps the tag, and the tag's own row is never taken for a server folder.
+    account
+        .store
+        .apply_triage(plain, &TriageAction::Archive, "move", now())
+        .unwrap();
+    sync(&account);
+    sync(&account);
+    let archived = message_by_subject(&account, "Plain");
+    assert_eq!(names(archived).len(), 2);
+    assert_eq!(account.store.search(&query, 10).unwrap().len(), 1);
+}

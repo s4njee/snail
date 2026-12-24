@@ -49,6 +49,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("v37", V37),
     ("v38", V38),
     ("v39", V39),
+    ("v40", V40),
 ];
 
 /// Migrations that rebuild a table other tables reference. SQLite cannot change a table
@@ -1212,6 +1213,13 @@ CREATE TABLE mail_filter_handled (
 -- The last mail_notification_arrival the account's filters have seen.
 ALTER TABLE account ADD COLUMN filters_through INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE identity ADD COLUMN reply_to TEXT;
+"#;
+
+/// v40 (backlogv2 S7.3): a filter can tag, and the flags of stored IMAP mail are read once more,
+/// because keywords were not kept before.
+const V40: &str = r#"
+ALTER TABLE mail_filter ADD COLUMN tag_id INTEGER REFERENCES mailbox(id) ON DELETE SET NULL;
+UPDATE sync_state SET highest_modseq = NULL WHERE kind = 'imap';
 "#;
 
 /// v39 (backlog-rss R10): one feed service, what each feed and item is called there, and the

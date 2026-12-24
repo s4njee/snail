@@ -18,6 +18,8 @@ mod offline_history;
 mod reminders;
 mod safety;
 mod search_support;
+mod tags;
+pub use tags::Tag;
 pub use search_support::{DesktopSearchRow, SuggestionPool};
 pub use notifications::{AlertAction, AlertResponse, MailAlert, NotificationRange, notification_account_kind, notification_mailbox_kind, valid_alert_token};
 pub mod schema;
@@ -103,13 +105,15 @@ pub struct ImapLocation {
 }
 
 /// One stored IMAP message, as the folder sync compares it with the server (E4.13).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImapRow {
     pub message_id: i64,
     pub uid: u32,
     pub uidvalidity: u32,
     pub unread: bool,
     pub starred: bool,
+    /// The message's tags, as stored.
+    pub keywords: Vec<String>,
     /// A local change is still queued for this row.
     pub outstanding: bool,
 }
@@ -270,6 +274,8 @@ pub struct MailboxRow {
     pub kind: String,
     pub unread: i64,
     pub total: i64,
+    /// The colour of a tag or Gmail label.
+    pub colour: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -589,6 +595,7 @@ impl Store {
     /// Apply the server's current folder role without replacing its local ID or sync choice.
     pub fn register_imap_folder(&self, account_id: i64, name: &str, kind: &str) -> Result<()> {
         self.with_db(|conn| {
+            tags::yield_name(conn, account_id, name)?;
             conn.execute(
                 "INSERT INTO mailbox (account_id, name, kind) VALUES (?1, ?2, ?3)
                  ON CONFLICT(account_id, name) DO UPDATE SET kind = excluded.kind
@@ -756,7 +763,7 @@ impl Store {
     pub fn mailboxes(&self) -> Result<Vec<MailboxRow>> {
         self.with_db(|conn| {
             let mut statement = conn.prepare(
-                "SELECT id, account_id, name, kind, unread, total FROM mailbox
+                "SELECT id, account_id, name, kind, unread, total, provider_key FROM mailbox
                  ORDER BY account_id, id",
             )?;
             let rows = statement.query_map([], |row| {
@@ -767,6 +774,9 @@ impl Store {
                     kind: row.get(3)?,
                     unread: row.get(4)?,
                     total: row.get(5)?,
+                    colour: row
+                        .get::<_, Option<String>>(6)?
+                        .map(|key| crate::tags::colour(&key)),
                 })
             })?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -778,7 +788,7 @@ impl Store {
     pub fn enabled_mailboxes(&self) -> Result<Vec<MailboxRow>> {
         self.with_db(|conn| {
             let mut statement = conn.prepare(
-                "SELECT m.id, m.account_id, m.name, m.kind, m.unread, m.total
+                "SELECT m.id, m.account_id, m.name, m.kind, m.unread, m.total, m.provider_key
                  FROM mailbox m
                  JOIN account a ON a.id = m.account_id
                  WHERE m.sync_enabled = 1 OR a.kind = 'local'
@@ -792,6 +802,9 @@ impl Store {
                     kind: row.get(3)?,
                     unread: row.get(4)?,
                     total: row.get(5)?,
+                    colour: row
+                        .get::<_, Option<String>>(6)?
+                        .map(|key| crate::tags::colour(&key)),
                 })
             })?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -941,6 +954,9 @@ impl Store {
                         "UPDATE message SET starred = ?2 WHERE id = ?1",
                         params![message_id, *flagged as i64],
                     )?;
+                }
+                TriageAction::Tag { tag, on } => {
+                    tags::set_tag(tx, message_id, *tag, *on)?;
                 }
                 _ => {}
             }
@@ -1105,7 +1121,7 @@ impl Store {
                 let mut statement = tx.prepare(
                     "SELECT id, payload_json, target_id FROM pending_op
                      WHERE state IN ('failed', 'dead')
-                       AND operation IN ('archive', 'trash', 'junk', 'not_junk', 'mark_read', 'mark_flagged', 'move')",
+                       AND operation IN ('archive', 'trash', 'junk', 'not_junk', 'mark_read', 'mark_flagged', 'move', 'tag')",
                 )?;
                 let rows = statement
                     .query_map([], |row| {
@@ -1776,7 +1792,7 @@ impl Store {
                 "SELECT m.id, m.imap_uid, m.imap_uidvalidity, m.unread, m.starred,
                         EXISTS (SELECT 1 FROM pending_op p
                                 WHERE p.target_kind = 'message' AND p.target_id = m.id
-                                  AND p.state IN ('pending', 'failed'))
+                                  AND p.state IN ('pending', 'failed')), m.labels_json
                  FROM message m JOIN mailbox b ON b.id = ?1
                  WHERE m.account_id = b.account_id AND m.provider = 'imap'
                    AND m.imap_uid IS NOT NULL
@@ -1791,6 +1807,10 @@ impl Store {
                     unread: row.get::<_, i64>(3)? != 0,
                     starred: row.get::<_, i64>(4)? != 0,
                     outstanding: row.get::<_, i64>(5)? != 0,
+                    keywords: row
+                        .get::<_, Option<String>>(6)?
+                        .and_then(|json| serde_json::from_str(&json).ok())
+                        .unwrap_or_default(),
                 })
             })?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -3623,6 +3643,9 @@ fn restore_triage_row(
             payload.previous_flagged as i64
         ],
     )?;
+    if let crate::triage::TriageAction::Tag { tag, on } = payload.action {
+        tags::set_tag(tx, message_id, tag, !on)?;
+    }
     recount_touched(tx, message_id, mailbox_before)?;
     Ok(account_id)
 }

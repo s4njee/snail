@@ -165,6 +165,12 @@ impl FromPanic for snail_core::store::FullArticleState {
     }
 }
 
+impl<K, V> FromPanic for std::collections::HashMap<K, V> {
+    fn from_panic() -> Self {
+        Self::new()
+    }
+}
+
 impl<A: FromPanic, B: FromPanic> FromPanic for (A, B) {
     fn from_panic() -> Self {
         (A::from_panic(), B::from_panic())

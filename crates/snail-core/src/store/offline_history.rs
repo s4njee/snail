@@ -393,7 +393,7 @@ impl Store {
                 "SELECT count(s.collection), count(*) FROM mailbox m
                  LEFT JOIN sync_state s ON s.account_id = m.account_id AND s.kind = 'imap-history'
                       AND s.collection = m.name AND s.full_resync_needed = 0
-                 WHERE m.account_id = ?1 AND m.sync_enabled = 1 AND m.kind <> 'drafts'",
+                 WHERE m.account_id = ?1 AND m.sync_enabled = 1 AND m.kind NOT IN ('drafts','tag')",
                 [account_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;

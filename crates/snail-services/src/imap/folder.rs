@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use snail_core::mime;
 use snail_core::store::{NewMessage, ProviderRef, Store, SyncState};
 
-use super::session::{Connection, ImapResult, classify, imap_date, uid_set, with_timeout};
+use super::session::{Connection, Fetched, ImapResult, classify, imap_date, uid_set, with_timeout};
 
 /// `sync_state.kind` for IMAP folder cursors; `collection` is the mailbox name.
 pub const STATE_KIND: &str = "imap";
@@ -138,19 +138,25 @@ pub async fn sync_folder(
             (true, Some(modseq)) => format!("(UID FLAGS) (CHANGEDSINCE {modseq})"),
             _ => "(UID FLAGS)".to_string(),
         };
-        let changes: Vec<(u32, bool, bool)> = conn
-            .uid_fetch(&format!("{lowest}:*"), &query)
-            .await?
-            .into_iter()
-            .map(|fetched| (fetched.uid, !fetched.seen, fetched.flagged))
-            .collect();
-        for (uid, unread, starred) in changes {
-            let Some(row) = local.get(&uid) else { continue };
+        for change in conn.uid_fetch(&format!("{lowest}:*"), &query).await? {
+            let Some(row) = local.get(&change.uid) else {
+                continue;
+            };
             // A local change still on its way up wins over the server's stale view (E8.4).
-            if row.outstanding || (row.unread == unread && row.starred == starred) {
+            if row.outstanding {
+                continue;
+            }
+            let (unread, starred) = (!change.seen, change.flagged);
+            let mut keywords = row.keywords.clone();
+            keywords.sort();
+            let retagged = keywords != change.keywords;
+            if row.unread == unread && row.starred == starred && !retagged {
                 continue;
             }
             store.set_message_flags(row.message_id, unread, starred)?;
+            if retagged {
+                store.set_message_keywords(row.message_id, &change.keywords)?;
+            }
             report.reflagged += 1;
         }
     }
@@ -187,19 +193,7 @@ pub async fn sync_folder(
             .uid_fetch(&uid_set(chunk), "(UID FLAGS INTERNALDATE BODY.PEEK[])")
             .await?;
         for message in fetched {
-            let Some(raw) = message.body.as_deref() else {
-                continue;
-            };
-            if import(
-                store,
-                folder,
-                uidvalidity,
-                message.uid,
-                raw,
-                !message.seen,
-                message.flagged,
-                message.internal_date,
-            )? {
+            if import(store, folder, uidvalidity, &message)? {
                 report.inserted += 1;
             }
         }
@@ -292,19 +286,7 @@ pub async fn history_slice(
             .uid_fetch(&uid_set(chunk), "(UID FLAGS INTERNALDATE BODY.PEEK[])")
             .await?;
         for message in fetched {
-            let Some(raw) = message.body.as_deref() else {
-                continue;
-            };
-            if import(
-                store,
-                folder,
-                uidvalidity as u32,
-                message.uid,
-                raw,
-                !message.seen,
-                message.flagged,
-                message.internal_date,
-            )? {
+            if import(store, folder, uidvalidity as u32, &message)? {
                 report.history_inserted += 1;
             }
         }
@@ -326,17 +308,16 @@ pub async fn history_slice(
 }
 
 /// Store one fetched message. Returns whether it was new.
-#[allow(clippy::too_many_arguments)]
 pub fn import(
     store: &Store,
     folder: &Folder,
     uidvalidity: u32,
-    uid: u32,
-    raw: &[u8],
-    unread: bool,
-    starred: bool,
-    internal_date: Option<i64>,
+    message: &Fetched,
 ) -> anyhow::Result<bool> {
+    let Some(raw) = message.body.as_deref() else {
+        return Ok(false);
+    };
+    let (uid, internal_date) = (message.uid, message.internal_date);
     if store.imap_message_exists(folder.id, uid, uidvalidity)? {
         return Ok(false);
     }
@@ -365,7 +346,7 @@ pub fn import(
         None => store.ensure_thread(folder.account_id, None, parsed.subject.as_deref())?,
     };
     let raw_hash = store.cache().put(raw)?;
-    store.insert_message_if_new(&NewMessage {
+    let new = NewMessage {
         account_id: folder.account_id,
         mailbox_id: Some(folder.id),
         thread_id: Some(thread_id),
@@ -384,13 +365,20 @@ pub fn import(
         date: parsed.date.or(internal_date),
         internal_date,
         preview: parsed.preview,
-        unread,
-        starred,
+        unread: !message.seen,
+        starred: message.flagged,
         has_attachments: !parsed.attachments.is_empty(),
         body_text: parsed.plain.map(|plain| mime::search_text(&plain)),
         raw_hash: Some(raw_hash),
+        labels_json: (!message.keywords.is_empty())
+            .then(|| serde_json::to_string(&message.keywords))
+            .transpose()?,
         ..Default::default()
-    })
+    };
+    for keyword in &message.keywords {
+        store.ensure_tag(folder.account_id, keyword)?;
+    }
+    store.insert_message_if_new(&new)
 }
 
 fn now() -> i64 {

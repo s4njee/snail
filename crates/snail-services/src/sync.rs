@@ -853,6 +853,18 @@ impl GmailAccount {
                 delta =
                     target.and_then(|(kind, label)| gmail_move_delta(&kind, label.as_deref(), old));
             }
+            if let Some(TriageAction::Tag { tag, on }) = action {
+                delta = store
+                    .gmail_folder_target(self.account_id, tag)?
+                    .and_then(|(_, label)| label)
+                    .map(|label| {
+                        if on {
+                            (vec![label], vec![])
+                        } else {
+                            (vec![], vec![label])
+                        }
+                    });
+            }
             let Some(gmail_id) = gmail_id else {
                 store.set_op_state(op.id, "done", None, now)?;
                 continue;
@@ -997,7 +1009,7 @@ pub fn gmail_label_delta(action: &TriageAction) -> Option<(Vec<String>, Vec<Stri
         TriageAction::Trash => (labels(&["TRASH"]), labels(&["INBOX"])),
         TriageAction::Junk => (labels(&["SPAM"]), labels(&["INBOX", "TRASH"])),
         TriageAction::NotJunk => (labels(&["INBOX"]), labels(&["SPAM"])),
-        TriageAction::MoveTo { .. } => return None,
+        TriageAction::MoveTo { .. } | TriageAction::Tag { .. } => return None,
         TriageAction::MarkRead(true) => (vec![], labels(&["UNREAD"])),
         TriageAction::MarkRead(false) => (labels(&["UNREAD"]), vec![]),
         TriageAction::MarkFlagged(true) => (labels(&["STARRED"]), vec![]),

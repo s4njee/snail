@@ -36,6 +36,7 @@ pub mod reminders;
 pub mod settings;
 pub mod smime_mime;
 pub mod store;
+pub mod tags;
 pub mod triage;
 pub mod webfont;
 pub mod wipe;

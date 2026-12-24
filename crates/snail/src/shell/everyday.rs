@@ -49,7 +49,7 @@ impl Shell {
             || self
                 .mailboxes
                 .get(self.selected_mailbox)
-                .is_some_and(|row| row.kind == "label")
+                .is_some_and(|row| matches!(row.kind.as_str(), "label" | "tag"))
     }
 
     pub(super) fn current_mail_label(&self) -> String {
@@ -281,6 +281,7 @@ impl Shell {
             ),
             (CommandId::EditAsNew, "Edit as new", "edit-message-as-new"),
             (CommandId::RedirectMessage, "Redirect", "redirect-message"),
+            (CommandId::TagMessages, "Tag…", "tag-message"),
             (
                 CommandId::ToggleFlagged,
                 if flagged { "Remove flag" } else { "Flag" },
@@ -396,6 +397,13 @@ impl Shell {
             return;
         };
         let ids = self.dragged_messages(origin);
+        // Dropping on a tag tags; the messages stay in their folder.
+        if folder.kind == "tag" {
+            if let Some(tag) = self.mail.tag(folder.account_id, folder.id) {
+                self.apply_tag(folder.account_id, ids, tag, true, cx);
+            }
+            return;
+        }
         let source = self
             .search
             .as_ref()

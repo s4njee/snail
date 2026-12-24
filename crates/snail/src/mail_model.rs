@@ -19,6 +19,7 @@ use snail_services::pgp::{DiscoveryResult, WkdClient};
 use snail_services::secrets::KeyringStore;
 
 // The shell sees these through the model, so it never names the store.
+pub use snail_core::store::Tag;
 pub use snail_core::store::{
     AccountRow, AlertAction, BlockedSender, ContactAccess, ContactSyncState, Correspondent,
     CountScope, DraftEncryption, MailSort, MailboxRow, MessageHygiene, MessageRow, SearchHit,
@@ -58,6 +59,7 @@ pub struct MailListSnapshot {
     pub send_failed: i64,
     pub send_pending: i64,
     pub followup_enabled: bool,
+    pub tags: std::collections::HashMap<i64, Vec<Tag>>,
 }
 
 pub struct MailReadingSource {
@@ -389,7 +391,10 @@ impl MailModel {
             None => Vec::new(),
         };
         let (send_failed, send_pending) = self.send_queue();
+        let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
+        let tags = self.row_tags(&ids, None);
         MailListSnapshot {
+            tags,
             mailboxes,
             account_names,
             selected_mailbox,
@@ -701,6 +706,101 @@ impl MailModel {
             }
         }
         Ok(ops)
+    }
+
+    /// Tags to show on these rows. The one whose list is open says nothing new.
+    pub fn row_tags(
+        &self,
+        ids: &[i64],
+        open: Option<i64>,
+    ) -> std::collections::HashMap<i64, Vec<Tag>> {
+        let mut tags = self.store.message_tags(ids).unwrap_or_default();
+        for list in tags.values_mut() {
+            list.retain(|tag| Some(tag.id) != open);
+        }
+        tags
+    }
+
+    /// The account's tags, each with whether all of these messages have it; the messages that
+    /// belong to the account; and whether new tags can be made here.
+    #[allow(clippy::type_complexity)]
+    pub fn tag_choices(
+        &self,
+        account: i64,
+        messages: &[i64],
+    ) -> anyhow::Result<(Vec<i64>, Vec<(Tag, bool)>, bool)> {
+        let messages: Vec<i64> = messages
+            .iter()
+            .copied()
+            .filter(|id| self.account_of(*id) == Some(account))
+            .collect();
+        let on = self.store.message_tags(&messages)?;
+        let tags = self
+            .store
+            .tags(account)?
+            .into_iter()
+            .map(|tag| {
+                let everywhere = messages.iter().all(|id| {
+                    on.get(id)
+                        .is_some_and(|tags| tags.iter().any(|other| other.key == tag.key))
+                });
+                (tag, everywhere)
+            })
+            .collect();
+        let gmail = self
+            .store
+            .accounts()?
+            .iter()
+            .any(|row| row.id == account && row.kind == "gmail");
+        Ok((messages, tags, !gmail))
+    }
+
+    pub fn tag(&self, account: i64, id: i64) -> Option<Tag> {
+        self.store
+            .tags(account)
+            .ok()?
+            .into_iter()
+            .find(|tag| tag.id == id)
+    }
+
+    pub fn new_tag(&self, account: i64, name: &str) -> anyhow::Result<Tag> {
+        use anyhow::Context as _;
+        let keyword = snail_core::tags::keyword(name)
+            .context("Use at least one letter or digit from A to Z for a tag.")?;
+        let id = self.store.ensure_tag(account, &keyword)?;
+        self.tag(account, id).context("The tag was not made.")
+    }
+
+    /// Put a tag on messages of one account, or take it off. Returns the operations, for Undo.
+    pub fn set_tag(
+        &self,
+        account: i64,
+        messages: &[i64],
+        tag: &Tag,
+        on: bool,
+    ) -> anyhow::Result<Vec<i64>> {
+        let id = if tag.id == 0 {
+            self.store.ensure_tag(account, &tag.key)?
+        } else {
+            tag.id
+        };
+        let had = self.store.message_tags(messages)?;
+        Ok(messages
+            .iter()
+            .filter(|message| {
+                self.account_of(**message) == Some(account)
+                    && had
+                        .get(message)
+                        .is_some_and(|tags| tags.iter().any(|tag| tag.id == id))
+                        != on
+            })
+            .filter_map(|message| {
+                self.triage(
+                    *message,
+                    &snail_core::triage::TriageAction::Tag { tag: id, on },
+                )
+            })
+            .collect())
     }
 
     pub fn mailbox_of(&self, message_id: i64) -> Option<i64> {

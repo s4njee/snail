@@ -148,10 +148,21 @@ impl ICloudMail {
             .into_iter()
             .filter(|f| f.account_id == self.account_id)
             .collect::<Vec<_>>();
-        let requested = rs::scope_folder(criteria, &folders)
-            .map(|folder| folder.name.as_str())
-            .or(criteria.mailbox.as_deref());
-        if criteria.mailbox_id.is_some() && requested.is_none() {
+        let scope = rs::scope_folder(criteria, &folders);
+        // Tagged mail is anywhere: search every folder for the keyword.
+        let tag = scope.filter(|folder| folder.kind == "tag");
+        let query = match tag.map(|tag| self.store.tag_keyword(tag.id)).transpose()? {
+            Some(Some(keyword)) => format!("{query} KEYWORD {keyword}"),
+            _ => query,
+        };
+        let requested = if tag.is_some() {
+            None
+        } else {
+            scope
+                .map(|folder| folder.name.as_str())
+                .or(criteria.mailbox.as_deref())
+        };
+        if criteria.mailbox_id.is_some() && requested.is_none() && tag.is_none() {
             return Ok(rs::Listing::default());
         }
         let mut slot = self.conn.lock().unwrap();

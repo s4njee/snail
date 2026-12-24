@@ -49,6 +49,9 @@ pub enum TriageAction {
     MoveTo { target: i64, source: Option<i64> },
     MarkRead(bool),
     MarkFlagged(bool),
+    /// Put a tag (or Gmail label) on the message where it is, or take it off. `tag` is the local
+    /// mailbox id behind it.
+    Tag { tag: i64, on: bool },
     /// A move to an arbitrary named mailbox (IMAP folders; Gmail labels, E8.6).
     Move {
         mailbox: String,
@@ -65,6 +68,7 @@ impl TriageAction {
             TriageAction::MoveTo { .. } => "move",
             TriageAction::MarkRead(_) => "mark_read",
             TriageAction::MarkFlagged(_) => "mark_flagged",
+            TriageAction::Tag { .. } => "tag",
             TriageAction::Move { .. } => "move",
         }
     }
@@ -75,6 +79,7 @@ impl TriageAction {
         match self {
             TriageAction::MarkRead(read) => Some(TriageAction::MarkRead(!read)),
             TriageAction::MarkFlagged(flagged) => Some(TriageAction::MarkFlagged(!flagged)),
+            TriageAction::Tag { tag, on } => Some(TriageAction::Tag { tag: *tag, on: !on }),
             _ => None,
         }
     }
