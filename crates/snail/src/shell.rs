@@ -71,6 +71,7 @@ struct Reading {
     crypto: VerificationState,
     smime: snail_services::smime::Status,
     invite: Option<snail_core::calendar::CalendarEvent>,
+    receipt: Option<String>,
     unread: bool,
     raw: Arc<Vec<u8>>,
     attachments: Vec<snail_core::mime::Attachment>,
@@ -314,6 +315,7 @@ pub struct Shell {
     selected_mailbox: usize,
     smart_mailbox: Option<crate::mail_model::SmartMailbox>,
     quick: everyday::Quick,
+    saved_searches: Vec<crate::mail_model::SavedSearch>,
     action_menu: bool,
     rows: Arc<Vec<MessageRow>>,
     row_ids: Arc<Vec<i64>>,
@@ -784,6 +786,7 @@ impl Shell {
         if mail_scroll_bench {
             overlay.visible = true;
         }
+        let saved_searches = mail.saved_searches();
         let mut shell = Self {
             focus,
             list_focus,
@@ -809,6 +812,7 @@ impl Shell {
             mailbox_accounts: Default::default(),
             selected_mailbox: 0,
             smart_mailbox: None,
+            saved_searches,
             quick: Default::default(),
             action_menu: false,
             rows: Arc::new(Vec::new()),
@@ -1193,7 +1197,8 @@ impl Shell {
         }
     }
 
-    fn select_mailbox(&mut self, index: usize, _window: &mut Window, cx: &mut Context<Self>) {
+    fn select_mailbox(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_saved_search(window, cx);
         self.person_narrow = None;
         self.selected_mailbox = index;
         self.smart_mailbox = None;
@@ -2379,6 +2384,7 @@ impl Shell {
             sender_warning,
             mut sender_contact,
             smime,
+            receipt,
         } = source;
         let invite = snail_core::mime::calendar_invite(&raw);
         let attachments = parsed.attachments.clone();
@@ -2451,6 +2457,7 @@ impl Shell {
             crypto: VerificationState::NotSigned,
             smime,
             invite,
+            receipt,
             unread: row.unread,
             raw: Arc::new(raw),
             attachments,
@@ -3468,6 +3475,7 @@ impl Shell {
             .zip(mailboxes.last())
             .is_some_and(|((_, first), (_, last))| first.account_id != last.account_id);
         let mut previous_account = None;
+        let open_search = self.open_saved_search();
         div()
             .flex_none()
             .w(px(palette.metrics.sidebar_w))
@@ -3527,9 +3535,11 @@ impl Shell {
                             .flex()
                             .flex_col()
                             .gap_1()
+                            .children(self.saved_search_rows(palette, cx))
                             .children(mailboxes.into_iter().map(|(index, mailbox)| {
-                                let selected =
-                                    self.smart_mailbox.is_none() && index == self.selected_mailbox;
+                                let selected = self.smart_mailbox.is_none()
+                                    && open_search.is_none()
+                                    && index == self.selected_mailbox;
                                 let heading = (many_accounts
                                     && previous_account != Some(mailbox.account_id))
                                 .then(|| self.mailbox_accounts.get(&mailbox.account_id).cloned())
@@ -4646,6 +4656,7 @@ impl Shell {
         cx: &App,
     ) -> AnyElement {
         div()
+            .w_full()
             .flex()
             .items_center()
             .justify_between()
@@ -6258,6 +6269,7 @@ impl Shell {
             .when_some(self.newsletter_banner(palette, cx), |this, banner| {
                 this.child(banner)
             })
+            .children(self.receipt_banner(palette, cx))
             .when_some(reading.invite.clone(), |this, invite| {
                 let starts = invite
                     .start_utc

@@ -51,6 +51,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("v39", V39),
     ("v40", V40),
     ("v41", V41),
+    ("v42", V42),
 ];
 
 /// Migrations that rebuild a table other tables reference. SQLite cannot change a table
@@ -1221,6 +1222,29 @@ ALTER TABLE identity ADD COLUMN reply_to TEXT;
 const V40: &str = r#"
 ALTER TABLE mail_filter ADD COLUMN tag_id INTEGER REFERENCES mailbox(id) ON DELETE SET NULL;
 UPDATE sync_state SET highest_modseq = NULL WHERE kind = 'imap';
+"#;
+
+/// v42 (backlogv2 S7.7, S7.8): searches kept in the sidebar, message templates, and which read
+/// receipt requests have been answered. The answer is kept by Message-ID, because IMAP can bring
+/// the same message back as a new row.
+const V42: &str = r#"
+CREATE TABLE saved_search (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  query TEXT NOT NULL UNIQUE
+);
+CREATE TABLE template (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  subject TEXT NOT NULL,
+  body TEXT NOT NULL,
+  rich INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE read_receipt (
+  message_key TEXT PRIMARY KEY,
+  sent INTEGER NOT NULL,
+  answered_at INTEGER NOT NULL
+);
 "#;
 
 /// v41 (backlogv2 S8.2): a note on a contact, for the address book kept on this computer. iCloud

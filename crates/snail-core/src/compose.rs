@@ -27,6 +27,8 @@ pub struct Draft {
     pub inline_images: Vec<InlineImage>,
     pub in_reply_to: Option<String>,
     pub references: Option<String>,
+    /// Ask to be told when it is read (S7.8).
+    pub request_receipt: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,6 +95,16 @@ fn build(draft: &Draft, editable: bool) -> Result<Vec<u8>> {
         .subject(draft.subject.clone());
     if let Some(reply_to) = draft.reply_to.as_deref().filter(|to| !to.is_empty()) {
         builder = builder.reply_to(reply_to.to_owned());
+    }
+    if let Some(from) = draft
+        .from_addr
+        .as_deref()
+        .filter(|from| draft.request_receipt && mailbox_address(from))
+    {
+        builder = builder.header(
+            crate::receipt::REQUEST_HEADER,
+            mail_builder::headers::raw::Raw::new(format!("<{from}>")),
+        );
     }
     if let Some(id) = draft.message_id.as_deref() {
         builder = builder.message_id(id.to_owned());
@@ -262,7 +274,7 @@ pub fn redirect(original: &[u8], sender: &str, recipients: &[String]) -> Result<
     Ok(out)
 }
 
-fn mailbox_address(address: &str) -> bool {
+pub(crate) fn mailbox_address(address: &str) -> bool {
     let Some((local, domain)) = address.split_once('@') else {
         return false;
     };
@@ -350,6 +362,7 @@ pub fn resume(original: &ParsedMessage, raw: &[u8]) -> Draft {
     draft.bcc = original.bcc.clone();
     draft.in_reply_to = original.in_reply_to.clone();
     draft.references = original.references.clone();
+    draft.request_receipt = crate::receipt::requested_by(raw).is_some();
     if let crate::mime::Body::Html(html) = &original.body {
         for part in crate::mime::inline_images(raw) {
             if !html.contains(&format!("cid:{}", part.content_id)) {
@@ -532,6 +545,31 @@ pub fn with_signature(body: &str, signature: &str) -> String {
     }
 }
 
+/// What a draft holds that is worth keeping as a template: no signature and no quoted message,
+/// both of which the next message brings itself.
+pub fn template_body(body: &str, signature: Option<&str>) -> String {
+    let body = swap_signature(body, signature, None);
+    let mut kept = Vec::new();
+    for line in body.lines() {
+        if line.starts_with("---------- Forwarded message")
+            || (line.starts_with("On ") && line.ends_with(" wrote:"))
+        {
+            break;
+        }
+        kept.push(line);
+    }
+    kept.join("\n").trim().to_owned()
+}
+
+/// A template's words in the form the message being written uses.
+pub fn template_text(body: &str, template_rich: bool, message_rich: bool) -> String {
+    match (template_rich, message_rich) {
+        (true, false) => crate::html::sanitize_document(body).plain_text,
+        (false, true) => escape_html(body).replace('\n', "<br>\n"),
+        _ => body.to_owned(),
+    }
+}
+
 /// Exchange the signature in a draft when its From address changes. The user's own edits to it
 /// are kept: only an untouched `old` is taken out.
 pub fn swap_signature(body: &str, old: Option<&str>, new: Option<&str>) -> String {
@@ -621,6 +659,33 @@ mod tests {
             body: Body::Text("The grid checks out.\nSecond line.".into()),
             attachments: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_template_leaves_the_signature_and_quote_behind() {
+        let body = with_signature(
+            "Dear all,\n\nThe usual.\n\nOn Mon, Ada wrote:\n> Hi\n",
+            "Me",
+        );
+        assert_eq!(template_body(&body, Some("Me")), "Dear all,\n\nThe usual.");
+        assert_eq!(template_text("a < b\nc", false, true), "a &lt; b<br>\nc");
+        assert_eq!(template_text("a\nb", false, false), "a\nb");
+        assert_eq!(template_text("<b>bold</b>", true, false).trim(), "bold");
+    }
+
+    #[test]
+    fn a_receipt_request_survives_a_saved_draft() {
+        let mut draft = Draft {
+            from_addr: Some("me@example.org".into()),
+            ..Default::default()
+        };
+        let resumed = |draft: &Draft| {
+            let raw = build_draft_raw(draft).unwrap();
+            resume(&crate::mime::parse_raw(&raw).unwrap(), &raw).request_receipt
+        };
+        assert!(!resumed(&draft));
+        draft.request_receipt = true;
+        assert!(resumed(&draft));
     }
 
     #[test]

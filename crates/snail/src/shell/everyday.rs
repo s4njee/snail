@@ -52,6 +52,162 @@ impl Shell {
                 .is_some_and(|row| matches!(row.kind.as_str(), "label" | "tag"))
     }
 
+    /// The current search as words that find the same mail later: what was typed, plus the
+    /// filters pressed above the list. `None` when there is nothing to keep, or when it is a
+    /// month or a person, which are not typed searches.
+    pub(super) fn search_to_keep(&self) -> Option<String> {
+        if self.time_scope.is_some()
+            || self.person_narrow.is_some()
+            || self.search_query.trim().is_empty()
+        {
+            return None;
+        }
+        let parsed = snail_ui::search::parse(&self.search_query, current_epoch());
+        let mut query = self
+            .search_query
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if parsed.fallback {
+            return Some(query);
+        }
+        let flagged = self.quick.flagged || self.smart_mailbox == Some(SmartMailbox::Flagged);
+        for (pressed, already, word) in [
+            (self.quick.unread, parsed.unread.is_some(), "is:unread"),
+            (flagged, parsed.starred.is_some(), "is:starred"),
+            (
+                self.quick.attachment,
+                parsed.has_attachment,
+                "has:attachment",
+            ),
+        ] {
+            if pressed && !already {
+                query.push(' ');
+                query.push_str(word);
+            }
+        }
+        Some(query)
+    }
+
+    /// The saved search now showing.
+    pub(super) fn open_saved_search(&self) -> Option<i64> {
+        let query = self
+            .search_to_keep()
+            .filter(|_| self.smart_mailbox.is_none())?;
+        self.saved_searches
+            .iter()
+            .find(|saved| saved.query == query)
+            .map(|saved| saved.id)
+    }
+
+    fn keep_search(&mut self, query: String, cx: &mut Context<Self>) {
+        let name = snail_ui::search::parse(&query, current_epoch()).describe();
+        match self.mail.save_search(&name, &query) {
+            Ok(()) => self.saved_searches = self.mail.saved_searches(),
+            Err(error) => self.mail_action_notice(format!("{error:#}"), cx),
+        }
+        cx.notify();
+    }
+
+    fn remove_saved_search(&mut self, id: i64, cx: &mut Context<Self>) {
+        if let Err(error) = self.mail.delete_saved_search(id) {
+            self.mail_action_notice(format!("The search was not removed. {error:#}"), cx);
+        }
+        self.saved_searches = self.mail.saved_searches();
+        cx.notify();
+    }
+
+    fn run_saved_search(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.person_narrow = None;
+        self.smart_mailbox = None;
+        self.time_scope = None;
+        self.month_detail = None;
+        self.event_narrow = None;
+        self.quick = Quick::default();
+        // A label or tag scopes every search made in it, which a saved search should not inherit.
+        if self
+            .mailboxes
+            .get(self.selected_mailbox)
+            .is_some_and(|row| matches!(row.kind.as_str(), "label" | "tag"))
+        {
+            self.selected_mailbox = self
+                .mailboxes
+                .iter()
+                .position(|row| row.kind == "inbox")
+                .unwrap_or(0);
+            self.reload(cx);
+        }
+        self.selection = Selection::new();
+        self.reading = None;
+        self.reading_id = None;
+        self.dismiss_search_suggestions(cx);
+        self.search_input
+            .update(cx, |state, cx| state.set_value(&query, window, cx));
+        self.search_query = query;
+        self.list_scroll
+            .scroll_to_item_strict(0, ScrollStrategy::Top);
+        self.run_search(cx);
+    }
+
+    /// Going from a saved search to a mailbox leaves its words behind, as going from one mailbox
+    /// to another would. Words the user typed themselves stay in the box.
+    pub(super) fn leave_saved_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open_saved_search().is_some() {
+            self.search_input
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            self.search_query.clear();
+            self.search = None;
+        }
+    }
+
+    /// The searches kept in the sidebar (backlogv2 S7.7).
+    pub(super) fn saved_search_rows(
+        &self,
+        palette: &snail_ui::theme::Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.saved_searches.is_empty() {
+            return None;
+        }
+        let open = self.open_saved_search();
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .pb_2()
+                .child(div().px_2().child(style::text(
+                    "Saved searches",
+                    TextRole::SectionLabel,
+                    cx,
+                )))
+                .children(self.saved_searches.iter().map(|saved| {
+                    let query = saved.query.clone();
+                    div()
+                        .id(("saved-search", saved.id as u64))
+                        .px_2()
+                        .py_1()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .rounded(px(palette.radii.button))
+                        .cursor_pointer()
+                        .hover(|row| row.bg(style::color(palette.colors.accent_tint)))
+                        .when(open == Some(saved.id), |row| {
+                            row.bg(style::color(palette.colors.accent_tint_deep))
+                        })
+                        .child(icon(Icon::Search).text_color(style::color(palette.colors.muted)))
+                        .child(div().flex_1().min_w_0().child(
+                            style::text(saved.name.clone(), TextRole::SidebarItem, cx).truncate(),
+                        ))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.run_saved_search(query.clone(), window, cx);
+                        }))
+                }))
+                .into_any_element(),
+        )
+    }
+
     pub(super) fn current_mail_label(&self) -> String {
         match self.smart_mailbox {
             Some(SmartMailbox::Inboxes) => "All Inboxes".into(),
@@ -163,7 +319,8 @@ impl Shell {
                                 cx,
                             ))
                         })
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.leave_saved_search(window, cx);
                             this.person_narrow = None;
                             this.smart_mailbox = Some(scope);
                             this.selection = Selection::new();
@@ -243,7 +400,80 @@ impl Shell {
                     },
                 )),
             )
+            .when_some(self.search_to_keep(), |row, query| {
+                row.child(match self.open_saved_search() {
+                    Some(id) => chip("remove-saved-search", "Remove from sidebar", true).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.remove_saved_search(id, cx);
+                        }),
+                    ),
+                    None => chip("save-search", "Save search", false).on_click(
+                        cx.listener(move |this, _, _, cx| this.keep_search(query.clone(), cx)),
+                    ),
+                })
+            })
             .into_any_element()
+    }
+
+    /// A sender asked for a read receipt. Nothing is sent unless the button is pressed.
+    pub(super) fn receipt_banner(
+        &self,
+        palette: &snail_ui::theme::Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let to = self.reading.as_ref()?.receipt.clone()?;
+        let id = self.reading_id?;
+        let button = crate::message_actions::button;
+        Some(
+            div()
+                .mx_6()
+                .mt_4()
+                .p_3()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .rounded(px(palette.radii.card))
+                .bg(style::color(palette.colors.sunken))
+                .child(div().flex_1().min_w(px(220.)).child(style::text(
+                    format!("The sender asked for a read receipt. It would go to {to}."),
+                    TextRole::ReadingMeta,
+                    cx,
+                )))
+                .children(
+                    [
+                        ("receipt-send", "Send receipt", true),
+                        ("receipt-no", "Don’t send", false),
+                    ]
+                    .map(|(name, label, send)| {
+                        let to = to.clone();
+                        button(name, label, cx).on_click(cx.listener(move |this, _, _, cx| {
+                            this.answer_receipt(id, &to, send, cx);
+                        }))
+                    }),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn answer_receipt(&mut self, id: i64, to: &str, send: bool, cx: &mut Context<Self>) {
+        match self.mail.answer_receipt(id, to, send) {
+            Ok(()) => {
+                if self.reading_id == Some(id)
+                    && let Some(reading) = &mut self.reading
+                {
+                    reading.receipt = None;
+                }
+                if send {
+                    self.mail_action_notice("Sending a read receipt".into(), cx);
+                    self.sync.update(cx, |hub, cx| hub.sync_now(cx));
+                }
+            }
+            Err(error) => {
+                self.mail_action_notice(format!("The receipt was not sent. {error:#}"), cx)
+            }
+        }
+        cx.notify();
     }
 
     pub(super) fn reader_actions(

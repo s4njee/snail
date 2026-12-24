@@ -23,7 +23,7 @@ pub use snail_core::store::Tag;
 pub use snail_core::store::{
     AccountRow, AlertAction, BlockedSender, BookContact, ContactAccess, ContactImport,
     ContactSyncState, Correspondent, CountScope, DraftEncryption, MailSort, MailboxRow,
-    MessageHygiene, MessageRow, SearchHit, SearchQuery, SmartMailbox,
+    MessageHygiene, MessageRow, SavedSearch, SearchHit, SearchQuery, SmartMailbox, Template,
 };
 
 /// An address the user can send from (backlogv2 S7.2), and the account that sends it.
@@ -70,6 +70,8 @@ pub struct MailReadingSource {
     pub sender_warning: Option<snail_core::privacy::SenderWarning>,
     pub sender_contact: Option<SenderContact>,
     pub smime: snail_services::smime::Status,
+    /// Who asked for a read receipt that has not been answered yet.
+    pub receipt: Option<String>,
 }
 
 pub struct SenderContact {
@@ -469,6 +471,7 @@ impl MailModel {
             .from_addr
             .as_deref()
             .and_then(|address| self.sender_contact(id, address, row.from_name.clone()));
+        let receipt = self.receipt_request(id, &raw, &parsed);
         let smime = self.display_smime(&raw, &mut parsed);
         let thread = self
             .thread_id_of(id)
@@ -482,7 +485,75 @@ impl MailModel {
             sender_warning,
             sender_contact,
             smime,
+            receipt,
         })
+    }
+
+    /// Who to offer a read receipt to (S7.8). Mail the user sent, junk, and requests already
+    /// answered are never offered.
+    fn receipt_request(&self, id: i64, raw: &[u8], parsed: &ParsedMessage) -> Option<String> {
+        let to = snail_core::receipt::requested_by(raw)?;
+        let key = parsed.message_id.as_deref()?;
+        let mailbox = self.mailbox_of(id)?;
+        let kind = self
+            .mailboxes()
+            .into_iter()
+            .find(|row| row.id == mailbox)?
+            .kind;
+        let mine = parsed
+            .from_addr
+            .as_deref()
+            .is_none_or(|from| self.sender_id(Some(from)).is_some());
+        if mine || matches!(kind.as_str(), "junk" | "trash" | "sent" | "drafts") {
+            return None;
+        }
+        // Asked before the answer is known, a failed read must not offer it twice.
+        (!self.store.receipt_answered(key).unwrap_or(true)).then_some(to)
+    }
+
+    /// Send the read receipt the user chose to send, or record that they said no.
+    pub fn answer_receipt(&self, id: i64, to: &str, send: bool) -> anyhow::Result<()> {
+        let parsed = self
+            .parsed(id)
+            .ok_or_else(|| anyhow::anyhow!("The message is no longer here."))?;
+        let key = parsed.message_id.clone().unwrap_or_default();
+        let outgoing = if send {
+            let from = self
+                .from_for_message(self.account_of(id), &parsed)
+                .ok_or_else(|| anyhow::anyhow!("No account can send it."))?;
+            let account = self
+                .sender_id(Some(&from))
+                .ok_or_else(|| anyhow::anyhow!("No account can send it."))?;
+            let name = self
+                .from_addresses()
+                .into_iter()
+                .find(|choice| choice.address.eq_ignore_ascii_case(&from))
+                .and_then(|choice| choice.name);
+            let raw =
+                snail_core::receipt::answer(&parsed, name.as_deref(), &from, to, now_epoch())?;
+            Some((raw, account))
+        } else {
+            None
+        };
+        if self.store.answer_receipt(&key, send, now_epoch())?
+            && let Some((raw, account)) = outgoing
+        {
+            self.enqueue_send_for(&raw, account)
+                .ok_or_else(|| anyhow::anyhow!("The receipt could not be queued."))?;
+        }
+        Ok(())
+    }
+
+    pub fn templates(&self) -> Vec<Template> {
+        self.store.templates().unwrap_or_default()
+    }
+
+    pub fn save_template(&self, subject: &str, body: &str, rich: bool) -> anyhow::Result<bool> {
+        self.store.save_template(subject, body, rich)
+    }
+
+    pub fn delete_template(&self, id: i64) -> anyhow::Result<()> {
+        self.store.delete_template(id)
     }
 
     pub fn sender_warning(
@@ -1051,6 +1122,18 @@ impl MailModel {
             mailbox_id: None,
             ..Default::default()
         }
+    }
+
+    pub fn saved_searches(&self) -> Vec<SavedSearch> {
+        self.store.saved_searches().unwrap_or_default()
+    }
+
+    pub fn save_search(&self, name: &str, query: &str) -> anyhow::Result<()> {
+        self.store.save_search(name, query)
+    }
+
+    pub fn delete_saved_search(&self, id: i64) -> anyhow::Result<()> {
+        self.store.delete_saved_search(id)
     }
 
     pub fn search_suggestions(

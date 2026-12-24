@@ -316,10 +316,14 @@ and a way out.
       once the server has the copy. Tested against Dovecot; Gmail's upload has not run against
       Gmail.)*
 - [ ] **S7.6 — Finish drag-out (D3.2, D3.8)** on Windows and X11.
-- [ ] **S7.7 — Saved searches (P2, Adapt).** Pin a search to the sidebar. This is the narrow
+- [x] **S7.7 — Saved searches (P2, Adapt).** Pin a search to the sidebar. This is the narrow
       form of the smart folders `plan.md` declined.
-- [ ] **S7.8 — Templates and read receipts (P2).** Both are in `backlog-prod.md`'s "Ideas to
+      *(Save search above the results keeps the typed words and pressed filters in the sidebar.)*
+- [x] **S7.8 — Templates and read receipts (P2).** Both are in `backlog-prod.md`'s "Ideas to
       revisit". Receipts: request on send, answer only when asked, never automatically.
+      *(Templates open from the compose window and stay on this computer. A receipt can be
+      requested per message. A request from someone else shows two buttons, and nothing is sent
+      until one is pressed.)*
 - [ ] **S7.9 — Proxy support (P2).** Honour the system proxy and a SOCKS setting for IMAP and
       SMTP. Only feeds, CardDAV and PDF fetches mention a proxy today.
 - [ ] **S7.10 — Server-side rules through ManageSieve (P2).** For Fastmail, Dovecot and similar,

@@ -18,6 +18,8 @@ mod notifications;
 mod offline_history;
 mod reminders;
 mod safety;
+mod saved_searches;
+mod templates;
 mod search_support;
 mod tags;
 pub use tags::Tag;
@@ -40,6 +42,8 @@ pub use local_mail::{LocalMessage, Transfer};
 pub use newsletters::{MailFeedSync, Newsletter};
 pub use offline_history::*;
 pub use reminders::*;
+pub use saved_searches::SavedSearch;
+pub use templates::Template;
 pub use safety::{OpenError, OpenOptions, StoreRepair, backups_dir, damage_seen, is_damage};
 
 #[cfg(test)]

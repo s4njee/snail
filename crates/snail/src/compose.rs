@@ -26,6 +26,7 @@ use crate::style;
 use snail_ui::commands::CommandId;
 
 mod spelling;
+mod templates;
 use spelling::{SpellEdit, Spelling};
 
 const AUTOSAVE: Duration = Duration::from_millis(1000);
@@ -109,6 +110,9 @@ struct Compose {
     body: Entity<TextareaState>,
     suggestions: Vec<ContactRow>,
     suggestions_generation: u64,
+    /// The templates panel, while it is open.
+    templates: Option<Vec<crate::mail_model::Template>>,
+    template_note: Option<String>,
     attachments: Vec<Attachment>,
     rich: bool,
     focus: FocusHandle,
@@ -256,6 +260,8 @@ impl Compose {
             body,
             suggestions: Vec::new(),
             suggestions_generation: 0,
+            templates: None,
+            template_note: None,
             attachments,
             rich,
             focus,
@@ -1626,13 +1632,15 @@ impl Render for Compose {
                         .child(style::text(info, TextRole::ReadingMeta, cx)),
                 )
             })
+            .children(self.templates_panel(cx))
             .child(
                 // Format bar (7.8) and attachments (7.7).
                 div()
                     .flex_none()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap_3()
+                    .gap_2()
                     .px_5()
                     .py_2()
                     .bg(style::color(palette.colors.sunken))
@@ -1756,6 +1764,23 @@ impl Render for Compose {
                             this.pgp_error = None;
                             this.mark_dirty(cx);
                         }),
+                        cx,
+                    ))
+                    .child(compose_button(
+                        if self.draft.request_receipt {
+                            "✓ Ask for read receipt"
+                        } else {
+                            "Ask for read receipt"
+                        },
+                        cx.listener(|this, _, _, cx| {
+                            this.draft.request_receipt = !this.draft.request_receipt;
+                            this.mark_dirty(cx);
+                        }),
+                        cx,
+                    ))
+                    .child(compose_button(
+                        "Templates",
+                        cx.listener(|this, _, _, cx| this.toggle_templates(cx)),
                         cx,
                     ))
                     .child(

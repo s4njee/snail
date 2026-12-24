@@ -29,6 +29,7 @@ pub mod pgp_mime;
 pub mod privacy;
 pub mod providers;
 pub mod quickadd;
+pub mod receipt;
 pub mod release;
 pub mod reminder_filter;
 pub mod reminder_sync;
