@@ -357,7 +357,8 @@ Work in the other backlogs that is worth doing and should not delay anything abo
 
 - **E21** mail-by-month experiments, **E24–E27** (xz codec, archive benchmark, compression
   activity, Xcalibur theme), and **E23.7** dictionaries.
-- **R10** feed-service sync and the rest of the open R-items. Feeds is already beyond what
+- **R10.1a** Inoreader (the other feed services sync since 2026-12-23) and the rest of the open
+  R-items. Feeds is already beyond what
   Thunderbird's feed reader does.
 - **C8** quick-add corpus and budgets, beyond what S4.4 and S8 name.
 - AI summaries, categories and anything else in `backlog-prod.md`'s declined table.

@@ -5,18 +5,24 @@
 //! synchronous so the view can move it to GPUI's background executor.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use anyhow::{Result, anyhow, ensure};
 
 use snail_core::store::Store;
+use snail_services::feed_sync;
 use snail_services::feeds::{self as service, Fetcher};
+use snail_services::secrets::{KeyringStore, SecretStore};
 
 pub use snail_core::feeds::Enclosure;
 pub use snail_core::store::{
     Episode, FeedCounts, FeedFolderRow, FeedItemDetail, FeedItemQuery, FeedItemRow, FeedMute,
     FeedRow, FeedScope, FeedSettings, FullArticleState, MailFeedSync, MuteAction, Newsletter,
 };
+pub use snail_services::feed_service::{Login, ServiceKind};
+pub use snail_services::feed_sync::ServiceStatus;
 pub use snail_services::feeds::{
     Candidate, Directory, DirectoryFeed, DownloadProgress, ImportReport, RefreshReport,
 };
@@ -39,6 +45,8 @@ pub struct Sources {
     pub counts: FeedCounts,
     pub folders: Vec<FeedFolderRow>,
     pub feeds: Vec<FeedRow>,
+    /// Why the last sync with the feed service failed (R10).
+    pub service_error: Option<String>,
 }
 
 /// An article ready for the reader: its row, its body (sanitized later, in the view), and how
@@ -59,7 +67,14 @@ pub struct FeedsModel {
     episodes_dir: PathBuf,
     /// One refresh at a time: the background loop and "refresh now" never fetch a feed twice.
     refresh_lock: Arc<std::sync::Mutex<()>>,
+    /// Where the feed service's password is kept (R10).
+    secrets: Arc<dyn SecretStore>,
+    /// Changes are about to be sent to the feed service.
+    sending: Arc<AtomicBool>,
 }
+
+/// How long to gather changes before sending them, so reading down a list sends one request.
+const SEND_AFTER: Duration = Duration::from_secs(3);
 
 /// Set while the "we added some feeds" banner should show (R2.7).
 const DEFAULTS_BANNER: &str = "feeds.defaults_banner";
@@ -94,6 +109,8 @@ impl FeedsModel {
             fetcher,
             episodes_dir,
             refresh_lock: Arc::default(),
+            secrets: Arc::new(KeyringStore::new()),
+            sending: Arc::default(),
         }
     }
 
@@ -143,6 +160,7 @@ impl FeedsModel {
                 removed += 1;
             }
         }
+        self.send_soon();
         let left = self.store.feeds().unwrap_or_default();
         for folder in folders {
             if !left.iter().any(|feed| feed.folder_id == Some(folder)) {
@@ -157,6 +175,12 @@ impl FeedsModel {
             counts: self.store.feed_counts(today_since()).unwrap_or_default(),
             folders: self.store.feed_folders().unwrap_or_default(),
             feeds: self.store.feeds().unwrap_or_default(),
+            service_error: self
+                .store
+                .feed_service()
+                .ok()
+                .flatten()
+                .and_then(|service| service.error),
         }
     }
 
@@ -186,12 +210,14 @@ impl FeedsModel {
         if let Err(error) = self.store.set_feed_items_read(ids, read, now_epoch()) {
             log::warn!("feeds: could not mark {} item(s): {error}", ids.len());
         }
+        self.send_soon();
     }
 
     pub fn set_starred(&self, id: i64, starred: bool) {
         if let Err(error) = self.store.set_feed_item_starred(id, starred) {
             log::warn!("feeds: could not star item {id}: {error}");
         }
+        self.send_soon();
     }
 
     pub fn unread_ids(&self, scope: FeedScope, before: Option<i64>) -> Vec<i64> {
@@ -200,7 +226,8 @@ impl FeedsModel {
             .unwrap_or_default()
     }
 
-    /// Fetch every feed that is due. Blocks; run on the background executor.
+    /// Fetch every feed that is due, from the feed service (R10) and from the other feeds' own
+    /// sites. Blocks; run on the background executor.
     pub fn refresh_due(&self) -> Vec<RefreshReport> {
         let Ok(fetcher) = self.fetcher() else {
             return Vec::new();
@@ -209,7 +236,84 @@ impl FeedsModel {
             .refresh_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        service::refresh_due(&self.store, fetcher, now_epoch())
+        let mut reports = feed_sync::sync_due(&self.store, &*self.secrets, now_epoch())
+            .map(|sync| {
+                // Read and starred state may have changed without a new article: the service is
+                // reported whatever happened, so the view shows it.
+                let mut reports = sync.feeds;
+                reports.push(RefreshReport {
+                    feed_id: 0,
+                    new_items: 0,
+                    error: sync.error,
+                });
+                reports
+            })
+            .unwrap_or_default();
+        reports.extend(service::refresh_due(&self.store, fetcher, now_epoch()));
+        reports
+    }
+
+    // ----- feed service (R10) --------------------------------------------------------------
+
+    pub fn service(&self) -> Result<Option<ServiceStatus>> {
+        feed_sync::status(&self.store)
+    }
+
+    /// Feeds that connecting could add to the service: everything but newsletters from Mail.
+    pub fn own_feed_count(&self) -> usize {
+        let feeds = self.store.feeds().unwrap_or_default();
+        feeds.iter().filter(|feed| feed.mail_list.is_none()).count()
+    }
+
+    /// Sign in and make the first sync. Returns what went wrong after signing in, if anything.
+    /// Blocks.
+    pub fn connect_service(&self, login: Login, add_feeds: bool) -> Result<Option<String>> {
+        let _one_at_a_time = self
+            .refresh_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        feed_sync::connect(&self.store, &*self.secrets, login, add_feeds, now_epoch())
+            .map(|report| report.error)
+    }
+
+    pub fn disconnect_service(&self) -> Result<()> {
+        let _one_at_a_time = self
+            .refresh_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        feed_sync::disconnect(&self.store, &*self.secrets)
+    }
+
+    /// Sync now, due or not. Blocks.
+    pub fn sync_service(&self) {
+        let _one_at_a_time = self
+            .refresh_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Err(error) = self.store.make_feed_service_due() {
+            log::warn!("feeds: could not schedule a sync: {error}");
+        }
+        feed_sync::sync_due(&self.store, &*self.secrets, now_epoch());
+    }
+
+    /// Tell the feed service about a change in a few seconds, with any others made by then.
+    /// Anything not sent, offline or on quitting, goes with the next sync.
+    fn send_soon(&self) {
+        if !matches!(self.store.feed_service(), Ok(Some(_)))
+            || self.sending.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let model = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(SEND_AFTER);
+            model.sending.store(false, Ordering::Release);
+            let _one_at_a_time = model
+                .refresh_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            feed_sync::push(&model.store, &*model.secrets);
+        });
     }
 
     /// Fetch the full articles of new items in feeds set to always load them (R5.2). Blocks.
@@ -252,7 +356,8 @@ impl FeedsModel {
                     .try_for_each(|id| self.store.make_feeds_due(Some(*id)))
             }
             _ => self.store.make_feeds_due(None),
-        };
+        }
+        .and_then(|()| self.store.make_feed_service_due());
         if let Err(error) = result {
             log::warn!("feeds: could not schedule a refresh: {error}");
         }
@@ -261,11 +366,15 @@ impl FeedsModel {
 
     /// Seconds until the next feed is due, for the refresh loop.
     pub fn seconds_until_due(&self) -> Option<i64> {
-        self.store
-            .next_feed_due()
-            .ok()
-            .flatten()
-            .map(|at| (at - now_epoch()).max(0))
+        let service = self.store.feed_service().ok().flatten();
+        [
+            self.store.next_feed_due().ok().flatten(),
+            service.map(|service| service.next_sync_at),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .map(|at| (at - now_epoch()).max(0))
     }
 
     /// The feeds behind what the user typed (R2.1, R2.2).
@@ -292,6 +401,10 @@ impl FeedsModel {
         if created && let Ok(fetcher) = self.fetcher() {
             service::refresh_one(&self.store, fetcher, id, now_epoch());
         }
+        if created {
+            self.store.queue_service_subscriptions(&[id])?;
+            self.send_soon();
+        }
         Ok(id)
     }
 
@@ -303,17 +416,23 @@ impl FeedsModel {
         if let Err(error) = self.store.delete_feed(id, now_epoch()) {
             log::warn!("feeds: could not unsubscribe from {id}: {error}");
         }
+        self.send_soon();
     }
 
     pub fn set_settings(&self, id: i64, settings: &FeedSettings) {
         if let Err(error) = self.store.set_feed_settings(id, settings) {
             log::warn!("feeds: could not save settings for {id}: {error}");
         }
+        self.send_soon();
     }
 
     /// Move a subscription to the feed at the address the user typed (R2.5), after checking there
     /// is one, and fetch it.
     pub fn change_address(&self, id: i64, input: &str) -> Result<()> {
+        ensure!(
+            !self.store.feed(id)?.is_some_and(|feed| feed.from_service),
+            "Your feed service has this feed's address. Add the new address as a feed instead."
+        );
         let mut found = self.discover(input)?;
         ensure!(
             found.len() == 1,
@@ -366,24 +485,40 @@ impl FeedsModel {
     }
 
     pub fn rename_folder(&self, id: i64, name: &str) -> Result<()> {
-        self.store.rename_feed_folder(id, name)
+        self.store.rename_feed_folder(id, name)?;
+        self.send_soon();
+        Ok(())
     }
 
     pub fn delete_folder(&self, id: i64) {
         if let Err(error) = self.store.delete_feed_folder(id) {
             log::warn!("feeds: could not delete folder {id}: {error}");
         }
+        self.send_soon();
     }
 
     pub fn move_to_folder(&self, feed_id: i64, folder_id: Option<i64>) {
         if let Err(error) = self.store.set_feed_folder(feed_id, folder_id) {
             log::warn!("feeds: could not move feed {feed_id}: {error}");
         }
+        self.send_soon();
     }
 
     pub fn import_opml(&self, path: &std::path::Path) -> Result<ImportReport> {
         let bytes = std::fs::read(path)?;
-        service::import_opml(&self.store, &bytes, now_epoch())
+        let had: std::collections::HashSet<i64> =
+            self.store.feeds()?.iter().map(|feed| feed.id).collect();
+        let report = service::import_opml(&self.store, &bytes, now_epoch())?;
+        let new: Vec<i64> = self
+            .store
+            .feeds()?
+            .iter()
+            .map(|feed| feed.id)
+            .filter(|id| !had.contains(id))
+            .collect();
+        self.store.queue_service_subscriptions(&new)?;
+        self.send_soon();
+        Ok(report)
     }
 
     pub fn export_opml(&self, path: &std::path::Path, folder: Option<i64>) -> Result<()> {

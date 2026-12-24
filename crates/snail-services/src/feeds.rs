@@ -117,7 +117,7 @@ impl std::fmt::Display for PrivateAddress {
 
 impl std::error::Error for PrivateAddress {}
 
-fn client_builder() -> reqwest::blocking::ClientBuilder {
+pub(crate) fn client_builder() -> reqwest::blocking::ClientBuilder {
     reqwest::blocking::Client::builder()
         .user_agent(user_agent())
         .redirect(reqwest::redirect::Policy::none())

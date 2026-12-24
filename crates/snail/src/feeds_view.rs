@@ -2163,7 +2163,7 @@ fn thumbnail(bytes: &[u8]) -> Option<Arc<RenderImage>> {
 }
 
 /// "3 min ago", "2 h ago", "Mar 4".
-fn ago(epoch: i64) -> String {
+pub fn ago(epoch: i64) -> String {
     let seconds = (now_epoch() - epoch).max(0);
     match seconds {
         0..60 => "just now".into(),
@@ -2592,6 +2592,8 @@ impl FeedsWorkspace {
             "Refreshing…".to_string()
         } else if let Some(status) = &self.status {
             status.clone()
+        } else if let Some(error) = &self.sources.service_error {
+            format!("Couldn’t sync. {error}")
         } else if let Some(at) = self.last_refresh {
             format!("Updated {}", ago(at))
         } else {
@@ -3554,6 +3556,9 @@ impl FeedsWorkspace {
         if is_mail {
             facts.push("A newsletter from your mail".to_string());
         }
+        if feed.from_service {
+            facts.push("Synced with your feed service".to_string());
+        }
         if let Some(at) = feed.last_success_at {
             facts.push(format!("Last updated {}", ago(at)));
         }
@@ -3605,7 +3610,8 @@ impl FeedsWorkspace {
                     .child(label("Name", cx))
                     .child(div().flex_1().child(self.input_box(&sheet.title, cx))),
             )
-            .when(!is_mail, |this| {
+            // The service has the address of a feed it syncs, and decides when to check it.
+            .when(!is_mail && !feed.from_service, |this| {
                 this.child(
                     div()
                         .flex()
@@ -3670,7 +3676,7 @@ impl FeedsWorkspace {
                     ),
             )
             // Mail arrives with mail; there is nothing to check.
-            .when(!is_mail, |this| {
+            .when(!is_mail && !feed.from_service, |this| {
                 this.child(
                 div()
                     .flex()
