@@ -20,6 +20,11 @@ The settings folder holds:
 - `backups`: up to two copies of the database, each made just before an upgrade changed it, and the
   last damaged database if there was one.
 
+Start at login (Settings, General) adds one entry outside these folders:
+`~/Library/LaunchAgents/dev.snail.app.login.plist` on a Mac, `~/.config/autostart/dev.snail.app.desktop`
+on Linux, or the `Snail` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. Turning it
+off, or removing all data, removes the entry.
+
 ## Upgrades and damage
 
 Before a new version changes the database, it copies it to `backups`. If the change fails, the

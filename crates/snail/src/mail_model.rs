@@ -353,6 +353,15 @@ impl MailModel {
         snail_services::mailboxes::apply(self.store.clone(), accounts, account, edit)
     }
 
+    /// Unread mail in every inbox: the number on the badge.
+    pub fn unread_in_inboxes(&self) -> i64 {
+        self.mailboxes()
+            .iter()
+            .filter(|mailbox| mailbox.kind == "inbox")
+            .map(|mailbox| mailbox.unread)
+            .sum()
+    }
+
     pub fn mailboxes(&self) -> Vec<MailboxRow> {
         self.store.enabled_mailboxes().unwrap_or_default()
     }

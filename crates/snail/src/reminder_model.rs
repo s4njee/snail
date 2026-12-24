@@ -242,7 +242,7 @@ pub fn respond(
     );
     let id = delivery.reminder_id;
     if open {
-        cx.activate(true);
+        crate::background::show(cx);
         if let Some(hub) = SyncHub::global(cx) {
             hub.update(cx, |hub, cx| {
                 hub.notify_reminder(

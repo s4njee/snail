@@ -238,7 +238,10 @@ pub fn install(
     mail: MailModel,
     cx: &mut App,
 ) {
-    dispatch(args, &mail, cx);
+    // Nothing to open is not a request to show the window: it opened, or was asked to stay shut.
+    if !args.is_empty() {
+        dispatch(args, &mail, cx);
+    }
     cx.spawn(async move |cx| {
         // Keep the per-profile OS lock for as long as this UI process runs.
         let primary = primary;
@@ -269,6 +272,7 @@ pub fn install(
 
 /// Calendars and feeds open in the main window, which listens to the sync hub.
 fn hand_over(target: OpenExternal, cx: &mut App) {
+    crate::background::show(cx);
     if let Some(hub) = SyncHub::global(cx) {
         hub.update(cx, |hub, cx| hub.open_external(target, cx));
     }
@@ -276,7 +280,7 @@ fn hand_over(target: OpenExternal, cx: &mut App) {
 
 fn dispatch(args: Vec<String>, mail: &MailModel, cx: &mut App) {
     if args.is_empty() {
-        cx.activate(true);
+        crate::background::show(cx);
     }
     for item in args.into_iter().take(MAX_TARGETS) {
         match parse(&item) {

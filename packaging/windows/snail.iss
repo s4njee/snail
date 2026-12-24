@@ -72,6 +72,8 @@ Root: HKCU; Subkey: "Software\Classes\{#FeedsProg}\shell\open\command"; ValueTyp
 Root: HKCU; Subkey: "Software\Classes\snail-mail"; ValueType: string; ValueData: "URL:Snail Search Result"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\snail-mail"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
 Root: HKCU; Subkey: "Software\Classes\snail-mail\shell\open\command"; ValueType: string; ValueData: """{app}\snail.exe"" ""%1"""
+; Settings, Start at login writes this one, so only remove it.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "Snail"; Flags: uninsdeletevalue
 
 [Code]
 procedure CurStepChanged(CurStep: TSetupStep);

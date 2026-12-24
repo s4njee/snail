@@ -29,6 +29,7 @@ use snail_ui::commands::{CommandId, ShortcutPlatform, ShortcutPreset, commands, 
 use snail_ui::text::TextRole;
 use snail_ui::theme::{self, Tint};
 
+use crate::background::login;
 use crate::feeds_model::{FeedMute, FeedsModel, MuteAction};
 use crate::mail_model::ContactAccess;
 use crate::settings::{self, FeedsSettings, GeneralSettings, PassphrasePolicy, PgpSettings};
@@ -133,6 +134,7 @@ pub struct SettingsWorkspace {
     accounts: Arc<Vec<SettingsAccount>>,
     storage: StorageSnapshot,
     general: GeneralSettings,
+    starts_at_login: bool,
     system_search_folder: Option<std::path::PathBuf>,
     system_search_busy: bool,
     pgp: PgpSettings,
@@ -322,6 +324,7 @@ impl SettingsWorkspace {
         let mut workspace = Self {
             storage: model.storage().unwrap_or_default(),
             general: settings::general(cx),
+            starts_at_login: login::supported() && login::enabled(),
             system_search_folder: model.system_search_folder().ok().flatten(),
             system_search_busy: false,
             pgp: settings::pgp(cx),
@@ -799,6 +802,7 @@ impl SettingsWorkspace {
 
     fn save_general(&mut self, cx: &mut Context<Self>) {
         settings::set_general(self.general.clone(), cx);
+        crate::background::settings_changed(cx);
         for account in self.accounts.iter() {
             let minutes = settings::account_sync_minutes(&account.address, cx);
             self.sync.update(cx, |hub, cx| {
@@ -2192,6 +2196,48 @@ impl SettingsWorkspace {
                 )
                 .into_any_element(),
             ))
+            .when(!cfg!(target_os = "macos"), |this| {
+                this.child(row(
+                    "Keep running when the window is closed",
+                    Some(
+                        "Mail, reminders and Send Later carry on. Open Snail again, or use its tray icon, to bring the window back.",
+                    ),
+                    clickable_toggle(
+                        "general-keep-running",
+                        self.general.keep_running,
+                        cx.listener(|this, _, _, cx| {
+                            this.general.keep_running = !this.general.keep_running;
+                            this.save_general(cx);
+                        }),
+                        palette,
+                    )
+                    .into_any_element(),
+                ))
+            })
+            .when(login::supported(), |this| {
+                this.child(row(
+                    "Start at login",
+                    Some(if cfg!(target_os = "macos") || self.general.keep_running {
+                        "Starts without opening a window."
+                    } else {
+                        "Opens the window when you sign in to this computer."
+                    }),
+                    clickable_toggle(
+                        "general-start-at-login",
+                        self.starts_at_login,
+                        cx.listener(|this, _, _, cx| {
+                            if let Err(error) = login::set(!this.starts_at_login) {
+                                this.notice =
+                                    Some(format!("Couldn’t change what starts at login: {error}"));
+                            }
+                            this.starts_at_login = login::enabled();
+                            cx.notify();
+                        }),
+                        palette,
+                    )
+                    .into_any_element(),
+                ))
+            })
             .child(
                 div()
                     .min_h(px(54.0))

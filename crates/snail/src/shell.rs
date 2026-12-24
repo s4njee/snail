@@ -1159,15 +1159,7 @@ impl Shell {
     fn update_badge(&self, cx: &App) {
         let feeds = settings::feeds(cx);
         let feed_count = (feeds.show && feeds.in_badge).then_some(self.feeds_unread);
-        let reminders = settings::calendar(cx).reminders_in_badge.then(|| {
-            crate::reminder_model::ReminderHub::global(cx)
-                .map_or(0, |hub| hub.read(cx).glance().due_today)
-        });
-        crate::dock::set_unread(crate::dock::combined_count(
-            self.mail_unread,
-            feed_count,
-            reminders,
-        ));
+        crate::background::show_badge(self.mail_unread, feed_count, cx);
     }
 
     /// "Use Calendar on this computer" from the connect screen (backlog-calendar C1.2).

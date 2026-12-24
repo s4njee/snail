@@ -614,6 +614,9 @@ pub struct GeneralSettings {
     pub group_by_thread: bool,
     #[serde(default = "default_undo_seconds")]
     pub undo_send_seconds: u64,
+    /// Stay in the tray when the window is closed (backlogv2 S7.4). macOS always does.
+    #[serde(default)]
+    pub keep_running: bool,
 }
 
 impl Default for GeneralSettings {
@@ -623,6 +626,7 @@ impl Default for GeneralSettings {
             load_remote_images: false,
             group_by_thread: true,
             undo_send_seconds: default_undo_seconds(),
+            keep_running: false,
         }
     }
 }

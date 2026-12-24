@@ -309,9 +309,12 @@ and a way out.
       *(Done. The picker (T) also puts Gmail labels on a message without moving it, and a filter
       can tag, which finishes S7.1. A server that keeps no keywords refuses the tag and it comes
       off again.)*
-- [ ] **S7.4 — Keep working when the window is closed.** An option to close to the tray or menu
+- [x] **S7.4 — Keep working when the window is closed.** An option to close to the tray or menu
       bar and to start at login, so Send Later, snooze and notifications do not depend on a
       visible window. The Send Later text already admits this limitation.
+      *(Done: Settings, General. Closing the window keeps Snail in the tray on Linux and Windows
+      and in the Dock on a Mac, and Start at login opens it hidden. Tested on Linux; the Windows
+      code has only been compiled, and the Mac code is untested.)*
 - [x] **S7.5 — Move and copy between accounts.** Drag and drop moves within one account today.
       *(Done. Move (m), Copy (Shift-m) and drag and drop reach every account's folders. Mail for
       another server is uploaded on the next sync, and a moved original goes to the Trash only

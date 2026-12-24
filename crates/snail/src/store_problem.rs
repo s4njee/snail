@@ -143,6 +143,11 @@ pub fn wipe(paths: &Paths) -> i32 {
             Err(error) => error.kind() == std::io::ErrorKind::NotFound,
         };
         if free {
+            if crate::background::login::supported()
+                && let Err(error) = crate::background::login::set(false)
+            {
+                log::warn!("could not remove Snail from what starts at login: {error:#}");
+            }
             return match snail_core::wipe::remove_all(paths) {
                 Ok(()) => 0,
                 Err(error) => {

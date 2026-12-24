@@ -1382,7 +1382,11 @@ impl Render for Compose {
                         .px_5()
                         .py_2()
                         .child(style::text(
-                            "Uses your local time. Sends only while Snail is running and online.",
+                            if crate::background::keeps_running(cx) {
+                                "Uses your local time. Sends while Snail is running and online, even with its window closed."
+                            } else {
+                                "Uses your local time. Sends only while Snail is running and online."
+                            },
                             TextRole::ReadingMeta,
                             cx,
                         ))

@@ -206,6 +206,13 @@ impl FeedsModel {
         })
     }
 
+    pub fn unread(&self) -> i64 {
+        self.store
+            .feed_counts(today_since())
+            .unwrap_or_default()
+            .unread
+    }
+
     pub fn set_read(&self, ids: &[i64], read: bool) {
         if let Err(error) = self.store.set_feed_items_read(ids, read, now_epoch()) {
             log::warn!("feeds: could not mark {} item(s): {error}", ids.len());
