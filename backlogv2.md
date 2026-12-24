@@ -283,7 +283,7 @@ and a way out.
 - [x] **S5.3 — Close the largest gaps the corpus shows (P1).** Likely candidates: `float` for
       image-beside-text layouts, `max-width` media queries so responsive newsletters take their
       narrow layout, and `@media (prefers-color-scheme)` or a dark-mode adaptation for HTML mail.
-      *(All three candidates are done. The width queries already worked. Mail without dark colours
+      *(All three candidates are done, confirmed by the owner 2026-12-24. The width queries already worked. Mail without dark colours
       of its own stays on white. S5.2's numbers may add more.)*
 - [x] **S5.4 — Attachments (P1).** Save all, open with the default app, and inline preview for
       images and PDFs.
