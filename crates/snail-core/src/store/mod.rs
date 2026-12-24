@@ -7,6 +7,7 @@ mod contacts;
 mod delivery;
 mod drafts;
 mod episodes;
+mod feed_sync;
 mod feeds;
 mod filters;
 mod hygiene;
@@ -27,6 +28,7 @@ pub use calendars::{
 pub use delivery::ScheduledSend;
 pub use drafts::*;
 pub use episodes::Episode;
+pub use feed_sync::*;
 pub use feeds::*;
 pub use hygiene::{BlockedSender, MessageHygiene};
 pub use identities::{IdentityRow, NewIdentity};

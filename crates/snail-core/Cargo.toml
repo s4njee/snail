@@ -19,7 +19,8 @@ ed25519-dalek = "2.2"
 semver = "1"
 # Stored mail and other cached objects are zstd frames inside Snail's object envelope (backlog
 # E20.5). Pinned to a minor so all three platforms read the same frames.
-zstd = { version = "0.13", default-features = false }
+# `zdict_builder` trains the dictionary that `snail archive bench` compares (backlog E25.1).
+zstd = { version = "0.13", default-features = false, features = ["zdict_builder"] }
 # Smallest (xz) archive packs (backlog E24): raw LZMA2 blocks from a pure-Rust port of XZ for
 # Java, chosen over liblzma bindings after the 2024 liblzma backdoor (CVE-2024-3094). Exactly
 # pinned; `optimization` (its only unsafe code) and the xz/lzip containers stay off, so the crate

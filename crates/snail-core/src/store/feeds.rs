@@ -4,6 +4,7 @@ use anyhow::{Result, anyhow};
 use rusqlite::types::Value;
 use rusqlite::{OptionalExtension, Row, params};
 
+use super::feed_sync::{EDIT_FOLDER, EDIT_TITLE, SERVICE_KEY, queue_feed_edit, queue_op};
 use super::{Store, like_pattern, quote_fts};
 use crate::feeds::schedule::{FetchState, ScheduleHints};
 use crate::feeds::{Enclosure, content};
@@ -66,6 +67,8 @@ pub struct FeedRow {
     pub mail_list: Option<String>,
     /// Its new issues are archived from the Inbox as they arrive (R9.2).
     pub mail_archive: bool,
+    /// Read from the connected feed service rather than its own site (R10).
+    pub from_service: bool,
 }
 
 /// Per-feed settings the user can change (R2.5).
@@ -359,7 +362,8 @@ const FEED_COLUMNS: &str = "f.id, f.url, f.site_url, f.title, f.custom_title, f.
     (SELECT count(*) FROM feed_item i WHERE i.feed_id = f.id AND i.read = 0 AND i.muted = 0), \
     f.refresh_minutes, f.load_images, f.retention_days, f.oldest_first, f.is_default, \
     f.last_fetch_at, f.last_success_at, f.last_new_item_at, f.last_error, f.http_status, \
-    f.error_count, f.dead, f.next_fetch_at, f.full_article, f.notify, f.mail_list, f.mail_archive";
+    f.error_count, f.dead, f.next_fetch_at, f.full_article, f.notify, f.mail_list, f.mail_archive, \
+    f.remote_id IS NOT NULL";
 
 const ITEM_COLUMNS: &str = "i.id, i.feed_id, COALESCE(f.custom_title, f.title, f.url), i.title, \
     i.author, i.link, i.published, i.summary, i.thumbnail_url, i.read, i.starred, \
@@ -400,6 +404,7 @@ fn feed_row(row: &Row) -> rusqlite::Result<FeedRow> {
         notify: row.get::<_, i64>(22)? != 0,
         mail_list: row.get(23)?,
         mail_archive: row.get::<_, i64>(24)? != 0,
+        from_service: row.get(25)?,
     })
 }
 
@@ -511,7 +516,8 @@ impl Store {
         if name.is_empty() {
             return Err(anyhow!("a folder needs a name"));
         }
-        self.with_db(|conn| {
+        self.transaction(|conn| {
+            queue_feed_edit(conn, "folder_id = ?1", id, EDIT_FOLDER)?;
             conn.execute(
                 "UPDATE feed_folder SET name = ?2 WHERE id = ?1",
                 params![id, name],
@@ -522,7 +528,8 @@ impl Store {
 
     /// Delete a folder; its feeds stay, outside any folder.
     pub fn delete_feed_folder(&self, id: i64) -> Result<()> {
-        self.with_db(|conn| {
+        self.transaction(|conn| {
+            queue_feed_edit(conn, "folder_id = ?1", id, EDIT_FOLDER)?;
             conn.execute(
                 "UPDATE feed SET folder_id = NULL WHERE folder_id = ?1",
                 [id],
@@ -599,7 +606,26 @@ impl Store {
     }
 
     pub fn set_feed_settings(&self, id: i64, settings: &FeedSettings) -> Result<()> {
-        self.with_db(|conn| {
+        let title = settings
+            .custom_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty());
+        self.transaction(|conn| {
+            let (old_title, old_folder): (Option<String>, Option<i64>) = conn
+                .query_row(
+                    "SELECT custom_title, folder_id FROM feed WHERE id = ?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?
+                .unwrap_or_default();
+            if old_title.as_deref() != title {
+                queue_feed_edit(conn, "id = ?1", id, EDIT_TITLE)?;
+            }
+            if old_folder != settings.folder_id {
+                queue_feed_edit(conn, "id = ?1", id, EDIT_FOLDER)?;
+            }
             conn.execute(
                 "UPDATE feed SET custom_title = ?2, folder_id = ?3, refresh_minutes = ?4,
                      load_images = ?5, retention_days = ?6, oldest_first = ?7,
@@ -607,11 +633,7 @@ impl Store {
                  WHERE id = ?1",
                 params![
                     id,
-                    settings
-                        .custom_title
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|title| !title.is_empty()),
+                    title,
                     settings.folder_id,
                     settings.refresh_minutes.map(|minutes| minutes as i64),
                     settings.load_images as i64,
@@ -653,7 +675,8 @@ impl Store {
 
     /// Move a feed into a folder, or out of every folder.
     pub fn set_feed_folder(&self, id: i64, folder_id: Option<i64>) -> Result<()> {
-        self.with_db(|conn| {
+        self.transaction(|conn| {
+            queue_feed_edit(conn, "id = ?1", id, EDIT_FOLDER)?;
             conn.execute(
                 "UPDATE feed SET folder_id = ?2 WHERE id = ?1",
                 params![id, folder_id],
@@ -689,6 +712,19 @@ impl Store {
                     params![url, now],
                 )?;
             }
+            let remote: Option<String> = tx
+                .query_row("SELECT remote_id FROM feed WHERE id = ?1", [id], |row| {
+                    row.get(0)
+                })
+                .optional()?
+                .flatten();
+            tx.execute(
+                "DELETE FROM feed_service_op WHERE kind IN ('subscribe', 'edit') AND target = ?1",
+                [id.to_string()],
+            )?;
+            if let Some(remote) = remote {
+                queue_op(tx, "unsubscribe", &remote, 1)?;
+            }
             tx.execute("DELETE FROM feed WHERE id = ?1", [id])?;
             Ok(())
         })?;
@@ -711,7 +747,7 @@ impl Store {
     /// Feeds due at `now`, soonest first. Dead feeds are never due.
     pub fn due_feeds(&self, now: i64, limit: u32) -> Result<Vec<DueFeed>> {
         self.feeds_for_fetch(
-            "dead = 0 AND mail_list IS NULL AND next_fetch_at <= ?1",
+            "dead = 0 AND mail_list IS NULL AND remote_id IS NULL AND next_fetch_at <= ?1",
             Value::Integer(now),
             limit,
         )
@@ -720,7 +756,11 @@ impl Store {
     /// One feed's fetch details, due or not (refresh now).
     pub fn due_feed(&self, id: i64) -> Result<Option<DueFeed>> {
         Ok(self
-            .feeds_for_fetch("id = ?1 AND mail_list IS NULL", Value::Integer(id), 1)?
+            .feeds_for_fetch(
+                "id = ?1 AND mail_list IS NULL AND remote_id IS NULL",
+                Value::Integer(id),
+                1,
+            )?
             .into_iter()
             .next())
     }
@@ -762,7 +802,8 @@ impl Store {
     pub fn next_feed_due(&self) -> Result<Option<i64>> {
         self.with_db(|conn| {
             Ok(conn.query_row(
-                "SELECT min(next_fetch_at) FROM feed WHERE dead = 0 AND mail_list IS NULL",
+                "SELECT min(next_fetch_at) FROM feed
+                 WHERE dead = 0 AND mail_list IS NULL AND remote_id IS NULL",
                 [],
                 |row| row.get(0),
             )?)
@@ -844,6 +885,21 @@ impl Store {
         })
     }
 
+    /// Put an item's body in the cache: its hash, its plain text and its one-line summary.
+    pub(super) fn keep_feed_body(
+        &self,
+        html: Option<&str>,
+    ) -> Result<(Option<String>, Option<String>, Option<String>)> {
+        Ok(match html {
+            Some(html) if !html.trim().is_empty() => (
+                Some(self.cache().put(html.as_bytes())?),
+                Some(content::plain_text(html)),
+                Some(content::summary_line(html, SUMMARY_CHARS)).filter(|s| !s.is_empty()),
+            ),
+            _ => (None, None, None),
+        })
+    }
+
     /// Store a fetch's items (R1.3). New keys are inserted unread; a known key whose content
     /// changed is replaced in place and keeps its read state, marked "Updated" if the feed says it
     /// was edited after the user read it. Every listed key is stamped as seen.
@@ -856,19 +912,20 @@ impl Store {
         // Bodies go to the cache first: it is content-addressed, so a retry writes nothing new.
         let mut prepared = Vec::with_capacity(items.len());
         for item in items {
-            let (hash, text, summary) = match item.body_html.as_deref() {
-                Some(html) if !html.trim().is_empty() => (
-                    Some(self.cache().put(html.as_bytes())?),
-                    Some(content::plain_text(html)),
-                    Some(content::summary_line(html, SUMMARY_CHARS)).filter(|s| !s.is_empty()),
-                ),
-                _ => (None, None, None),
-            };
+            let (hash, text, summary) = self.keep_feed_body(item.body_html.as_deref())?;
             prepared.push((item, hash, text, summary));
         }
         self.transaction(|tx| {
             let mut result = ApplyResult::default();
             for (item, hash, text, summary) in prepared {
+                // An article that came from a feed service since disconnected: the site's own
+                // copy takes its place, read state and all (R10.4).
+                tx.execute(
+                    "UPDATE OR IGNORE feed_item SET item_key = ?2 WHERE id = (
+                         SELECT id FROM feed_item WHERE feed_id = ?1 AND link = ?3
+                             AND substr(item_key, 1, 4) = ?4 LIMIT 1)",
+                    params![feed_id, item.key, item.link, SERVICE_KEY],
+                )?;
                 let existing: Option<StoredItem> = tx
                     .query_row(
                         "SELECT id, content_hash, updated, read, title FROM feed_item
@@ -1126,7 +1183,13 @@ impl Store {
                      updated_after_read = CASE WHEN ?2 THEN updated_after_read ELSE 0 END
                  WHERE id = ?1",
             )?;
+            let mut queue = tx.prepare(
+                "INSERT OR REPLACE INTO feed_service_op (kind, target, value)
+                 SELECT 'read', remote_id, ?2 FROM feed_item
+                 WHERE id = ?1 AND remote_id IS NOT NULL AND read != ?2",
+            )?;
             for id in ids {
+                queue.execute(params![id, read])?;
                 statement.execute(params![id, read, now])?;
             }
             Ok(())
@@ -1134,7 +1197,13 @@ impl Store {
     }
 
     pub fn set_feed_item_starred(&self, id: i64, starred: bool) -> Result<()> {
-        self.with_db(|conn| {
+        self.transaction(|conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO feed_service_op (kind, target, value)
+                 SELECT 'star', remote_id, ?2 FROM feed_item
+                 WHERE id = ?1 AND remote_id IS NOT NULL AND starred != ?2",
+                params![id, starred],
+            )?;
             conn.execute(
                 "UPDATE feed_item SET starred = ?2 WHERE id = ?1",
                 params![id, starred],
@@ -1414,7 +1483,7 @@ impl Store {
     /// Apply every muted phrase, to the items one fetch just added (`(feed, fetched_at)`) or to
     /// every item. Matching goes through the search index, so it is by whole words: muting "AI"
     /// does not hide "said". Starred items are never marked read by a mute.
-    fn apply_mutes(&self, fresh: Option<(i64, i64)>, now: i64) -> Result<()> {
+    pub(super) fn apply_mutes(&self, fresh: Option<(i64, i64)>, now: i64) -> Result<()> {
         let mutes = self.feed_mutes()?;
         if mutes.is_empty() {
             return Ok(());
@@ -1425,14 +1494,14 @@ impl Store {
                     "{{title body_text}} : {}",
                     quote_fts(&mute.phrase)
                 ))];
-                let mut sql = match mute.action {
-                    MuteAction::Hide => String::from("UPDATE feed_item SET muted = 1"),
+                let change = match mute.action {
+                    MuteAction::Hide => "UPDATE feed_item SET muted = 1",
                     MuteAction::MarkRead => {
                         values.push(Value::Integer(now));
-                        String::from("UPDATE feed_item SET read = 1, read_at = ?2")
+                        "UPDATE feed_item SET read = 1, read_at = ?2"
                     }
                 };
-                sql.push_str(
+                let mut sql = String::from(
                     " WHERE id IN (SELECT rowid FROM feed_item_fts WHERE feed_item_fts MATCH ?1)",
                 );
                 if mute.action == MuteAction::MarkRead {
@@ -1448,7 +1517,21 @@ impl Store {
                     values.push(Value::Integer(fetched_at));
                     sql.push_str(&format!(" AND fetched_at = ?{}", values.len()));
                 }
-                tx.execute(&sql, rusqlite::params_from_iter(values))?;
+                if mute.action == MuteAction::MarkRead {
+                    // A feed service hears about it too, or its next sync would undo it.
+                    tx.execute(
+                        &format!(
+                            "INSERT OR REPLACE INTO feed_service_op (kind, target, value)
+                             SELECT 'read', remote_id, 1 FROM feed_item {sql}
+                                 AND remote_id IS NOT NULL AND ?2 IS NOT NULL"
+                        ),
+                        rusqlite::params_from_iter(values.clone()),
+                    )?;
+                }
+                tx.execute(
+                    &format!("{change}{sql}"),
+                    rusqlite::params_from_iter(values),
+                )?;
             }
             Ok(())
         })

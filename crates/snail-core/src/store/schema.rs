@@ -48,6 +48,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("v36", V36),
     ("v37", V37),
     ("v38", V38),
+    ("v39", V39),
 ];
 
 /// Migrations that rebuild a table other tables reference. SQLite cannot change a table
@@ -1211,6 +1212,44 @@ CREATE TABLE mail_filter_handled (
 -- The last mail_notification_arrival the account's filters have seen.
 ALTER TABLE account ADD COLUMN filters_through INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE identity ADD COLUMN reply_to TEXT;
+"#;
+
+/// v39 (backlog-rss R10): one feed service, what each feed and item is called there, and the
+/// changes still to send to it.
+const V39: &str = r#"
+CREATE TABLE feed_service (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  kind TEXT NOT NULL,
+  base_url TEXT NOT NULL,
+  username TEXT NOT NULL,
+  -- Where the next sync carries on from, in the service's own terms.
+  cursor TEXT,
+  connected_at INTEGER NOT NULL,
+  last_sync_at INTEGER,
+  next_sync_at INTEGER NOT NULL DEFAULT 0,
+  error TEXT
+);
+-- A feed with a `remote_id` is read from the service, never from its own site. `remote_title` and
+-- `remote_folder` are what the service last said ('' for no folder), so only a change made there
+-- replaces what the user set here.
+ALTER TABLE feed ADD COLUMN remote_id TEXT;
+ALTER TABLE feed ADD COLUMN remote_title TEXT;
+ALTER TABLE feed ADD COLUMN remote_folder TEXT;
+CREATE UNIQUE INDEX feed_by_remote ON feed (remote_id) WHERE remote_id IS NOT NULL;
+ALTER TABLE feed_item ADD COLUMN remote_id TEXT;
+CREATE INDEX feed_item_by_remote ON feed_item (remote_id) WHERE remote_id IS NOT NULL;
+-- Changes to send. `target` is the service's id for an item or an unsubscribed feed, and Snail's
+-- own feed id for 'subscribe' and 'edit'. A newer change replaces the older under a new id.
+CREATE TABLE feed_service_op (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL CHECK (kind IN ('read','star','subscribe','edit','unsubscribe')),
+  target TEXT NOT NULL,
+  value INTEGER NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (kind, target)
+);
+-- Articles the service lists but Snail has nowhere to put, so they are not asked for again.
+CREATE TABLE feed_service_skip (remote_id TEXT PRIMARY KEY) WITHOUT ROWID;
 "#;
 
 const V33: &str = r#"
