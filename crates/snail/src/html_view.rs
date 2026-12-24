@@ -19,8 +19,8 @@ use crate::reach::Press as _;
 use crate::style::message_px as px;
 use snail_core::html::{HtmlNode as CoreNode, SanitizedDocument};
 use snail_ui::html::{
-    DEFAULT_FONT_FAMILY, Element, FontSpec, Node, Style, apply_inline_style, font_stack,
-    resolve_style,
+    BidiMode, Color as PageColor, DEFAULT_FONT_FAMILY, Element, FontSpec, Node, Style,
+    apply_inline_style, first_strong_is_rtl, font_stack, resolve_style,
 };
 use snail_ui::layout::{self, Fragment, TextMeasure};
 
@@ -202,6 +202,119 @@ pub struct HtmlView {
     paragraphs: Rc<[String]>,
     /// The colours `adopt_colors` last painted the fragments in.
     adopted: Option<ReaderColors>,
+    page: Page,
+    /// Whether the theme was dark when this was laid out, for mail that looks different then.
+    laid_out_dark: Option<bool>,
+}
+
+/// The page a message is drawn on: what shows where the message sets no colour itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Page {
+    /// The sender's dark rules apply.
+    dark: bool,
+    ground: PageColor,
+    text: PageColor,
+    link: PageColor,
+}
+
+impl Page {
+    /// White paper, whatever the app's theme: what nearly all mail is designed for.
+    fn paper() -> Self {
+        let style = Style::default();
+        Self {
+            dark: false,
+            ground: [0xff; 4],
+            text: style.color,
+            link: style.link_color,
+        }
+    }
+
+    /// The page for the sender's dark rules. It is only dark itself when the message declares
+    /// that it can stand on one; otherwise the rules must bring their own backgrounds.
+    fn dark(document: &SanitizedDocument, theme: &snail_ui::theme::Theme) -> Self {
+        if document.dark_page {
+            Self {
+                dark: true,
+                ground: theme.colors.canvas,
+                text: theme.colors.ink,
+                link: theme.colors.accent_text,
+            }
+        } else {
+            Self {
+                dark: true,
+                ..Self::paper()
+            }
+        }
+    }
+}
+
+/// Whether the sender designed the message for dark themes too.
+fn offers_dark(document: &SanitizedDocument) -> bool {
+    document.dark_page
+        || document
+            .stylesheet
+            .to_ascii_lowercase()
+            .contains("prefers-color-scheme")
+}
+
+/// Build the styled tree on the page it reads best on. In a dark theme, a message that comes with
+/// dark colours is shown in them. Senders write those for engines that support more CSS than this
+/// one, so if any of the text would sink into its background, the message goes back on paper.
+fn styled_page(
+    document: &SanitizedDocument,
+    images: &Images,
+    show_quotes: bool,
+    width: f32,
+    dark_theme: Option<&snail_ui::theme::Theme>,
+) -> (Vec<Node>, Page) {
+    let paper = || {
+        let page = Page::paper();
+        let (nodes, _) = parse_to_dom_at(document, images, show_quotes, width, page);
+        (nodes, page)
+    };
+    let Some(theme) = dark_theme.filter(|_| offers_dark(document)) else {
+        return paper();
+    };
+    let page = Page::dark(document, theme);
+    let (dark, ground) = parse_to_dom_at(document, images, show_quotes, width, page);
+    let light = paper();
+    if faint_letters(&dark, ground) > faint_letters(&light.0, light.1.ground) {
+        return light;
+    }
+    (dark, Page { ground, ..page })
+}
+
+/// How many letters are too close in colour to what is behind them to be read. Some always are:
+/// senders hide preview text this way.
+fn faint_letters(nodes: &[Node], ground: PageColor) -> usize {
+    const LEGIBLE: f32 = 2.5;
+    fn visit(nodes: &[Node], color: PageColor, ground: Option<PageColor>) -> usize {
+        nodes
+            .iter()
+            .map(|node| match node {
+                Node::Text(text) => match ground {
+                    Some(ground) if snail_ui::theme::contrast(color, ground) < LEGIBLE => {
+                        text.chars().filter(|c| c.is_alphanumeric()).count()
+                    }
+                    _ => 0,
+                },
+                Node::Element(element) => {
+                    let style = &element.style;
+                    if style.display == snail_ui::html::Display::None {
+                        return 0;
+                    }
+                    let behind = match style.background {
+                        Some(color) if color[3] == 0xff => Some(color),
+                        // Over a picture there is no telling.
+                        _ if style.background_image.is_some() => None,
+                        _ => ground,
+                    };
+                    visit(&element.children, style.color, behind)
+                }
+            })
+            .sum()
+    }
+    visit(nodes, Style::default().color, Some(ground))
 }
 
 /// Colours for a document drawn on the app's own ground rather than on white paper: feed
@@ -258,9 +371,31 @@ impl HtmlView {
     pub fn width(&self) -> f32 {
         self.width
     }
+
+    /// Whether the app has gone from light to dark, or back, since a message with colours for both
+    /// was laid out.
+    pub fn theme_changed(&self, cx: &App) -> bool {
+        self.laid_out_dark
+            .is_some_and(|dark| dark != dark_theme(cx).is_some())
+    }
 }
 
-/// Sanitize, parse and lay out `html` at `width`, measuring text with the window's text system.
+impl HtmlView {
+    /// Keep showing the colours this was laid out in, when it could not be laid out again.
+    pub fn keep_colors(&mut self, cx: &App) {
+        if self.laid_out_dark.is_some() {
+            self.laid_out_dark = Some(dark_theme(cx).is_some());
+        }
+    }
+}
+
+fn dark_theme(cx: &App) -> Option<&'static snail_ui::theme::Theme> {
+    let theme = crate::style::palette(cx);
+    (theme.mode == snail_ui::theme::Mode::Dark).then_some(theme)
+}
+
+/// Style and lay out `document` at `width`, measuring text with the window's text system. Mail
+/// that comes with dark colours is shown in them when the theme is dark.
 pub fn layout_document(
     document: &SanitizedDocument,
     width: f32,
@@ -270,7 +405,45 @@ pub fn layout_document(
     show_quotes: bool,
     cx: &mut App,
 ) -> Result<HtmlView, layout::LayoutError> {
-    let mut dom = parse_to_dom_at(document, images, show_quotes, width);
+    let theme = dark_theme(cx);
+    let mut view = layout_on(
+        document,
+        width,
+        window,
+        images,
+        selection,
+        show_quotes,
+        theme,
+        cx,
+    )?;
+    view.laid_out_dark = offers_dark(document).then_some(theme.is_some());
+    Ok(view)
+}
+
+/// [`layout_document`] for printing: always the message's light colours, on white.
+pub fn layout_for_paper(
+    document: &SanitizedDocument,
+    width: f32,
+    window: &Window,
+    images: &Images,
+    show_quotes: bool,
+    cx: &mut App,
+) -> Result<HtmlView, layout::LayoutError> {
+    layout_on(document, width, window, images, None, show_quotes, None, cx)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_on(
+    document: &SanitizedDocument,
+    width: f32,
+    window: &Window,
+    images: &Images,
+    selection: Option<gpui_kit::base::TextSelectionHandle>,
+    show_quotes: bool,
+    dark_theme: Option<&snail_ui::theme::Theme>,
+    cx: &mut App,
+) -> Result<HtmlView, layout::LayoutError> {
+    let (mut dom, page) = styled_page(document, images, show_quotes, width, dark_theme);
     resolve_font_families(&mut dom, &images.font_aliases, window.text_system());
     let measure = GpuiMeasure {
         text_system: window.text_system(),
@@ -288,6 +461,8 @@ pub fn layout_document(
         selection,
         paragraphs: crate::reach::paragraphs(&document.plain_text),
         adopted: None,
+        page,
+        laid_out_dark: None,
     })
 }
 
@@ -402,14 +577,22 @@ pub fn paint_mail(
 ) -> AnyElement {
     let ink = plain
         .map(|palette| crate::style::color(palette.colors.ink))
-        .unwrap_or_else(|| rgb(0x202020).into());
+        .unwrap_or_else(|| {
+            if view.page.dark {
+                crate::style::color(view.page.text)
+            } else {
+                rgb(0x202020).into()
+            }
+        });
     let colors = plain.map(|palette| (ink, crate::style::color(palette.colors.accent_text)));
     paint_on(
         view,
         images,
         visible_top,
         visible_height,
-        plain.is_none().then(|| rgb(0xffffff).into()),
+        plain
+            .is_none()
+            .then(|| crate::style::color(view.page.ground)),
         ink,
         Some(status),
         colors,
@@ -577,6 +760,7 @@ fn paint_on(
                             &view.selection,
                             status,
                             text_colors,
+                            snail_ui::theme::luminance(view.page.ground) < 0.2,
                         )
                     })
                 }),
@@ -601,6 +785,7 @@ fn paint_fragment(
     selection: &gpui_kit::base::TextSelectionHandle,
     status: Option<&Entity<LinkStatus>>,
     text_colors: Option<(Hsla, Hsla)>,
+    dark_page: bool,
 ) -> AnyElement {
     match fragment {
         Fragment::Rect {
@@ -753,9 +938,9 @@ fn paint_fragment(
                 // A blocked remote image or a missing part: reserved size, no fetch (E6.2).
                 None => div()
                     .size_full()
-                    .bg(rgb(0xefefef))
+                    .bg(rgb(if dark_page { 0x2e2e2e } else { 0xefefef }))
                     .border_1()
-                    .border_color(rgb(0xd5d5d5))
+                    .border_color(rgb(if dark_page { 0x484848 } else { 0xd5d5d5 }))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -873,21 +1058,54 @@ fn parse_to_dom(document: &SanitizedDocument, images: &Images, show_quotes: bool
         images,
         show_quotes,
         layout::DEFAULT_DOCUMENT_WIDTH,
+        Page::paper(),
     )
+    .0
 }
 
 /// Build the styled tree for a document laid out `width` wide. The width decides which `@media`
 /// blocks apply, as the viewport does in a browser: mobile-first mail keeps its desktop layout
-/// (side-by-side columns, wider containers) behind `@media (min-width: …)`.
+/// (side-by-side columns, wider containers) behind `@media (min-width: …)`. Also returns the
+/// colour of the page under it, which a dark message may set on its `body`.
 fn parse_to_dom_at(
     document: &SanitizedDocument,
     images: &Images,
     show_quotes: bool,
     width: f32,
-) -> Vec<Node> {
-    let sheet = parse_sheet(&document.stylesheet, width);
+    page: Page,
+) -> (Vec<Node>, PageColor) {
+    let mut sheet = parse_sheet(&document.stylesheet, width, page.dark);
     let mut roots = Vec::new();
-    let parent = Style::default();
+    let mut parent = Style {
+        color: page.text,
+        link_color: page.link,
+        ..Style::default()
+    };
+    let mut ground = page.ground;
+    if page.dark {
+        // Dark designs start from the body: a black page and pale text for everything on it.
+        let mut body = parent.clone();
+        let none = HashMap::new();
+        for important in [false, true] {
+            apply_sheet(&mut body, "body", &none, &[], &sheet, important);
+        }
+        parent.color = body.color;
+        ground = body
+            .background
+            .filter(|color| color[3] == 0xff)
+            .unwrap_or(ground);
+        // Where the body had attributes, a `<div>` carries them, and has to follow too.
+        for compound in sheet.iter_mut().flat_map(|rule| &mut rule.compounds) {
+            if compound
+                .tag
+                .as_deref()
+                .is_some_and(|tag| tag.eq_ignore_ascii_case("body"))
+            {
+                compound.tag = None;
+                compound.classes.push(snail_core::html::BODY_CLASS.into());
+            }
+        }
+    }
     let ancestors = Vec::new();
     build_children(
         &document.roots,
@@ -899,7 +1117,15 @@ fn parse_to_dom_at(
         &ancestors,
         &mut roots,
     );
-    roots
+    (roots, ground)
+}
+
+/// The direction of the first letter in `nodes`: what `dir="auto"` means.
+fn automatic_direction(nodes: &[CoreNode]) -> Option<bool> {
+    nodes.iter().find_map(|node| match node {
+        CoreNode::Text(text) => first_strong_is_rtl(text),
+        CoreNode::Element(element) => automatic_direction(&element.children),
+    })
 }
 
 fn build_children(
@@ -935,6 +1161,11 @@ fn build_children(
                 let mut presentational = map.clone();
                 presentational.remove("style");
                 let mut style = resolve_style(&tag, &presentational, parent);
+                let direction = map.get("dir").map(|dir| dir.trim().to_ascii_lowercase());
+                if direction.as_deref() == Some("auto") || (tag == "bdi" && direction.is_none()) {
+                    style.rtl = automatic_direction(&element.children).unwrap_or(false);
+                    style.bidi = BidiMode::Isolate;
+                }
                 // CSS's order: sheet, inline, then `!important` sheet, then `!important` inline —
                 // which is how a `@media` rule overrides an inline width.
                 let (inline_normal, inline_important) = map
@@ -1039,22 +1270,23 @@ struct Compound {
     classes: Vec<String>,
 }
 
-fn parse_sheet(css: &str, viewport_width: f32) -> Vec<Rule> {
-    let css = resolve_at_rules(css, viewport_width);
-    // Drop comments.
+fn without_comments(css: &str) -> String {
     let mut cleaned = String::with_capacity(css.len());
-    let mut rest = css.as_str();
+    let mut rest = css;
     while let Some(start) = rest.find("/*") {
         cleaned.push_str(&rest[..start]);
         match rest[start + 2..].find("*/") {
             Some(end) => rest = &rest[start + 2 + end + 2..],
-            None => {
-                rest = "";
-                break;
-            }
+            None => return cleaned,
         }
     }
     cleaned.push_str(rest);
+    cleaned
+}
+
+fn parse_sheet(css: &str, viewport_width: f32, dark: bool) -> Vec<Rule> {
+    let css = resolve_at_rules(css, viewport_width, dark);
+    let cleaned = without_comments(&css);
 
     let mut rules = Vec::new();
     for block in cleaned.split('}') {
@@ -1067,6 +1299,10 @@ fn parse_sheet(css: &str, viewport_width: f32) -> Vec<Rule> {
         }
         for selector in selectors.split(',') {
             let selector = selector.trim();
+            let (selector, declarations) = match clearfix(selector, declarations) {
+                Some(element) => (element, "overflow:hidden"),
+                None => (selector, declarations),
+            };
             if selector.is_empty()
                 || selector
                     .chars()
@@ -1106,9 +1342,31 @@ fn parse_sheet(css: &str, viewport_width: f32) -> Vec<Rule> {
     rules
 }
 
+/// `.row:after { content: ""; clear: both }`, the usual way to make a box cover the floats in it,
+/// needs a generated element, which this renderer has none of. It means the same as `overflow` on
+/// the box, whose selector this returns.
+fn clearfix<'a>(selector: &'a str, declarations: &str) -> Option<&'a str> {
+    let element = selector.strip_suffix("after")?.trim_end_matches(':');
+    let clears = declarations.split(';').any(|declaration| {
+        declaration
+            .split_once(':')
+            .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("clear"))
+    });
+    (clears && element.len() + "after".len() < selector.len()).then_some(element)
+}
+
 /// Unwrap the `@media` blocks that apply at `viewport_width` and drop every other at-rule
 /// (`@font-face`, `@import`, `@supports`, non-matching media).
-fn resolve_at_rules(css: &str, viewport_width: f32) -> String {
+fn resolve_at_rules(css: &str, viewport_width: f32, dark: bool) -> String {
+    unwrap_media(css, viewport_width, dark, 0)
+}
+
+fn unwrap_media(css: &str, viewport_width: f32, dark: bool, depth: usize) -> String {
+    /// Nobody nests media queries this deep except to exhaust the stack.
+    const MAX_NESTING: usize = 8;
+    if depth > MAX_NESTING {
+        return String::new();
+    }
     let bytes = css.as_bytes();
     let mut output = String::with_capacity(css.len());
     let mut index = 0;
@@ -1151,10 +1409,12 @@ fn resolve_at_rules(css: &str, viewport_width: f32) -> String {
             .strip_prefix("media")
             .filter(|_| prelude.trim().len() > "media".len())
         {
-            if media_matches(query, viewport_width) {
-                output.push_str(&resolve_at_rules(
+            if media_matches(query, viewport_width, dark) {
+                output.push_str(&unwrap_media(
                     &css[body_start..body_end],
                     viewport_width,
+                    dark,
+                    depth + 1,
                 ));
                 output.push(' ');
             }
@@ -1166,9 +1426,10 @@ fn resolve_at_rules(css: &str, viewport_width: f32) -> String {
     output
 }
 
-/// Whether a media query list applies to a light-themed screen `viewport_width` px wide. Any part
-/// it does not understand fails the query, so an unknown feature never switches layouts.
-fn media_matches(query: &str, viewport_width: f32) -> bool {
+/// Whether a media query list applies to a screen `viewport_width` px wide, for a message shown on
+/// a light or a dark page. Any part it does not understand fails the query, so an unknown feature
+/// never switches layouts.
+fn media_matches(query: &str, viewport_width: f32, dark: bool) -> bool {
     query.split(',').any(|single| {
         let single = single.trim().to_ascii_lowercase();
         let (negated, single) = match single.strip_prefix("not ") {
@@ -1189,7 +1450,7 @@ fn media_matches(query: &str, viewport_width: f32) -> bool {
                 "" | "screen" | "all" => true,
                 "print" | "speech" | "tv" | "handheld" => false,
                 feature if feature.starts_with('(') && feature.ends_with(')') => {
-                    feature_matches(&feature[1..feature.len() - 1], viewport_width)
+                    feature_matches(&feature[1..feature.len() - 1], viewport_width, dark)
                 }
                 _ => false,
             };
@@ -1199,7 +1460,7 @@ fn media_matches(query: &str, viewport_width: f32) -> bool {
     })
 }
 
-fn feature_matches(feature: &str, viewport_width: f32) -> bool {
+fn feature_matches(feature: &str, viewport_width: f32, dark: bool) -> bool {
     let Some((name, value)) = feature.split_once(':') else {
         return false;
     };
@@ -1219,8 +1480,9 @@ fn feature_matches(feature: &str, viewport_width: f32) -> bool {
     match name {
         "min-width" | "min-device-width" => px().is_some_and(|min| viewport_width >= min),
         "max-width" | "max-device-width" => px().is_some_and(|max| viewport_width <= max),
-        // Email is drawn on white paper whatever the app theme, so its dark-mode rules never apply.
-        "prefers-color-scheme" => value == "light",
+        // Follows the page the message is on, which is not always the app's theme; see
+        // `styled_page`.
+        "prefers-color-scheme" => value == if dark { "dark" } else { "light" },
         _ => false,
     }
 }
@@ -1268,14 +1530,13 @@ fn parse_compound_selector(compound: &str) -> (Option<String>, Option<String>, V
     (tag, id, classes)
 }
 
-fn apply_sheet(
-    style: &mut Style,
+/// The rules that apply to an element, in cascade order.
+fn matching_rules<'a>(
     tag: &str,
     attrs: &HashMap<String, String>,
     ancestors: &[(String, HashMap<String, String>)],
-    sheet: &[Rule],
-    important: bool,
-) {
+    sheet: &'a [Rule],
+) -> Vec<&'a Rule> {
     fn matches(compound: &Compound, tag: &str, attrs: &HashMap<String, String>) -> bool {
         let id = attrs.get("id").map(String::as_str).unwrap_or("");
         let class_attr = attrs.get("class").map(String::as_str).unwrap_or("");
@@ -1314,7 +1575,18 @@ fn apply_sheet(
         })
         .collect();
     matching.sort_by_key(|rule| rule.specificity);
-    for rule in matching {
+    matching
+}
+
+fn apply_sheet(
+    style: &mut Style,
+    tag: &str,
+    attrs: &HashMap<String, String>,
+    ancestors: &[(String, HashMap<String, String>)],
+    sheet: &[Rule],
+    important: bool,
+) {
+    for rule in matching_rules(tag, attrs, ancestors, sheet) {
         apply_inline_style(
             style,
             if important {
@@ -1324,6 +1596,161 @@ fn apply_sheet(
             },
         );
     }
+}
+
+/// An element as the sender styled it, including what this renderer does not support.
+pub(crate) struct Declared<'a> {
+    pub element: &'a snail_core::html::HtmlElement,
+    /// Every property set on it by the stylesheet or its `style`, after the cascade.
+    pub properties: HashMap<String, String>,
+}
+
+/// Visit every element that is not inside a `display: none` one, with its declarations.
+pub(crate) fn visit_declared(
+    document: &SanitizedDocument,
+    width: f32,
+    visit: &mut dyn FnMut(&Declared),
+) {
+    fn walk(
+        nodes: &[CoreNode],
+        ancestors: &mut Vec<(String, HashMap<String, String>)>,
+        sheet: &[Rule],
+        visit: &mut dyn FnMut(&Declared),
+    ) {
+        for node in nodes {
+            let CoreNode::Element(element) = node else {
+                continue;
+            };
+            let mut properties = HashMap::new();
+            let mut add = |declarations: &str| {
+                for declaration in declarations.split(';') {
+                    if let Some((name, value)) = declaration.split_once(':') {
+                        let value = snail_ui::html::strip_important(value).unwrap_or(value);
+                        properties.insert(
+                            name.trim().to_ascii_lowercase(),
+                            value.trim().to_ascii_lowercase(),
+                        );
+                    }
+                }
+            };
+            let rules = matching_rules(&element.tag, &element.attrs, ancestors, sheet);
+            let (inline, inline_important) = element
+                .attrs
+                .get("style")
+                .map(|inline| split_important(inline))
+                .unwrap_or_default();
+            rules.iter().for_each(|rule| add(&rule.normal));
+            add(&inline);
+            rules.iter().for_each(|rule| add(&rule.important));
+            add(&inline_important);
+            if properties
+                .get("display")
+                .is_some_and(|value| value == "none")
+            {
+                continue;
+            }
+            visit(&Declared {
+                element,
+                properties,
+            });
+            ancestors.push((element.tag.clone(), element.attrs.clone()));
+            walk(&element.children, ancestors, sheet, visit);
+            ancestors.pop();
+        }
+    }
+    let sheet = parse_sheet(&document.stylesheet, width, false);
+    walk(&document.roots, &mut Vec::new(), &sheet, visit);
+}
+
+/// The selectors and declarations of the rules [`parse_sheet`] passes over at `width` because of
+/// their selector, with whether the element each one starts from is in the message.
+pub(crate) fn skipped_rules(
+    document: &SanitizedDocument,
+    width: f32,
+) -> Vec<(String, String, bool)> {
+    fn present(nodes: &[CoreNode], sheet: &[Rule]) -> bool {
+        fn walk(
+            nodes: &[CoreNode],
+            ancestors: &mut Vec<(String, HashMap<String, String>)>,
+            sheet: &[Rule],
+        ) -> bool {
+            nodes.iter().any(|node| {
+                let CoreNode::Element(element) = node else {
+                    return false;
+                };
+                if !matching_rules(&element.tag, &element.attrs, ancestors, sheet).is_empty() {
+                    return true;
+                }
+                ancestors.push((element.tag.clone(), element.attrs.clone()));
+                let found = walk(&element.children, ancestors, sheet);
+                ancestors.pop();
+                found
+            })
+        }
+        walk(nodes, &mut Vec::new(), sheet)
+    }
+    let css = without_comments(&resolve_at_rules(&document.stylesheet, width, false));
+    let mut skipped = Vec::new();
+    for block in css.split('}') {
+        let Some((selectors, declarations)) = block.split_once('{') else {
+            continue;
+        };
+        for selector in selectors.split(',').map(str::trim) {
+            if !selector.contains([':', '[', '+', '~'])
+                || selector.contains('@')
+                || clearfix(selector, declarations).is_some()
+            {
+                continue;
+            }
+            // `td.card[width]:hover` starts from `td.card`.
+            let plain = selector
+                .replace(['+', '~', '>'], " ")
+                .split_whitespace()
+                .map(|compound| compound.split([':', '[']).next().unwrap_or_default())
+                .filter(|compound| !compound.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let start = if plain.is_empty() {
+                "*"
+            } else {
+                plain.as_str()
+            };
+            let probe = parse_sheet(&format!("{start} {{ color: red }}"), width, false);
+            let found = start == "*" || present(&document.roots, &probe);
+            skipped.push((selector.to_string(), declarations.trim().to_string(), found));
+        }
+    }
+    skipped
+}
+
+/// How a message comes out: the letters it should show, and those the layout placed.
+pub(crate) fn letters_laid_out(
+    document: &SanitizedDocument,
+    width: f32,
+    measure: &dyn TextMeasure,
+) -> Result<(usize, usize), layout::LayoutError> {
+    let letters = |text: &str| text.chars().filter(|c| c.is_alphanumeric()).count();
+    fn shown(nodes: &[Node], letters: &dyn Fn(&str) -> usize) -> usize {
+        nodes
+            .iter()
+            .map(|node| match node {
+                Node::Text(text) => letters(text),
+                Node::Element(element)
+                    if element.style.display == snail_ui::html::Display::None =>
+                {
+                    0
+                }
+                Node::Element(element) => shown(&element.children, letters),
+            })
+            .sum()
+    }
+    let page = Page::paper();
+    let (nodes, _) = parse_to_dom_at(document, &Images::default(), true, width, page);
+    let output =
+        layout::layout_with_limits(&nodes, width, measure, layout::LayoutLimits::default())?;
+    // List markers are drawn but not written.
+    let placed = output.words().map(|(word, ..)| letters(word)).sum();
+    Ok((shown(&nodes, &letters), placed))
 }
 
 struct GpuiMeasure<'a> {
@@ -1355,8 +1782,9 @@ fn gpui_font(font: &FontSpec) -> Font {
 #[cfg(test)]
 mod tests {
     use super::{
-        Fragment, Images, Node, TextMeasure, browser_file, link_needs_confirmation, media_matches,
-        pad_edges, parse_to_dom, parse_to_dom_at, prepare_document, resolve_at_rules,
+        Fragment, Images, Node, Page, TextMeasure, browser_file, link_needs_confirmation,
+        media_matches, pad_edges, parse_to_dom, parse_to_dom_at, prepare_document,
+        resolve_at_rules,
     };
     use serde_json::{Value, json};
     use snail_ui::html::FontSpec;
@@ -1442,18 +1870,39 @@ mod tests {
 
     #[test]
     fn media_queries_follow_the_width_mail_is_laid_out_at() {
-        assert!(media_matches(" screen and (min-width: 600px)", 640.0));
-        assert!(!media_matches(" screen and (min-width: 600px)", 480.0));
-        assert!(media_matches(" (max-width:600px)", 480.0));
-        assert!(!media_matches(" only screen and (max-width: 600px)", 640.0));
-        assert!(!media_matches(" print", 640.0));
-        assert!(!media_matches(" (prefers-color-scheme: dark)", 640.0));
-        assert!(media_matches(" print, screen and (min-width: 30em)", 640.0));
+        assert!(media_matches(
+            " screen and (min-width: 600px)",
+            640.0,
+            false
+        ));
+        assert!(!media_matches(
+            " screen and (min-width: 600px)",
+            480.0,
+            false
+        ));
+        assert!(media_matches(" (max-width:600px)", 480.0, false));
+        assert!(!media_matches(
+            " only screen and (max-width: 600px)",
+            640.0,
+            false
+        ));
+        assert!(!media_matches(" print", 640.0, false));
+        assert!(!media_matches(
+            " (prefers-color-scheme: dark)",
+            640.0,
+            false
+        ));
+        assert!(media_matches(
+            " print, screen and (min-width: 30em)",
+            640.0,
+            false
+        ));
         assert!(!media_matches(
             " screen and (-webkit-min-device-pixel-ratio: 2)",
-            640.0
+            640.0,
+            false
         ));
-        assert!(media_matches(" not print", 640.0));
+        assert!(media_matches(" not print", 640.0, false));
     }
 
     // Regression (Slickdeals): a mobile-first card's desktop layout is `@media (min-width)` rules
@@ -1481,7 +1930,7 @@ mod tests {
         let widths_at = |width: f32| {
             let mut out = Vec::new();
             tables(
-                &parse_to_dom_at(&document, &Images::default(), true, width),
+                &parse_to_dom_at(&document, &Images::default(), true, width, Page::paper()).0,
                 &mut out,
             );
             out.into_iter().flatten().collect::<Vec<_>>()
@@ -1490,12 +1939,148 @@ mod tests {
         assert_eq!(widths_at(400.0), vec![290.0, 200.0]);
     }
 
+    fn styled_for_dark(html: &str) -> (Vec<Node>, Page) {
+        super::styled_page(
+            &prepare_document(html),
+            &Images::default(),
+            true,
+            640.0,
+            Some(&snail_ui::theme::DARK_THEME),
+        )
+    }
+
+    fn color_of(nodes: &[Node], word: &str) -> [u8; 4] {
+        layout::layout(nodes, 640.0, &FakeMeasure)
+            .fragments
+            .into_iter()
+            .find_map(|fragment| match fragment {
+                Fragment::Word { text, color, .. } if text == word => Some(color),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn a_senders_dark_colours_are_used_in_a_dark_theme() {
+        let (nodes, page) = styled_for_dark(
+            r#"<head><style>@media (prefers-color-scheme: dark) {
+                body { background: #101010 !important; color: #eeeeee !important }
+                .card { background-color: #202020 !important }
+            }</style></head><body style="background:#ffffff;color:#111111">
+            <div class="card" style="background-color:#fafafa"><p>words</p></div></body>"#,
+        );
+        assert!(page.dark);
+        assert_eq!(page.ground, [0x10, 0x10, 0x10, 0xff]);
+        assert_eq!(color_of(&nodes, "words"), [0xee, 0xee, 0xee, 0xff]);
+    }
+
+    #[test]
+    fn a_declared_dark_page_brings_its_own_text_and_link_colours() {
+        let theme = &snail_ui::theme::DARK_THEME.colors;
+        let (nodes, page) = styled_for_dark(
+            r#"<head><meta name="color-scheme" content="light dark"></head>
+            <p>words <a href="https://example.com">link</a></p>"#,
+        );
+        assert_eq!(page.ground, theme.canvas);
+        assert_eq!(color_of(&nodes, "words"), theme.ink);
+        assert_eq!(color_of(&nodes, "link"), theme.accent_text);
+    }
+
+    #[test]
+    fn mail_without_dark_colours_or_with_unreadable_ones_stays_on_paper() {
+        assert_eq!(styled_for_dark("<p>words</p>").1, Page::paper());
+        // The rule that would lighten the text uses a selector this renderer does not have.
+        let (nodes, page) = styled_for_dark(
+            r#"<head><style>@media (prefers-color-scheme: dark) {
+                .card { background: #000000 !important }
+                .card p:not(.x) { color: #ffffff !important }
+            }</style></head><div class="card"><p style="color:#222222">words</p></div>"#,
+        );
+        assert_eq!(page, Page::paper());
+        assert_eq!(color_of(&nodes, "words"), [0x22, 0x22, 0x22, 0xff]);
+        // Preview text hidden in the page's own colour does not count against a dark design.
+        let (_, page) = styled_for_dark(
+            r#"<head><meta name="color-scheme" content="light dark"></head>
+            <body><div style="background:#ffffff;color:#ffffff">hidden</div><p>words</p></body>"#,
+        );
+        assert!(page.dark);
+    }
+
+    /// The deepest mail the sanitizer lets through, in the most stack-hungry shape, has to fit on
+    /// the smallest main thread there is: 1 MB, on Windows.
+    #[test]
+    fn the_deepest_mail_fits_on_the_stack() {
+        let work = || {
+            for unit in [
+                "<table><tr><td>",
+                "<div style='float:left'>",
+                "<div style='display:inline-block;padding:1px'><p>",
+                "<ul><li>",
+                "<span dir='rtl'>",
+            ] {
+                let html = format!("{}deep", unit.repeat(2_000));
+                let document = prepare_document(&html);
+                let nodes = parse_to_dom(&document, &Images::default(), true);
+                // Out of time is a fine answer; out of stack is not.
+                let _ = layout::layout_with_limits(
+                    &nodes,
+                    640.0,
+                    &FakeMeasure,
+                    layout::LayoutLimits::default(),
+                );
+            }
+            let media = "@media screen {".repeat(20_000);
+            assert_eq!(resolve_at_rules(&media, 640.0, false).trim(), "");
+        };
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(work)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn a_clearfix_rule_makes_its_box_cover_its_floats() {
+        let document = prepare_document(
+            r#"<style>.row::after { content: ""; display: table; clear: both }
+                .col { float: left; width: 200px }</style>
+            <div class="row"><div class="col">one</div><div class="col">two</div></div>
+            <p>after</p>"#,
+        );
+        let nodes = parse_to_dom(&document, &Images::default(), true);
+        let output = layout::layout(&nodes, 640.0, &FakeMeasure);
+        let at = |word: &str| {
+            let (_, x, y, _) = output.words().find(|(text, ..)| *text == word).unwrap();
+            (x, y)
+        };
+        assert_eq!(at("one"), (0.0, 0.0));
+        assert_eq!(at("two"), (200.0, 0.0));
+        assert_eq!(at("after").0, 0.0);
+        assert!(at("after").1 > 0.0);
+    }
+
+    #[test]
+    fn an_automatic_direction_comes_from_the_text() {
+        let place = |html: &str| {
+            let nodes = parse_to_dom(&prepare_document(html), &Images::default(), true);
+            layout::layout(&nodes, 640.0, &FakeMeasure)
+                .words()
+                .next()
+                .map(|(_, x, _, _)| x)
+                .unwrap()
+        };
+        assert_eq!(place("<p dir='auto'>hello</p>"), 0.0);
+        assert!(place("<p dir='auto'><b>שלום</b></p>") > 500.0);
+        assert!(place("<html dir='rtl'><body><p>hello</p></body></html>") > 500.0);
+    }
+
     #[test]
     fn nested_and_unknown_at_rules_are_resolved_or_dropped() {
         let css = "@font-face { font-family: x; src: url(y) } \
                    @media screen { @media (min-width: 100px) { .a { color: red } } } \
                    @supports (display: grid) { .b { color: blue } } .c { color: green }";
-        let resolved = resolve_at_rules(css, 640.0);
+        let resolved = resolve_at_rules(css, 640.0, false);
         assert!(resolved.contains(".a { color: red }"), "{resolved}");
         assert!(
             !resolved.contains(".b") && !resolved.contains("font-face"),

@@ -58,6 +58,7 @@ mod preview;
 mod quick_add;
 mod reach;
 mod reminder_model;
+mod render_report;
 mod rss;
 mod settings;
 mod settings_model;
@@ -107,17 +108,19 @@ fn main() {
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
-    let tool_mode = args.first().map(String::as_str) == Some("archive")
-        || args.iter().any(|arg| {
-            matches!(
-                arg.as_str(),
-                "--generate-fixture"
-                    | "--bench-store"
-                    | "--backfill-gmail"
-                    | "--import-eml"
-                    | "--drain-sends"
-            )
-        });
+    let tool_mode = matches!(
+        args.first().map(String::as_str),
+        Some("archive" | "render-report")
+    ) || args.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--generate-fixture"
+                | "--bench-store"
+                | "--backfill-gmail"
+                | "--import-eml"
+                | "--drain-sends"
+        )
+    });
     store_problem::wait_if_relaunched();
     let desktop_args = system_open::arguments(std::env::args_os().skip(1));
     let primary = if tool_mode {
@@ -177,6 +180,15 @@ fn main() {
     // `snail archive …` looks after the mail archive without a window (E23.10, E23.11).
     if args.first().map(String::as_str) == Some("archive") {
         if let Err(error) = archive_cli::run(&store, &args[1..]) {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
+    // `snail render-report` measures how much of the stored mail the HTML renderer shows as its
+    // sender meant (backlogv2 S5.2).
+    if args.first().map(String::as_str) == Some("render-report") {
+        if let Err(error) = render_report::run(&store, &args[1..]) {
             eprintln!("{error:#}");
             std::process::exit(1);
         }

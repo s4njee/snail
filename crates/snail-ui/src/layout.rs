@@ -8,8 +8,11 @@
 
 use std::time::{Duration, Instant};
 
+use unicode_bidi::{BidiClass, BidiInfo, Level, bidi_class};
+
 use crate::html::{
-    Align, Color, Display, Element, FontSpec, ListStyle, Node, Style, VerticalAlign, primary_family,
+    Align, BidiMode, Clear, Color, Display, Element, Float, FontSpec, ListStyle, Node, Style,
+    VerticalAlign, primary_family, strong_direction,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -199,6 +202,9 @@ enum Token {
     /// border, or horizontal padding or margin (a footer's `|` separators are empty spans).
     BoxStart(Box<InlineBox>),
     BoxEnd,
+    /// An invisible Unicode control around an element with a direction of its own. It only takes
+    /// part in ordering the paragraph; nothing is drawn for it.
+    Control(char),
     Break,
 }
 
@@ -209,22 +215,33 @@ struct InlineBox {
 }
 
 impl InlineBox {
-    /// Room taken before the first child: margin, border and padding on the left.
-    fn leading(&self) -> (f32, f32) {
+    fn left(&self) -> (f32, f32) {
         let border = border_widths(&self.style)[3];
-        (
-            self.style.margin_left,
-            border + self.style.padding_left,
-        )
+        (self.style.margin_left, border + self.style.padding_left)
     }
 
-    /// Room taken after the last child: padding and border, then margin, on the right.
-    fn trailing(&self) -> (f32, f32) {
+    fn right(&self) -> (f32, f32) {
         let border = border_widths(&self.style)[1];
-        (
-            self.style.padding_right + border,
-            self.style.margin_right,
-        )
+        (self.style.margin_right, self.style.padding_right + border)
+    }
+
+    /// Room taken before the first child, as (margin, border and padding): on the left, or on
+    /// the right in right-to-left text.
+    fn leading(&self) -> (f32, f32) {
+        if self.style.rtl {
+            self.right()
+        } else {
+            self.left()
+        }
+    }
+
+    /// Room taken after the last child, as (margin, border and padding).
+    fn trailing(&self) -> (f32, f32) {
+        if self.style.rtl {
+            self.left()
+        } else {
+            self.right()
+        }
     }
 }
 
@@ -250,34 +267,127 @@ enum LineItem {
         vertical_align: VerticalAlign,
         href: Option<String>,
     },
-    /// Where inline box `id`'s border edge starts (after its left margin) on this line.
+    /// Where inline box `id`'s border edge starts (after its leading margin) on this line.
     BoxStart { x: f32, id: usize },
-    /// Where its border edge ends (before its right margin).
+    /// Where its border edge ends (before its trailing margin).
     BoxEnd { x: f32, id: usize },
 }
 
-impl LineItem {
+/// An item on a line and the room it takes, in reading order until [`reorder`] runs.
+#[derive(Clone, Debug)]
+struct Placed {
+    item: LineItem,
+    /// Where its room starts and how much it takes, including an inline box edge's margin.
+    start: f32,
+    advance: f32,
+    /// Bidirectional levels (UAX #9) of the item and of the space before it: odd is
+    /// right-to-left.
+    level: Level,
+    gap_level: Level,
+    /// Where the white space after the item is drawn.
+    space_x: f32,
+}
+
+impl Placed {
     fn shift(&mut self, dx: f32) {
-        match self {
+        self.start += dx;
+        match &mut self.item {
             LineItem::Word { x, .. }
             | LineItem::Image { x, .. }
             | LineItem::BoxStart { x, .. }
             | LineItem::BoxEnd { x, .. } => *x += dx,
         }
     }
+
+    fn end(&self) -> f32 {
+        self.start + self.advance
+    }
 }
 
 #[derive(Clone, Debug, Default)]
 struct Line {
-    items: Vec<LineItem>,
+    items: Vec<Placed>,
     width: f32,
+    /// The part of the container this line may use: all of it, unless a float is beside it.
+    left: f32,
+    available: f32,
+    top: f32,
+    height: f32,
+    /// The direction of the paragraph the line belongs to.
+    rtl: bool,
+}
+
+/// The floated boxes of one block formatting context, in the coordinates its content is laid out
+/// in. Lines and self-contained boxes make room for them; ordinary blocks run underneath.
+#[derive(Clone, Debug, Default)]
+struct Floats {
+    boxes: Vec<(Float, Rect)>,
+}
+
+impl Floats {
+    fn is_empty(&self) -> bool {
+        self.boxes.is_empty()
+    }
+
+    /// The left and right edges left free between `x` and `x + width`, from `y` down to
+    /// `y + height`.
+    fn band(&self, x: f32, width: f32, y: f32, height: f32) -> (f32, f32) {
+        let (mut left, mut right) = (x, x + width);
+        for (side, rect) in &self.boxes {
+            if rect.y + rect.h <= y + 0.01 || rect.y >= y + height.max(0.02) - 0.01 {
+                continue;
+            }
+            if *side == Float::Right {
+                right = right.min(rect.x);
+            } else {
+                left = left.max(rect.x + rect.w);
+            }
+        }
+        (left, right.max(left))
+    }
+
+    /// The nearest bottom edge below `y`, where the free band next gets wider.
+    fn next_bottom(&self, y: f32) -> Option<f32> {
+        self.boxes
+            .iter()
+            .map(|(_, rect)| rect.y + rect.h)
+            .filter(|bottom| *bottom > y + 0.01)
+            .min_by(f32::total_cmp)
+    }
+
+    /// The first position at or below `y` with `needed` px free, as (left edge, free width, y).
+    fn find_room(&self, x: f32, width: f32, mut y: f32, needed: f32) -> (f32, f32, f32) {
+        loop {
+            let (left, right) = self.band(x, width, y, 0.0);
+            if right - left + 0.5 >= needed.min(width) {
+                return (left, right - left, y);
+            }
+            match self.next_bottom(y) {
+                Some(next) => y = next,
+                None => return (left, right - left, y),
+            }
+        }
+    }
+
+    fn cleared(&self, clear: Clear, y: f32) -> f32 {
+        self.boxes
+            .iter()
+            .filter(|(side, _)| match clear {
+                Clear::None => false,
+                Clear::Left => *side == Float::Left,
+                Clear::Right => *side == Float::Right,
+                Clear::Both => true,
+            })
+            .map(|(_, rect)| rect.y + rect.h)
+            .fold(y, f32::max)
+    }
 }
 
 /// Lay a list of top-level nodes into a display list of the given width.
 pub fn layout(roots: &[Node], width: f32, measure: &dyn TextMeasure) -> Layout {
     let mut fragments = Vec::new();
     let base = Style::default();
-    let height = layout_children(roots, 0.0, 0.0, width, &base, &mut fragments, measure);
+    let height = layout_contained(roots, 0.0, 0.0, width, &base, &mut fragments, measure);
     Layout {
         width,
         height,
@@ -316,12 +426,30 @@ pub fn layout_with_limits(
     }
 }
 
+/// Lay `nodes` out as a block formatting context: no float outside affects them, and the
+/// returned height covers the floats inside.
+fn layout_contained(
+    nodes: &[Node],
+    x: f32,
+    y: f32,
+    width: f32,
+    parent: &Style,
+    out: &mut Vec<Fragment>,
+    measure: &dyn TextMeasure,
+) -> f32 {
+    let mut floats = Floats::default();
+    let height = layout_children(nodes, x, y, width, parent, &mut floats, out, measure);
+    floats.cleared(Clear::Both, y + height) - y
+}
+
+#[allow(clippy::too_many_arguments)]
 fn layout_children(
     nodes: &[Node],
     x: f32,
     y: f32,
     width: f32,
     parent: &Style,
+    floats: &mut Floats,
     out: &mut Vec<Fragment>,
     measure: &dyn TextMeasure,
 ) -> f32 {
@@ -360,8 +488,18 @@ fn layout_children(
                     _ => break,
                 }
             }
-            cursor += flush(&mut tokens, x, cursor, width, parent, out, measure);
-            cursor += layout_side_by_side(&run, x, cursor, width, parent, out, measure);
+            // One floated table on its own is a float like any other: what follows it wraps.
+            if let [only] = run[..]
+                && is_floated(only)
+            {
+                place_float(only, None, x, cursor, width, floats, out, measure);
+                continue;
+            }
+            cursor += flush(&mut tokens, x, cursor, width, parent, floats, out, measure);
+            cursor = floats.cleared(run[0].style.clear, cursor);
+            let first = resolved_width(&run[0].style, width);
+            let (left, room, top) = floats.find_room(x, width, cursor, first);
+            cursor = top + layout_side_by_side(&run, left, top, room, parent, out, measure);
             continue;
         }
         match node {
@@ -375,28 +513,49 @@ fn layout_children(
                 let link = (element.tag == "a")
                     .then(|| element.attrs.get("href"))
                     .flatten();
+                // A float leaves the flow. It is anchored to the top of the paragraph it is
+                // written in, or below when there is no room there.
+                if element.style.float != Float::None {
+                    let top = floats.cleared(element.style.clear, cursor);
+                    place_float(element, link, x, top, width, floats, out, measure);
+                    continue;
+                }
+                if element.style.clear != Clear::None {
+                    cursor += flush(&mut tokens, x, cursor, width, parent, floats, out, measure);
+                    cursor = floats.cleared(element.style.clear, cursor);
+                    if element.tag == "br" {
+                        continue;
+                    }
+                }
                 if element.tag == "img" {
-                    cursor += flush(&mut tokens, x, cursor, width, parent, out, measure);
-                    cursor += layout_standalone_image(element, x, cursor, width, out);
+                    cursor += flush(&mut tokens, x, cursor, width, parent, floats, out, measure);
+                    let needed = replaced_size(element, width).0;
+                    let (left, room, top) = floats.find_room(x, width, cursor, needed);
+                    cursor = top + layout_standalone_image(element, left, top, room, out);
                     continue;
                 }
                 if element.tag == "li" {
-                    cursor += flush(&mut tokens, x, cursor, width, parent, out, measure);
+                    cursor += flush(&mut tokens, x, cursor, width, parent, floats, out, measure);
                     list_index += 1;
-                    cursor += layout_list_item(element, list_index, x, cursor, width, out, measure);
+                    cursor += layout_list_item(
+                        element, list_index, x, cursor, width, floats, out, measure,
+                    );
                     continue;
                 }
                 if element.style.display == Display::InlineBlock && has_box_decoration(element) {
-                    cursor += flush(&mut tokens, x, cursor, width, parent, out, measure);
+                    cursor += flush(&mut tokens, x, cursor, width, parent, floats, out, measure);
                     let start = out.len();
-                    cursor += layout_inline_box(element, x, cursor, width, out, measure);
+                    let needed = needed_width(element, width, floats, measure);
+                    let (left, room, top) = floats.find_room(x, width, cursor, needed);
+                    cursor = top + layout_inline_box(element, left, top, room, out, measure);
                     link_fragments(&mut out[start..], link);
                     continue;
                 }
                 match element.style.display {
                     Display::Inline if element.tag == "br" => tokens.push(Token::Break),
                     Display::Inline | Display::InlineBlock if has_block_content(element) => {
-                        cursor += flush(&mut tokens, x, cursor, width, parent, out, measure);
+                        cursor +=
+                            flush(&mut tokens, x, cursor, width, parent, floats, out, measure);
                         let start = out.len();
                         cursor += layout_children(
                             &element.children,
@@ -404,32 +563,270 @@ fn layout_children(
                             cursor,
                             width,
                             &element.style,
+                            floats,
                             out,
                             measure,
                         );
                         link_fragments(&mut out[start..], link);
                     }
                     Display::Inline | Display::InlineBlock => {
+                        let mut floated = Vec::new();
+                        collect_floats(std::slice::from_ref(node), None, &mut floated);
+                        for (float, href) in floated {
+                            let top = floats.cleared(float.style.clear, cursor);
+                            place_float(float, href, x, top, width, floats, out, measure);
+                        }
                         collect_inline(std::slice::from_ref(node), parent, None, width, &mut tokens)
                     }
                     Display::Table => {
-                        cursor += flush(&mut tokens, x, cursor, width, parent, out, measure);
+                        cursor +=
+                            flush(&mut tokens, x, cursor, width, parent, floats, out, measure);
                         let start = out.len();
-                        cursor += layout_table(element, x, cursor, width, out, measure);
+                        let needed = needed_width(element, width, floats, measure);
+                        let (left, room, top) = floats.find_room(x, width, cursor, needed);
+                        cursor =
+                            top + layout_table(element, left, top, room, parent.rtl, out, measure);
                         link_fragments(&mut out[start..], link);
                     }
                     _ => {
-                        cursor += flush(&mut tokens, x, cursor, width, parent, out, measure);
+                        cursor +=
+                            flush(&mut tokens, x, cursor, width, parent, floats, out, measure);
                         let start = out.len();
-                        cursor += layout_block(element, x, cursor, width, out, measure);
+                        if element.style.contains_floats && !floats.is_empty() {
+                            let needed = needed_width(element, width, floats, measure);
+                            let (left, room, top) = floats.find_room(x, width, cursor, needed);
+                            cursor = top
+                                + layout_block(
+                                    element,
+                                    left,
+                                    top,
+                                    room,
+                                    parent.rtl,
+                                    &mut Floats::default(),
+                                    out,
+                                    measure,
+                                );
+                        } else {
+                            cursor += layout_block(
+                                element, x, cursor, width, parent.rtl, floats, out, measure,
+                            );
+                        }
                         link_fragments(&mut out[start..], link);
                     }
                 }
             }
         }
     }
-    cursor += flush(&mut tokens, x, cursor, width, parent, out, measure);
+    cursor += flush(&mut tokens, x, cursor, width, parent, floats, out, measure);
     cursor - y
+}
+
+/// The least room a self-contained box takes beside a float: the width it asks for, or what its
+/// content cannot do without. With less than that free, it goes below the float.
+fn needed_width(
+    element: &Element,
+    available: f32,
+    floats: &Floats,
+    measure: &dyn TextMeasure,
+) -> f32 {
+    // Measuring text is most of the cost of layout, and with no float beside it the box has all
+    // the room there is.
+    if floats.is_empty() {
+        return 0.0;
+    }
+    let style = &element.style;
+    if style.width.is_some() || style.width_percent.is_some() {
+        resolved_width(style, available)
+    } else {
+        let [_, right, _, left] = border_widths(style);
+        min_content_width(&element.children, measure)
+            + left
+            + right
+            + style.padding_left
+            + style.padding_right
+    }
+}
+
+/// The floated elements inside inline content (`<a><img align="left"></a> text`), each with the
+/// link around it. [`collect_inline`] walks the same elements and leaves these out.
+fn collect_floats<'a>(
+    nodes: &'a [Node],
+    href: Option<&'a String>,
+    out: &mut Vec<(&'a Element, Option<&'a String>)>,
+) {
+    for element in nodes.iter().filter_map(as_element) {
+        let href = element.attrs.get("href").or(href);
+        match element.style.display {
+            Display::None => {}
+            _ if element.style.float != Float::None => out.push((element, href)),
+            Display::Inline | Display::InlineBlock | Display::Block => {
+                collect_floats(&element.children, href, out)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Place one float at or below `y`, against its side of the container, and record the room it
+/// takes. Without a width of its own it is as wide as its content, up to the container.
+#[allow(clippy::too_many_arguments)]
+fn place_float(
+    element: &Element,
+    href: Option<&String>,
+    x: f32,
+    y: f32,
+    available: f32,
+    floats: &mut Floats,
+    out: &mut Vec<Fragment>,
+    measure: &dyn TextMeasure,
+) {
+    let mut element = element.clone();
+    let style = &mut element.style;
+    let side = match style.float {
+        // A table floated by its `align` attribute.
+        Float::None
+            if element
+                .attrs
+                .get("align")
+                .is_some_and(|align| align.eq_ignore_ascii_case("right")) =>
+        {
+            Float::Right
+        }
+        Float::None => Float::Left,
+        side => side,
+    };
+    // Its margins belong to the float's outer box and are added here, not by the box itself.
+    let [top, right, bottom, left] = [
+        style.margin_top,
+        style.margin_right,
+        style.margin_bottom,
+        style.margin_left,
+    ]
+    .map(|margin| margin.max(0.0));
+    style.margin_top = 0.0;
+    style.margin_bottom = 0.0;
+    style.margin_auto_horizontal = false;
+    style.table_align = Some(Align::Left);
+    let room = (available - left - right).max(1.0);
+    let [_, border_right, _, border_left] = border_widths(style);
+    let inset = border_left + border_right + style.padding_left + style.padding_right;
+
+    let mut inner = Vec::new();
+    let (width, height) = if element.tag == "img" {
+        element.style.align = Align::Left;
+        let content = replaced_size(&element, room).0;
+        let width = (content + inset).min(room);
+        // The size is settled: percentages must not be taken again, of the image's own box.
+        element.style.width = Some(content);
+        element.style.width_percent = None;
+        element.style.max_width_percent = None;
+        let height = layout_standalone_image(&element, 0.0, 0.0, width, &mut inner);
+        (width, height)
+    } else {
+        let sized = element.style.width.is_some() || element.style.width_percent.is_some();
+        let width = if sized {
+            resolved_width(&element.style, room)
+        } else {
+            let content = max_content_width(&element.children, &element.style, measure).ceil();
+            resolved_width(&element.style, room).min(content + inset)
+        };
+        element.style.width = Some(width);
+        element.style.width_percent = None;
+        let height = if element.style.display == Display::Table {
+            layout_table(&element, 0.0, 0.0, width, false, &mut inner, measure)
+        } else {
+            layout_block(
+                &element,
+                0.0,
+                0.0,
+                width,
+                false,
+                &mut Floats::default(),
+                &mut inner,
+                measure,
+            )
+        };
+        (width, height)
+    };
+    link_fragments(&mut inner, href);
+
+    let outer = left + width + right;
+    // A float never sits higher than one written before it.
+    let y = floats
+        .boxes
+        .iter()
+        .map(|(_, rect)| rect.y)
+        .fold(y, f32::max);
+    let (free_left, free, y) = floats.find_room(x, available, y, outer);
+    let outer_x = if side == Float::Right {
+        free_left + free - outer
+    } else {
+        free_left
+    };
+    translate_fragments(&mut inner, outer_x + left, y + top);
+    out.append(&mut inner);
+    floats.boxes.push((
+        side,
+        Rect {
+            x: outer_x,
+            y,
+            w: outer,
+            h: top + height + bottom,
+        },
+    ));
+}
+
+/// The width `nodes` take when nothing wraps: the widest of their lines and blocks.
+fn max_content_width(nodes: &[Node], style: &Style, measure: &dyn TextMeasure) -> f32 {
+    fn visit(
+        nodes: &[Node],
+        style: &Style,
+        line: &mut f32,
+        widest: &mut f32,
+        measure: &dyn TextMeasure,
+    ) {
+        for node in nodes {
+            let element = match node {
+                Node::Text(text) => {
+                    let font = font_of(style);
+                    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let edges = usize::from(text.starts_with(char::is_whitespace) && *line > 0.0)
+                        + usize::from(text.ends_with(char::is_whitespace));
+                    *line += measure.width(&words, &font);
+                    *line += edges as f32 * measure.width(" ", &font);
+                    continue;
+                }
+                Node::Element(element) => element,
+            };
+            let style = &element.style;
+            let [_, border_right, _, border_left] = border_widths(style);
+            let inset = border_left + border_right + style.padding_left + style.padding_right;
+            match style.display {
+                Display::None => {}
+                _ if element.tag == "br" => *widest = widest.max(std::mem::take(line)),
+                _ if element.tag == "img" => *line += replaced_size(element, 0.0).0 + inset,
+                Display::Inline | Display::TableCell => {
+                    *line += inset;
+                    visit(&element.children, style, line, widest, measure);
+                }
+                Display::InlineBlock => {
+                    *line += style.width.unwrap_or_else(|| {
+                        max_content_width(&element.children, style, measure) + inset
+                    });
+                }
+                _ => {
+                    *widest = widest.max(std::mem::take(line));
+                    let own = style.width.unwrap_or_else(|| {
+                        max_content_width(&element.children, style, measure) + inset
+                    });
+                    *widest = widest.max(own);
+                }
+            }
+        }
+    }
+    let (mut line, mut widest) = (0.0, 0.0);
+    visit(nodes, style, &mut line, &mut widest, measure);
+    widest.max(line)
 }
 
 /// Give `href` to every word and image in `fragments` that is not already a link. Inner links
@@ -483,13 +880,13 @@ fn layout_side_by_side(
     out: &mut Vec<Fragment>,
     measure: &dyn TextMeasure,
 ) -> f32 {
-    struct Placed {
+    struct Column {
         fragments: Vec<Fragment>,
         width: f32,
         right: bool,
     }
-    let mut rows: Vec<(Vec<Placed>, f32)> = Vec::new();
-    let mut row: Vec<Placed> = Vec::new();
+    let mut rows: Vec<(Vec<Column>, f32)> = Vec::new();
+    let mut row: Vec<Column> = Vec::new();
     let mut row_width = 0.0f32;
     let mut row_height = 0.0f32;
     let mut row_top = y;
@@ -520,16 +917,33 @@ fn layout_side_by_side(
         }
         let mut fragments = Vec::new();
         let height = if element.style.display == Display::Table {
-            layout_table(element, 0.0, row_top, width, &mut fragments, measure)
+            layout_table(
+                element,
+                0.0,
+                row_top,
+                width,
+                parent.rtl,
+                &mut fragments,
+                measure,
+            )
         } else {
-            layout_block(element, 0.0, row_top, width, &mut fragments, measure)
+            layout_block(
+                element,
+                0.0,
+                row_top,
+                width,
+                parent.rtl,
+                &mut Floats::default(),
+                &mut fragments,
+                measure,
+            )
         };
         let right = element.style.display == Display::Table
             && element
                 .attrs
                 .get("align")
                 .is_some_and(|align| align.eq_ignore_ascii_case("right"));
-        row.push(Placed {
+        row.push(Column {
             fragments,
             width,
             right,
@@ -544,7 +958,13 @@ fn layout_side_by_side(
     for (row, height) in rows {
         let used: f32 = row.iter().map(|placed| placed.width).sum();
         let columns = row.iter().all(|placed| !placed.right);
-        let mut left = x + match parent.align {
+        // Columns read from the right in right-to-left mail; a float's side is always literal.
+        let mirrored = parent.rtl && !run.iter().any(|element| is_floated(element));
+        let mut row = row;
+        if mirrored {
+            row.reverse();
+        }
+        let mut left = x + match parent.align.physical(parent.rtl) {
             Align::Center if columns => ((available - used) / 2.0).max(0.0),
             Align::Right if columns => (available - used).max(0.0),
             _ => 0.0,
@@ -599,10 +1019,10 @@ fn layout_inline_box(
         natural.min(available)
     }
     .max(horizontal_inset + 1.0);
-    let box_x = match element.style.align {
-        Align::Left => x,
+    let box_x = match element.style.align.physical(element.style.rtl) {
         Align::Center => x + ((available - width) / 2.0).max(0.0),
         Align::Right => x + (available - width).max(0.0),
+        _ => x,
     };
     let y = y + element.style.margin_top;
     let content_x = box_x + border_left + element.style.padding_left;
@@ -611,8 +1031,10 @@ fn layout_inline_box(
     let mut inner = Vec::new();
     // An inline-block may hold blocks: LinkedIn's badge is a `display: inline-block` cell around
     // a table of icon and label. Collecting only its inline content dropped the table.
-    let content_height = if has_block_content(element) {
-        layout_children(
+    let mut floated = Vec::new();
+    collect_floats(&element.children, None, &mut floated);
+    let content_height = if has_block_content(element) || !floated.is_empty() {
+        layout_contained(
             &element.children,
             content_x,
             content_y,
@@ -636,6 +1058,7 @@ fn layout_inline_box(
             content_y,
             content_width,
             &element.style,
+            &Floats::default(),
             &mut inner,
             measure,
         )
@@ -678,15 +1101,18 @@ fn layout_inline_box(
     element.style.margin_top + height + element.style.margin_bottom
 }
 
+#[allow(clippy::too_many_arguments)]
 fn layout_list_item(
     element: &Element,
     index: usize,
     x: f32,
     y: f32,
     width: f32,
+    floats: &mut Floats,
     out: &mut Vec<Fragment>,
     measure: &dyn TextMeasure,
 ) -> f32 {
+    let rtl = element.style.rtl;
     let marker = match element.style.list_style {
         ListStyle::None => None,
         ListStyle::Disc => Some("•".to_string()),
@@ -701,8 +1127,14 @@ fn layout_list_item(
             italic: element.style.italic,
             line_height: element.style.line_height,
         };
+        // The marker hangs on the side the text starts from.
+        let marker_x = if rtl {
+            x + width - measure.width(&marker, &font)
+        } else {
+            x
+        };
         out.push(Fragment::Word {
-            x,
+            x: marker_x,
             y,
             text: marker,
             font,
@@ -715,10 +1147,11 @@ fn layout_list_item(
     }
     let height = layout_children(
         &element.children,
-        x + indent,
+        if rtl { x } else { x + indent },
         y,
         (width - indent).max(0.0),
         &element.style,
+        floats,
         out,
         measure,
     );
@@ -829,10 +1262,10 @@ fn layout_standalone_image(
     let inset_x = border_left + border_right + style.padding_left + style.padding_right;
     let inset_y = border_top + border_bottom + style.padding_top + style.padding_bottom;
     let box_width = width + inset_x;
-    let box_x = match style.align {
-        Align::Left => x,
+    let box_x = match style.align.physical(style.rtl) {
         Align::Center => x + ((available - box_width) / 2.0).max(0.0),
         Align::Right => x + (available - box_width).max(0.0),
+        _ => x,
     };
     let frame = Rect {
         x: box_x,
@@ -862,11 +1295,16 @@ fn layout_standalone_image(
     height + inset_y
 }
 
+/// `container_rtl` is the direction of the box around it, which decides the side a block narrower
+/// than its container sits on.
+#[allow(clippy::too_many_arguments)]
 fn layout_block(
     element: &Element,
     x: f32,
     y: f32,
     available: f32,
+    container_rtl: bool,
+    floats: &mut Floats,
     out: &mut Vec<Fragment>,
     measure: &dyn TextMeasure,
 ) -> f32 {
@@ -874,6 +1312,8 @@ fn layout_block(
     let box_w = resolved_width(style, available);
     let box_x = if style.margin_auto_horizontal {
         x + ((available - box_w) / 2.0).max(0.0)
+    } else if container_rtl {
+        x + (available - box_w).max(0.0)
     } else {
         x
     };
@@ -886,15 +1326,19 @@ fn layout_block(
 
     // Lay content out first so the background can be emitted behind it.
     let mut inner = Vec::new();
+    let mut own_floats = Floats::default();
+    let contained = style.contains_floats;
     let inner_h = layout_children(
         &element.children,
         content_x,
         content_y,
         content_w,
         style,
+        if contained { &mut own_floats } else { floats },
         &mut inner,
         measure,
     );
+    let inner_h = own_floats.cleared(Clear::Both, content_y + inner_h) - content_y;
     // A percentage height is `auto`: email containers never have a definite height for it to
     // resolve against (CSS 2.1 §10.5). It used to resolve against the *width*, which turned a
     // `height: 100%` spacer into a 280px gap.
@@ -1046,6 +1490,7 @@ fn layout_table(
     x: f32,
     y: f32,
     available: f32,
+    container_rtl: bool,
     out: &mut Vec<Fragment>,
     measure: &dyn TextMeasure,
 ) -> f32 {
@@ -1146,11 +1591,15 @@ fn layout_table(
     let table_x = match if table.style.margin_auto_horizontal {
         Align::Center
     } else {
-        table.style.table_align.unwrap_or(table.style.align)
+        table
+            .style
+            .table_align
+            .unwrap_or(table.style.align)
+            .physical(container_rtl)
     } {
-        Align::Left => x,
         Align::Center => x + ((available - table_width) / 2.0).max(0.0),
         Align::Right => x + (available - table_width).max(0.0),
+        _ => x,
     };
     let top = y + table.style.margin_top;
     let content_top = top + table_border_top + table.style.padding_top;
@@ -1173,15 +1622,20 @@ fn layout_table(
     for placement in &grid {
         let cell = placement.element;
         let end_column = (placement.column + placement.colspan).min(columns);
-        let cell_x = content_left + column_offsets[placement.column];
         let width = column_offsets[end_column] - column_offsets[placement.column] - spacing;
+        // The first column of a right-to-left table is its rightmost.
+        let cell_x = if table.style.rtl {
+            content_left + column_offsets[columns] - column_offsets[placement.column] - width
+        } else {
+            content_left + column_offsets[placement.column]
+        };
         let [border_top, border_right, border_bottom, border_left] = border_widths(&cell.style);
         let horizontal_inset =
             border_left + border_right + cell.style.padding_left + cell.style.padding_right;
         let vertical_inset =
             border_top + border_bottom + cell.style.padding_top + cell.style.padding_bottom;
         let mut inner = Vec::new();
-        let inner_h = layout_children(
+        let inner_h = layout_contained(
             &cell.children,
             cell_x + border_left + cell.style.padding_left,
             border_top + cell.style.padding_top,
@@ -1555,6 +2009,8 @@ fn collect_inline(
             Node::Text(text) => push_words(text, parent, href, out),
             Node::Element(element) => match element.style.display {
                 Display::None => {}
+                // Placed by `place_float`; see `collect_floats`.
+                _ if element.style.float != Float::None => {}
                 Display::Inline if element.tag == "br" => out.push(Token::Break),
                 // `display:inline-block` on an `<img>` changes nothing about it — it is already an
                 // atomic inline box. Taking only `Inline` here dropped every icon styled that way.
@@ -1572,6 +2028,8 @@ fn collect_inline(
                     let child_href = element.attrs.get("href").map(String::as_str).or(href);
                     let decorated = element.style.display == Display::Inline
                         && has_inline_decoration(&element.style);
+                    let controls = direction_controls(&element.style);
+                    out.extend(controls.0.iter().copied().map(Token::Control));
                     if decorated {
                         out.push(Token::BoxStart(Box::new(InlineBox {
                             style: element.style.clone(),
@@ -1588,9 +2046,13 @@ fn collect_inline(
                     if decorated {
                         out.push(Token::BoxEnd);
                     }
+                    out.extend(controls.1.iter().copied().map(Token::Control));
                 }
                 Display::Block => {
-                    if out.iter().any(|token| !matches!(token, Token::Space(_))) {
+                    if out
+                        .iter()
+                        .any(|token| !matches!(token, Token::Space(_) | Token::Control(_)))
+                    {
                         out.push(Token::Break);
                     }
                     collect_inline(&element.children, &element.style, href, available, out);
@@ -1648,12 +2110,16 @@ fn push_words(text: &str, style: &Style, href: Option<&str>, out: &mut Vec<Token
 
 /// Greedy line breaking that only breaks where the source allows it: at white space, and
 /// around images. Everything between two break opportunities is one unbreakable run.
-struct LineBuilder {
+struct LineBuilder<'a> {
+    floats: &'a Floats,
+    x: f32,
     width: f32,
+    /// The height a line has before anything taller is put on it.
+    base_height: f32,
     lines: Vec<Line>,
     line: Line,
-    /// White space seen since the last item, and how wide it is.
-    pending_space: Option<f32>,
+    /// White space seen since the last item: how wide it is, and its bidirectional level.
+    pending_space: Option<(f32, Level)>,
     /// Where the unbreakable run being built starts: an index into `line.items`, the x its first
     /// item starts at, and where the line ended before the break opportunity in front of it.
     /// `run_start == 0` means the run started the line, so it cannot move down.
@@ -1662,25 +2128,75 @@ struct LineBuilder {
     run_line_end: f32,
 }
 
-impl LineBuilder {
-    fn new(width: f32) -> Self {
-        Self {
+impl<'a> LineBuilder<'a> {
+    fn new(floats: &'a Floats, x: f32, y: f32, width: f32, base_height: f32, rtl: bool) -> Self {
+        let mut builder = Self {
+            floats,
+            x,
             width,
+            base_height,
             lines: Vec::new(),
-            line: Line::default(),
+            line: Line {
+                top: y,
+                rtl,
+                ..Line::default()
+            },
             pending_space: None,
             run_start: 0,
             run_x: 0.0,
             run_line_end: 0.0,
+        };
+        builder.measure_band();
+        builder
+    }
+
+    /// Work out how much of the container the current line may use.
+    fn measure_band(&mut self) {
+        if self.floats.is_empty() {
+            self.line.left = 0.0;
+            self.line.available = self.width;
+            return;
+        }
+        let (left, right) = self
+            .floats
+            .band(self.x, self.width, self.line.top, self.base_height);
+        self.line.left = left - self.x;
+        self.line.available = right - left;
+    }
+
+    /// Move the line down past floats until `needed` px fit on it, or none are beside it.
+    fn make_room(&mut self, needed: f32) {
+        while self.line.available < self.width && self.line.available < needed {
+            let Some(next) = self.floats.next_bottom(self.line.top) else {
+                return;
+            };
+            self.line.top = next;
+            self.measure_band();
         }
     }
 
-    /// Reserve `advance` px for the next item and return the x it starts at. A pending space
-    /// is a break opportunity; otherwise the item is glued to the run before it, and a run that
-    /// overflows moves to the next line whole.
+    /// Put `item` next, taking `advance` px starting where the returned item says. A pending
+    /// space is a break opportunity; otherwise the item is glued to the run before it, and a run
+    /// that overflows moves to the next line whole.
+    fn push(&mut self, item: LineItem, advance: f32, level: Level, breakable_before: bool) {
+        let gap_level = self.pending_space.map_or(level, |(_, level)| level);
+        let start = self.place(advance, breakable_before);
+        let mut placed = Placed {
+            item,
+            start: 0.0,
+            advance,
+            level,
+            gap_level,
+            space_x: 0.0,
+        };
+        placed.shift(start);
+        self.line.items.push(placed);
+    }
+
+    /// Reserve `advance` px for the next item and return the x it starts at.
     fn place(&mut self, advance: f32, breakable_before: bool) -> f32 {
         let space = match self.pending_space.take() {
-            Some(space) if !self.line.items.is_empty() => Some(space),
+            Some((space, _)) if !self.line.items.is_empty() => Some(space),
             _ => None,
         };
         if space.is_some() || breakable_before {
@@ -1689,10 +2205,13 @@ impl LineBuilder {
             self.run_x = self.line.width + space.unwrap_or(0.0);
         }
         let x = self.line.width + space.unwrap_or(0.0);
-        if !self.line.items.is_empty() && x + advance > self.width {
+        if self.line.items.is_empty() {
+            self.make_room(advance);
+        } else if x + advance > self.line.available {
             if self.run_start == self.line.items.len() {
                 // Breaking right here: the space before this item is dropped.
                 self.end_line();
+                self.make_room(advance);
                 self.line.width = advance;
                 return 0.0;
             }
@@ -1706,10 +2225,13 @@ impl LineBuilder {
                 let carried = self.line.width - shift;
                 self.line.width = self.run_line_end;
                 self.end_line();
+                self.make_room(carried + advance);
                 self.line.items = moved;
                 self.line.width = carried + advance;
                 return carried;
             }
+            // The run started the line, so nothing is left behind if the line moves down.
+            self.make_room(x + advance);
         }
         self.line.width = x + advance;
         x
@@ -1723,7 +2245,23 @@ impl LineBuilder {
     }
 
     fn end_line(&mut self) {
-        self.lines.push(std::mem::take(&mut self.line));
+        self.line.height = self
+            .line
+            .items
+            .iter()
+            .map(|placed| match &placed.item {
+                LineItem::Word { font, .. } => line_height(font),
+                LineItem::Image { height, .. } => *height,
+                LineItem::BoxStart { .. } | LineItem::BoxEnd { .. } => 0.0,
+            })
+            .fold(self.base_height, f32::max);
+        let next = Line {
+            top: self.line.top + self.line.height,
+            rtl: self.line.rtl,
+            ..Line::default()
+        };
+        self.lines.push(std::mem::replace(&mut self.line, next));
+        self.measure_band();
         self.pending_space = None;
         self.run_start = 0;
         self.run_x = 0.0;
@@ -1731,32 +2269,326 @@ impl LineBuilder {
     }
 }
 
+/// The controls that open and close an inline element with a direction of its own, as the CSS
+/// `unicode-bidi` values map to them (CSS Writing Modes §2.4.2).
+fn direction_controls(style: &Style) -> (&'static [char], &'static [char]) {
+    match (style.bidi, style.rtl) {
+        (BidiMode::Normal, _) => (&[], &[]),
+        (BidiMode::Isolate, false) => (&['\u{2066}'], &['\u{2069}']),
+        (BidiMode::Isolate, true) => (&['\u{2067}'], &['\u{2069}']),
+        (BidiMode::Override, false) => (&['\u{2066}', '\u{202D}'], &['\u{202C}', '\u{2069}']),
+        (BidiMode::Override, true) => (&['\u{2067}', '\u{202E}'], &['\u{202C}', '\u{2069}']),
+        (BidiMode::Plaintext, _) => (&['\u{2068}'], &['\u{2069}']),
+    }
+}
+
+/// Whether `text` has anything that is not simply read from left to right.
+fn has_bidi_text(text: &str) -> bool {
+    !text.is_ascii()
+        && text.chars().any(|character| {
+            !matches!(
+                bidi_class(character),
+                BidiClass::L
+                    | BidiClass::EN
+                    | BidiClass::ES
+                    | BidiClass::ET
+                    | BidiClass::CS
+                    | BidiClass::NSM
+                    | BidiClass::BN
+                    | BidiClass::B
+                    | BidiClass::S
+                    | BidiClass::WS
+                    | BidiClass::ON
+            )
+        })
+}
+
+/// Give every token its bidirectional level, and every `<br>`-separated paragraph its direction.
+///
+/// Words are split where their direction changes, so each piece can be drawn on its own and still
+/// come out right: the platform text systems disagree about which way a piece of text runs when it
+/// is only told the text (DirectWrite assumes left to right, the others look at the first letter).
+fn resolve_levels(tokens: Vec<Token>, style: &Style) -> (Vec<(Token, Level)>, Vec<bool>) {
+    let plain = !style.rtl
+        && !tokens.iter().any(|token| match token {
+            Token::Word { text, .. } => has_bidi_text(text),
+            Token::Control(_) => true,
+            _ => false,
+        });
+    if plain {
+        let tokens = tokens
+            .into_iter()
+            .map(|token| (token, Level::ltr()))
+            .collect();
+        return (tokens, Vec::new());
+    }
+
+    let mut text = String::new();
+    let mut starts = Vec::with_capacity(tokens.len());
+    for token in &tokens {
+        starts.push(text.len());
+        match token {
+            // A separator inside a word would start a paragraph the lines know nothing about.
+            // Every one that `split_whitespace` leaves in place is a single byte, like the space.
+            Token::Word { text: word, .. } => text.extend(word.chars().map(|character| {
+                if bidi_class(character) == BidiClass::B {
+                    ' '
+                } else {
+                    character
+                }
+            })),
+            Token::Image { .. } => text.push('\u{FFFC}'),
+            Token::Space(_) => text.push(' '),
+            Token::Control(control) => text.push(*control),
+            Token::Break => text.push('\n'),
+            Token::BoxStart(_) | Token::BoxEnd => {}
+        }
+    }
+    let base = if style.rtl {
+        Level::rtl()
+    } else {
+        Level::ltr()
+    };
+    let info = BidiInfo::new(&text, (style.bidi != BidiMode::Plaintext).then_some(base));
+    let paragraphs = info
+        .paragraphs
+        .iter()
+        .map(|paragraph| paragraph.level.is_rtl())
+        .collect();
+
+    let mut out: Vec<(Token, Level)> = Vec::with_capacity(tokens.len());
+    for (token, start) in tokens.into_iter().zip(starts) {
+        match token {
+            Token::Control(_) => {}
+            Token::Word {
+                text: word,
+                font,
+                color,
+                underline,
+                strike,
+                href,
+                vertical_align,
+            } => {
+                let levels = &info.levels[start..start + word.len()];
+                for (text, level) in directional_pieces(&word, levels) {
+                    let piece = Token::Word {
+                        text,
+                        font: font.clone(),
+                        color,
+                        underline,
+                        strike,
+                        href: href.clone(),
+                        vertical_align,
+                    };
+                    out.push((piece, level));
+                }
+            }
+            token => {
+                let level = info.levels.get(start).copied().unwrap_or(base);
+                out.push((token, level));
+            }
+        }
+    }
+    // The edges of an inline box go with the content they touch.
+    let content = |(token, level): &(Token, Level)| {
+        matches!(token, Token::Word { .. } | Token::Image { .. }).then_some(*level)
+    };
+    let edges: Vec<(usize, Level)> = out
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (token, _))| {
+            let touching = match token {
+                Token::BoxStart(_) => out[index..].iter().find_map(content),
+                Token::BoxEnd => out[..index].iter().rev().find_map(content),
+                _ => return None,
+            };
+            Some((index, touching.unwrap_or(base)))
+        })
+        .collect();
+    for (index, level) in edges {
+        out[index].1 = level;
+    }
+    (out, paragraphs)
+}
+
+/// Split a word into pieces that read in one direction each. In a right-to-left piece, the
+/// punctuation at either end is cut off too, a character at a time: on its own, `!` cannot end up
+/// on the wrong side of the word, whichever way the text system thinks the text runs.
+fn directional_pieces(word: &str, levels: &[Level]) -> Vec<(String, Level)> {
+    let mut pieces: Vec<(String, Level)> = Vec::new();
+    let mut runs: Vec<(usize, usize, Level)> = Vec::new();
+    for (at, character) in word.char_indices() {
+        let end = at + character.len_utf8();
+        match runs.last_mut() {
+            Some((_, run_end, level)) if *level == levels[at] => *run_end = end,
+            _ => runs.push((at, end, levels[at])),
+        }
+    }
+    let joins = |character: char| {
+        matches!(bidi_class(character), BidiClass::NSM | BidiClass::BN)
+            || ('\u{1F3FB}'..='\u{1F3FF}').contains(&character)
+    };
+    for (start, end, level) in runs {
+        let run = &word[start..end];
+        if level.is_ltr() {
+            pieces.push((run.to_string(), level));
+            continue;
+        }
+        let strong = |(_, character): &(usize, char)| strong_direction(*character).is_some();
+        let first = run.char_indices().find(strong).map(|(at, _)| at);
+        let last = run
+            .char_indices()
+            .rev()
+            .find(strong)
+            .map(|(at, character)| at + character.len_utf8());
+        // Marks after the last letter belong to it.
+        let (first, last) = match (first, last) {
+            (Some(first), Some(last)) => {
+                let marks: usize = run[last..]
+                    .chars()
+                    .take_while(|character| joins(*character))
+                    .map(char::len_utf8)
+                    .sum();
+                (first, last + marks)
+            }
+            _ => (run.len(), run.len()),
+        };
+        let punctuation = |text: &str, pieces: &mut Vec<(String, Level)>| {
+            let mut previous = None;
+            let mut fresh = true;
+            for character in text.chars() {
+                match pieces.last_mut() {
+                    Some((piece, _))
+                        if !fresh && (joins(character) || previous == Some('\u{200D}')) =>
+                    {
+                        piece.push(character)
+                    }
+                    // Brackets are mirrored in right-to-left text. The marks around one tell the
+                    // text system that this is such text.
+                    _ if is_mirrored(character) => {
+                        pieces.push((format!("\u{200F}{character}\u{200F}"), level))
+                    }
+                    _ => pieces.push((character.to_string(), level)),
+                }
+                fresh = false;
+                previous = Some(character);
+            }
+        };
+        punctuation(&run[..first], &mut pieces);
+        if first < last {
+            pieces.push((run[first..last].to_string(), level));
+        }
+        punctuation(&run[last..], &mut pieces);
+    }
+    pieces
+}
+
+fn is_mirrored(character: char) -> bool {
+    matches!(
+        character,
+        '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '«' | '»' | '‹' | '›' | '≤' | '≥'
+    )
+}
+
+/// Put a line's items in the order they are drawn (UAX #9, L2), moving each to its place.
+/// Returns their indices from left to right; the items themselves stay in reading order, which is
+/// the order a selection copies them in.
+fn reorder(items: &mut [Placed]) -> Vec<usize> {
+    let ordered = |items: &[Placed]| (0..items.len()).collect::<Vec<_>>();
+    if items.iter().all(|placed| placed.level == Level::ltr()) {
+        for index in 0..items.len() {
+            items[index].space_x = items[index].end();
+        }
+        return ordered(items);
+    }
+    // White space is ordered like any other character, so it is a segment of its own.
+    enum Segment {
+        Gap { before: usize, width: f32 },
+        Item(usize),
+    }
+    let mut segments = Vec::new();
+    let mut levels = Vec::new();
+    let mut end = 0.0;
+    for (index, placed) in items.iter().enumerate() {
+        let width = placed.start - end;
+        if index > 0 && width > 0.0 {
+            segments.push(Segment::Gap {
+                before: index,
+                width,
+            });
+            levels.push(placed.gap_level);
+        }
+        segments.push(Segment::Item(index));
+        levels.push(placed.level);
+        end = placed.end();
+    }
+    let mut visual = Vec::with_capacity(items.len());
+    let mut x = 0.0;
+    let mut spaces = vec![None; items.len()];
+    for position in BidiInfo::reorder_visual(&levels) {
+        match segments[position] {
+            Segment::Gap { before, width } => {
+                spaces[before - 1] = Some(x);
+                x += width;
+            }
+            Segment::Item(index) => {
+                let dx = x - items[index].start;
+                items[index].shift(dx);
+                x += items[index].advance;
+                visual.push(index);
+            }
+        }
+    }
+    for (placed, space) in items.iter_mut().zip(spaces) {
+        placed.space_x = space.unwrap_or(if placed.level.is_rtl() {
+            placed.start
+        } else {
+            placed.end()
+        });
+    }
+    visual
+}
+
 /// Lay out the pending inline tokens as one paragraph; returns its height.
+#[allow(clippy::too_many_arguments)]
 fn flush(
     tokens: &mut Vec<Token>,
     x: f32,
     y: f32,
     width: f32,
     style: &Style,
+    floats: &Floats,
     out: &mut Vec<Fragment>,
     measure: &dyn TextMeasure,
 ) -> f32 {
     if tokens.is_empty() {
         return 0.0;
     }
-    let tokens = std::mem::take(tokens);
+    let (tokens, paragraphs) = resolve_levels(std::mem::take(tokens), style);
+    let direction = |paragraph: usize| paragraphs.get(paragraph).copied().unwrap_or(style.rtl);
+    let mut paragraph = 0;
     let mut boxes: Vec<InlineBox> = Vec::new();
     let mut open: Vec<usize> = Vec::new();
-    let mut builder = LineBuilder::new(width);
-    for token in tokens {
+    let base_height = line_height(&font_of(style));
+    let mut builder = LineBuilder::new(floats, x, y, width, base_height, direction(0));
+    for (token, level) in tokens {
         match token {
-            Token::Break => builder.end_line(),
+            Token::Control(_) => {}
+            Token::Break => {
+                builder.end_line();
+                paragraph += 1;
+                builder.line.rtl = direction(paragraph);
+            }
             Token::Space(font) => {
-                if let Some(LineItem::Word { space_after, .. }) = builder.line.items.last_mut() {
+                if let Some(Placed {
+                    item: LineItem::Word { space_after, .. },
+                    ..
+                }) = builder.line.items.last_mut()
+                {
                     *space_after = true;
                 }
                 if builder.pending_space.is_none() {
-                    builder.pending_space = Some(measure.width(" ", &font));
+                    builder.pending_space = Some((measure.width(" ", &font), level));
                 }
             }
             Token::Word {
@@ -1769,9 +2601,8 @@ fn flush(
                 vertical_align,
             } => {
                 let word_width = measure.width(&text, &font);
-                let item_x = builder.place(word_width, false);
-                builder.line.items.push(LineItem::Word {
-                    x: item_x,
+                let item = LineItem::Word {
+                    x: 0.0,
                     width: word_width,
                     space_after: false,
                     text,
@@ -1781,7 +2612,8 @@ fn flush(
                     strike,
                     href,
                     vertical_align,
-                });
+                };
+                builder.push(item, word_width, level, false);
             }
             Token::Image {
                 src,
@@ -1795,15 +2627,15 @@ fn flush(
                     image_width = width;
                     image_height *= scale;
                 }
-                let item_x = builder.place(image_width, true);
-                builder.line.items.push(LineItem::Image {
-                    x: item_x,
+                let item = LineItem::Image {
+                    x: 0.0,
                     src,
                     width: image_width,
                     height: image_height,
                     vertical_align,
                     href,
-                });
+                };
+                builder.push(item, image_width, level, true);
                 builder.break_after();
             }
             Token::BoxStart(inline) => {
@@ -1811,20 +2643,14 @@ fn flush(
                 let id = boxes.len();
                 boxes.push(*inline);
                 open.push(id);
-                let item_x = builder.place(margin + inset, false);
-                builder.line.items.push(LineItem::BoxStart {
-                    x: item_x + margin,
-                    id,
-                });
+                let x = if level.is_rtl() { 0.0 } else { margin };
+                builder.push(LineItem::BoxStart { x, id }, margin + inset, level, false);
             }
             Token::BoxEnd => {
                 let Some(id) = open.pop() else { continue };
-                let (inset, margin) = boxes[id].trailing();
-                let item_x = builder.place(inset + margin, false);
-                builder.line.items.push(LineItem::BoxEnd {
-                    x: item_x + inset,
-                    id,
-                });
+                let (margin, inset) = boxes[id].trailing();
+                let x = if level.is_rtl() { margin } else { inset };
+                builder.push(LineItem::BoxEnd { x, id }, inset + margin, level, false);
             }
         }
     }
@@ -1833,37 +2659,34 @@ fn flush(
         builder.end_line();
     }
 
-    let base_height = line_height(&font_of(style));
-    let mut cursor = y;
+    let mut bottom = y;
     let mut carried: Vec<usize> = Vec::new();
-    for line in builder.lines {
-        let height = line
-            .items
-            .iter()
-            .map(|item| match item {
-                LineItem::Word { font, .. } => line_height(font),
-                LineItem::Image { height, .. } => *height,
-                LineItem::BoxStart { .. } | LineItem::BoxEnd { .. } => 0.0,
-            })
-            .fold(base_height, f32::max);
-        let offset = match style.align {
-            Align::Left => 0.0,
-            Align::Center => ((width - line.width) / 2.0).max(0.0),
-            Align::Right => (width - line.width).max(0.0),
-        };
+    for mut line in builder.lines {
+        let height = line.height;
+        let top = line.top;
+        bottom = top + height;
+        let spare = (line.available - line.width).max(0.0);
+        let offset = line.left
+            + match style.align.physical(line.rtl) {
+                Align::Center => spare / 2.0,
+                Align::Right => spare,
+                _ => 0.0,
+            };
+        let visual = reorder(&mut line.items);
+        let items = &line.items;
 
         // Inline box decoration first, so text paints over it. A box broken across lines draws
         // one piece per line, open on the side where it continues.
-        let mut starts: Vec<(usize, f32, bool)> =
-            carried.iter().map(|id| (*id, 0.0, true)).collect();
-        let mut pieces: Vec<(usize, f32, f32, bool, bool)> = Vec::new();
-        for item in &line.items {
-            match item {
-                LineItem::BoxStart { x, id } => starts.push((*id, *x, false)),
-                LineItem::BoxEnd { x, id } => {
-                    if let Some(position) = starts.iter().position(|start| start.0 == *id) {
+        let mut starts: Vec<(usize, usize, bool)> =
+            carried.iter().map(|id| (*id, 0, true)).collect();
+        let mut pieces: Vec<(usize, usize, usize, bool, bool)> = Vec::new();
+        for (index, placed) in items.iter().enumerate() {
+            match placed.item {
+                LineItem::BoxStart { id, .. } => starts.push((id, index, false)),
+                LineItem::BoxEnd { id, .. } => {
+                    if let Some(position) = starts.iter().position(|start| start.0 == id) {
                         let (id, start, continued) = starts.remove(position);
-                        pieces.push((id, start, *x, continued, false));
+                        pieces.push((id, start, index + 1, continued, false));
                     }
                 }
                 _ => {}
@@ -1871,27 +2694,59 @@ fn flush(
         }
         carried.clear();
         for (id, start, continued) in starts {
-            pieces.push((id, start, line.width, continued, true));
+            pieces.push((id, start, items.len(), continued, true));
             carried.push(id);
         }
-        for (id, start, end, continued, continues) in pieces {
+        for (id, first, last, continued, continues) in pieces {
             let inline = &boxes[id];
+            // Everything between the edges, wherever ordering put it; the edges' own margins
+            // stay outside.
+            let (start, end) = items[first..last]
+                .iter()
+                .map(|placed| match placed.item {
+                    LineItem::BoxStart { x, id: edge } if edge == id => {
+                        if placed.level.is_rtl() {
+                            (x, x + inline.leading().1)
+                        } else {
+                            (x, placed.end())
+                        }
+                    }
+                    LineItem::BoxEnd { x, id: edge } if edge == id => {
+                        if placed.level.is_rtl() {
+                            (x, placed.end())
+                        } else {
+                            (placed.start, x)
+                        }
+                    }
+                    _ => (placed.start, placed.end()),
+                })
+                .fold((f32::MAX, f32::MIN), |(low, high), (start, end)| {
+                    (low.min(start), high.max(end))
+                });
+            if start > end {
+                continue;
+            }
             let mut decoration = inline.style.clone();
-            if continued {
+            let (open_left, open_right) = if inline.style.rtl {
+                (continues, continued)
+            } else {
+                (continued, continues)
+            };
+            if open_left {
                 decoration.border_left = Some(0.0);
             }
-            if continues {
+            if open_right {
                 decoration.border_right = Some(0.0);
             }
             let [border_top, _, border_bottom, _] = border_widths(&decoration);
             let box_line = line_height(&inline.font);
             let content = inline.font.size * normal_line_factor(inline.font.family.as_deref());
-            let middle = cursor + vertical_offset(VerticalAlign::Baseline, height, box_line)
-                + box_line / 2.0;
-            let top = middle - content / 2.0 - decoration.padding_top - border_top;
+            let middle =
+                top + vertical_offset(VerticalAlign::Baseline, height, box_line) + box_line / 2.0;
+            let box_top = middle - content / 2.0 - decoration.padding_top - border_top;
             let rect = Rect {
                 x: x + offset + start,
-                y: top,
+                y: box_top,
                 w: (end - start).max(0.0),
                 h: content
                     + decoration.padding_top
@@ -1909,9 +2764,8 @@ fn flush(
             emit_border(out, rect, &decoration);
         }
 
-        let items = &line.items;
-        for (index, item) in items.iter().enumerate() {
-            match item {
+        for (index, placed) in items.iter().enumerate() {
+            match &placed.item {
                 LineItem::Word {
                     x: item_x,
                     width: word_width,
@@ -1925,30 +2779,44 @@ fn flush(
                     vertical_align,
                 } => {
                     let word_line = line_height(font);
-                    let word_y = cursor + vertical_offset(*vertical_align, height, word_line);
-                    out.push(Fragment::Word {
-                        x: x + offset + item_x,
+                    let word_y = top + vertical_offset(*vertical_align, height, word_line);
+                    // A space painted with a right-to-left word would land on either side of it,
+                    // depending on the platform, so it is painted by itself where it belongs.
+                    let own_space = *space_after && placed.level.is_rtl();
+                    let word = |x: f32, text: String, space_after: bool| Fragment::Word {
+                        x,
                         y: word_y,
-                        text: text.clone(),
+                        text,
                         font: font.clone(),
                         color: *color,
                         underline: *underline,
                         strike: *strike,
                         href: href.clone(),
-                        space_after: *space_after,
-                    });
+                        space_after,
+                    };
+                    out.push(word(
+                        x + offset + item_x,
+                        text.clone(),
+                        *space_after && !own_space,
+                    ));
+                    if own_space {
+                        out.push(word(x + offset + placed.space_x, " ".to_string(), false));
+                    }
                     if *underline {
                         // Continue across the space to the next word when it is underlined in
                         // the same colour: one rule under a whole link, none after its end.
-                        let next = items[index + 1..].iter().find_map(|next| match next {
-                            LineItem::Word {
-                                x,
-                                underline: true,
-                                color: next_color,
-                                ..
-                            } if next_color == color => Some(Some(*x)),
-                            LineItem::BoxStart { .. } | LineItem::BoxEnd { .. } => None,
-                            _ => Some(None),
+                        let position = visual.iter().position(|at| *at == index).unwrap_or(index);
+                        let next = visual[position + 1..].iter().find_map(|next| {
+                            match &items[*next].item {
+                                LineItem::Word {
+                                    x,
+                                    underline: true,
+                                    color: next_color,
+                                    ..
+                                } if next_color == color => Some(Some(*x)),
+                                LineItem::BoxStart { .. } | LineItem::BoxEnd { .. } => None,
+                                _ => Some(None),
+                            }
                         });
                         let end = next.flatten().unwrap_or(item_x + word_width);
                         let thickness = (font.size / 16.0).clamp(1.0, 2.0);
@@ -1976,7 +2844,7 @@ fn flush(
                     background: false,
                     rect: Rect {
                         x: x + offset + item_x,
-                        y: cursor + vertical_offset(*vertical_align, height, *image_height),
+                        y: top + vertical_offset(*vertical_align, height, *image_height),
                         w: *width,
                         h: *image_height,
                     },
@@ -1985,9 +2853,8 @@ fn flush(
                 LineItem::BoxStart { .. } | LineItem::BoxEnd { .. } => {}
             }
         }
-        cursor += height;
     }
-    cursor - y
+    bottom - y
 }
 
 fn vertical_offset(align: VerticalAlign, line_height: f32, item_height: f32) -> f32 {
@@ -2069,7 +2936,11 @@ mod tests {
         assert_eq!(dot, us + 20.0);
         let (contact, _) = word_x(&layout, "contact");
         let (please, _) = word_x(&layout, "please");
-        assert_eq!(contact, please + 60.0 + 10.0, "source spaces still separate words");
+        assert_eq!(
+            contact,
+            please + 60.0 + 10.0,
+            "source spaces still separate words"
+        );
     }
 
     #[test]
@@ -2222,7 +3093,11 @@ mod tests {
             .find(|(_, color)| *color == [0xc3, 0xc3, 0xc3, 0xff])
             .expect("the separator line");
         assert_eq!((border.0.x, border.0.w), (27.0, 1.0));
-        assert!(border.0.h > 16.0, "padding makes it taller than the text: {}", border.0.h);
+        assert!(
+            border.0.h > 16.0,
+            "padding makes it taller than the text: {}",
+            border.0.h
+        );
     }
 
     // Regression (GitHub): a `<td style="display: block">` is still laid out in its row, inside
@@ -2243,7 +3118,11 @@ mod tests {
     #[test]
     fn cells_without_a_row_get_an_anonymous_one() {
         let left = styled("div", "display: table-cell; width: 50%", vec![text("left")]);
-        let right = styled("div", "display: table-cell; width: 50%", vec![text("right")]);
+        let right = styled(
+            "div",
+            "display: table-cell; width: 50%",
+            vec![text("right")],
+        );
         let table = styled(
             "div",
             "display: table; width: 100%; background-color: #eeeeee",
@@ -2923,5 +3802,231 @@ mod tests {
         let out = layout(&nodes, 600.0, &Fake);
         assert_eq!(x_of(&out, "left").1, x_of(&out, "right").1);
         assert!(x_of(&out, "right").0 >= 500.0, "{:?}", x_of(&out, "right"));
+    }
+
+    fn float_image(css: &str) -> Node {
+        Node::Element(styled("img", css, vec![]))
+    }
+
+    #[test]
+    fn text_wraps_beside_a_floated_image_and_then_under_it() {
+        let nodes = [
+            float_image("float:left;width:100px;height:40px;margin:0 10px 0 0"),
+            Node::Element(styled(
+                "p",
+                "font-size:10px;line-height:20px",
+                vec![text("aaaaa bbbbb ccccc ddddd")],
+            )),
+        ];
+        // 110px of float leaves room for one 50px word a line until the image ends at 40px.
+        let out = layout(&nodes, 170.0, &Fake);
+        assert_eq!(word_x(&out, "aaaaa"), (110.0, 0.0));
+        assert_eq!(word_x(&out, "bbbbb"), (110.0, 20.0));
+        assert_eq!(word_x(&out, "ccccc"), (0.0, 40.0));
+        assert_eq!(word_x(&out, "ddddd"), (60.0, 40.0));
+    }
+
+    #[test]
+    fn a_word_too_wide_for_the_gap_goes_below_the_float() {
+        let nodes = [
+            float_image("float:right;width:100px;height:40px"),
+            text("abcdefgh"),
+        ];
+        assert_eq!(
+            word_x(&layout(&nodes, 150.0, &Fake), "abcdefgh"),
+            (0.0, 40.0)
+        );
+        assert_eq!(
+            word_x(&layout(&nodes, 200.0, &Fake), "abcdefgh"),
+            (0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn floated_columns_sit_side_by_side_and_wrap_when_they_do_not_fit() {
+        let column =
+            |name: &str| Node::Element(styled("div", "float:left;width:100px", vec![text(name)]));
+        let nodes = [column("one"), column("two"), column("three")];
+        let out = layout(&nodes, 250.0, &Fake);
+        assert_eq!(word_x(&out, "one"), (0.0, 0.0));
+        assert_eq!(word_x(&out, "two"), (100.0, 0.0));
+        let (x, y) = word_x(&out, "three");
+        assert_eq!(x, 0.0);
+        assert!(y > 0.0);
+        assert!(out.height > y, "the page covers its last float");
+    }
+
+    #[test]
+    fn clear_and_overflow_end_a_row_of_floats() {
+        let tall = || float_image("float:left;width:50px;height:60px");
+        let cleared = [
+            tall(),
+            Node::Element(styled("div", "clear:both", vec![text("below")])),
+        ];
+        assert_eq!(
+            word_x(&layout(&cleared, 300.0, &Fake), "below"),
+            (0.0, 60.0)
+        );
+
+        // Without `overflow`, the wrapper does not grow around its float, as in a browser.
+        let wrapped = |css: &str| {
+            [
+                Node::Element(styled("div", css, vec![tall()])),
+                text("after"),
+            ]
+        };
+        assert_eq!(
+            word_x(&layout(&wrapped("overflow:hidden"), 300.0, &Fake), "after"),
+            (0.0, 60.0)
+        );
+        assert_eq!(
+            word_x(&layout(&wrapped(""), 300.0, &Fake), "after"),
+            (50.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn a_floated_image_inside_a_link_keeps_the_link_and_the_text_around_it() {
+        let mut link = element(
+            "a",
+            vec![
+                float_image("float:left;width:60px;height:30px"),
+                text("read"),
+            ],
+        );
+        link.attrs
+            .insert("href".into(), "https://example.com/".into());
+        let out = layout(&[Node::Element(link)], 300.0, &Fake);
+        assert_eq!(word_x(&out, "read"), (60.0, 0.0));
+        let images: Vec<_> = out
+            .fragments
+            .iter()
+            .filter_map(|fragment| match fragment {
+                Fragment::Image { rect, href, .. } => Some((rect.w, href.as_deref())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(images, [(60.0, Some("https://example.com/"))]);
+    }
+
+    #[test]
+    fn a_table_goes_beside_a_float_or_below_it() {
+        let nodes = [
+            float_image("float:left;width:100px;height:50px"),
+            one_cell_table("table", 150.0, None),
+        ];
+        assert_eq!(x_of(&layout(&nodes, 300.0, &Fake), "table"), (100.0, 0.0));
+        assert_eq!(x_of(&layout(&nodes, 200.0, &Fake), "table"), (0.0, 50.0));
+    }
+
+    fn rtl(tag: &str, children: Vec<Node>) -> Node {
+        fn direct(element: &mut Element) {
+            element.style.rtl = true;
+            for child in &mut element.children {
+                if let Node::Element(child) = child {
+                    direct(child);
+                }
+            }
+        }
+        let mut element = element(tag, children);
+        direct(&mut element);
+        Node::Element(element)
+    }
+
+    /// Words from left to right, as they are drawn.
+    fn drawn(layout: &Layout) -> Vec<String> {
+        let mut words: Vec<_> = layout
+            .words()
+            .filter(|(word, ..)| *word != " ")
+            .map(|(word, x, ..)| (x, word.replace('\u{200F}', "")))
+            .collect();
+        words.sort_by(|a, b| a.0.total_cmp(&b.0));
+        words.into_iter().map(|(_, word)| word).collect()
+    }
+
+    #[test]
+    fn right_to_left_lines_start_at_the_right_and_read_leftwards() {
+        let out = layout(&[rtl("p", vec![text("אב גד הו")])], 200.0, &Fake);
+        assert_eq!(drawn(&out), ["הו", "גד", "אב"]);
+        assert_eq!(word_x(&out, "אב").0, 180.0, "flush with the right edge");
+        // Reading order is kept for copying.
+        let copied: String = out.words().map(|(word, ..)| word).collect();
+        assert_eq!(copied, "אב גד הו");
+    }
+
+    #[test]
+    fn numbers_and_latin_words_keep_their_own_order_in_hebrew() {
+        let out = layout(
+            &[rtl("p", vec![text("אב Visual Studio 12 גד")])],
+            400.0,
+            &Fake,
+        );
+        assert_eq!(drawn(&out), ["גד", "Visual", "Studio", "12", "אב"]);
+        // The same words in an English paragraph.
+        let out = layout(&[text("see אב גד now")], 400.0, &Fake);
+        assert_eq!(drawn(&out), ["see", "גד", "אב", "now"]);
+        assert_eq!(word_x(&out, "see").0, 0.0);
+    }
+
+    #[test]
+    fn punctuation_goes_to_the_end_of_a_right_to_left_word() {
+        let out = layout(&[rtl("p", vec![text("(אב)!")])], 200.0, &Fake);
+        assert_eq!(drawn(&out), ["!", ")", "אב", "("]);
+        // A Latin word's full stop follows the sentence it ends.
+        let out = layout(&[rtl("p", vec![text("Hello.")])], 200.0, &Fake);
+        assert_eq!(drawn(&out), [".", "Hello"]);
+    }
+
+    #[test]
+    fn a_wrapped_right_to_left_line_orders_each_line_by_itself() {
+        let out = layout(&[rtl("p", vec![text("אאאא בבבב גגגג")])], 100.0, &Fake);
+        let (first, second) = (word_x(&out, "אאאא"), word_x(&out, "בבבב"));
+        assert_eq!((first.0, second.0), (60.0, 10.0));
+        assert_eq!(first.1, second.1);
+        let third = word_x(&out, "גגגג");
+        assert_eq!(third.0, 60.0);
+        assert!(third.1 > first.1);
+    }
+
+    #[test]
+    fn plain_text_lines_each_take_their_own_direction() {
+        let block = styled(
+            "div",
+            "unicode-bidi:plaintext",
+            vec![
+                text("Hello"),
+                Node::Element(element("br", vec![])),
+                text("שלום"),
+            ],
+        );
+        let out = layout(&[Node::Element(block)], 200.0, &Fake);
+        assert_eq!(word_x(&out, "Hello").0, 0.0);
+        assert_eq!(word_x(&out, "שלום").0, 160.0);
+    }
+
+    #[test]
+    fn right_to_left_tables_and_lists_are_mirrored() {
+        let cell = |name: &str| Node::Element(element("td", vec![text(name)]));
+        let row = Node::Element(element("tr", vec![cell("one"), cell("two")]));
+        let out = layout(&[rtl("table", vec![row])], 200.0, &Fake);
+        assert!(word_x(&out, "one").0 > word_x(&out, "two").0);
+
+        let mut item = element("li", vec![text("אב")]);
+        item.style.list_style = ListStyle::Disc;
+        let out = layout(&[rtl("ul", vec![Node::Element(item)])], 200.0, &Fake);
+        assert_eq!(word_x(&out, "•").0, 190.0);
+        assert_eq!(word_x(&out, "אב").0, 158.0);
+    }
+
+    #[test]
+    fn a_highlight_covers_reordered_words() {
+        let mark = styled("span", "background-color:#ffff00", vec![text("אב גד")]);
+        let out = layout(
+            &[text("see "), Node::Element(mark), text(" now")],
+            400.0,
+            &Fake,
+        );
+        let (rect, _) = rects(&out)[0];
+        assert_eq!((rect.x, rect.w), (40.0, 50.0));
     }
 }

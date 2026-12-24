@@ -317,7 +317,7 @@ impl Render for Reader {
                 && self
                     .laid_out
                     .as_ref()
-                    .is_none_or(|view| (view.width() - width).abs() > 1.)
+                    .is_none_or(|view| (view.width() - width).abs() > 1. || view.theme_changed(cx))
             {
                 self.laid_out =
                     html_view::layout_document(doc, width, window, &message.images, None, true, cx)

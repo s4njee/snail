@@ -41,16 +41,9 @@ pub fn render(raw: &[u8], window: &mut Window, cx: &mut App) -> Result<Vec<u8>> 
     let parsed = mime::parse_raw_with_preference(raw, preference)?;
     let doc = printable(&parsed);
     let display_images = crate::html_view::Images::from_message(raw);
-    let view = crate::html_view::layout_document(
-        &doc,
-        BODY_WIDTH,
-        window,
-        &display_images,
-        None,
-        false,
-        cx,
-    )
-    .map_err(|_| anyhow::anyhow!("The message is too complex to print."))?;
+    let view =
+        crate::html_view::layout_for_paper(&doc, BODY_WIDTH, window, &display_images, false, cx)
+            .map_err(|_| anyhow::anyhow!("The message is too complex to print."))?;
     let image_data = mime::inline_images(raw)
         .into_iter()
         .filter_map(|raw| {
@@ -164,10 +157,15 @@ impl FontCache {
     }
 
     fn font(&mut self, spec: &FontSpec, text: &str) -> Font {
-        let family = spec.family.as_deref().unwrap_or(tr("Arial"));
-        let alternate = text.chars().any(|c| (c as u32) >= 0x2e80);
+        let family = spec.family.as_deref().unwrap_or("Arial");
+        let right_to_left = snail_ui::html::first_strong_is_rtl(text) == Some(true);
+        let alternate = right_to_left || text.chars().any(|c| (c as u32) >= 0x2e80);
         let key = (
-            if alternate {
+            if right_to_left {
+                // Hebrew and Arabic are rarely in one font.
+                let arabic = text.chars().any(|c| matches!(c as u32, 0x0600..=0x08ff));
+                format!("{family}:{}", if arabic { "arabic" } else { "hebrew" })
+            } else if alternate {
                 format!("{family}:wide")
             } else {
                 family.into()
@@ -179,7 +177,18 @@ impl FontCache {
         self.map
             .entry(key)
             .or_insert_with(|| {
-                let names = if alternate {
+                let names = if right_to_left {
+                    vec![
+                        family,
+                        "Arial",
+                        "Arial Hebrew",
+                        "Geeza Pro",
+                        "Segoe UI",
+                        "Noto Sans Hebrew",
+                        "Noto Sans Arabic",
+                        "DejaVu Sans",
+                    ]
+                } else if alternate {
                     vec![
                         "Noto Sans CJK SC",
                         "PingFang SC",
@@ -296,6 +305,34 @@ fn from_fragments(
     doc.finish().map_err(|error| anyhow::anyhow!("{error:?}"))
 }
 
+/// Layout marks a bracket in right-to-left text with direction marks, for a text system to mirror
+/// it. Fonts for Hebrew often have no brackets, so print the mirror image itself, in the
+/// message's own font.
+fn drawn_bracket(text: &str) -> Option<char> {
+    let mut marked = text
+        .strip_prefix('\u{200F}')?
+        .strip_suffix('\u{200F}')?
+        .chars();
+    let mirrored = match marked.next()? {
+        '(' => ')',
+        ')' => '(',
+        '[' => ']',
+        ']' => '[',
+        '{' => '}',
+        '}' => '{',
+        '<' => '>',
+        '>' => '<',
+        '«' => '»',
+        '»' => '«',
+        '‹' => '›',
+        '›' => '‹',
+        '≤' => '≥',
+        '≥' => '≤',
+        _ => return None,
+    };
+    marked.next().is_none().then_some(mirrored)
+}
+
 fn draw_fragment(
     fragment: &Fragment,
     surface: &mut Surface<'_>,
@@ -342,7 +379,7 @@ fn draw_fragment(
             let text = if *space_after {
                 format!("{text} ")
             } else {
-                text.clone()
+                drawn_bracket(text).map_or_else(|| text.clone(), String::from)
             };
             surface.set_fill(Some(fill(*color)));
             surface.draw_text(
@@ -508,6 +545,9 @@ mod tests {
                 radius: 0.,
             },
             word("First page contains the message body.", 104.),
+            word("שלום", 140.),
+            word("\u{200F}(\u{200F}", 170.),
+            word("مرحبا", 200.),
             word("Second page retains the final paragraph.", 740.),
         ];
         let pdf = from_fragments(&fragments, 790., &Default::default()).unwrap();

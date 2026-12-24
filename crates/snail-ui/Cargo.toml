@@ -16,3 +16,6 @@ serde_json = { workspace = true }
 chrono = { version = "0.4", default-features = false, features = ["std", "unstable-locales"] }
 anyhow = { workspace = true }
 chrono-tz = "0.10"
+# The Unicode bidirectional algorithm, for right-to-left mail (backlogv2 S4.7). Pure tables and
+# integers, and already in the tree through GPUI's text system.
+unicode-bidi = "0.3"
