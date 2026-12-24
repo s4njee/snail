@@ -25,6 +25,7 @@ mod account_form;
 mod archive_cli;
 mod calendar_model;
 mod calendar_view;
+mod certificate;
 mod commands;
 mod compose;
 mod compression_view;

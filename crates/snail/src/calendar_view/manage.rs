@@ -12,6 +12,7 @@ use chrono::Utc;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use snail_services::pinned_tls::{TrustedCertificate, UntrustedCertificate};
 
 use snail_ui::text::TextRole;
 
@@ -81,6 +82,8 @@ pub(super) enum ManageSheet {
         server: Entity<InputState>,
         username: Entity<InputState>,
         password: Entity<InputState>,
+        /// Presented by the server and waiting for the user to look at it.
+        untrusted: Option<UntrustedCertificate>,
         busy: bool,
         error: Option<String>,
     },
@@ -345,6 +348,7 @@ impl CalendarWorkspace {
             server,
             username,
             password,
+            untrusted: None,
             busy: false,
             error: None,
         });
@@ -356,6 +360,7 @@ impl CalendarWorkspace {
         server: String,
         username: String,
         password: String,
+        trust: Option<TrustedCertificate>,
         cx: &mut Context<Self>,
     ) {
         let Some(hub) = self.sync.clone() else {
@@ -365,7 +370,7 @@ impl CalendarWorkspace {
             return;
         };
         let task = hub.update(cx, |hub, cx| {
-            hub.connect_caldav(server, username, password, cx)
+            hub.connect_caldav(server, username, password, trust, cx)
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -378,11 +383,22 @@ impl CalendarWorkspace {
                         ));
                         this.close_sheet(cx);
                     }
-                    Err(message) => {
-                        if let Some(sheet) = &mut this.sheet {
-                            sheet.set_error(message);
+                    Err(error) => match (
+                        &mut this.sheet,
+                        error.downcast_ref::<UntrustedCertificate>(),
+                    ) {
+                        (
+                            Some(ManageSheet::ConnectCalDav {
+                                untrusted, busy, ..
+                            }),
+                            Some(found),
+                        ) => {
+                            *untrusted = Some(found.clone());
+                            *busy = false;
                         }
-                    }
+                        (Some(sheet), _) => sheet.set_error(format!("{error:#}")),
+                        (None, _) => {}
+                    },
                 }
                 this.request_load(cx);
                 cx.notify();
@@ -610,6 +626,11 @@ impl CalendarWorkspace {
     }
 
     pub(super) fn submit_sheet(&mut self, cx: &mut Context<Self>) {
+        self.submit_sheet_trusting(None, cx);
+    }
+
+    /// `trust` is the server certificate the user just accepted.
+    fn submit_sheet_trusting(&mut self, trust: Option<TrustedCertificate>, cx: &mut Context<Self>) {
         let Some(sheet) = &mut self.sheet else { return };
         match sheet {
             ManageSheet::NewCalendar {
@@ -652,6 +673,7 @@ impl CalendarWorkspace {
                 server,
                 username,
                 password,
+                untrusted,
                 busy,
                 error,
             } => {
@@ -668,7 +690,8 @@ impl CalendarWorkspace {
                 }
                 *busy = true;
                 *error = None;
-                self.connect_caldav(server, username, password, cx);
+                *untrusted = None;
+                self.connect_caldav(server, username, password, trust, cx);
             }
             ManageSheet::Edit {
                 calendar,
@@ -1049,6 +1072,7 @@ impl CalendarWorkspace {
                     server,
                     username,
                     password,
+                    untrusted,
                     busy,
                     error,
                 } => (
@@ -1067,6 +1091,16 @@ impl CalendarWorkspace {
                             TextRole::SettingsRowHelper,
                             cx,
                         ))
+                        .when_some(untrusted.as_ref(), |this, untrusted| {
+                            let accepted = untrusted.certificate.clone();
+                            this.child(crate::certificate::question(
+                                untrusted,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.submit_sheet_trusting(Some(accepted.clone()), cx)
+                                }),
+                                cx,
+                            ))
+                        })
                         .into_any_element(),
                     if *busy { "Connecting…" } else { "Connect" },
                     *busy,

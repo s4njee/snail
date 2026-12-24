@@ -101,12 +101,23 @@ impl CalDavClient {
     }
 
     pub fn with_root(username: &str, app_password: &str, root: &str) -> Result<Self> {
+        Self::with_http(username, app_password, root, Client::builder())
+    }
+
+    /// Like [`Self::with_root`] with the caller's TLS settings, for a server whose certificate
+    /// the user trusted.
+    pub fn with_http(
+        username: &str,
+        app_password: &str,
+        root: &str,
+        http: reqwest::blocking::ClientBuilder,
+    ) -> Result<Self> {
         let root = Url::parse(root)?;
         if root.scheme() != "https" {
             bail!("CalDAV requires HTTPS");
         }
         Ok(Self {
-            http: Client::builder()
+            http: http
                 // Follow redirects ourselves so a cross-host iCloud shard redirect keeps Basic
                 // auth and the original PROPFIND/REPORT method. Reqwest correctly strips
                 // Authorization on automatic cross-origin redirects.

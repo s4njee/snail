@@ -915,8 +915,9 @@ impl SyncHub {
         server: String,
         username: String,
         password: String,
+        trust: Option<snail_services::pinned_tls::TrustedCertificate>,
         cx: &mut Context<Self>,
-    ) -> Task<Result<usize, String>> {
+    ) -> Task<anyhow::Result<usize>> {
         let accounts = self.accounts.clone();
         let connect = cx.background_executor().spawn_guarded(async move {
             snail_services::caldav_account::connect(
@@ -924,6 +925,7 @@ impl SyncHub {
                 &server,
                 &username,
                 &password,
+                trust,
                 current_epoch(),
             )
         });
@@ -938,9 +940,9 @@ impl SyncHub {
                     cx.notify();
                     Ok(connected.calendars)
                 }
-                Err(error) => Err(format!("{error:#}")),
+                Err(error) => Err(error),
             })
-            .unwrap_or_else(|_| Err("Snail is shutting down".into()))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("Snail is shutting down")))
         })
     }
 
@@ -992,7 +994,7 @@ impl SyncHub {
         onboarding: bool,
         cancel: Arc<AtomicBool>,
         cx: &mut Context<Self>,
-    ) -> Task<Result<snail_services::imap_account::Connected, String>> {
+    ) -> Task<anyhow::Result<snail_services::imap_account::Connected>> {
         let accounts = self.accounts.clone();
         let connect = cx.background_executor().spawn_guarded(async move {
             snail_services::imap_account::connect(
@@ -1008,7 +1010,7 @@ impl SyncHub {
         cx.spawn(async move |this, cx| {
             let result = connect.await;
             this.update(cx, |hub, cx| {
-                let connected = result.map_err(|error| format!("{error:#}"))?;
+                let connected = result?;
                 if connected.existing {
                     hub.replace_connection(connected.id, cx);
                 } else {
@@ -1018,7 +1020,7 @@ impl SyncHub {
                 }
                 Ok(connected)
             })
-            .unwrap_or_else(|_| Err("Snail is shutting down".into()))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("Snail is shutting down")))
         })
     }
 
@@ -2086,7 +2088,7 @@ fn classify_failure(error: &anyhow::Error) -> FailureClass {
     if let Some(smtp) = error.downcast_ref::<snail_services::smtp::SmtpError>() {
         use snail_services::smtp::SmtpErrorKind;
         return match smtp.kind {
-            SmtpErrorKind::Temporary => FailureClass::Retryable,
+            SmtpErrorKind::Temporary | SmtpErrorKind::Tls => FailureClass::Retryable,
             SmtpErrorKind::Auth => FailureClass::Terminal,
             SmtpErrorKind::Quota | SmtpErrorKind::Rejected => FailureClass::Retryable,
         };

@@ -164,10 +164,12 @@ benchmarks were left opt-in. See [test commands](BUILDING.md#tests) for prerequi
       Fastmail, Yahoo, Proton Bridge, and three self-hosted stacks (Dovecot is covered; add
       Cyrus and one all-in-one server such as Stalwart or Mailcow). Keep the results in a
       checked-in table and rerun it before each release.
-- [ ] **S2.5 — Private certificates (P1).** When a server presents a certificate the system does
+- [x] **S2.5 — Private certificates (P1).** When a server presents a certificate the system does
       not trust, show its fingerprint and let the user trust exactly that certificate for that
       account. Generalise what `bridge_tls.rs` does for Proton Bridge. Never offer "ignore
       certificate errors".
+      *(Done for mail (IMAP, SMTP) and CalDAV accounts; hosted presets never get the offer. Feed
+      services still need a certificate the system trusts.)*
 
 ## S3 — Do not lose mail · **P0**
 

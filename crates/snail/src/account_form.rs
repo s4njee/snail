@@ -12,9 +12,10 @@ use gpui_kit::*;
 use snail_services::imap_account::{
     self, Connected, Endpoint, MailServers, Preset, Settings, TlsMode,
 };
+use snail_services::pinned_tls::{self, TrustedCertificate, UntrustedCertificate};
 use snail_ui::text::TextRole;
 
-use crate::{style, sync_model::SyncHub};
+use crate::{certificate, style, sync_model::SyncHub};
 
 pub struct MailConnected(pub Connected);
 impl EventEmitter<MailConnected> for AccountForm {}
@@ -80,6 +81,9 @@ pub struct AccountForm {
     password: Entity<InputState>,
     client_id: Entity<InputState>,
     bridge_certificate: Option<String>,
+    trusted: Vec<TrustedCertificate>,
+    /// Presented by a server and waiting for the user to look at it.
+    untrusted: Option<UntrustedCertificate>,
     imap: ServerInputs,
     smtp: ServerInputs,
     expanded: bool,
@@ -116,6 +120,8 @@ impl AccountForm {
                 cx,
             ),
             bridge_certificate: None,
+            trusted: Vec::new(),
+            untrusted: None,
             imap: ServerInputs::new("993", TlsMode::Implicit, window, cx),
             smtp: ServerInputs::new("587", TlsMode::StartTls, window, cx),
             expanded: false,
@@ -133,6 +139,7 @@ impl AccountForm {
                     this.imap.fill(settings.servers.imap, window, cx);
                     this.smtp.fill(settings.servers.smtp, window, cx);
                     this.bridge_certificate = settings.bridge_certificate;
+                    this.trusted = settings.trusted;
                     if let Some(client) = settings.microsoft_client_id {
                         fill(&this.client_id, client, window, cx);
                     }
@@ -151,6 +158,7 @@ impl AccountForm {
         fill(&self.password, String::new(), window, cx);
         self.notice = None;
         self.error = None;
+        self.untrusted = None;
         self.expanded = false;
         let address = read(&self.address, cx);
         self.apply(
@@ -283,12 +291,14 @@ impl AccountForm {
             preset: self.preset,
             servers,
             bridge_certificate: self.bridge_certificate.clone(),
+            trusted: self.trusted.clone(),
             microsoft_client_id: (!client_id.trim().is_empty()).then_some(client_id),
         };
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Some(cancel.clone());
         self.busy = true;
         self.error = None;
+        self.untrusted = None;
         self.notice = Some(if self.preset == Preset::Microsoft {
             "Complete sign-in in your browser. Snail will check incoming and outgoing mail access."
         } else { "Checking sign-in on both mail servers…" }.into());
@@ -316,8 +326,15 @@ impl AccountForm {
                         fill(&this.password, String::new(), window, cx);
                         cx.emit(MailConnected(connected));
                     }
-                    Err(error) if error != "Sign-in was cancelled." => this.error = Some(error),
-                    Err(_) => {}
+                    Err(error) => match error.downcast_ref::<UntrustedCertificate>() {
+                        Some(untrusted) => this.untrusted = Some(untrusted.clone()),
+                        None => {
+                            let message = format!("{error:#}");
+                            if message != "Sign-in was cancelled." {
+                                this.error = Some(message);
+                            }
+                        }
+                    },
                 }
                 cx.notify();
             })
@@ -504,6 +521,18 @@ impl Render for AccountForm {
                     style::text(error, TextRole::ReadingMeta, cx)
                         .text_color(style::color(palette.colors.danger)),
                 )
+            })
+            .when_some(self.untrusted.clone(), |this, untrusted| {
+                this.child(certificate::question(
+                    &untrusted,
+                    cx.listener(|this, _, window, cx| {
+                        if let Some(untrusted) = this.untrusted.take() {
+                            pinned_tls::trust(&mut this.trusted, untrusted.certificate);
+                            this.connect(window, cx);
+                        }
+                    }),
+                    cx,
+                ))
             });
         let connect = match (self.preset, self.reconnect.is_some()) {
             (Preset::Microsoft, _) => "Sign in with Microsoft",

@@ -4,7 +4,6 @@
 //! attachment/temp-file handling (plan.md §2).
 
 pub mod auth;
-mod bridge_tls;
 pub mod caldav_account;
 pub mod calendar_subscriptions;
 pub mod calendar_sync;
@@ -25,6 +24,7 @@ pub mod microsoft;
 pub mod network;
 pub mod outbox;
 pub mod pgp;
+pub mod pinned_tls;
 pub mod reminders;
 pub mod remote_search;
 pub mod scheduler;

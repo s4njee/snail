@@ -8,6 +8,7 @@
 
 use std::time::Duration;
 
+use crate::pinned_tls::{self, Trust};
 use mail_send::smtp::message::{Address, Message, Parameters};
 use mail_send::{Credentials, SmtpClientBuilder};
 use serde::{Deserialize, Serialize};
@@ -34,7 +35,7 @@ pub struct SmtpConfig {
     pub username: String,
     pub password: String,
     pub oauth: Option<std::sync::Arc<dyn crate::microsoft::AccessToken>>,
-    pub bridge_cert: Option<tokio_rustls::rustls::pki_types::CertificateDer<'static>>,
+    pub trust: crate::pinned_tls::Trust,
     pub timeout: Duration,
 }
 
@@ -64,7 +65,7 @@ impl SmtpConfig {
             username: username.to_string(),
             password: password.to_string(),
             oauth: None,
-            bridge_cert: None,
+            trust: Default::default(),
             timeout: Duration::from_secs(60),
         }
     }
@@ -175,6 +176,8 @@ pub enum SmtpErrorKind {
     Rejected,
     /// The app-specific password was refused.
     Auth,
+    /// The server's certificate is not trusted. Nothing was sent; the outbox retries.
+    Tls,
     /// A transient failure; the outbox retries.
     Temporary,
 }
@@ -228,7 +231,13 @@ fn from_mail_send(error: mail_send::Error) -> SmtpError {
                 message: format!("{code} {text}"),
             }
         }
-        Error::Tls(_) | Error::InvalidTLSName | Error::MissingStartTls => SmtpError {
+        Error::Tls(_) => SmtpError {
+            kind: SmtpErrorKind::Tls,
+            message: "The sending server’s certificate is not one this computer trusts, or not \
+                      the one you trusted for this account."
+                .into(),
+        },
+        Error::InvalidTLSName | Error::MissingStartTls => SmtpError {
             kind: SmtpErrorKind::Temporary,
             message: "Could not verify the sending server’s TLS connection.".into(),
         },
@@ -252,14 +261,12 @@ async fn builder(config: &SmtpConfig) -> Result<SmtpClientBuilder<String>, SmtpE
         kind: SmtpErrorKind::Rejected,
         message,
     };
-    let builder = if let Some(cert) = &config.bridge_cert {
-        if config.host != crate::bridge_tls::HOST || config.security == SmtpSecurity::Plain {
-            return Err(configuration(
-                "Bridge sending must use TLS on the local loopback address.".into(),
-            ));
+    let builder = if !matches!(config.trust, Trust::System) {
+        if config.security == SmtpSecurity::Plain {
+            return Err(configuration("This sending server must use TLS.".into()));
         }
-        let connector = crate::bridge_tls::connector(cert.clone())
-            .map_err(|_| configuration("Could not use the saved Bridge certificate.".into()))?;
+        let connector = pinned_tls::connector(&config.host, &config.trust)
+            .map_err(|_| configuration("Could not use the trusted certificate.".into()))?;
         SmtpClientBuilder::new_with_tls_connector(config.host.clone(), config.port, connector)
     } else {
         SmtpClientBuilder::new(config.host.clone(), config.port).map_err(configuration)?

@@ -10,15 +10,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     auth::{AccountStore, AuthError, Tokens},
-    bridge_tls,
     icloud_mail::ICloudMail,
     imap::{
         folder,
-        session::{Connection, ConnectionBudget, ImapConfig, ImapErrorKind, Security},
+        session::{Connection, ConnectionBudget, ImapConfig, ImapError, ImapErrorKind, Security},
     },
     mail_discovery,
     microsoft::{AccessToken, MicrosoftOAuth, SavedToken},
-    smtp::{self, SmtpConfig, SmtpErrorKind, SmtpSecurity},
+    pinned_tls::{self, Trust, TrustedCertificate, UntrustedCertificate},
+    smtp::{self, SmtpConfig, SmtpError, SmtpErrorKind, SmtpSecurity},
 };
 
 pub use mail_discovery::{Endpoint, MailServers, TlsMode};
@@ -85,8 +85,8 @@ impl Preset {
                 ("smtp.mail.yahoo.com", 465, Implicit),
             ),
             Self::Bridge => (
-                (bridge_tls::HOST, 1143, StartTls),
-                (bridge_tls::HOST, 1025, StartTls),
+                (pinned_tls::HOST, 1143, StartTls),
+                (pinned_tls::HOST, 1025, StartTls),
             ),
             Self::Microsoft => (
                 ("outlook.office365.com", 993, Implicit),
@@ -166,6 +166,9 @@ pub struct Settings {
     pub servers: MailServers,
     pub bridge_certificate: Option<String>,
     pub microsoft_client_id: Option<String>,
+    /// Certificates the user trusted for these servers (backlogv2 S2.5).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted: Vec<TrustedCertificate>,
 }
 
 impl Settings {
@@ -184,7 +187,7 @@ impl Settings {
             .take(32 * 1024 + 1)
             .read_to_string(&mut certificate)
             .context("Could not read the Bridge certificate export.")?;
-        bridge_tls::certificate(&certificate)?;
+        pinned_tls::certificate(&certificate)?;
         Ok(certificate)
     }
 
@@ -194,19 +197,31 @@ impl Settings {
         oauth: Option<Arc<dyn AccessToken>>,
     ) -> Result<(ImapConfig, SmtpConfig)> {
         self.servers.validate()?;
-        let bridge_cert = if self.preset == Preset::Bridge {
+        let bridge = if self.preset == Preset::Bridge {
             ensure!(
-                self.servers.imap.host == bridge_tls::HOST
-                    && self.servers.smtp.host == bridge_tls::HOST,
+                self.servers.imap.host == pinned_tls::HOST
+                    && self.servers.smtp.host == pinned_tls::HOST,
                 "Proton Bridge must use 127.0.0.1 for both servers."
             );
-            Some(bridge_tls::certificate(
+            Some(pinned_tls::certificate(
                 self.bridge_certificate.as_deref().context(
                     "Export the TLS certificate from Proton Mail Bridge and select it in Snail.",
                 )?,
             )?)
         } else {
             None
+        };
+        // A hosted provider's certificate comes from a public authority, so another one is
+        // never offered or used there.
+        let trust = |endpoint: &Endpoint| -> Result<Trust> {
+            if let Some(certificate) = &bridge {
+                return Ok(Trust::Pinned(certificate.clone()));
+            }
+            if self.preset != Preset::Other {
+                return Ok(Trust::System);
+            }
+            pinned_tls::trusted(&self.trusted, &endpoint.host, endpoint.port)
+                .map_or(Ok(Trust::System), |entry| Ok(Trust::Pinned(entry.der()?)))
         };
         let imap = &self.servers.imap;
         let smtp = &self.servers.smtp;
@@ -222,7 +237,7 @@ impl Settings {
                 },
                 timeout: Duration::from_secs(25),
                 disable_move: false,
-                bridge_cert: bridge_cert.clone(),
+                trust: trust(imap)?,
                 oauth: oauth.clone(),
             },
             SmtpConfig {
@@ -235,7 +250,7 @@ impl Settings {
                     TlsMode::StartTls => SmtpSecurity::StartTls,
                 },
                 timeout: Duration::from_secs(25),
-                bridge_cert,
+                trust: trust(smtp)?,
                 oauth,
             },
         ))
@@ -253,6 +268,72 @@ impl AccessToken for InitialToken {
     fn token(&self) -> Result<String> {
         Ok(self.0.clone())
     }
+}
+
+/// Sign in to both servers and list the folders.
+async fn check(
+    imap: &ImapConfig,
+    smtp: &SmtpConfig,
+    preset: Preset,
+) -> Result<Vec<(String, String)>> {
+    let refused = || {
+        anyhow::Error::new(if preset == Preset::Microsoft {
+            AuthError::MicrosoftPolicy
+        } else {
+            AuthError::MailPasswordRefused
+        })
+    };
+    let budget = ConnectionBudget::default();
+    let mut client = Connection::open(imap, &budget).await.map_err(|error| {
+        if error.kind == ImapErrorKind::Auth {
+            refused()
+        } else {
+            anyhow::Error::new(error).context("Could not connect to the receiving server")
+        }
+    })?;
+    let mailboxes = folder::list_folders(&mut client).await?;
+    ensure!(
+        mailboxes.iter().any(|(_, kind)| kind == "inbox"),
+        "The receiving server did not return an Inbox."
+    );
+    drop(client);
+    smtp::probe(smtp).await.map_err(|error| {
+        if error.kind == SmtpErrorKind::Auth {
+            refused().context("Could not sign in to the sending server")
+        } else {
+            anyhow::Error::new(error).context("Could not connect to the sending server")
+        }
+    })?;
+    Ok(mailboxes)
+}
+
+/// After a TLS failure, the certificate that the failing server presents. The second connection
+/// ends during the handshake, so neither the username nor the password is sent on it.
+async fn presented(
+    error: &anyhow::Error,
+    mut imap: ImapConfig,
+    mut smtp: SmtpConfig,
+) -> Option<TrustedCertificate> {
+    let seen = pinned_tls::Presented::default();
+    let (host, port) = if error
+        .downcast_ref::<ImapError>()
+        .is_some_and(|error| error.kind == ImapErrorKind::Tls)
+    {
+        imap.trust = Trust::Inspect(seen.clone());
+        let _ = Connection::open(&imap, &ConnectionBudget::default()).await;
+        (imap.host, imap.port)
+    } else if error
+        .downcast_ref::<SmtpError>()
+        .is_some_and(|error| error.kind == SmtpErrorKind::Tls)
+    {
+        smtp.trust = Trust::Inspect(seen.clone());
+        let _ = smtp::probe(&smtp).await;
+        (smtp.host, smtp.port)
+    } else {
+        return None;
+    };
+    let certificate = seen.lock().ok()?.take()?;
+    Some(TrustedCertificate::new(&host, port, &certificate))
 }
 
 pub fn connect(
@@ -311,50 +392,57 @@ pub fn connect(
         );
         (password.to_string(), None)
     };
-    let (imap, smtp) = settings.protocol_configs(
-        if settings.preset == Preset::Microsoft {
-            ""
-        } else {
-            &secret
-        },
-        source,
-    )?;
+    let password = if settings.preset == Preset::Microsoft {
+        ""
+    } else {
+        &secret
+    };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let mailboxes = runtime.block_on(async {
-        let budget = ConnectionBudget::default();
-        let mut client = Connection::open(&imap, &budget).await.map_err(|error| {
-            if error.kind == ImapErrorKind::Auth {
-                anyhow::Error::new(if settings.preset == Preset::Microsoft {
-                    AuthError::MicrosoftPolicy
-                } else {
-                    AuthError::MailPasswordRefused
-                })
-            } else {
-                anyhow::Error::new(error).context("Could not connect to the receiving server")
-            }
-        })?;
-        let mailboxes = folder::list_folders(&mut client).await?;
-        ensure!(
-            mailboxes.iter().any(|(_, kind)| kind == "inbox"),
-            "The receiving server did not return an Inbox."
-        );
-        drop(client);
-        smtp::probe(&smtp).await.map_err(|error| {
-            if error.kind == SmtpErrorKind::Auth {
-                anyhow::Error::new(if settings.preset == Preset::Microsoft {
-                    AuthError::MicrosoftPolicy
-                } else {
-                    AuthError::MailPasswordRefused
-                })
-                .context("Could not sign in to the sending server")
-            } else {
-                anyhow::Error::new(error).context("Could not connect to the sending server")
-            }
-        })?;
-        Ok::<_, anyhow::Error>(mailboxes)
-    })?;
+    let mailboxes = loop {
+        let (imap, smtp) = settings.protocol_configs(password, source.clone())?;
+        let error = match runtime.block_on(check(&imap, &smtp, settings.preset)) {
+            Ok(mailboxes) => break mailboxes,
+            Err(error) => error,
+        };
+        let untrusted =
+            settings.preset == Preset::Other && !cancel.load(std::sync::atomic::Ordering::Relaxed);
+        let Some(found) = untrusted
+            .then(|| runtime.block_on(presented(&error, imap, smtp)))
+            .flatten()
+        else {
+            return Err(error);
+        };
+        // Both mail servers of a small installation usually share one certificate, so a second
+        // port of the same machine does not ask again.
+        let known = settings
+            .trusted
+            .iter()
+            .any(|entry| entry.host == found.host && entry.certificate == found.certificate);
+        let current = pinned_tls::trusted(&settings.trusted, &found.host, found.port);
+        if known && current != Some(&found) {
+            pinned_tls::trust(&mut settings.trusted, found);
+            continue;
+        }
+        if current == Some(&found) {
+            return Err(error);
+        }
+        let changed = current.is_some();
+        return Err(UntrustedCertificate {
+            certificate: found,
+            changed,
+        }
+        .into());
+    };
+    settings.trusted.retain(|entry| {
+        [&settings.servers.imap, &settings.servers.smtp]
+            .into_iter()
+            .any(|server| {
+                pinned_tls::trusted(std::slice::from_ref(entry), &server.host, server.port)
+                    .is_some()
+            })
+    });
     ensure!(
         !cancel.load(std::sync::atomic::Ordering::Relaxed),
         AuthError::Cancelled

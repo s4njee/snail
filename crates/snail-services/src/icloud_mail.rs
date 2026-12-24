@@ -623,7 +623,7 @@ impl ICloudMail {
                     .into(),
                     SmtpErrorKind::Rejected => TerminalSendError(error.to_string()).into(),
                     SmtpErrorKind::Auth => self.auth_error.clone().into(),
-                    SmtpErrorKind::Temporary => error.into(),
+                    SmtpErrorKind::Temporary | SmtpErrorKind::Tls => error.into(),
                 });
             }
         }

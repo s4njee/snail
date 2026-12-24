@@ -20,6 +20,7 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
+use snail_services::pinned_tls::{TrustedCertificate, UntrustedCertificate};
 use snail_ui::commands::{CommandId, ShortcutPlatform, commands, display_binding};
 use snail_ui::text::TextRole;
 use snail_ui::theme::{self, Tint};
@@ -159,6 +160,8 @@ pub struct SettingsWorkspace {
     mail_form_account: Option<i64>,
     reconnect_password: Entity<InputState>,
     password_account: Option<SettingsAccount>,
+    /// Presented by that account's server and waiting for the user to look at it.
+    untrusted: Option<UntrustedCertificate>,
     reconnect_cancel: Option<Arc<AtomicBool>>,
     contact_job: Option<(i64, Arc<AtomicBool>, bool)>,
     notification_mailboxes: Option<i64>,
@@ -340,6 +343,7 @@ impl SettingsWorkspace {
                     .masked(true)
             }),
             password_account: None,
+            untrusted: None,
             reconnect_cancel: None,
             contact_job: None,
             notification_mailboxes: None,
@@ -1241,6 +1245,7 @@ impl SettingsWorkspace {
                 self.close_mail_form();
                 self.add_icloud = false;
                 self.password_account = Some(account);
+                self.untrusted = None;
                 self.reconnect_password
                     .update(cx, |state, cx| state.set_value("", window, cx));
                 cx.notify();
@@ -1282,7 +1287,12 @@ impl SettingsWorkspace {
         }
     }
 
-    fn save_reconnect_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn save_reconnect_password(
+        &mut self,
+        trust: Option<TrustedCertificate>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(account) = self.password_account.clone() else {
             return;
         };
@@ -1293,6 +1303,7 @@ impl SettingsWorkspace {
         let password = self.reconnect_password.read(cx).value().to_string();
         self.busy = true;
         self.error = None;
+        self.untrusted = None;
         let task = cx.background_executor().spawn_guarded(async move {
             let now = chrono::Utc::now().timestamp();
             if account.kind == "icloud" {
@@ -1309,7 +1320,7 @@ impl SettingsWorkspace {
                 let (server, username) =
                     snail_services::caldav_account::split_address(&account.address)?;
                 let connected = snail_services::caldav_account::connect(
-                    &accounts, &server, &username, &password, now,
+                    &accounts, &server, &username, &password, trust, now,
                 )?;
                 anyhow::Ok(connected.account_id)
             }
@@ -1329,7 +1340,10 @@ impl SettingsWorkspace {
                         this.notice =
                             Some("Account reconnected. Snail will sync again now.".into());
                     }
-                    Err(error) => this.error = Some(format!("Could not reconnect: {error:#}")),
+                    Err(error) => match error.downcast_ref::<UntrustedCertificate>() {
+                        Some(untrusted) => this.untrusted = Some(untrusted.clone()),
+                        None => this.error = Some(format!("Could not reconnect: {error:#}")),
+                    },
                 }
                 cx.notify();
             })
@@ -1806,13 +1820,27 @@ impl SettingsWorkspace {
                                     cx,
                                 ))
                                 .child(Input::new(&self.reconnect_password))
+                                .when_some(self.untrusted.as_ref(), |this, untrusted| {
+                                    let accepted = untrusted.certificate.clone();
+                                    this.child(crate::certificate::question(
+                                        untrusted,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.save_reconnect_password(
+                                                Some(accepted.clone()),
+                                                window,
+                                                cx,
+                                            )
+                                        }),
+                                        cx,
+                                    ))
+                                })
                                 .child(
                                     div()
                                         .flex()
                                         .gap_2()
                                         .child(button("Save and reconnect", palette, cx).on_click(
                                             cx.listener(|this, _, window, cx| {
-                                                this.save_reconnect_password(window, cx)
+                                                this.save_reconnect_password(None, window, cx)
                                             }),
                                         ))
                                         .child(button("Cancel", palette, cx).on_click(

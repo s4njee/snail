@@ -61,7 +61,7 @@ fn imap_config(user: &str) -> ImapConfig {
         username: user.to_string(),
         password: "test".into(),
         oauth: None,
-        bridge_cert: None,
+        trust: Default::default(),
         timeout: Duration::from_secs(20),
         // iCloud has no MOVE; exercise COPY + STORE + UID EXPUNGE unless a test opts back in.
         disable_move: true,
@@ -223,7 +223,7 @@ fn account_with_store(user: &str, store: Arc<Store>, smtp: Option<&Sink>) -> Acc
         username: format!("{user}@icloud.com"),
         password: "test".into(),
         oauth: None,
-        bridge_cert: None,
+        trust: Default::default(),
         timeout: Duration::from_secs(10),
     };
     let mail = ICloudMail::with_configs(
@@ -785,7 +785,7 @@ fn trash_uses_move_where_the_server_has_it() {
             username: String::new(),
             password: String::new(),
             oauth: None,
-            bridge_cert: None,
+            trust: Default::default(),
             timeout: Duration::from_secs(1),
         },
     )
