@@ -116,7 +116,7 @@ fn build(draft: &Draft, editable: bool) -> Result<Vec<u8>> {
         .any(|image| plain.contains(&image.marker()));
     if has_markers && html.is_none() {
         html = Some(format!(
-            "<div data-snail-compose=\"plain\" style=\"white-space: pre-wrap\">{}</div>",
+            "<div data-snail-compose=\"plain\" dir=\"auto\" style=\"white-space: pre-wrap\">{}</div>",
             escape_html(&plain)
         ));
     }

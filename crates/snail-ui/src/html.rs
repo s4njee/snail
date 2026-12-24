@@ -6,11 +6,59 @@
 
 use std::collections::HashMap;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Align {
+    /// The side lines begin on: left, or right in right-to-left text. CSS's initial value.
+    #[default]
+    Start,
+    End,
     Left,
     Center,
     Right,
+}
+
+impl Align {
+    /// `Start` and `End` as the side they mean in text of this direction.
+    pub fn physical(self, rtl: bool) -> Self {
+        match (self, rtl) {
+            (Align::Start, false) | (Align::End, true) => Align::Left,
+            (Align::Start, true) | (Align::End, false) => Align::Right,
+            (side, _) => side,
+        }
+    }
+}
+
+/// CSS `float`, and the legacy `<img align="left|right">`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Float {
+    #[default]
+    None,
+    Left,
+    Right,
+}
+
+/// CSS `clear`, and the legacy `<br clear="all">`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Clear {
+    #[default]
+    None,
+    Left,
+    Right,
+    Both,
+}
+
+/// How an element's text takes part in the bidirectional order of the text around it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BidiMode {
+    #[default]
+    Normal,
+    /// `dir="…"`: ordered on its own, then placed as one unit.
+    Isolate,
+    /// `<bdo>`: every character follows the element's direction.
+    Override,
+    /// `unicode-bidi: plaintext`: each line of the source takes its direction from its first
+    /// letter, as plain text does in every mail program.
+    Plaintext,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +109,18 @@ pub struct Style {
     /// `text-decoration: line-through`, and `<s>` / `<strike>` / `<del>`.
     pub strike: bool,
     pub align: Align,
+    /// `direction: rtl`, inherited.
+    pub rtl: bool,
+    /// Not inherited.
+    pub bidi: BidiMode,
+    pub float: Float,
+    pub clear: Clear,
+    /// The box keeps its floats inside it and sits beside earlier ones instead of under them:
+    /// `overflow` other than `visible`, which is how mail clears its columns.
+    pub contains_floats: bool,
+    /// What `<a>` is drawn in when the message does not say. Inherited, so a dark page can lift
+    /// it.
+    pub link_color: Color,
     /// Where a `<table align="…">` sits in its container. Unlike `align` on a cell or a `<div>`,
     /// the attribute on a table positions the table only: its contents keep the inherited
     /// `text-align`. Not inherited.
@@ -137,7 +197,13 @@ impl Default for Style {
             italic: false,
             underline: false,
             strike: false,
-            align: Align::Left,
+            align: Align::Start,
+            rtl: false,
+            bidi: BidiMode::Normal,
+            float: Float::None,
+            clear: Clear::None,
+            contains_floats: false,
+            link_color: [0x2c, 0x5f, 0xb8, 0xff],
             table_align: None,
             margin_top: 0.0,
             margin_bottom: 0.0,
@@ -212,6 +278,8 @@ fn inherit(parent: &Style) -> Style {
         underline: parent.underline,
         strike: parent.strike,
         align: parent.align,
+        rtl: parent.rtl,
+        link_color: parent.link_color,
         line_height: parent.line_height,
         list_style: parent.list_style,
         display: Display::Block,
@@ -260,12 +328,20 @@ pub fn resolve_style(tag: &str, attrs: &HashMap<String, String>, parent: &Style)
             style.display = Display::Inline;
             style.strike = true;
         }
-        "abbr" | "q" | "mark" | "time" | "bdi" | "bdo" | "nobr" | "wbr" => {
+        "abbr" | "q" | "mark" | "time" | "nobr" | "wbr" => {
             style.display = Display::Inline;
+        }
+        "bdi" => {
+            style.display = Display::Inline;
+            style.bidi = BidiMode::Isolate;
+        }
+        "bdo" => {
+            style.display = Display::Inline;
+            style.bidi = BidiMode::Override;
         }
         "a" => {
             style.display = Display::Inline;
-            style.color = [0x2c, 0x5f, 0xb8, 0xff];
+            style.color = parent.link_color;
             style.underline = true;
         }
         "center" => style.align = Align::Center,
@@ -337,10 +413,48 @@ pub fn resolve_style(tag: &str, attrs: &HashMap<String, String>, parent: &Style)
     if let Some(value) = attrs.get("color").and_then(|v| parse_color(v)) {
         style.color = value;
     }
-    if let Some(value) = attrs.get("align") {
+    if let Some(value) = attrs.get("dir") {
+        // `auto` depends on the text, so whoever builds the tree resolves it to one of these.
+        let rtl = match value.trim().to_ascii_lowercase().as_str() {
+            "rtl" => Some(true),
+            "ltr" => Some(false),
+            _ => None,
+        };
+        if let Some(rtl) = rtl {
+            style.rtl = rtl;
+            if style.bidi == BidiMode::Normal {
+                style.bidi = BidiMode::Isolate;
+            }
+        }
+    }
+    if let Some(value) = attrs.get("clear") {
+        style.clear = parse_clear(value);
+    }
+    let floated_image = (tag == "img")
+        .then(|| attrs.get("align"))
+        .flatten()
+        .map(|value| parse_float(value))
+        .filter(|float| *float != Float::None);
+    if let Some(float) = floated_image {
+        // On an image these two values float it; they never aligned the text around it.
+        style.float = float;
+        let space = |name: &str| {
+            attrs
+                .get(name)
+                .and_then(|value| parse_length(value))
+                .unwrap_or(0.0)
+                .max(0.0)
+        };
+        let (horizontal, vertical) = (space("hspace"), space("vspace"));
+        style.margin_left = horizontal;
+        style.margin_right = horizontal;
+        style.margin_top = vertical;
+        style.margin_bottom = vertical;
+    } else if let Some(value) = attrs.get("align") {
         let align = match value.to_ascii_lowercase().as_str() {
             "center" => Align::Center,
             "right" => Align::Right,
+            "justify" => Align::Start,
             _ => Align::Left,
         };
         if tag == "table" {
@@ -379,13 +493,14 @@ pub fn resolve_style(tag: &str, attrs: &HashMap<String, String>, parent: &Style)
         .get("colspan")
         .and_then(|v| v.trim().parse::<usize>().ok())
     {
-        style.colspan = span.max(1);
+        // The limits HTML sets, for a table that claims billions of columns.
+        style.colspan = span.clamp(1, 1000);
     }
     if let Some(span) = attrs
         .get("rowspan")
         .and_then(|v| v.trim().parse::<usize>().ok())
     {
-        style.rowspan = span.max(1);
+        style.rowspan = span.clamp(1, 65_534);
     }
     if let Some(value) = attrs.get("valign") {
         style.vertical_align = parse_vertical_align(value);
@@ -410,9 +525,7 @@ pub fn resolve_style(tag: &str, attrs: &HashMap<String, String>, parent: &Style)
 pub fn strip_important(value: &str) -> Option<&str> {
     let trimmed = value.trim_end();
     let keyword = trimmed.len().checked_sub("important".len())?;
-    if !trimmed.is_char_boundary(keyword)
-        || !trimmed[keyword..].eq_ignore_ascii_case("important")
-    {
+    if !trimmed.is_char_boundary(keyword) || !trimmed[keyword..].eq_ignore_ascii_case("important") {
         return None;
     }
     trimmed[..keyword]
@@ -492,9 +605,12 @@ fn apply_declaration(style: &mut Style, name: &str, value: &str) {
         }
         "text-align" => {
             style.align = match lower.as_str() {
-                "center" => Align::Center,
+                "left" => Align::Left,
+                "center" | "-webkit-center" => Align::Center,
                 "right" => Align::Right,
-                _ => Align::Left,
+                "end" => Align::End,
+                "start" | "justify" => Align::Start,
+                _ => style.align,
             };
         }
         "line-height" => style.line_height = parse_line_height(value, style.font_size),
@@ -670,9 +786,61 @@ fn apply_declaration(style: &mut Style, name: &str, value: &str) {
                 style.list_style = list_style;
             }
         }
-        // Deliberately unsupported: float, position, flex, grid, transform and pseudo-elements
+        "float" => style.float = parse_float(value),
+        "clear" => style.clear = parse_clear(value),
+        "overflow" | "overflow-x" | "overflow-y" => {
+            style.contains_floats = !matches!(lower.as_str(), "visible" | "clip");
+        }
+        "direction" => match lower.as_str() {
+            "rtl" => style.rtl = true,
+            "ltr" => style.rtl = false,
+            _ => {}
+        },
+        "unicode-bidi" => {
+            style.bidi = match lower.as_str() {
+                "embed" | "isolate" => BidiMode::Isolate,
+                "bidi-override" | "isolate-override" => BidiMode::Override,
+                "plaintext" => BidiMode::Plaintext,
+                _ => BidiMode::Normal,
+            };
+        }
+        // Deliberately unsupported: position, flex, grid, transform and pseudo-elements
         // (E6.4). `@font-face` is not a declaration; see `snail_core::webfont`.
         _ => {}
+    }
+}
+
+fn parse_float(value: &str) -> Float {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "left" => Float::Left,
+        "right" => Float::Right,
+        _ => Float::None,
+    }
+}
+
+fn parse_clear(value: &str) -> Clear {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "left" => Clear::Left,
+        "right" => Clear::Right,
+        "both" | "all" => Clear::Both,
+        _ => Clear::None,
+    }
+}
+
+/// Whether the first letter with a direction in `text` is right-to-left (UAX #9, P2), or `None`
+/// when no letter has one. This is what `dir="auto"` asks.
+pub fn first_strong_is_rtl(text: &str) -> Option<bool> {
+    text.chars().find_map(strong_direction)
+}
+
+/// Whether `character` is right-to-left (`true`) or left-to-right; `None` for digits,
+/// punctuation and spaces, which follow the text around them.
+pub fn strong_direction(character: char) -> Option<bool> {
+    use unicode_bidi::BidiClass;
+    match unicode_bidi::bidi_class(character) {
+        BidiClass::L => Some(false),
+        BidiClass::R | BidiClass::AL => Some(true),
+        _ => None,
     }
 }
 
@@ -935,8 +1103,8 @@ fn apply_font_shorthand(style: &mut Style, value: &str) {
                 continue;
             }
             "normal" | "lighter" | "small-caps" | "ultra-condensed" | "extra-condensed"
-            | "condensed" | "semi-condensed" | "semi-expanded" | "expanded"
-            | "extra-expanded" | "ultra-expanded" => continue,
+            | "condensed" | "semi-condensed" | "semi-expanded" | "expanded" | "extra-expanded"
+            | "ultra-expanded" => continue,
             _ => {}
         }
         if let Ok(weight) = lower.parse::<f32>() {
@@ -961,6 +1129,10 @@ fn apply_font_shorthand(style: &mut Style, value: &str) {
 pub fn parse_color(input: &str) -> Option<Color> {
     let value = input.trim().to_ascii_lowercase();
     if let Some(hex) = value.strip_prefix('#') {
+        // The digits are cut out by byte position below.
+        if !hex.is_ascii() {
+            return None;
+        }
         return match hex.len() {
             3 => {
                 let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
@@ -1028,7 +1200,7 @@ fn legacy_font_size(value: &str) -> Option<f32> {
     const SCALE: [f32; 7] = [10.0, 13.0, 16.0, 18.0, 24.0, 32.0, 48.0];
     let value = value.trim();
     let level = if value.starts_with(['+', '-']) {
-        3 + value.parse::<i32>().ok()?
+        value.parse::<i32>().ok()?.saturating_add(3)
     } else {
         value.parse::<f32>().ok()? as i32
     };
@@ -1112,10 +1284,10 @@ mod tests {
         let before = style.font_size;
         apply_inline_style(
             &mut style,
-            "float: left; position: absolute; font-size: 20px",
+            "transform: scale(2); position: absolute; font-size: 20px",
         );
         assert_eq!(style.font_size, 20.0);
-        // No field exists for float/position, so nothing to assert but non-mutation of others.
+        // No field exists for transform/position, so nothing to assert but non-mutation of others.
         assert!(!style.bold);
         let _ = before;
     }
@@ -1377,7 +1549,9 @@ mod tests {
     // broke onto two lines.
     #[test]
     fn phrasing_elements_are_inline() {
-        for tag in ["b", "strong", "i", "em", "u", "s", "del", "code", "abbr", "mark"] {
+        for tag in [
+            "b", "strong", "i", "em", "u", "s", "del", "code", "abbr", "mark",
+        ] {
             let style = resolve_style(tag, &HashMap::new(), &Style::default());
             assert_eq!(style.display, Display::Inline, "<{tag}>");
         }
@@ -1390,9 +1564,9 @@ mod tests {
     fn a_tables_align_attribute_positions_only_the_table() {
         let table = resolve_style("table", &attrs(&[("align", "center")]), &Style::default());
         assert_eq!(table.table_align, Some(Align::Center));
-        assert_eq!(table.align, Align::Left);
+        assert_eq!(table.align, Align::Start);
         let cell = resolve_style("td", &HashMap::new(), &table);
-        assert_eq!((cell.align, cell.table_align), (Align::Left, None));
+        assert_eq!((cell.align, cell.table_align), (Align::Start, None));
         let div = resolve_style("div", &attrs(&[("align", "center")]), &Style::default());
         assert_eq!(div.align, Align::Center);
     }
@@ -1487,5 +1661,63 @@ mod tests {
         assert_eq!(style.list_style, ListStyle::Decimal);
         // Unsupported declarations in the fixture never acquire model fields or perturb display.
         assert_eq!(style.display, Display::InlineBlock);
+        assert_eq!((style.float, style.clear), (Float::Left, Clear::Both));
+        assert!(style.contains_floats);
+        assert!(style.rtl);
+        assert_eq!(style.bidi, BidiMode::Isolate);
+    }
+
+    #[test]
+    fn direction_is_inherited_and_decides_where_lines_start() {
+        let page = resolve_style("div", &attrs(&[("dir", "rtl")]), &Style::default());
+        let paragraph = resolve_style("p", &HashMap::new(), &page);
+        assert!(paragraph.rtl);
+        assert_eq!(paragraph.align.physical(paragraph.rtl), Align::Right);
+        assert_eq!(
+            paragraph.bidi,
+            BidiMode::Normal,
+            "isolation is not inherited"
+        );
+        let left = resolve_style("p", &attrs(&[("style", "text-align:left")]), &page);
+        assert_eq!(left.align.physical(left.rtl), Align::Left);
+        let island = resolve_style("div", &attrs(&[("dir", "ltr")]), &page);
+        assert_eq!(island.align.physical(island.rtl), Align::Left);
+    }
+
+    #[test]
+    fn a_legacy_align_floats_an_image_and_leaves_its_text_alone() {
+        let image = resolve_style(
+            "img",
+            &attrs(&[("align", "right"), ("hspace", "8")]),
+            &Style::default(),
+        );
+        assert_eq!((image.float, image.align), (Float::Right, Align::Start));
+        assert_eq!((image.margin_left, image.margin_right), (8.0, 8.0));
+    }
+
+    #[test]
+    fn the_first_letter_decides_an_automatic_direction() {
+        assert_eq!(first_strong_is_rtl("12. שלום world"), Some(true));
+        assert_eq!(first_strong_is_rtl("(hello) שלום"), Some(false));
+        assert_eq!(first_strong_is_rtl("2026-12-24"), None);
+    }
+
+    // Found by fuzzing: each of these stopped the app, or asked it for gigabytes.
+    #[test]
+    fn hostile_attribute_values_are_survived() {
+        for value in ["#é1", "#ééé", "#aé", "rgb(é)", "é"] {
+            assert_eq!(parse_color(value), None, "{value}");
+        }
+        let font = |size: &str| {
+            resolve_style("font", &attrs(&[("size", size)]), &Style::default()).font_size
+        };
+        assert_eq!(font("+2147483647"), 48.0);
+        assert_eq!(font("-2147483648"), 10.0);
+        let cell = resolve_style(
+            "td",
+            &attrs(&[("colspan", "4000000000"), ("rowspan", "4000000000")]),
+            &Style::default(),
+        );
+        assert_eq!((cell.colspan, cell.rowspan), (1000, 65_534));
     }
 }

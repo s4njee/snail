@@ -8772,6 +8772,7 @@ dependencies = [
  "chrono-tz",
  "serde",
  "serde_json",
+ "unicode-bidi",
 ]
 
 [[package]]

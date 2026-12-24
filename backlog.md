@@ -642,7 +642,8 @@ amber fails), which is exactly what `on_accent` expresses.
   menus 4, micro 2. Layout metrics (pane widths, titlebar) stay Snail's.
 - **Picker:** `ThemePref` gains `Blackbird` (serialised as `"blackbird"`). Settings → Appearance
   lists System, Light, Dark, Blackbird; Cycle appearance goes System → Light → Dark → Blackbird.
-- **HTML mail** keeps its white page ground (E6), as in Dark.
+- **HTML mail** keeps its white page ground (E6), as in Dark. *(Changed 2026-12-24, backlogv2
+  S5.3: mail that brings its own dark colours is shown in them; the rest stays on white.)*
 
 ### Stories
 

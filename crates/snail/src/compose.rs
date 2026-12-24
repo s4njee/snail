@@ -1521,7 +1521,13 @@ impl Render for Compose {
             })
             .child(field(
                 "Subject",
-                Input::new(&self.subject).into_any_element(),
+                Input::new(&self.subject)
+                    .when(
+                        snail_ui::html::first_strong_is_rtl(&self.subject.read(cx).value())
+                            == Some(true),
+                        |input| input.text_right(),
+                    )
+                    .into_any_element(),
                 cx,
             ))
             .child(
