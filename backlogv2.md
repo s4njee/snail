@@ -197,14 +197,11 @@ A mail client that loses or corrupts mail once is uninstalled and not forgiven.
       *Copy diagnostics* in Settings. Nothing is uploaded.
       *(Done. Reports go to the log folder. A panic in the window itself still ends the app, and
       the next launch says so.)*
-- [ ] **S3.3 — Fuzz every untrusted parser (E17.5).** Only the pack reader and PGP parser are
+- [x] **S3.3 — Fuzz every untrusted parser (E17.5).** Only the pack reader and PGP parser are
       fuzzed. Add MIME, HTML and CSS, iCalendar, vCard and feeds, and run them in CI.
-      *(Done but for one: `scripts/fuzz.sh` runs MIME, iCalendar, vCard, feeds, PGP and packs, and
-      CI gives each two minutes. The HTML and CSS target is written but not in CI, because it
-      crashes at once on deep nesting and on a colour that is not ASCII. PR 11 fixes both; add
-      `html_css` to the script's list, and run the ignored `deeply_nested_html` test, once it is
-      merged. The stylesheet parser in
-      `html_view.rs` is in the app crate, out of its reach.)*
+      *(Done: `scripts/fuzz.sh` runs MIME, HTML and CSS, iCalendar, vCard, feeds, PGP and packs, and
+      CI gives each two minutes. The stylesheet parser in `html_view.rs` is in the app crate, out of
+      its reach.)*
 - [x] **S3.4 — Outbox guarantees.** A test for each provider that a message is sent exactly once
       across a crash, a network drop mid-send and a token expiry, and that the sent copy is
       filed. Settles the iCloud questions in D11.3.

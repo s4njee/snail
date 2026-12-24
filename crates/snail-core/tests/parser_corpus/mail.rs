@@ -171,7 +171,9 @@ fn outlook_and_google_invitations_are_read() {
         "invite-google.eml",
     ] {
         let raw = read(name);
-        let event = mime::calendar_invite(&raw).unwrap_or_else(|| panic!("{name}")).event;
+        let event = mime::calendar_invite(&raw)
+            .unwrap_or_else(|| panic!("{name}"))
+            .event;
         assert_eq!(event.start_utc, Some(start), "{name}");
         assert!(event.conference_url.is_some(), "{name}: no Join link");
         assert!(
@@ -198,7 +200,9 @@ fn outlook_and_google_invitations_are_read() {
         assert_eq!(reply.start_utc, Some(start), "{name}");
         assert_eq!(reply.attendees[0].status, "accepted", "{name}");
     }
-    let cancelled = mime::calendar_invite(&read("invite-outlook-cancel.eml")).unwrap().event;
+    let cancelled = mime::calendar_invite(&read("invite-outlook-cancel.eml"))
+        .unwrap()
+        .event;
     assert_eq!(cancelled.status.as_deref(), Some("CANCELLED"));
 }
 
@@ -328,7 +332,6 @@ fn deeply_nested_parts_do_not_exhaust_the_stack() {
 }
 
 #[test]
-#[ignore = "aborts the test run until PR 11 caps nesting in sanitize_document (backlogv2 S3.3)"]
 fn deeply_nested_html_does_not_exhaust_the_stack() {
     on_a_worker_stack(|| {
         for tag in ["div", "b", "table><tr><td", "blockquote"] {

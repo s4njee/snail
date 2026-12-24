@@ -214,7 +214,7 @@ address: "maya@example.com"
 to: "Sam" <sam@example.net>
 date: 1764669600
 message-id: goog@example.com
-preview: "You have been invited to Café catch-up ."
+preview: "You have been invited to Café catch-up."
 body: html "<p>You have been invited to <b>Café catch-up</b>.</p>"
 attachment: "(no name)" text/calendar 926 bytes, Some(926) readable
 attachment: "invite.ics" application/ics 899 bytes, Some(899) readable
