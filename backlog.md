@@ -1033,12 +1033,15 @@ afterwards.
 
 ### Stories
 
-- [ ] **25.1 — `snail-cli archive bench`.** Read-only: copies nothing out of the store and writes
+- [x] **25.1 — `snail-cli archive bench`.** Read-only: copies nothing out of the store and writes
       only to a temporary directory. For each candidate (zstd 3, 9 and 19, zstd 9 with a
       dictionary, zstd 19 with long-range matching, xz 6 and 9e) and each layout (loose, and
       packs with 256 KiB, 1 MiB and 4 MiB frames) it reports: bytes on disk, compression and
       decompression MB/s, CPU time, peak memory, and the time to open one message cold and warm
       (p50, p95, p99 over a random sample). Output as JSON plus a Markdown table for `BENCH.md`.
+      *Done: `snail-core/src/archive/bench.rs`. It measures a 256 MB sample unless given `--all`.
+      `BENCH.md` has a run on synthetic mail, which shows the tool works but decides nothing: the
+      defaults wait for a run on real mail.*
 - [ ] **25.2 — Record the full download.** For the complete Gmail backfill: messages and bytes,
       wall time, messages per second over time, Gmail 429s and retries, CPU, and disk at the
       end, split into the live and historical jobs.

@@ -7,13 +7,15 @@
 //! snail archive verify [--repair]
 //! snail archive export --mbox <file> | --eml <dir>
 //!                      [--account <address>] [--mailbox <name>] [--since <date>] [--until <date>]
+//! snail archive bench [--sample <MB> | --all] [--opens <count>] [--dir <dir>] [--json <file>]
 //! ```
 
 use std::io::IsTerminal as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, anyhow, bail};
+use snail_core::archive::bench;
 use snail_core::store::{ArchiveWork, DamagedMessage, ExportFilter, Store};
 use snail_services::auth::AccountStore;
 use snail_services::secrets::KeyringStore;
@@ -21,7 +23,11 @@ use snail_services::sync::{GmailAccount, GoogleTokens, RepairReport};
 
 const USAGE: &str = "usage: snail archive status | pack | verify [--repair] | \
                      export (--mbox <file> | --eml <dir>) [--account <address>] \
-                     [--mailbox <name>] [--since YYYY-MM-DD] [--until YYYY-MM-DD]";
+                     [--mailbox <name>] [--since YYYY-MM-DD] [--until YYYY-MM-DD] | \
+                     bench [--sample <MB> | --all] [--opens <count>] [--dir <dir>] \
+                     [--json <file>]";
+/// Mail `bench` measures unless told otherwise, in MB.
+const BENCH_SAMPLE_MB: u64 = 256;
 
 pub fn run(store: &Arc<Store>, args: &[String]) -> Result<()> {
     let value = |flag: &str| -> Option<&str> {
@@ -30,6 +36,10 @@ pub fn run(store: &Arc<Store>, args: &[String]) -> Result<()> {
             .and_then(|index| args.get(index + 1))
             .map(String::as_str)
     };
+    if args.iter().any(|arg| arg == "--help") {
+        println!("{USAGE}");
+        return Ok(());
+    }
     match args.first().map(String::as_str) {
         Some("status") => status(store),
         Some("pack") => pack(store),
@@ -58,7 +68,62 @@ pub fn run(store: &Arc<Store>, args: &[String]) -> Result<()> {
             );
             Ok(())
         }
+        Some("bench") => {
+            let sample_mb = match value("--sample") {
+                Some(megabytes) => megabytes.parse().context("--sample needs a number of MB")?,
+                None => BENCH_SAMPLE_MB,
+            };
+            let options = bench::Options {
+                sample_bytes: (!args.iter().any(|arg| arg == "--all"))
+                    .then_some(sample_mb * 1_000_000),
+                opens: match value("--opens") {
+                    Some(count) => count.parse().context("--opens needs a number")?,
+                    None => 500,
+                },
+                dir: value("--dir").map_or_else(std::env::temp_dir, PathBuf::from),
+            };
+            benchmark(store, &options, value("--json"))
+        }
         _ => bail!("{USAGE}"),
+    }
+}
+
+/// Compare codecs and pack layouts on the stored mail (E25.1). The table goes to stdout and the
+/// progress to stderr, so the table can be redirected on its own.
+fn benchmark(store: &Store, options: &bench::Options, json: Option<&str>) -> Result<()> {
+    if !same_filesystem(&options.dir, store.cache().root()) {
+        eprintln!(
+            "note: {} is not on the filesystem that holds your mail, so disk use and cold opens \
+             may differ; --dir chooses another place",
+            options.dir.display()
+        );
+    }
+    let report = bench::run(store, options, &mut |step| eprintln!("{step}"))?;
+    if report.skipped > 0 {
+        eprintln!(
+            "{} messages had no readable copy on this computer",
+            report.skipped
+        );
+    }
+    if let Some(path) = json {
+        std::fs::write(path, serde_json::to_string_pretty(&report)?)
+            .with_context(|| format!("write {path}"))?;
+    }
+    print!("{}", report.markdown());
+    Ok(())
+}
+
+fn same_filesystem(left: &Path, right: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let device = |path: &Path| std::fs::metadata(path).map(|metadata| metadata.dev()).ok();
+        device(left) == device(right)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (left, right);
+        true
     }
 }
 
