@@ -31,7 +31,7 @@ pub use archive::*;
 pub use calendars::{
     CalendarSubscription, LOCAL_CALENDAR_ADDRESS, LOCAL_PROVIDER, SUBSCRIPTION_PROVIDER,
 };
-pub use delivery::ScheduledSend;
+pub use delivery::{ScheduledSend, StuckSend};
 pub use drafts::*;
 pub use episodes::Episode;
 pub use feed_sync::*;

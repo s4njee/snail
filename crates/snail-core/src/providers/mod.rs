@@ -86,6 +86,20 @@ impl std::fmt::Display for TerminalSendError {
 
 impl std::error::Error for TerminalSendError {}
 
+/// The connection was lost after the whole message had been handed over and before the server
+/// said what it did with it. Sending again could deliver it twice, so the outbox does not
+/// (backlogv2 S3.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UncertainSendError(pub String);
+
+impl std::fmt::Display for UncertainSendError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UncertainSendError {}
+
 pub trait MailProvider: Send + Sync {
     /// Changes since the cursor, in provider terms.
     fn list_changes(&self, cursor: &SyncState) -> Result<Changes>;
@@ -93,4 +107,9 @@ pub trait MailProvider: Send + Sync {
     fn fetch_raw(&self, ids: &[String]) -> Result<Vec<RawMessage>>;
     fn apply(&self, ops: &[RemoteOp]) -> Result<Vec<OpOutcome>>;
     fn send(&self, raw: &[u8]) -> Result<()>;
+    /// Whether the account's Sent mail has this message. `false` proves nothing: not every
+    /// server files what it sends.
+    fn find_sent(&self, _raw: &[u8]) -> Result<bool> {
+        Ok(false)
+    }
 }

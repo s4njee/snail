@@ -894,6 +894,34 @@ fn send_delivers_bcc_only_in_the_envelope_and_files_one_sent_copy() {
     assert_eq!(other.uids("Sent Messages").len(), 1, "Snail filed the copy");
 }
 
+/// The answer to a send was lost, and the message turns up in Sent.
+#[test]
+#[ignore = "needs the Dovecot test server: scripts/imap-test/run.sh"]
+fn a_message_that_may_have_gone_counts_as_sent_once_it_is_in_sent() {
+    let user = unique_user("maybe");
+    let account = account(&user, None);
+    sync(&account);
+    let raw = outgoing(&user, "maybe-1@snail");
+    let hash = account.store.cache().put(&raw).unwrap();
+    account
+        .store
+        .enqueue_delivery(account.id, &hash, None, None, "Outgoing", now())
+        .unwrap();
+    let op = account.store.due_sends(None, 1, now()).unwrap()[0].id;
+    account
+        .store
+        .set_op_state(op, "uncertain", Some("lost"), now())
+        .unwrap();
+    assert!(!account.mail.find_sent(&raw).unwrap());
+    sync(&account);
+    assert_eq!(account.store.stuck_sends().unwrap().len(), 1);
+
+    let mut other = Other::new(&user);
+    other.append("Sent Messages", &raw, "(\\Seen)", None);
+    sync(&account);
+    assert!(account.store.stuck_sends().unwrap().is_empty());
+}
+
 #[test]
 #[ignore = "needs the Dovecot test server: scripts/imap-test/run.sh"]
 fn a_copy_the_server_already_filed_is_not_filed_again() {

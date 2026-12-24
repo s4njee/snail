@@ -192,9 +192,13 @@ A mail client that loses or corrupts mail once is uninstalled and not forgiven.
       the next launch says so.)*
 - [ ] **S3.3 — Fuzz every untrusted parser (E17.5).** Only the pack reader and PGP parser are
       fuzzed. Add MIME, HTML and CSS, iCalendar, vCard and feeds, and run them in CI.
-- [ ] **S3.4 — Outbox guarantees.** A test for each provider that a message is sent exactly once
+- [x] **S3.4 — Outbox guarantees.** A test for each provider that a message is sent exactly once
       across a crash, a network drop mid-send and a token expiry, and that the sent copy is
       filed. Settles the iCloud questions in D11.3.
+      *(Done. A connection lost after the message was handed over used to be retried, which could
+      deliver it twice. Snail now looks for the message in Sent and otherwise asks.
+      tests/outbox.rs breaks SMTP at each point, and Gmail's API has the same tests. What iCloud
+      itself does still needs a live account (D11.3).)*
 - [ ] **S3.5 — Destructive-action audit.** List every path that deletes on the server (expunge,
       empty Trash, folder delete, "mail deleted elsewhere" during resync) and give each a test
       that the wrong mailbox or a stale UID cannot be hit. Include the Gmail long-offline resync

@@ -12,6 +12,10 @@ If Snail has quit by then, the message waits. To send with the window closed, tu
 running when the window is closed** in Settings, General. A Mac does this already. Open the scheduled count in the mail sidebar
 to move a queued message back to Drafts.
 
+If the connection drops just as a message is handed over, Snail can't know whether it left. It looks
+for the message in your Sent folder, and otherwise lists it in the mail sidebar under **May have been
+sent** for you to decide. It never sends such a message again by itself.
+
 The body editor uses the system’s spelling dictionaries. Right-click an underlined word to see
 suggestions or **Learn word**. On Linux, spell check needs Enchant 2 and a dictionary for one of the
 system’s languages. The Hunspell dictionary packages for your distribution are sufficient when

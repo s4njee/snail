@@ -23,7 +23,8 @@ pub use snail_core::store::Tag;
 pub use snail_core::store::{
     AccountRow, AlertAction, BlockedSender, BookContact, ContactAccess, ContactImport,
     ContactSyncState, Correspondent, CountScope, DraftEncryption, MailSort, MailboxRow,
-    MessageHygiene, MessageRow, SavedSearch, SearchHit, SearchQuery, SmartMailbox, Template,
+    MessageHygiene, MessageRow, SavedSearch, SearchHit, SearchQuery, SmartMailbox, StuckSend,
+    Template,
 };
 
 /// An address the user can send from (backlogv2 S7.2), and the account that sends it.
@@ -57,6 +58,8 @@ pub struct MailListSnapshot {
     pub rows: Vec<MessageRow>,
     pub rolled_back: usize,
     pub send_failed: i64,
+    /// Messages the outbox will not send by itself.
+    pub stuck_sends: Vec<StuckSend>,
     pub send_pending: i64,
     pub followup_enabled: bool,
     pub tags: std::collections::HashMap<i64, Vec<Tag>>,
@@ -415,6 +418,7 @@ impl MailModel {
             rows,
             rolled_back,
             send_failed,
+            stuck_sends: self.store.stuck_sends().unwrap_or_default(),
             send_pending,
             followup_enabled: self.followup_enabled(),
         }
@@ -1373,6 +1377,21 @@ impl MailModel {
 
     pub fn scheduled_sends(&self) -> Vec<snail_core::store::ScheduledSend> {
         self.store.scheduled_sends().unwrap_or_default()
+    }
+
+    pub fn send_again(&self, id: i64) -> bool {
+        self.store.send_again(id, now_epoch()).unwrap_or(false)
+    }
+
+    /// The person says a message that may have been sent did arrive.
+    pub fn confirm_sent(&self, id: i64) -> bool {
+        match snail_services::outbox::confirm_sent(&self.store, id, now_epoch()) {
+            Ok(()) => true,
+            Err(error) => {
+                log::warn!("could not settle a sent message: {error:#}");
+                false
+            }
+        }
     }
 
     pub fn cancel_scheduled_send(&self, id: i64) -> bool {

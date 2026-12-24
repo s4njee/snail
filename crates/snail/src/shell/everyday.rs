@@ -555,6 +555,85 @@ impl Shell {
             .into_any_element()
     }
 
+    /// Messages that will not leave by themselves, each with what can be done about it
+    /// (backlogv2 S3.4).
+    pub(super) fn stuck_send_rows(
+        &self,
+        palette: &snail_ui::theme::Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.stuck_sends.is_empty() {
+            return None;
+        }
+        let rows = self.stuck_sends.iter().map(|send| {
+            let id = send.id;
+            let subject = match send.subject.trim() {
+                "" => "(No subject)".to_owned(),
+                subject => subject.to_owned(),
+            };
+            let (heading, reason) = if send.maybe_sent {
+                (
+                    "May have been sent",
+                    format!(
+                        "The connection was lost before the server answered. Ask the recipient, or look in Sent, before sending it again. ({})",
+                        send.reason
+                    ),
+                )
+            } else {
+                ("Not sent", send.reason.clone())
+            };
+            let act = |label: &'static str, run: fn(&MailModel, i64) -> bool| {
+                crate::message_actions::button((label, id as u64), label, cx).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        if run(&this.mail, id) {
+                            this.sync.update(cx, |hub, cx| {
+                                hub.local_mail_changed(cx);
+                                hub.sync_now(cx);
+                            });
+                        }
+                        cx.notify();
+                    },
+                ))
+            };
+            div()
+                .py_1()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(style::text(heading, TextRole::SectionLabel, cx))
+                .child(style::text(subject, TextRole::SidebarItem, cx).truncate())
+                .child(
+                    div()
+                        .id(("stuck-send-reason", id as u64))
+                        .child(style::text(reason, TextRole::ReadingMeta, cx).line_clamp(5)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .when(send.maybe_sent, |this| {
+                            this.child(act("It arrived", MailModel::confirm_sent))
+                        })
+                        .child(act("Send again", MailModel::send_again))
+                        .child(act("Move to Drafts", MailModel::cancel_scheduled_send)),
+                )
+        });
+        Some(
+            div()
+                .id("stuck-sends")
+                .flex_none()
+                .max_h(px(260.))
+                .overflow_y_scroll()
+                .px_2()
+                .pt_2()
+                .border_t_1()
+                .border_color(style::color(palette.colors.border_soft))
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+
     /// Go to the nearest unread message below or above the current one, coming round from the
     /// other end of the list. False when nothing else is unread.
     pub(super) fn step_to_unread(

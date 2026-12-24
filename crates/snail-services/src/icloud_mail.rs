@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 
 use snail_core::providers::{
-    Changes, MailProvider, OpOutcome, RawMessage, RemoteOp, TerminalSendError,
+    Changes, MailProvider, OpOutcome, RawMessage, RemoteOp, TerminalSendError, UncertainSendError,
 };
 use snail_core::store::{DamagedMessage, Store, SyncState};
 
@@ -605,13 +605,17 @@ impl ICloudMail {
         Ok(slot.as_mut().expect("connection just opened"))
     }
 
-    /// Make sure the server's Sent folder has the message we just sent, without filing it twice.
-    fn ensure_sent_copy(&self, raw: &[u8]) -> Result<()> {
-        let sent = self
+    fn sent_folder(&self) -> Result<String> {
+        Ok(self
             .store
             .mailbox_by_kind(self.account_id, "sent")?
             .map(|(_, name)| name)
-            .unwrap_or_else(|| "Sent Messages".into());
+            .unwrap_or_else(|| "Sent Messages".into()))
+    }
+
+    /// Make sure the server's Sent folder has the message we just sent, without filing it twice.
+    fn ensure_sent_copy(&self, raw: &[u8]) -> Result<()> {
+        let sent = self.sent_folder()?;
         let message_id = snail_core::mime::parse_raw(raw)
             .ok()
             .and_then(|parsed| parsed.message_id);
@@ -631,10 +635,7 @@ impl ICloudMail {
                     // Re-select each time: the server only shows new arrivals to a fresh
                     // SELECT (or a NOOP), and SEARCH runs against what is selected.
                     conn.select(&sent).await?;
-                    let found = conn
-                        .uid_search(&format!("HEADER Message-ID {}", quote(&message_id)))
-                        .await?;
-                    if !found.is_empty() {
+                    if is_filed(conn, &message_id).await? {
                         return Ok(());
                     }
                 }
@@ -667,6 +668,16 @@ impl ICloudMail {
                     ))
                     .into(),
                     SmtpErrorKind::Rejected => TerminalSendError(error.to_string()).into(),
+                    SmtpErrorKind::Uncertain => {
+                        // It may count towards today's limit too.
+                        DailyUsage::record(
+                            &self.store,
+                            self.account_id,
+                            envelope.recipients.len(),
+                            now,
+                        )?;
+                        UncertainSendError(error.to_string()).into()
+                    }
                     SmtpErrorKind::Auth => self.auth_error.clone().into(),
                     SmtpErrorKind::Temporary | SmtpErrorKind::Tls => error.into(),
                 });
@@ -679,6 +690,14 @@ impl ICloudMail {
         }
         Ok(())
     }
+}
+
+/// Whether the selected folder has this message.
+async fn is_filed(conn: &mut Connection, message_id: &str) -> crate::imap::ImapResult<bool> {
+    let found = conn
+        .uid_search(&format!("HEADER Message-ID {}", quote(message_id)))
+        .await?;
+    Ok(!found.is_empty())
 }
 
 /// Put a message from another account into a folder.
@@ -842,6 +861,19 @@ impl MailProvider for ICloudMail {
 
     fn send(&self, raw: &[u8]) -> Result<()> {
         self.send_inner(raw)
+    }
+
+    fn find_sent(&self, raw: &[u8]) -> Result<bool> {
+        let Some(message_id) = snail_core::mime::parse_raw(raw)?.message_id else {
+            return Ok(false);
+        };
+        let sent = self.sent_folder()?;
+        let mut slot = self.conn.lock().unwrap();
+        self.runtime.block_on(async {
+            let conn = self.open(&mut slot).await?;
+            conn.select(&sent).await?;
+            Ok(is_filed(conn, &message_id).await?)
+        })
     }
 }
 

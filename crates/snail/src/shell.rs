@@ -444,6 +444,7 @@ pub struct Shell {
     /// Marks the open message read after a short dwell (the handoff's ~1s); replacing it cancels.
     mark_read: Option<Task<()>>,
     send_failed: i64,
+    stuck_sends: Vec<crate::mail_model::StuckSend>,
     send_pending: i64,
     scheduled_open: bool,
     followup_enabled: bool,
@@ -908,6 +909,7 @@ impl Shell {
             _onboarding_sub: None,
             mark_read: None,
             send_failed: 0,
+            stuck_sends: Vec::new(),
             send_pending: 0,
             scheduled_open: false,
             followup_enabled: false,
@@ -1098,6 +1100,7 @@ impl Shell {
                 this.mailbox_accounts = snapshot.account_names;
                 this.selected_mailbox = snapshot.selected_mailbox;
                 this.send_failed = snapshot.send_failed;
+                this.stuck_sends = snapshot.stuck_sends;
                 this.send_pending = snapshot.send_pending;
                 this.followup_enabled = snapshot.followup_enabled;
                 if this.smart_mailbox == Some(crate::mail_model::SmartMailbox::FollowUp)
@@ -3591,9 +3594,12 @@ impl Shell {
             .when(self.sync_details_open, |this| {
                 this.child(self.sync_details(palette, cx))
             })
+            .children(self.stuck_send_rows(palette, cx))
             .when(self.send_failed + self.send_pending > 0, |this| {
+                let stopped = self.stuck_sends.iter().filter(|send| !send.maybe_sent);
                 let (failed, pending) = (
-                    self.send_failed,
+                    // Those that stopped for good are listed one by one above.
+                    self.send_failed.saturating_sub(stopped.count() as i64),
                     self.send_pending.saturating_sub(scheduled.len() as i64),
                 );
                 this.child(

@@ -1070,6 +1070,50 @@ impl GmailClient {
         read_json(response)
     }
 
+    /// One attempt to send. Sets `uncertain` when the message may have gone although this fails:
+    /// Gmail had all of it, and then the connection or Gmail itself broke.
+    fn send_once(
+        &self,
+        url: &str,
+        body: &Value,
+        uncertain: &std::cell::Cell<bool>,
+    ) -> Result<(), GmailError> {
+        let token = self.tokens.access_token().map_err(|error| GmailError {
+            kind: ApiError::Auth,
+            status: 0,
+            message: error.to_string(),
+        })?;
+        let response = self
+            .http
+            .post(url)
+            .bearer_auth(token)
+            .header(reqwest::header::USER_AGENT, USER_AGENT)
+            .json(body)
+            .send()
+            .map_err(|error| {
+                uncertain.set(!error.is_connect() && !error.is_builder());
+                GmailError {
+                    kind: ApiError::Network,
+                    status: 0,
+                    message: error.to_string(),
+                }
+            })?;
+        let status = response.status();
+        // The answer's body does not matter: a lost one must not cause a second send.
+        if status.is_success() {
+            return Ok(());
+        }
+        if status.is_server_error() {
+            uncertain.set(true);
+            return Err(GmailError {
+                kind: ApiError::Other,
+                status: status.as_u16(),
+                message: format!("Gmail had a problem while sending ({status})"),
+            });
+        }
+        read_json(response).map(|_| ())
+    }
+
     /// Retry only the retryable class — 403 `usageLimits`, 429, 5xx (E4.8). Terminal errors
     /// (`domainPolicy`, auth) return at once. The quota is per user **per minute** and shared with
     /// the user's phone, so a throttle pauses *every* request on this client, not just the one
@@ -1993,8 +2037,35 @@ impl MailProvider for GmailClient {
     }
 
     fn send(&self, raw: &[u8]) -> Result<()> {
-        self.post_json(&send_url(), serde_json::json!({ "raw": encode_raw(raw) }))?;
-        Ok(())
+        let url = format!("{}/messages/send", self.base());
+        let body = serde_json::json!({ "raw": encode_raw(raw) });
+        let uncertain = std::cell::Cell::new(false);
+        let sent = self.with_retry(|| {
+            self.quota.acquire(quota_cost("POST", &url));
+            self.send_once(&url, &body, &uncertain)
+        });
+        match sent {
+            Err(error) if uncertain.get() => {
+                Err(super::UncertainSendError(error.to_string()).into())
+            }
+            sent => Ok(sent?),
+        }
+    }
+
+    fn find_sent(&self, raw: &[u8]) -> Result<bool> {
+        let Some(id) = crate::mime::parse_raw(raw)?.message_id else {
+            return Ok(false);
+        };
+        let query = format!("in:sent rfc822msgid:{}", id.trim_matches(['<', '>']));
+        let url = format!(
+            "{}/messages?maxResults=1&q={}",
+            self.base(),
+            urlencode(&query)
+        );
+        let found = self.get_json(&url)?;
+        Ok(found["messages"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty()))
     }
 }
 
@@ -2123,6 +2194,80 @@ mod tests {
             .delete_sender_trash_filter(&id, "sender@example.net")
             .unwrap();
         server.join().unwrap();
+    }
+
+    /// A server that gives each request the next answer, or hangs up on it when there is none.
+    /// Returns the client for it and the request lines it has seen.
+    fn answering(
+        answers: Vec<Option<(&'static str, Value)>>,
+    ) -> (GmailClient, Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = GmailClient::new(Arc::new(FixedToken("fixture".into()))).unwrap();
+        client.test_base = Some(format!("http://{}", listener.local_addr().unwrap()));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let requests = seen.clone();
+        std::thread::spawn(move || {
+            for answer in answers {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let (mut line, mut length) = (String::new(), 0);
+                reader.read_line(&mut line).unwrap();
+                requests.lock().unwrap().push(line.trim_end().to_owned());
+                while line.trim() != "" {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; length]).unwrap();
+                if let Some((status, body)) = answer {
+                    let body = body.to_string();
+                    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                }
+            }
+        });
+        (client, seen)
+    }
+
+    /// backlogv2 S3.4: only an answer that says Gmail did not take the message leads to another
+    /// request.
+    #[test]
+    fn a_send_whose_answer_is_lost_is_uncertain_and_not_repeated() {
+        let raw = raw("Once", "once@example.com");
+        let uncertain = |client: &GmailClient| {
+            let error = client.send(&raw).unwrap_err();
+            error
+                .downcast_ref::<crate::providers::UncertainSendError>()
+                .is_some()
+        };
+        let (client, seen) = answering(vec![None]);
+        assert!(uncertain(&client));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        let (client, seen) = answering(vec![Some(("502 Bad Gateway", json!({})))]);
+        assert!(uncertain(&client));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        // Expired sign-in, and no server at all: nothing was sent.
+        let (client, _) = answering(vec![Some(("401 Unauthorized", json!({})))]);
+        assert!(!uncertain(&client));
+        let mut client = GmailClient::new(Arc::new(FixedToken("fixture".into()))).unwrap();
+        client.test_base = Some("http://127.0.0.1:1".into());
+        assert!(!uncertain(&client));
+    }
+
+    #[test]
+    fn a_message_that_may_have_gone_is_looked_for_by_its_id() {
+        let raw = raw("Once", "once@example.com");
+        let (client, seen) = answering(vec![
+            Some(("200 OK", json!({"resultSizeEstimate": 0}))),
+            Some(("200 OK", json!({"messages": [{"id": "m1"}]}))),
+        ]);
+        assert!(!client.find_sent(&raw).unwrap());
+        assert!(client.find_sent(&raw).unwrap());
+        assert!(seen.lock().unwrap()[0].contains("in%3Asent%20rfc822msgid%3Aonce%40example.com"));
     }
 
     #[test]

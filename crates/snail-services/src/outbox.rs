@@ -4,10 +4,11 @@
 //! Provider-agnostic on purpose — Gmail's REST send and iCloud's SMTP send sit behind the same
 //! `MailProvider::send`, which is the whole point of the trait boundary.
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 
-use snail_core::providers::MailProvider;
-use snail_core::store::{NewMessage, ProviderRef, Store};
+use snail_core::providers::gmail::{ApiError, GmailError};
+use snail_core::providers::{MailProvider, UncertainSendError};
+use snail_core::store::{NewMessage, OpRow, ProviderRef, Store};
 
 /// Give up after this many attempts and move the op to the dead-letter state.
 pub const MAX_ATTEMPTS: i64 = 5;
@@ -17,6 +18,8 @@ pub struct SendReport {
     pub sent: usize,
     pub failed: usize,
     pub dead: usize,
+    /// May have been delivered: neither retried nor counted as sent.
+    pub uncertain: usize,
 }
 
 /// Send every queued message once. Failures stay `failed` until they hit the attempt cap, then go
@@ -40,35 +43,16 @@ pub fn drain_sends_for(
 ) -> Result<SendReport> {
     let mut report = SendReport::default();
     store.mark_interrupted_sends(account_id, now)?;
+    look_for_uncertain(store, provider, account_id, now)?;
     for op in store.due_sends(account_id, limit, now)? {
         if !store.claim_send(op.id, now)? {
             continue;
         }
-        let hash = op
-            .payload_json
-            .as_deref()
-            .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
-            .and_then(|value| value.get("raw_hash")?.as_str().map(str::to_string));
-        let Some(hash) = hash else {
-            store.set_op_state(op.id, "dead", Some("send op has no raw_hash"), now)?;
-            report.dead += 1;
-            continue;
-        };
-        let raw = match store.cache().get(&hash) {
-            Ok(Some(raw)) => raw,
-            Ok(None) => {
-                // We queued it, so a missing object is a real failure, not a re-fetch signal.
-                store.set_op_state(op.id, "dead", Some("raw bytes missing from cache"), now)?;
-                report.dead += 1;
-                continue;
-            }
+        let raw = match queued_message(store, &op) {
+            Ok(raw) => raw,
+            // We queued it, so a missing message is a real failure, not a re-fetch signal.
             Err(error) => {
-                store.set_op_state(
-                    op.id,
-                    "dead",
-                    Some(&format!("Could not read queued message: {error:#}")),
-                    now,
-                )?;
+                store.set_op_state(op.id, "dead", Some(&format!("{error:#}")), now)?;
                 report.dead += 1;
                 continue;
             }
@@ -76,20 +60,22 @@ pub fn drain_sends_for(
 
         match provider.send(&raw) {
             Ok(()) => {
-                // The sent copy lands in the local Sent mailbox so it is visible offline (E7.11).
-                if let Err(error) = record_sent_copy(store, op.account_id, &raw, now) {
-                    log::warn!("could not record the sent copy: {error:#}");
-                }
-                store.set_op_state(op.id, "done", None, now)?;
+                finish(store, &op, &raw, now)?;
                 report.sent += 1;
             }
             Err(error) => {
                 // A disconnected account needs new credentials, not five lost send attempts.
-                if error.downcast_ref::<crate::auth::AuthError>().is_some() {
+                if needs_sign_in(&error) {
                     store.release_send_claim(op.id, &op.state)?;
                     return Err(error);
                 }
                 let message = format!("{error:#}");
+                // It may be on its way, and a second one can't be taken back.
+                if error.downcast_ref::<UncertainSendError>().is_some() {
+                    store.set_op_state(op.id, "uncertain", Some(&message), now)?;
+                    report.uncertain += 1;
+                    continue;
+                }
                 let terminal = error
                     .downcast_ref::<snail_core::providers::TerminalSendError>()
                     .is_some();
@@ -104,6 +90,75 @@ pub fn drain_sends_for(
         }
     }
     Ok(report)
+}
+
+fn queued_message(store: &Store, op: &OpRow) -> Result<Vec<u8>> {
+    let hash = op
+        .payload_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+        .and_then(|value| value.get("raw_hash")?.as_str().map(str::to_string))
+        .context("send op has no raw_hash")?;
+    store
+        .cache()
+        .get(&hash)
+        .context("Could not read queued message")?
+        .context("raw bytes missing from cache")
+}
+
+fn needs_sign_in(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<crate::auth::AuthError>().is_some()
+        || error
+            .downcast_ref::<GmailError>()
+            .is_some_and(|error| error.kind == ApiError::Auth)
+}
+
+/// A message that may have gone and is in the account's Sent mail did go. Anything else stays as
+/// it is: servers need not file what they send, so its absence says nothing.
+fn look_for_uncertain(
+    store: &Store,
+    provider: &dyn MailProvider,
+    account_id: Option<i64>,
+    now: i64,
+) -> Result<()> {
+    for op in store.uncertain_sends(account_id, now)? {
+        let Ok(raw) = queued_message(store, &op) else {
+            continue;
+        };
+        match provider.find_sent(&raw) {
+            Ok(true) => finish(store, &op, &raw, now)?,
+            Ok(false) => {}
+            // Offline, most likely. The next pass looks again.
+            Err(error) => {
+                log::info!("could not look for a message in Sent: {error:#}");
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The person says a message that may have gone did arrive.
+pub fn confirm_sent(store: &Store, id: i64, now: i64) -> Result<()> {
+    let op = store
+        .uncertain_sends(None, now)?
+        .into_iter()
+        .find(|op| op.id == id);
+    match op {
+        Some(op) => match queued_message(store, &op) {
+            Ok(raw) => finish(store, &op, &raw, now),
+            Err(_) => store.set_op_state(id, "done", None, now),
+        },
+        None => store.set_op_state(id, "done", None, now),
+    }
+}
+
+/// Delivered: the copy goes to the local Sent mailbox so it is visible offline (E7.11).
+fn finish(store: &Store, op: &OpRow, raw: &[u8], now: i64) -> Result<()> {
+    if let Err(error) = record_sent_copy(store, op.account_id, raw, now) {
+        log::warn!("could not record the sent copy: {error:#}");
+    }
+    store.set_op_state(op.id, "done", None, now)
 }
 
 /// Insert the just-sent message into the local Sent mailbox (E7.11). Best-effort: a failure here
@@ -308,8 +363,7 @@ mod tests {
             report,
             SendReport {
                 sent: 1,
-                failed: 0,
-                dead: 0
+                ..Default::default()
             }
         );
         // A delivered op is no longer pending.

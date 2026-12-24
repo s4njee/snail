@@ -2104,7 +2104,9 @@ fn classify_failure(error: &anyhow::Error) -> FailureClass {
         return match smtp.kind {
             SmtpErrorKind::Temporary | SmtpErrorKind::Tls => FailureClass::Retryable,
             SmtpErrorKind::Auth => FailureClass::Terminal,
-            SmtpErrorKind::Quota | SmtpErrorKind::Rejected => FailureClass::Retryable,
+            SmtpErrorKind::Quota | SmtpErrorKind::Rejected | SmtpErrorKind::Uncertain => {
+                FailureClass::Retryable
+            }
         };
     }
     if let Some(caldav) = error.downcast_ref::<snail_core::providers::caldav::CalDavError>() {
