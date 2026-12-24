@@ -2093,6 +2093,21 @@ impl Store {
         })
     }
 
+    /// The ids of every message stored from Gmail, without drafts (the Drafts API owns those) and
+    /// without rows that only exist here.
+    pub fn gmail_ids(&self, account_id: i64) -> Result<std::collections::BTreeSet<String>> {
+        self.with_db(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT gmail_id FROM message
+                 WHERE account_id = ?1 AND provider = 'gmail' AND gmail_id IS NOT NULL
+                   AND gmail_id NOT LIKE 'sent-%' AND gmail_id NOT LIKE 'import-%'
+                   AND COALESCE(labels_json, '') NOT LIKE '%\"DRAFT\"%'",
+            )?;
+            let ids = statement.query_map([account_id], |row| row.get(0))?;
+            Ok(ids.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     /// Remove a message Gmail deleted permanently (`messagesDeleted`, E4.7). True when a row went.
     pub fn delete_gmail_message(&self, account_id: i64, gmail_id: &str) -> Result<bool> {
         self.with_db(|conn| {

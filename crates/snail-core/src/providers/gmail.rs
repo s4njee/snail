@@ -6,6 +6,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod catch_up;
+pub use catch_up::CatchUp;
+
 use crate::labels::MailboxKind;
 
 /// Google silently disables compression without the literal string `gzip` in the User-Agent (E4.9).
@@ -324,7 +327,11 @@ pub fn backfill_query(days: u32) -> String {
 
 /// Minimal metadata: enough to know a message's thread and labels without paying for a body.
 pub fn message_meta_url(id: &str) -> String {
-    format!("{BASE}/messages/{id}?format=minimal")
+    format!("{BASE}{}", message_meta_path(id))
+}
+
+fn message_meta_path(id: &str) -> String {
+    format!("/messages/{id}?format=minimal")
 }
 
 /// The headers of a message that is not stored locally, for a one-off remote listing (E21.4).
@@ -1161,7 +1168,7 @@ impl GmailClient {
     }
 
     pub fn labels(&self) -> Result<Vec<GmailLabel>> {
-        let json = self.get_json(&format!("{BASE}/labels"))?;
+        let json = self.get_json(&format!("{}/labels", self.base()))?;
         Ok(parse_labels(&json))
     }
 
@@ -2229,6 +2236,80 @@ mod tests {
             }
         });
         (client, seen)
+    }
+
+    fn catch_up_store() -> (Store, i64) {
+        let store = Store::open_in_memory().unwrap();
+        let account = store
+            .insert_account("gmail", "me@example.com", None, 0)
+            .unwrap();
+        (store, account)
+    }
+
+    #[test]
+    fn catching_up_removes_what_gmail_deleted_and_refiles_the_rest() {
+        let (store, account) = catch_up_store();
+        for id in ["read", "gone", "unlisted"] {
+            let labels = meta(id, &["INBOX", "UNREAD"]);
+            let raw = raw(id, &format!("{id}@example.com"));
+            import_message(&store, account, None, id, &labels, &raw).unwrap();
+        }
+        let sent = meta("sent-1", &["SENT"]);
+        let sent_raw = raw("Sent", "sent@example.com");
+        import_message(&store, account, None, "sent-1", &sent, &sent_raw).unwrap();
+        let ok = |value: Value| Some(("200 OK", value));
+        // The local stand-in for a sent message is never looked for.
+        let answers = vec![
+            ok(json!({"messages": [{"id": "new"}], "nextPageToken": "2"})),
+            ok(json!({"messages": [{"id": "read"}]})),
+            ok(json!({"labels": [
+                {"id": "INBOX", "name": "INBOX", "type": "system"},
+                {"id": "STARRED", "name": "STARRED", "type": "system"}
+            ]})),
+            ok(json!({})),
+            ok(json!({"messages": [{"id": "read"}]})),
+            Some(("404 Not Found", json!({"error": {"message": "gone"}}))),
+            ok(json!({"id": "unlisted", "labelIds": ["INBOX"]})),
+        ];
+        let (client, seen) = answering(answers);
+        let report = client.catch_up(&store, account).unwrap();
+        assert_eq!((report.applied.deleted, report.applied.relabelled), (1, 1));
+        assert!(!report.more);
+        assert!(!store.gmail_message_exists(account, "gone").unwrap());
+        assert!(store.gmail_message_exists(account, "unlisted").unwrap());
+        assert!(store.gmail_message_exists(account, "sent-1").unwrap());
+        let (id, labels) = store
+            .gmail_message_labels(account, "read")
+            .unwrap()
+            .unwrap();
+        assert_eq!(labels, ["STARRED"]);
+        assert_eq!(mailbox_of(&store, id), "Archive");
+        let seen = seen.lock().unwrap();
+        assert!(seen[1].contains("includeSpamTrash=true&pageToken=2"));
+        assert!(seen[3].contains("labelIds=INBOX"));
+    }
+
+    /// Any failure part way, a lost connection or a server error, removes nothing.
+    #[test]
+    fn an_interrupted_catch_up_removes_nothing() {
+        let (store, account) = catch_up_store();
+        let labels = meta("kept", &["INBOX"]);
+        import_message(
+            &store,
+            account,
+            None,
+            "kept",
+            &labels,
+            &raw("Kept", "kept@x"),
+        )
+        .unwrap();
+        let (client, _) = answering(vec![
+            Some(("200 OK", json!({}))),
+            Some(("200 OK", json!({"labels": []}))),
+            Some(("403 Forbidden", json!({"error": {"message": "no"}}))),
+        ]);
+        assert!(client.catch_up(&store, account).is_err());
+        assert!(store.gmail_message_exists(account, "kept").unwrap());
     }
 
     /// backlogv2 S3.4: only an answer that says Gmail did not take the message leads to another

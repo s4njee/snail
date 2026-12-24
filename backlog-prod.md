@@ -287,7 +287,8 @@ What lets other people trust it with their mail, and lets you help them when som
 - [ ] **D11.3 — Verification still owed against live accounts.**
   - iCloud: how the sent copy is filed and what the over-quota SMTP reply is (E4.17 and E4.20 work
     around both without assuming).
-  - Gmail: mail deleted during an offline gap long enough to force a full resync is not removed.
+  - Gmail: mail deleted during a long offline gap is now removed (backlogv2 S3.5), against a
+    stand-in server; not yet seen with a live account.
   - E21: the per-day envelope's own click, and the "Keep all mail offline" link, which waits for
     E20.
 - [ ] **D11.4 — The plan's unfinished milestones.** M5 has not started: performance budgets (E17),

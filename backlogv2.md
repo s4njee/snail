@@ -199,10 +199,13 @@ A mail client that loses or corrupts mail once is uninstalled and not forgiven.
       deliver it twice. Snail now looks for the message in Sent and otherwise asks.
       tests/outbox.rs breaks SMTP at each point, and Gmail's API has the same tests. What iCloud
       itself does still needs a live account (D11.3).)*
-- [ ] **S3.5 — Destructive-action audit.** List every path that deletes on the server (expunge,
+- [x] **S3.5 — Destructive-action audit.** List every path that deletes on the server (expunge,
       empty Trash, folder delete, "mail deleted elsewhere" during resync) and give each a test
       that the wrong mailbox or a stale UID cannot be hit. Include the Gmail long-offline resync
       case from D11.3.
+      *(Done: docs/DELETING.md lists every path with its guard and its test. New: Gmail catches up
+      on deletions and labels after its history has run out, a folder replaced on the server is
+      not deleted, and a calendar delete without an ETag looks first.)*
 - [x] **S3.6 — Remove all local data (D11.5),** including keychain entries, and document where
       data lives.
       *(Done: Settings, Advanced, Remove all data, and docs/DATA.md.)*

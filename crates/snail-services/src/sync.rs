@@ -737,7 +737,8 @@ impl GmailAccount {
                     })?;
                 }
                 _ => {
-                    let query = selected_mail_query(options.backfill_days, &enabled_mailboxes);
+                    let days = self.start_over(store, options.backfill_days, now)?;
+                    let query = selected_mail_query(days, &enabled_mailboxes);
                     let backfill = self.client.backfill_step(
                         store,
                         self.account_id,
@@ -749,7 +750,11 @@ impl GmailAccount {
                     report.backfilled = true;
                     report.backfill_more = !backfill.complete;
                     report.inserted = backfill.inserted;
+                    live_ready = backfill.complete;
                 }
+            }
+            if live_ready {
+                self.finish_catch_up(store, &mut report)?;
             }
         }
         report.relabelled += drafts;
@@ -805,6 +810,49 @@ impl GmailAccount {
                 None => SyncError::Other(error),
             }
         })
+    }
+
+    /// How many days to fetch when there is no usable history cursor. When there was one, this
+    /// also notes that the stored mail has to be compared with Gmail once a new cursor exists:
+    /// history is what would have said what was deleted or moved meanwhile.
+    fn start_over(&self, store: &Store, days: u32, now: i64) -> Result<u32> {
+        let key = catch_up_key(self.account_id);
+        let state = store.get_sync_state(self.account_id, "gmail", "")?;
+        let started = state
+            .as_ref()
+            .is_some_and(|state| state.cursor_json.is_some());
+        if !started && !store.gmail_ids(self.account_id)?.is_empty() {
+            let last = state.and_then(|state| state.last_sync);
+            store.set_meta(&key, &days_since(last, now).max(days).to_string())?;
+        }
+        // The same answer for every step of one backfill: the query is part of its cursor.
+        let noted = store.meta(&key)?.and_then(|days| days.parse().ok());
+        Ok(noted.unwrap_or(days))
+    }
+
+    /// Compare the stored mail with Gmail if [`Self::start_over`] asked for it. A failure is
+    /// tried again on the next pass and does not fail this one, except a sign-in problem.
+    fn finish_catch_up(&self, store: &Store, report: &mut SyncReport) -> Result<()> {
+        let key = catch_up_key(self.account_id);
+        if store.meta(&key)?.is_none_or(|days| days.is_empty()) {
+            return Ok(());
+        }
+        match self.client.catch_up(store, self.account_id) {
+            Ok(done) => {
+                report.deleted += done.applied.deleted;
+                report.relabelled += done.applied.relabelled;
+                if !done.more {
+                    store.set_meta(&key, "")?;
+                }
+            }
+            Err(error) => {
+                if let Some(auth) = self.tokens.failure() {
+                    return Err(auth.into());
+                }
+                log::warn!("catching up account {}: {error:#}", self.account_id);
+            }
+        }
+        Ok(())
     }
 
     /// One historical slice into `report`. Its failure is kept on the job's own state and does
@@ -952,6 +1000,15 @@ impl GmailAccount {
         }
         Ok((pushed, rejected))
     }
+}
+
+fn catch_up_key(account_id: i64) -> String {
+    format!("gmail-catch-up:{account_id}")
+}
+
+/// Whole days since the last sync, and one more for the day it fell on.
+fn days_since(last: Option<i64>, now: i64) -> u32 {
+    last.map_or(0, |last| (now - last).max(0) / 86_400 + 1) as u32
 }
 
 fn selected_mail_query(days: u32, mailboxes: &[(String, String)]) -> String {

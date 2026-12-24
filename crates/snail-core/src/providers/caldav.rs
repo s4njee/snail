@@ -505,15 +505,28 @@ impl CalendarProvider for CalDavClient {
                 None => anyhow::bail!("CalDAV delete has no server-provided href"),
             };
             let response = if deleting {
+                // Without an ETag nothing ties the address to the event, so look first.
+                let current = match base_etag {
+                    Some(_) => None,
+                    None => self.get_resource(href).ok(),
+                };
+                if let Some((raw, etag)) = &current {
+                    let found = parse_event_resource(href, etag.as_deref(), raw)?;
+                    anyhow::ensure!(
+                        found.ical_uid == event.ical_uid,
+                        "The calendar server has another event at this address now"
+                    );
+                }
+                let etag = base_etag
+                    .as_deref()
+                    .or(current.as_ref().and_then(|(_, etag)| etag.as_deref()));
                 self.request(
                     Method::DELETE,
                     self.resolve(href)?,
                     None,
                     None,
                     None,
-                    base_etag
-                        .as_deref()
-                        .map(WritePrecondition::Match)
+                    etag.map(WritePrecondition::Match)
                         .unwrap_or(WritePrecondition::None),
                 )?
             } else {

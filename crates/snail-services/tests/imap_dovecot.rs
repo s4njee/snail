@@ -861,6 +861,140 @@ fn undoing_an_archive_that_already_reached_the_server_moves_it_back() {
     assert_eq!(subjects(&account, mailbox(&account, "inbox")), ["Oops"]);
 }
 
+// --- What must never be hit (backlogv2 S3.5) --------------------------------------------------
+
+/// Make a folder again under the same name, as a server or another client can, holding one
+/// message whose UID is one that Snail knows from the old folder.
+fn replace_folder(other: &mut Other, folder: &str, raw: &[u8]) {
+    let before = (other.uidvalidity(folder), other.uids(folder)[0]);
+    other.command(None, "SELECT INBOX");
+    other.command(None, &format!("DELETE \"{folder}\""));
+    other.command(None, &format!("CREATE \"{folder}\""));
+    other.append(folder, raw, "()", None);
+    assert_ne!(other.uidvalidity(folder), before.0);
+    assert_eq!(
+        other.uids(folder)[0],
+        before.1,
+        "the old UID names new mail"
+    );
+}
+
+#[test]
+#[ignore = "needs the Dovecot test server: scripts/imap-test/run.sh"]
+fn a_change_queued_for_a_replaced_folder_does_not_touch_the_new_mail() {
+    for (index, action) in [
+        TriageAction::Trash,
+        TriageAction::Archive,
+        TriageAction::MarkRead(true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let user = unique_user(&format!("stale{index}"));
+        let mut other = Other::new(&user);
+        other.append("Junk", &message("Old", "old@x"), "()", None);
+        let account = account(&user, None);
+        sync(&account);
+        let id = message_by_subject(&account, "Old");
+        account
+            .store
+            .apply_triage(id, &action, "stale", now())
+            .unwrap();
+        replace_folder(&mut other, "Junk", &message("New", "new@x"));
+
+        let report = sync(&account);
+        assert_eq!((report.pushed, report.rejected), (0, 1), "{action:?}");
+        let uids = other.uids("Junk");
+        assert_eq!(uids.len(), 1, "{action:?}");
+        assert!(!other.seen("Junk", uids[0]), "{action:?}");
+        assert!(other.uids("Deleted Messages").is_empty());
+        assert!(other.uids("Archive").is_empty());
+        let _ = sync(&account);
+        assert!(message_by_subject(&account, "New") > 0);
+    }
+}
+
+#[test]
+#[ignore = "needs the Dovecot test server: scripts/imap-test/run.sh"]
+fn moving_a_message_leaves_mail_another_client_marked_deleted() {
+    let user = unique_user("expunge");
+    let mut other = Other::new(&user);
+    other.append("INBOX", &message("Move me", "move@x"), "()", None);
+    other.append("INBOX", &message("Marked", "marked@x"), "(\\Deleted)", None);
+    let marked = other.uids("INBOX")[1];
+    let account = account(&user, None);
+    sync(&account);
+    let id = message_by_subject(&account, "Move me");
+    account
+        .store
+        .apply_triage(id, &TriageAction::Trash, "trash-1", now())
+        .unwrap();
+    assert_eq!(sync(&account).pushed, 1);
+    assert_eq!(other.uids("INBOX"), [marked]);
+}
+
+#[test]
+#[ignore = "needs the Dovecot test server: scripts/imap-test/run.sh"]
+fn discarding_a_draft_from_a_replaced_folder_leaves_the_new_drafts() {
+    let user = unique_user("stale-draft");
+    let mut other = Other::new(&user);
+    let account = account(&user, None);
+    let raw = message("Mine", "mine@example.net");
+    let (local, _) = account
+        .store
+        .save_editable_draft(account.id, None, &raw, false, now())
+        .unwrap();
+    sync(&account);
+    assert_eq!(other.uids("Drafts").len(), 1);
+    replace_folder(
+        &mut other,
+        "Drafts",
+        &message("Theirs", "theirs@example.net"),
+    );
+    assert!(account.store.discard_editable_draft(local).unwrap());
+    sync(&account);
+    assert_eq!(other.uids("Drafts").len(), 1);
+    assert_eq!(subjects(&account, mailbox(&account, "drafts")), ["Theirs"]);
+}
+
+#[test]
+#[ignore = "needs the Dovecot test server: scripts/imap-test/run.sh"]
+fn a_folder_replaced_on_the_server_is_not_deleted() {
+    use snail_services::mailboxes::Edit;
+    let user = unique_user("stale-folder");
+    let mut other = Other::new(&user);
+    other.command(None, "CREATE Projects");
+    other.append("Projects", &message("Old", "old@x"), "()", None);
+    let account = account(&user, None);
+    sync(&account);
+    let folder = account
+        .store
+        .mailboxes()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.name == "Projects")
+        .unwrap();
+    replace_folder(&mut other, "Projects", &message("New", "new@x"));
+    let delete = || {
+        account.mail.change_mailbox(Edit::Delete {
+            folder: folder.clone(),
+        })
+    };
+    assert!(delete().is_err());
+    assert_eq!(other.uids("Projects").len(), 1);
+    // Once the new folder has been seen, deleting it is what the person asked for.
+    other.command(None, "SELECT INBOX");
+    sync(&account);
+    delete().unwrap();
+    assert!(
+        account
+            .store
+            .mailbox_id(account.id, "Projects")
+            .unwrap()
+            .is_none()
+    );
+}
+
 // --- Send (E4.17, E4.20) ----------------------------------------------------------------------
 
 fn outgoing(user: &str, message_id: &str) -> Vec<u8> {

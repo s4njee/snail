@@ -321,6 +321,7 @@ impl ICloudMail {
                         "This folder has pending mail changes. Sync it before deleting it.");
                     let label = folder.kind == "label";
                     let wire = if label { crate::mailboxes::imap_wire_name(&folder.name) } else { folder.name.clone() };
+                    folder::ensure_same(conn, &self.store, &folder, &wire).await?;
                     with_timeout(timeout, conn.session.delete(&wire), "delete folder").await??;
                     // Mail keeps its place when a Gmail label goes.
                     self.store.remove_server_folder(self.account_id, &folder, !label)?;

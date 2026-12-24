@@ -24,6 +24,32 @@ use super::session::{Connection, Fetched, ImapResult, classify, imap_date, uid_s
 
 /// `sync_state.kind` for IMAP folder cursors; `collection` is the mailbox name.
 pub const STATE_KIND: &str = "imap";
+/// Refuse to delete a folder that was made again under the same name since it was last synced: it
+/// may hold mail that nobody here has seen.
+pub async fn ensure_same(
+    conn: &mut Connection,
+    store: &Store,
+    folder: &snail_core::store::MailboxRow,
+    wire: &str,
+) -> anyhow::Result<()> {
+    let known = store
+        .get_sync_state(folder.account_id, STATE_KIND, &folder.name)?
+        .and_then(|state| state.uidvalidity);
+    let Some(known) = known else { return Ok(()) };
+    let timeout = conn.config.timeout;
+    let status = super::session::with_timeout(
+        timeout,
+        conn.session.status(wire, "(UIDVALIDITY)"),
+        "check folder",
+    )
+    .await??;
+    anyhow::ensure!(
+        status.uid_validity.map(i64::from) == Some(known),
+        "This folder was replaced on the server. Sync it before deleting it."
+    );
+    Ok(())
+}
+
 /// `sync_state.kind` for a folder's complete-history walk (backlog E23.9): `uidvalidity` is the
 /// epoch it walked, and `full_resync_needed` stays set until every older message is stored.
 pub const HISTORY_KIND: &str = "imap-history";

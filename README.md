@@ -120,6 +120,7 @@ cargo test --workspace --locked
 
 - [Platform build prerequisites](BUILDING.md) and [Windows setup](docs/WINDOWS.md)
 - [Mail account setup](docs/MAIL_ACCOUNTS.md) and [local and server search](docs/MAIL_SEARCH.md)
+- [What Snail deletes on a server](docs/DELETING.md)
 - [Mail actions](docs/MAIL_ACTIONS.md), [Compose](docs/COMPOSE.md), and [contacts](docs/CONTACTS.md)
 - [Reminder sync and provider support](docs/REMINDER_SYNC.md)
 - [Packaging and distribution](docs/DISTRIBUTION.md)
