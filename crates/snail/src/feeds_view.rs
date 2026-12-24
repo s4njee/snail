@@ -4,6 +4,7 @@
 //! like the mail list. Nothing is fetched until the workspace is first opened (product decision
 //! 6), so switching the experimental flag on contacts no site by itself.
 
+use crate::crash::SpawnGuarded as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -388,7 +389,7 @@ impl FeedsWorkspace {
         }
         self.activated = true;
         let model = self.model.clone();
-        let setup = cx.background_executor().spawn(async move {
+        let setup = cx.background_executor().spawn_guarded(async move {
             model.prune();
             let added = model.apply_defaults();
             let banner = model.defaults_banner_pending();
@@ -498,7 +499,7 @@ impl FeedsWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.sources() });
+            .spawn_guarded(async move { model.sources() });
         cx.spawn(async move |this, cx| {
             let sources = task.await;
             this.update(cx, |this, cx| {
@@ -552,7 +553,7 @@ impl FeedsWorkspace {
         let generation = self.list_generation;
         let model = self.model.clone();
         let query = self.query();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let sources = model.sources();
             let items = model.items(&query, LIST_LIMIT);
             (sources, items)
@@ -618,7 +619,7 @@ impl FeedsWorkspace {
                 };
                 let (reports, wait) = cx
                     .background_executor()
-                    .spawn(async move {
+                    .spawn_guarded(async move {
                         let reports = model.refresh_due();
                         (reports, model.seconds_until_due())
                     })
@@ -655,7 +656,7 @@ impl FeedsWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.refresh_now(scope) });
+            .spawn_guarded(async move { model.refresh_now(scope) });
         cx.spawn(async move |this, cx| {
             let reports = task.await;
             this.update(cx, |this, cx| this.after_refresh(reports, cx))
@@ -697,7 +698,7 @@ impl FeedsWorkspace {
         // Late arrivals that are days old are not news.
         let since = self.refresh_started;
         let oldest = now_epoch() - NOTIFY_MAX_AGE_SECS;
-        let notify = cx.background_executor().spawn({
+        let notify = cx.background_executor().spawn_guarded({
             let model = model.clone();
             async move {
                 let mut rows = model.items_to_notify(since);
@@ -715,7 +716,7 @@ impl FeedsWorkspace {
             .ok();
             let fetched = cx
                 .background_executor()
-                .spawn(async move { model.fetch_pending_full_articles() })
+                .spawn_guarded(async move { model.fetch_pending_full_articles() })
                 .await;
             if fetched > 0 {
                 log::info!("feeds: fetched {fetched} full article(s)");
@@ -727,9 +728,9 @@ impl FeedsWorkspace {
     /// Open an article from a notification (R7.1): show its feed and select it.
     pub fn open_item(&mut self, id: i64, _window: &mut Window, cx: &mut Context<Self>) {
         let model = self.model.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { model.article(id).map(|article| article.detail.row.feed_id) });
+        let task = cx.background_executor().spawn_guarded(async move {
+            model.article(id).map(|article| article.detail.row.feed_id)
+        });
         cx.spawn(async move |this, cx| {
             let feed_id = task.await;
             this.update(cx, |this, cx| {
@@ -750,7 +751,7 @@ impl FeedsWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.set_read(&[id], true) });
+            .spawn_guarded(async move { model.set_read(&[id], true) });
         cx.spawn(async move |this, cx| {
             task.await;
             this.update(cx, |this, cx| this.reload(cx)).ok();
@@ -769,7 +770,7 @@ impl FeedsWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.sync_mail() });
+            .spawn_guarded(async move { model.sync_mail() });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -810,7 +811,7 @@ impl FeedsWorkspace {
                 .scroll_to_item(index, ScrollStrategy::Nearest);
         }
         let model = self.model.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let article = model.article(id)?;
             // Mark read when opened (R4.4's default).
             if !article.detail.row.read {
@@ -940,7 +941,7 @@ impl FeedsWorkspace {
         reader.full = FullStatus::Loading;
         let id = reader.id;
         let model = self.model.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let state = model.load_full_article(id);
             let document = model
                 .article(id)
@@ -1094,7 +1095,7 @@ impl FeedsWorkspace {
         self.adjust_unread(row.feed_id, if read { -1 } else { 1 }, row.published, cx);
         let model = self.model.clone();
         cx.background_executor()
-            .spawn(async move { model.set_read(&[id], read) })
+            .spawn_guarded(async move { model.set_read(&[id], read) })
             .detach();
         cx.notify();
     }
@@ -1112,7 +1113,7 @@ impl FeedsWorkspace {
         self.sources.counts.starred += if starred { 1 } else { -1 };
         let model = self.model.clone();
         cx.background_executor()
-            .spawn(async move { model.set_starred(id, starred) })
+            .spawn_guarded(async move { model.set_starred(id, starred) })
             .detach();
         cx.notify();
     }
@@ -1179,7 +1180,7 @@ impl FeedsWorkspace {
             None => "",
         };
         let model = self.model.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let ids = model.unread_ids(scope, before);
             model.set_read(&ids, true);
             ids
@@ -1230,7 +1231,7 @@ impl FeedsWorkspace {
         let rest =
             (side == Side::Below && items.len() >= LIST_LIMIT as usize).then(|| self.query());
         let model = self.model.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let all = rest.map(|query| model.items(&query, u32::MAX));
             let ids = unread_beside(&items, cursor, side, all.as_deref());
             model.set_read(&ids, true);
@@ -1271,7 +1272,7 @@ impl FeedsWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.set_read(&undo.ids, false) });
+            .spawn_guarded(async move { model.set_read(&undo.ids, false) });
         cx.spawn(async move |this, cx| {
             task.await;
             this.update(cx, |this, cx| this.reload(cx)).ok();
@@ -1394,7 +1395,7 @@ impl FeedsWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.discover(&text) });
+            .spawn_guarded(async move { model.discover(&text) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -1425,7 +1426,7 @@ impl FeedsWorkspace {
         let label = title.clone().unwrap_or_else(|| url.clone());
         let task = cx
             .background_executor()
-            .spawn(async move { model.subscribe(&url, title, folder) });
+            .spawn_guarded(async move { model.subscribe(&url, title, folder) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -1499,7 +1500,9 @@ impl FeedsWorkspace {
     /// Load the muted phrases (R6.2) for the feed sheet and the Settings pane.
     fn load_mutes(&mut self, cx: &mut Context<Self>) {
         let model = self.model.clone();
-        let task = cx.background_executor().spawn(async move { model.mutes() });
+        let task = cx
+            .background_executor()
+            .spawn_guarded(async move { model.mutes() });
         cx.spawn(async move |this, cx| {
             let mutes = task.await;
             this.update(cx, |this, cx| {
@@ -1535,7 +1538,7 @@ impl FeedsWorkspace {
         cx: &mut Context<Self>,
     ) {
         let model = self.model.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let mut error = None;
             if let Some((feed_id, phrase, action)) = add
                 && let Err(failed) = model.add_mute(feed_id, &phrase, action)
@@ -1597,7 +1600,7 @@ impl FeedsWorkspace {
         let archive = (sheet.feed.mail_list.is_some()
             && sheet.mail_archive != sheet.feed.mail_archive)
             .then_some(sheet.mail_archive);
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let mut settings = settings;
             if !new_folder.is_empty() {
                 settings.folder_id = model.create_folder(&new_folder).ok();
@@ -1654,7 +1657,7 @@ impl FeedsWorkspace {
         }
         let task = cx
             .background_executor()
-            .spawn(async move { model.unsubscribe(id) });
+            .spawn_guarded(async move { model.unsubscribe(id) });
         let mail = sheet.feed.mail_list.is_some();
         self.status = Some(if mail {
             format!("Removed {} from Feeds", sheet.feed.title)
@@ -1705,7 +1708,7 @@ impl FeedsWorkspace {
         };
         let name = sheet.name.read(cx).value().trim().to_string();
         let model = self.model.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             if !name.is_empty() {
                 let _ = model.rename_folder(sheet.id, &name);
             }
@@ -1726,7 +1729,7 @@ impl FeedsWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.delete_folder(sheet.id) });
+            .spawn_guarded(async move { model.delete_folder(sheet.id) });
         cx.spawn(async move |this, cx| {
             task.await;
             this.update(cx, |this, cx| this.reload(cx)).ok();
@@ -1748,7 +1751,7 @@ impl FeedsWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.move_to_folder(feed_id, folder_id) });
+            .spawn_guarded(async move { model.move_to_folder(feed_id, folder_id) });
         cx.spawn(async move |this, cx| {
             task.await;
             this.update(cx, |this, cx| this.reload(cx)).ok();
@@ -1763,7 +1766,7 @@ impl FeedsWorkspace {
         self.defaults_banner = false;
         let model = self.model.clone();
         cx.background_executor()
-            .spawn(async move { model.dismiss_defaults_banner() })
+            .spawn_guarded(async move { model.dismiss_defaults_banner() })
             .detach();
         cx.notify();
     }
@@ -1773,7 +1776,7 @@ impl FeedsWorkspace {
         self.reader = None;
         self.cursor = None;
         let model = self.model.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             model.dismiss_defaults_banner();
             model.remove_defaults()
         });
@@ -1810,7 +1813,7 @@ impl FeedsWorkspace {
         self.status = Some(format!("Downloading {name}…"));
         let model = self.model.clone();
         let (feed_url, url) = (feed_url.to_string(), url.to_string());
-        let task = cx.background_executor().spawn({
+        let task = cx.background_executor().spawn_guarded({
             let url = url.clone();
             async move {
                 model
@@ -1863,7 +1866,7 @@ impl FeedsWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.import_opml(&path) });
+            .spawn_guarded(async move { model.import_opml(&path) });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             this.update_in(cx, |this, window, cx| {
@@ -1904,7 +1907,7 @@ impl FeedsWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.export_opml(&path, folder) });
+            .spawn_guarded(async move { model.export_opml(&path, folder) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -2025,7 +2028,7 @@ impl FeedsWorkspace {
             let sender = sender.clone();
             let model = self.model.clone();
             cx.background_executor()
-                .spawn(async move {
+                .spawn_guarded(async move {
                     loop {
                         let job = queue.lock().unwrap_or_else(|p| p.into_inner()).pop_front();
                         let Some((token, url)) = job else { break };
@@ -2084,7 +2087,7 @@ impl FeedsWorkspace {
             let queue = queue.clone();
             let thumbs = self.thumbs.clone();
             let model = self.model.clone();
-            let task = cx.background_executor().spawn(async move {
+            let task = cx.background_executor().spawn_guarded(async move {
                 let mut any = false;
                 loop {
                     let job = queue.lock().unwrap_or_else(|p| p.into_inner()).pop_front();
@@ -4047,7 +4050,7 @@ impl FeedsWorkspace {
                             })
                             .find(|name| !existing.contains(&name.to_lowercase()))
                             .unwrap_or_else(|| "New folder".into());
-                        let task = cx.background_executor().spawn(async move {
+                        let task = cx.background_executor().spawn_guarded(async move {
                             let created = model.create_folder(&name);
                             (created, name)
                         });

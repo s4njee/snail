@@ -3,6 +3,7 @@
 //! This entity is not attached to a window. Closing the last window does not discard its timer;
 //! durable deliveries are reloaded after sleep or process restart.
 
+use crate::crash::SpawnGuarded as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -58,7 +59,7 @@ impl ReminderHub {
                 let worker_store = store.clone();
                 let worker_model = model.clone();
                 let settings = cx.update(|cx| crate::settings::calendar(cx));
-                let result = cx.background_executor().spawn(async move {
+                let result = cx.background_executor().spawn_guarded(async move {
                     let now = Utc::now().timestamp();
                     let timezone = settings.timezone.clone().unwrap_or_else(CalendarModel::local_timezone);
                     if settings.prune_reminder_history
@@ -149,7 +150,7 @@ impl ReminderHub {
                                 cx.post_notification(note);
                             }
                         });
-                        cx.background_executor().spawn(async move {
+                        cx.background_executor().spawn_guarded(async move {
                             if let Err(error) = worker_store.acknowledge_reminder_item_deliveries(&items, now) {
                                 log::warn!("could not acknowledge reminder alert: {error:#}");
                             }
@@ -212,7 +213,7 @@ pub(crate) fn snooze_event(
     let zone = crate::settings::calendar(cx)
         .timezone
         .unwrap_or_else(CalendarModel::local_timezone);
-    let work = cx.background_executor().spawn(async move {
+    let work = cx.background_executor().spawn_guarded(async move {
         reminders::snooze_event_alert(&store, &delivery, choice, Utc::now().timestamp(), &zone)
     });
     cx.spawn(async move |cx| match work.await {
@@ -260,7 +261,7 @@ pub fn respond(
     let zone = crate::settings::calendar(cx)
         .timezone
         .unwrap_or_else(crate::calendar_model::CalendarModel::local_timezone);
-    let work = cx.background_executor().spawn(async move {
+    let work = cx.background_executor().spawn_guarded(async move {
         let now = Utc::now();
         let tz: chrono_tz::Tz = zone.parse().unwrap_or(chrono_tz::UTC);
         let today = now.with_timezone(&tz).date_naive();

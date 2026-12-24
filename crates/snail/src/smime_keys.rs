@@ -1,4 +1,5 @@
 //! S/MIME certificates for the current session. Private keys are never saved by Snail.
+use crate::crash::SpawnGuarded as _;
 use gpui_kit::{
     component::{
         Root, TitleBar,
@@ -76,7 +77,7 @@ impl Manager {
         cx.notify();
         let work = cx
             .background_executor()
-            .spawn(async move { mail.import_smime(&path, password) });
+            .spawn_guarded(async move { mail.import_smime(&path, password) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             this.update(cx, |this, cx| {

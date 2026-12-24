@@ -1,4 +1,5 @@
 //! Shared IMAP account form for Settings and first run.
+use crate::crash::SpawnGuarded as _;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -180,7 +181,7 @@ impl AccountForm {
         self.busy = true;
         let lookup = cx
             .background_executor()
-            .spawn(async move { imap_account::discover(&address) });
+            .spawn_guarded(async move { imap_account::discover(&address) });
         cx.spawn_in(window, async move |this, cx| {
             let result = lookup.await;
             this.update_in(cx, |this, window, cx| {
@@ -218,7 +219,9 @@ impl AccountForm {
                 Ok(Ok(Some(paths))) => {
                     if let Some(path) = paths.into_iter().next() {
                         cx.background_executor()
-                            .spawn(async move { Settings::import_bridge_certificate(&path) })
+                            .spawn_guarded(
+                                async move { Settings::import_bridge_certificate(&path) },
+                            )
                             .await
                             .map(Some)
                     } else {

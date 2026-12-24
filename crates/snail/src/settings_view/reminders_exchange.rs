@@ -1,5 +1,6 @@
 //! Settings → Calendar → Reminder sync and import.
 
+use crate::crash::SpawnGuarded as _;
 use std::{
     io::Read,
     sync::{
@@ -98,7 +99,7 @@ impl SettingsWorkspace {
         }
         pane.loading = true;
         let accounts = self.exchange_accounts(cx);
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let store = accounts.store();
             Ok::<_, anyhow::Error>(Snapshot {
                 links: store.task_lists_linked()?,
@@ -139,7 +140,7 @@ impl SettingsWorkspace {
         let accounts = self.exchange_accounts(cx);
         let task = cx
             .background_executor()
-            .spawn(async move { work(accounts) });
+            .spawn_guarded(async move { work(accounts) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {

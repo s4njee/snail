@@ -1,5 +1,6 @@
 //! Launch/day release checks, signed package staging, and installation after Snail exits.
 
+use crate::crash::SpawnGuarded as _;
 use anyhow::{Context as _, Result, ensure};
 use chrono::Utc;
 use gpui_kit::*;
@@ -118,7 +119,7 @@ impl UpdateHub {
         self.state = State::Checking;
         let dir = self.directory.clone();
         let can_install = self.install.is_some();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let now = Utc::now().timestamp();
             if can_install {
                 match feed.pending(&platform(), &dir, now) {
@@ -157,9 +158,9 @@ impl UpdateHub {
         let release = release.clone();
         let dir = self.directory.clone();
         self.state = State::Downloading;
-        let task = cx
-            .background_executor()
-            .spawn(async move { feed.stage(&release, &platform(), &dir, Utc::now().timestamp()) });
+        let task = cx.background_executor().spawn_guarded(async move {
+            feed.stage(&release, &platform(), &dir, Utc::now().timestamp())
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {

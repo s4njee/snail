@@ -1,6 +1,7 @@
 //! The compose window (plan.md E7.1–E7.10): recipient tokens (7.2), contacts autocomplete (7.3),
 //! attachments (7.7), a minimal rich-text mode (7.8), draft autosave (7.6) and undo send (7.10).
 
+use crate::crash::SpawnGuarded as _;
 use std::{
     cell::RefCell,
     ops::Range,
@@ -385,7 +386,7 @@ impl Compose {
             let generation = self.suggestions_generation;
             let mail = self.mail.clone();
             let sender = self.draft.from_addr.clone();
-            let task = cx.background_executor().spawn(async move {
+            let task = cx.background_executor().spawn_guarded(async move {
                 mail.suggest_contacts(sender.as_deref(), value.trim(), MAX_SUGGESTIONS)
             });
             cx.spawn(async move |this, cx| {
@@ -598,7 +599,7 @@ impl Compose {
         let encrypt = self.pgp_encrypt;
         let (smime_sign, smime_encrypt) = (self.smime_sign, self.smime_encrypt);
         let from = draft.from_addr.unwrap_or_default();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             if smime_sign || smime_encrypt {
                 mail.protect_smime(&raw, &from, &recipients, smime_sign, smime_encrypt)
             } else {
@@ -789,7 +790,7 @@ impl Compose {
     ) {
         self.loading_files += 1;
         cx.notify();
-        let load = cx.background_executor().spawn(async move {
+        let load = cx.background_executor().spawn_guarded(async move {
             use std::io::Read as _;
             let mut attachments = Vec::new();
             let mut failed = false;
@@ -976,7 +977,7 @@ impl Compose {
         let mail = self.mail.clone();
         let discover = crate::settings::pgp(cx).wkd_discovery;
         self.pgp_preflight_pending = true;
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let mut missing = mail.missing_pgp_encryption_keys(&recipients);
             if discover {
                 for address in &missing {

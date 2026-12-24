@@ -6,6 +6,7 @@
 //! Neither ever waits on compression, and compression never waits on them. Subjects are looked
 //! up by hash for the lines on show, kept in this window's memory, and never written anywhere.
 
+use crate::crash::SpawnGuarded as _;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -304,7 +305,7 @@ impl CompressionPanel {
 
     fn measure(&mut self, cx: &mut Context<Self>) {
         let store = self.store.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let loose = store.object_storage()?;
             let packed = store
                 .archive_status(chrono::Utc::now().timestamp())
@@ -361,7 +362,7 @@ impl CompressionPanel {
         let store = self.store.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { store.object_labels(&wanted) });
+            .spawn_guarded(async move { store.object_labels(&wanted) });
         cx.spawn(async move |this, cx| {
             let found = task.await;
             this.update(cx, |panel, cx| {

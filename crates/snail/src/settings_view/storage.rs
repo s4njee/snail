@@ -2,6 +2,7 @@
 //! the archive holds and where its bytes are, and the tools that keep it the user's: Recompress,
 //! Verify and Repair, and Export.
 
+use crate::crash::SpawnGuarded as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -34,7 +35,7 @@ impl SettingsWorkspace {
         let codec = settings::storage(cx).codec.pack_codec();
         let task = cx
             .background_executor()
-            .spawn(async move { model.archive_snapshot(codec) });
+            .spawn_guarded(async move { model.archive_snapshot(codec) });
         cx.spawn(async move |this, cx| {
             let snapshot = task.await;
             this.update(cx, |this, cx| {
@@ -114,7 +115,9 @@ impl SettingsWorkspace {
         cx: &mut Context<Self>,
     ) {
         let model = self.model.clone();
-        let task = cx.background_executor().spawn(async move { job(model) });
+        let task = cx
+            .background_executor()
+            .spawn_guarded(async move { job(model) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -140,7 +143,7 @@ impl SettingsWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.verify_archive() });
+            .spawn_guarded(async move { model.verify_archive() });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -167,7 +170,7 @@ impl SettingsWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.repair_archive(&damaged) });
+            .spawn_guarded(async move { model.repair_archive(&damaged) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -204,7 +207,7 @@ impl SettingsWorkspace {
         self.exporting = true;
         self.notice = None;
         let model = self.model.clone();
-        let task = cx.background_executor().spawn({
+        let task = cx.background_executor().spawn_guarded({
             let path = path.clone();
             async move { model.export_mbox(None, &path) }
         });

@@ -1,5 +1,6 @@
 //! Settings → Feeds: the feed service Snail syncs with (backlog-rss R10).
 
+use crate::crash::SpawnGuarded as _;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -81,7 +82,7 @@ impl FeedServicePane {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { (model.service(), model.own_feed_count()) });
+            .spawn_guarded(async move { (model.service(), model.own_feed_count()) });
         cx.spawn(async move |this, cx| {
             let (status, own_feeds) = task.await;
             this.update(cx, |this, cx| {
@@ -113,7 +114,9 @@ impl FeedServicePane {
         self.note = None;
         self.confirm = false;
         let model = self.model.clone();
-        let task = cx.background_executor().spawn(async move { job(model) });
+        let task = cx
+            .background_executor()
+            .spawn_guarded(async move { job(model) });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             this.update_in(cx, |this, window, cx| {

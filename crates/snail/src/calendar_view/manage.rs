@@ -1,6 +1,7 @@
 //! Managing calendars from the sidebar (backlog-calendar C1): local calendars, subscriptions,
 //! colours and names, moving events by dropping them on a calendar, ICS import and export.
 
+use crate::crash::SpawnGuarded as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -123,9 +124,9 @@ impl CalendarWorkspace {
                 let model = model.clone();
                 let reports = cx
                     .background_executor()
-                    .spawn(
-                        async move { model.refresh_subscriptions(Utc::now().timestamp(), false) },
-                    )
+                    .spawn_guarded(async move {
+                        model.refresh_subscriptions(Utc::now().timestamp(), false)
+                    })
                     .await;
                 let changed = reports
                     .iter()
@@ -155,7 +156,9 @@ impl CalendarWorkspace {
         cx: &mut Context<Self>,
     ) {
         let model = self.model.clone();
-        let task = cx.background_executor().spawn(async move { work(model) });
+        let task = cx
+            .background_executor()
+            .spawn_guarded(async move { work(model) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {

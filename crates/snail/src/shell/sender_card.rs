@@ -1,4 +1,5 @@
 use super::*;
+use crate::crash::SpawnGuarded as _;
 use crate::mail_model::ContactAccess;
 
 pub(super) struct PersonScope {
@@ -251,7 +252,7 @@ impl Shell {
         let generation = self.generation;
         let task = cx
             .background_executor()
-            .spawn(async move { mail.sender_contact(id, &address, name) });
+            .spawn_guarded(async move { mail.sender_contact(id, &address, name) });
         cx.spawn(async move |this, cx| {
             let contact = task.await;
             this.update(cx, |this, cx| {
@@ -292,9 +293,9 @@ impl Shell {
         self.sender_card_busy = true;
         self.sender_card_status = Some("Adding contact…".into());
         let mail = self.mail.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { mail.add_sender_contact(&account, &address, name.as_deref()) });
+        let task = cx.background_executor().spawn_guarded(async move {
+            mail.add_sender_contact(&account, &address, name.as_deref())
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {

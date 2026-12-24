@@ -1,6 +1,7 @@
 //! Settings → Filters (backlogv2 S7.1): each account's mail filters in the order they are tried,
 //! an editor, and a run over a folder with Undo.
 
+use crate::crash::SpawnGuarded as _;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -168,7 +169,7 @@ impl FiltersPane {
         self.undo.clear();
         self.note = Some(format!("Running filters on {}…", folder.name));
         let model = self.model.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             model
                 .filter_folder(folder.id)
                 .map(|done| (folder.name, done))
@@ -206,7 +207,7 @@ impl FiltersPane {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.undo_filters(&operations) });
+            .spawn_guarded(async move { model.undo_filters(&operations) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -246,7 +247,7 @@ impl FiltersPane {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.edit_gmail_rule(id, &cancel) });
+            .spawn_guarded(async move { model.edit_gmail_rule(id, &cancel) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {

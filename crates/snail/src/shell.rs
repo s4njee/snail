@@ -3,6 +3,7 @@
 //! mailbox changes (cheap local queries); the background-executor move and the paint budget are
 //! E5.12's job.
 
+use crate::crash::SpawnGuarded as _;
 mod everyday;
 mod hygiene;
 mod newsletter;
@@ -1007,7 +1008,7 @@ impl Shell {
         {
             let mail = shell.mail.clone();
             cx.background_executor()
-                .spawn(async move {
+                .spawn_guarded(async move {
                     mail.harvest_contacts();
                 })
                 .detach();
@@ -1017,7 +1018,7 @@ impl Shell {
             let mail = shell.mail.clone();
             let repair = cx
                 .background_executor()
-                .spawn(async move { mail.repair_previews() });
+                .spawn_guarded(async move { mail.repair_previews() });
             cx.spawn(async move |this, cx| {
                 let repaired = repair.await;
                 if repaired > 0 {
@@ -1044,8 +1045,8 @@ impl Shell {
         let selected = self.selected_mailbox;
         let selected_id = self.mailboxes.get(selected).map(|row| row.id);
         let group_threads = self.group_threads;
-        let task = cx.background_executor().spawn(async move {
-            mail.list_snapshot(selected, selected_id, group_threads, LIST_LIMIT)
+        let task = cx.background_executor().spawn_guarded(async move {
+            Some(mail.list_snapshot(selected, selected_id, group_threads, LIST_LIMIT))
         });
         cx.spawn(async move |this, cx| {
             let snapshot = task.await;
@@ -1054,6 +1055,11 @@ impl Shell {
                     return;
                 }
                 this.list_loading = false;
+                // Reading the list hit a bug of Snail's own. Keep showing the one there was.
+                let Some(snapshot) = snapshot else {
+                    cx.notify();
+                    return;
+                };
                 if snapshot.rolled_back > 0 {
                     this.undo = Some(UndoBar {
                         ops: Vec::new(),
@@ -1142,9 +1148,9 @@ impl Shell {
     fn use_without_account(&mut self, cx: &mut Context<Self>) {
         self.workspace = WorkspaceMode::Calendar;
         let model = self.calendar_model.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { model.ensure_standalone_calendar(chrono::Utc::now().timestamp()) });
+        let task = cx.background_executor().spawn_guarded(async move {
+            model.ensure_standalone_calendar(chrono::Utc::now().timestamp())
+        });
         cx.spawn(async move |this, cx| {
             if let Err(error) = task.await {
                 log::warn!("could not make a local calendar: {error:#}");
@@ -1828,7 +1834,7 @@ impl Shell {
         let mail = self.mail.clone();
         let timeline = settings::mail_by_month(cx).then(|| self.calendar_model.clone());
         let preference = settings::body_preference(cx);
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             (
                 mail.reading_source(id, preference),
                 timeline.is_some_and(|model| model.timeline_reply_mark(id)),
@@ -1937,7 +1943,7 @@ impl Shell {
             return;
         };
         let mail = self.mail.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let result = mail.analyze_pgp(raw.as_slice());
             let display_plain = result.plaintext.as_deref().and_then(|plaintext| {
                 snail_core::mime::parse_raw(plaintext)
@@ -1945,10 +1951,12 @@ impl Shell {
                     .and_then(|parsed| parsed.plain)
                     .or_else(|| String::from_utf8(plaintext.to_vec()).ok())
             });
-            (result.state, display_plain)
+            Some((result.state, display_plain))
         });
         cx.spawn(async move |this, cx| {
-            let (state, display_plain) = task.await;
+            let Some((state, display_plain)) = task.await else {
+                return;
+            };
             this.update(cx, |this, cx| {
                 if this.reading_id != Some(id) {
                     return;
@@ -2065,7 +2073,7 @@ impl Shell {
             let sender = sender.clone();
             let mail = self.mail.clone();
             cx.background_executor()
-                .spawn(async move {
+                .spawn_guarded(async move {
                     while !cancel.load(Ordering::Relaxed) {
                         let job = queue
                             .lock()
@@ -2505,7 +2513,7 @@ impl Shell {
             return;
         }
         let safe = safe_attachment_name(&filename);
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let bytes = snail_core::mime::attachment_bytes(raw.as_slice(), index)
                 .ok_or_else(|| anyhow::anyhow!("attachment {index} is unavailable"))?;
             let directory = std::env::temp_dir().join("snail-attachments");
@@ -2536,7 +2544,7 @@ impl Shell {
             return;
         };
         cx.background_executor()
-            .spawn(async move {
+            .spawn_guarded(async move {
                 let Some(bytes) = snail_core::mime::attachment_bytes(raw.as_slice(), index) else {
                     log::warn!("attachment {index} is unavailable");
                     return;
@@ -2568,9 +2576,9 @@ impl Shell {
             return;
         };
         let generation = self.generation;
-        let task = cx
-            .background_executor()
-            .spawn(async move { crate::message_actions::save_attachments(&raw, &names, &folder) });
+        let task = cx.background_executor().spawn_guarded(async move {
+            crate::message_actions::save_attachments(&raw, &names, &folder)
+        });
         cx.spawn(async move |this, cx| {
             let status = match task.await {
                 Ok(count) => format!("Saved {count} files"),
@@ -3715,7 +3723,7 @@ impl Shell {
         let model = self.calendar_model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.toggle_timeline_reply_mark(id) });
+            .spawn_guarded(async move { model.toggle_timeline_reply_mark(id) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| match result {
@@ -3743,7 +3751,7 @@ impl Shell {
             return;
         };
         let model = self.calendar_model.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             model.capture_message_reminder(id, chrono::Utc::now().timestamp())
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -4984,14 +4992,14 @@ impl Shell {
         let generation = self.detail_generation;
         let mail = self.mail.clone();
         let count_scope = self.count_scope();
-        let task = cx.background_executor().spawn(async move {
-            mail.month_detail(scope.month, count_scope, crate::mail_model::local_zone())
+        let task = cx.background_executor().spawn_guarded(async move {
+            Some(mail.month_detail(scope.month, count_scope, crate::mail_model::local_zone()))
         });
         cx.spawn(async move |this, cx| {
             let detail = task.await;
             this.update(cx, |this, cx| {
                 if this.detail_generation == generation {
-                    this.month_detail = Some(detail);
+                    this.month_detail = detail;
                     cx.notify();
                 }
             })
@@ -5349,11 +5357,13 @@ impl Shell {
         self.month_picker = Some(MonthPicker { year, stats: None });
         cx.notify();
         let mail = self.mail.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { mail.year_stats(year, scope, crate::mail_model::local_zone()) });
+        let task = cx.background_executor().spawn_guarded(async move {
+            Some(mail.year_stats(year, scope, crate::mail_model::local_zone()))
+        });
         cx.spawn(async move |this, cx| {
-            let stats = task.await;
+            let Some(stats) = task.await else {
+                return;
+            };
             this.update(cx, |this, cx| {
                 this.year_stats_cache.insert(key, stats.clone());
                 if this.picker_generation != generation {
@@ -5480,7 +5490,7 @@ impl Shell {
         });
         let mail = self.mail.clone();
         let account_id = self.count_scope().account_id;
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let coverage = range.map(|(start, end)| mail.coverage_for(start, end, account_id));
             (mail.search(&criteria, limit), coverage)
         });
@@ -5581,7 +5591,7 @@ impl Shell {
         let mail = self.mail.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { mail.undo_ops(&bar.ops) });
+            .spawn_guarded(async move { mail.undo_ops(&bar.ops) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -5769,7 +5779,7 @@ impl Shell {
             .summary
             .clone()
             .unwrap_or_else(|| "Calendar invitation".into());
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let delivery = model.rsvp_invite(&invite, status, chrono::Utc::now().timestamp())?;
             if let RsvpDelivery::Imip {
                 recipient,
@@ -7005,6 +7015,7 @@ impl Render for Shell {
                 }
             }))
             .child(self.titlebar(palette, window, cx))
+            .children(crate::notices::Notices::global(cx))
             .child(match self.workspace {
                 WorkspaceMode::Calendar => {
                     div().flex().flex_1().min_h_0().child(self.calendar.clone())

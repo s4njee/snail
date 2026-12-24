@@ -1,5 +1,6 @@
 //! In-window Settings workspace (plan.md E14): a 236px navigation rail and card-and-row panes.
 
+use crate::crash::SpawnGuarded as _;
 mod addresses_pane;
 mod calendar_pane;
 mod feed_service_pane;
@@ -136,6 +137,8 @@ pub struct SettingsWorkspace {
     icloud_username: Entity<InputState>,
     fallback_passphrase: Entity<InputState>,
     fallback_unlocked: bool,
+    diagnostics_copied: bool,
+    wipe: WipeStep,
     feeds_model: FeedsModel,
     feed_service: Entity<feed_service_pane::FeedServicePane>,
     /// Muted phrases for every feed (R6.2), with the titles of the feeds that have their own.
@@ -314,6 +317,8 @@ impl SettingsWorkspace {
             icloud_username: username,
             fallback_passphrase,
             fallback_unlocked,
+            diagnostics_copied: false,
+            wipe: WipeStep::Closed,
             feeds_model,
             feed_service,
             mutes: Vec::new(),
@@ -376,7 +381,7 @@ impl SettingsWorkspace {
         }
         self.offline_loading = true;
         let model = self.model.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             ids.into_iter()
                 .filter_map(
                     |(id, imap)| match model.offline_snapshot(id, imap, storage) {
@@ -410,7 +415,7 @@ impl SettingsWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.object_snapshot() });
+            .spawn_guarded(async move { model.object_snapshot() });
         cx.spawn(async move |this, cx| {
             let objects = task.await;
             this.update(cx, |this, cx| {
@@ -464,7 +469,7 @@ impl SettingsWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.set_history_paused(account_id, paused) });
+            .spawn_guarded(async move { model.set_history_paused(account_id, paused) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -506,7 +511,7 @@ impl SettingsWorkspace {
         let account_id = account.id;
         let task = cx
             .background_executor()
-            .spawn(async move { model.remove_downloaded_history(account_id) });
+            .spawn_guarded(async move { model.remove_downloaded_history(account_id) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -835,7 +840,7 @@ impl SettingsWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.refresh_contacts(id, access, &cancel) });
+            .spawn_guarded(async move { model.refresh_contacts(id, access, &cancel) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -857,7 +862,7 @@ impl SettingsWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.contact_states() });
+            .spawn_guarded(async move { model.contact_states() });
         cx.spawn(async move |this, cx| {
             if let Ok(states) = task.await {
                 this.update(cx, |this, cx| {
@@ -889,7 +894,7 @@ impl SettingsWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.set_mail_notifications(account, mailbox, enabled) });
+            .spawn_guarded(async move { model.set_mail_notifications(account, mailbox, enabled) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -1287,7 +1292,7 @@ impl SettingsWorkspace {
         let password = self.reconnect_password.read(cx).value().to_string();
         self.busy = true;
         self.error = None;
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let now = chrono::Utc::now().timestamp();
             if account.kind == "icloud" {
                 let username = accounts.icloud_imap_username(&account.address)?;
@@ -1343,7 +1348,7 @@ impl SettingsWorkspace {
         let model = self.model.clone();
         self.busy = true;
         self.error = None;
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             model.connect_icloud(
                 &address,
                 &password,
@@ -1387,7 +1392,7 @@ impl SettingsWorkspace {
         self.error = None;
         let task = cx
             .background_executor()
-            .spawn(async move { model.unlock_encrypted_secret_fallback(&passphrase) });
+            .spawn_guarded(async move { model.unlock_encrypted_secret_fallback(&passphrase) });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             this.update_in(cx, |this, window, cx| {
@@ -1431,7 +1436,7 @@ impl SettingsWorkspace {
         self.error = None;
         let task = cx
             .background_executor()
-            .spawn(async move { model.remove_account(&account) });
+            .spawn_guarded(async move { model.remove_account(&account) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -1465,7 +1470,9 @@ impl SettingsWorkspace {
         self.busy = true;
         self.error = None;
         let model = self.model.clone();
-        let task = cx.background_executor().spawn(async move { job(model) });
+        let task = cx
+            .background_executor()
+            .spawn_guarded(async move { job(model) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -2167,7 +2174,7 @@ impl SettingsWorkspace {
         self.system_search_busy = true;
         self.error = None;
         self.notice = None;
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let status = if disable {
                 model.disable_system_search()?;
                 "System search is off. Snail removed its search cards.".to_owned()
@@ -2507,7 +2514,7 @@ impl SettingsWorkspace {
     fn load_feed_mutes(&mut self, cx: &mut Context<Self>) {
         self.feed_service.update(cx, |pane, cx| pane.reload(cx));
         let model = self.feeds_model.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let titles = model
                 .sources()
                 .feeds
@@ -2533,7 +2540,7 @@ impl SettingsWorkspace {
         let model = self.feeds_model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.episode_usage() });
+            .spawn_guarded(async move { model.episode_usage() });
         cx.spawn(async move |this, cx| {
             let usage = task.await;
             this.update(cx, |this, cx| {
@@ -2552,7 +2559,7 @@ impl SettingsWorkspace {
             return;
         };
         let model = self.feeds_model.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             // The episode playing may be among them; the player keeps its open file.
             let removed = model.enforce_episode_limit(limit, &[]);
             (removed, model.episode_usage())
@@ -2583,7 +2590,7 @@ impl SettingsWorkspace {
         }
         self.remove_episodes_confirm = false;
         let model = self.feeds_model.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let removed = model.remove_all_episode_downloads();
             (removed, model.episode_usage())
         });
@@ -2628,7 +2635,7 @@ impl SettingsWorkspace {
                 .update(cx, |state, cx| state.set_value("", window, cx));
         }
         let model = self.feeds_model.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let mut error = None;
             if let Some(action) = add
                 && let Err(failed) = model.add_mute(None, &phrase, action)
@@ -3080,6 +3087,119 @@ impl SettingsWorkspace {
         card.into_any_element()
     }
 
+    fn wipe_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let palette = style::palette(cx);
+        let mut card = div()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .rounded(px(palette.radii.card))
+            .border_1()
+            .border_color(style::color(palette.colors.border_soft))
+            .child(style::text("Remove all data", TextRole::EventTitle, cx))
+            .child(style::text(
+                "Deletes everything Snail keeps on this computer: accounts and saved passwords, stored mail, calendars, reminders, feeds and settings. Mail, calendars and contacts on your servers are not touched.",
+                TextRole::ReadingMeta,
+                cx,
+            ));
+        let buttons = div().flex().gap_2();
+        card = match &self.wipe {
+            WipeStep::Closed => card.child(
+                buttons.child(
+                    labelled_button("wipe-open".into(), "Remove all data…", palette, cx).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.wipe = WipeStep::Asking {
+                                unsent: this.model.unsent(),
+                            };
+                            cx.notify();
+                        }),
+                    ),
+                ),
+            ),
+            WipeStep::Asking { unsent } => card
+                .child(style::text(
+                    "This cannot be undone. Reminders, calendars and feeds that are only in Snail are lost, so export them first if you want them.",
+                    TextRole::SettingsRowTitle,
+                    cx,
+                ))
+                .when(*unsent > 0, |this| {
+                    this.child(style::text(
+                        format!(
+                            "{unsent} {} not reached your server yet and will be lost.",
+                            if *unsent == 1 { "change has" } else { "changes have" }
+                        ),
+                        TextRole::SettingsRowTitle,
+                        cx,
+                    ))
+                })
+                .child(
+                    buttons
+                        .child(
+                            labelled_button(
+                                "wipe-confirm".into(),
+                                "Delete everything and quit",
+                                palette,
+                                cx,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.start_wipe(cx))),
+                        )
+                        .child(
+                            labelled_button("wipe-cancel".into(), "Cancel", palette, cx).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.wipe = WipeStep::Closed;
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                ),
+            WipeStep::Working => card.child(style::text(
+                "Deleting saved passwords…",
+                TextRole::SettingsRowTitle,
+                cx,
+            )),
+            WipeStep::Left(left) => card
+                .children(
+                    left.iter()
+                        .map(|line| style::text(line.clone(), TextRole::SettingsRowTitle, cx)),
+                )
+                .child(
+                    buttons.child(
+                        labelled_button("wipe-finish".into(), "Delete the rest and quit", palette, cx)
+                            .on_click(cx.listener(|_, _, _, cx| crate::store_problem::wipe_and_quit(cx))),
+                    ),
+                ),
+        };
+        card.into_any_element()
+    }
+
+    fn start_wipe(&mut self, cx: &mut Context<Self>) {
+        self.wipe = WipeStep::Working;
+        cx.notify();
+        let model = self.model.clone();
+        let task = cx
+            .background_executor()
+            .spawn_guarded(async move { Some(model.forget_everything()) });
+        cx.spawn(async move |this, cx| {
+            let left = task.await.unwrap_or_else(|| {
+                vec![
+                    "Some saved passwords may be left in your keychain, under dev.snail.app."
+                        .into(),
+                ]
+            });
+            this.update(cx, |this, cx| {
+                if left.is_empty() {
+                    crate::store_problem::wipe_and_quit(cx);
+                } else {
+                    this.wipe = WipeStep::Left(left);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn advanced_pane(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = style::palette(cx);
         let update_card = self.update_card(cx);
@@ -3155,6 +3275,54 @@ impl SettingsWorkspace {
                         cx,
                     ))
                 }),
+        );
+        content = content.child(
+            div()
+                .p_4()
+                .flex()
+                .items_center()
+                .gap_4()
+                .rounded(px(palette.radii.card))
+                .border_1()
+                .border_color(style::color(palette.colors.border_soft))
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(style::text("Diagnostics", TextRole::EventTitle, cx))
+                        .child(style::text(
+                            "For a bug report: the version, how many accounts and messages \
+                             there are, the last crash if there was one, and the end of the log. \
+                             Email addresses and links are taken out, server names are not. Read \
+                             it before you paste it. Nothing is uploaded.",
+                            TextRole::ReadingMeta,
+                            cx,
+                        ))
+                        .child(style::text(
+                            self.storage.log_path.display().to_string(),
+                            TextRole::SidebarCount,
+                            cx,
+                        )),
+                )
+                .child(
+                    primary_button(
+                        if self.diagnostics_copied {
+                            "Copied"
+                        } else {
+                            "Copy diagnostics"
+                        },
+                        palette,
+                        cx,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let text = this.model.diagnostics();
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        this.diagnostics_copied = true;
+                        cx.notify();
+                    })),
+                ),
         );
         content = content.child(
             div()
@@ -3276,6 +3444,7 @@ impl SettingsWorkspace {
                 cx,
             ));
         }
+        content = content.child(self.wipe_card(cx));
         let log = self.storage.log_path.clone();
         content
             .child(advanced_action(
@@ -3564,6 +3733,19 @@ pub(crate) fn bytes_label(bytes: u64) -> String {
 }
 
 /// A button whose element id is its own, for buttons repeated per account.
+/// Where *Remove all data* has got to (S3.6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WipeStep {
+    Closed,
+    /// Asking, with how much has not reached a server.
+    Asking {
+        unsent: i64,
+    },
+    Working,
+    /// Secrets are gone but some of it needs the person. The folders go when they agree.
+    Left(Vec<String>),
+}
+
 fn labelled_button(
     id: String,
     label: &'static str,

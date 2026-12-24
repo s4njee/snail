@@ -16,6 +16,7 @@ mod newsletters;
 mod notifications;
 mod offline_history;
 mod reminders;
+mod safety;
 mod search_support;
 pub use search_support::{DesktopSearchRow, SuggestionPool};
 pub use notifications::{AlertAction, AlertResponse, MailAlert, NotificationRange, notification_account_kind, notification_mailbox_kind, valid_alert_token};
@@ -35,10 +36,11 @@ pub use identities::{IdentityRow, NewIdentity};
 pub use newsletters::{MailFeedSync, Newsletter};
 pub use offline_history::*;
 pub use reminders::*;
+pub use safety::{OpenError, OpenOptions, StoreRepair, backups_dir, damage_seen, is_damage};
 
 #[cfg(test)]
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result};
 use rusqlite::types::Value;
@@ -370,12 +372,28 @@ pub struct SearchHit {
 pub struct Store {
     conn: Mutex<Connection>,
     cache: CacheStore,
+    /// Written when SQLite reports damage. `None` in memory.
+    damage_marker: Option<std::path::PathBuf>,
 }
 
 impl Store {
     /// Open (creating if needed) the store at the configured location.
     pub fn open(paths: &Paths) -> Result<Self> {
-        paths.ensure()?;
+        Ok(Self::open_with(paths, OpenOptions::default())?.0)
+    }
+
+    /// Open the store, taking a copy before an upgrade and, when asked to, replacing a damaged
+    /// one (S3.1).
+    pub fn open_with(
+        paths: &Paths,
+        options: OpenOptions,
+    ) -> std::result::Result<(Self, Option<StoreRepair>), OpenError> {
+        paths.ensure().map_err(anyhow::Error::from)?;
+        let repair = safety::prepare(paths, options)?;
+        Ok((Self::open_prepared(paths)?, repair))
+    }
+
+    fn open_prepared(paths: &Paths) -> Result<Self> {
         let mut conn = Connection::open(paths.store_db())
             .with_context(|| format!("open {}", paths.store_db().display()))?;
         configure(&conn)?;
@@ -395,6 +413,7 @@ impl Store {
         Ok(Self {
             conn: Mutex::new(conn),
             cache,
+            damage_marker: Some(safety::damage_marker(paths)),
         })
     }
 
@@ -406,6 +425,7 @@ impl Store {
         Ok(Self {
             conn: Mutex::new(conn),
             cache: CacheStore::new(std::env::temp_dir().join("snail-cache-in-memory")),
+            damage_marker: None,
         })
     }
 
@@ -414,18 +434,24 @@ impl Store {
     }
 
     /// The only way to touch SQLite. Runs on the caller's thread — the background executor.
+    ///
+    /// A panic in an earlier caller does not close the store to the rest of the app (S3.2): its
+    /// transaction rolled back while unwinding, so the connection is as sound as before it.
     pub fn with_db<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        f(&conn)
+        let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        f(&conn).inspect_err(|error| safety::note_error(self.damage_marker.as_deref(), error))
     }
 
     /// A transaction, for an optimistic change and its queued op in one commit (E2.5).
     pub fn transaction<T>(&self, f: impl FnOnce(&rusqlite::Transaction) -> Result<T>) -> Result<T> {
-        let mut conn = self.conn.lock().expect("store mutex poisoned");
-        let tx = conn.transaction()?;
-        let out = f(&tx)?;
-        tx.commit()?;
-        Ok(out)
+        let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let run = || {
+            let tx = conn.transaction()?;
+            let out = f(&tx)?;
+            tx.commit()?;
+            Ok(out)
+        };
+        run().inspect_err(|error| safety::note_error(self.damage_marker.as_deref(), error))
     }
 
     pub fn schema_version(&self) -> Result<u32> {

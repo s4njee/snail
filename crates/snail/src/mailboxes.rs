@@ -1,3 +1,4 @@
+use crate::crash::SpawnGuarded as _;
 use crate::mail_model::{AccountRow, MailboxRow};
 use gpui_kit::{
     component::{
@@ -99,7 +100,7 @@ impl Manager {
         self.info = None;
         let task = cx
             .background_executor()
-            .spawn(async move { mail.change_server_mailbox(accounts, &account, edit) });
+            .spawn_guarded(async move { mail.change_server_mailbox(accounts, &account, edit) });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             this.update_in(cx, |this, window, cx| {

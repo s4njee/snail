@@ -1,3 +1,4 @@
+use crate::crash::SpawnGuarded as _;
 use std::collections::BTreeSet;
 
 use chrono::{Days, Utc};
@@ -41,7 +42,7 @@ impl CalendarWorkspace {
         let zone = self.local_timezone.clone();
         let show_mail =
             focused == self.today && self.prefs.timeline_mail && crate::settings::mail_by_month(cx);
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let mut tray = store.timeline_tray(focused.to_naive(), today, &zone)?;
             if show_mail {
                 tray.mail = store.timeline_mail(today, &zone)?;
@@ -191,7 +192,7 @@ impl CalendarWorkspace {
         let day = self.focused.to_naive();
         let zone = self.local_timezone.clone();
         let minute = minute.map(|at| at.clamp(0, layout::DAY - layout::SNAP) as u16);
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             store.place_timeline_reminders(&ids, day, minute, &zone, duration)
         });
         cx.spawn(async move |this, cx| {
@@ -309,7 +310,7 @@ impl CalendarWorkspace {
         let model = self.model.clone();
         let day = self.focused;
         let new_start = motion.start_utc;
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             model.move_timeline_occurrence(
                 motion.id,
                 motion.occurrence,
@@ -367,7 +368,7 @@ impl CalendarWorkspace {
         let store = self.model.store().clone();
         let today = self.today;
         let zone = self.local_timezone.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             if !store.claim_day_plan_open(today.to_naive())? {
                 return Ok(None);
             }
@@ -436,7 +437,7 @@ impl CalendarWorkspace {
         self.timeline.block = None;
         let model = self.model.clone();
         let zone = self.local_timezone.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let now = Utc::now().timestamp();
             let calendar = match calendar {
                 Some(id) => id,

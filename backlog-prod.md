@@ -271,12 +271,14 @@ screen-reader support and dozens of languages.
 
 What lets other people trust it with their mail, and lets you help them when something breaks.
 
-- [ ] **D11.1 — Crash and panic capture (Adapt).** `plan.md` declined crash *reporting*. Keep it
+- [x] **D11.1 — Crash and panic capture (Adapt).** `plan.md` declined crash *reporting*. Keep it
       local: write panics and the last log lines to a file, and add *Copy diagnostics* in Settings
       so the user can choose to send it. Nothing is uploaded automatically.
-- [ ] **D11.2 — Store safety.** Back up the store before every migration (v10 rebuilt the message
+      *(Done with backlogv2 S3.2.)*
+- [x] **D11.2 — Store safety.** Back up the store before every migration (v10 rebuilt the message
       table), keep the last two backups, and on a failed migration roll back and say so. Detect a
       corrupt store and rebuild it from the server, keeping the outbox and drafts.
+      *(Done with backlogv2 S3.1.)*
 - [ ] **D11.3 — Verification still owed against live accounts.**
   - iCloud: how the sent copy is filed and what the over-quota SMTP reply is (E4.17 and E4.20 work
     around both without assuming).
@@ -286,8 +288,9 @@ What lets other people trust it with their mail, and lets you help them when som
 - [ ] **D11.4 — The plan's unfinished milestones.** M5 has not started: performance budgets (E17),
       the Linux functional pass and fractional scaling (E18.5 and E18.6), and the Windows port
       (E19). Ship-quality on three platforms is these epics; this backlog does not repeat them.
-- [ ] **D11.5 — Uninstall and data export.** Document where data lives (store, cache, keychain
+- [x] **D11.5 — Uninstall and data export.** Document where data lives (store, cache, keychain
       entries), and add *Remove all local data* that also clears Snail's keychain items.
+      *(Done with backlogv2 S3.6.)*
 
 ---
 

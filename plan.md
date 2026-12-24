@@ -1610,8 +1610,9 @@ passes.
       `apply_loaded_within(60ms)` trick), everything else streaming.
 - [ ] 17.5 — Fuzz the untrusted parsers — MIME, HTML, iCalendar, PGP. **Every one of these eats
       bytes a stranger sent you.** `cargo-fuzz` targets in CI.
-- [ ] 17.6 — Crash and panic policy: a panic in a sync worker or a renderer must not take the app
+- [x] 17.6 — Crash and panic policy: a panic in a sync worker or a renderer must not take the app
       down. Catch at the task boundary, log, surface a degraded state for that message or account.
+      *(Done with backlogv2 S3.2.)*
 - [ ] 17.7 — Pixel-diff harness against both handoffs at 1× and 2×, using a throwaway config dir
       and fixed fixture data (Ferrite's `FERRITE_HANDOFF` pattern). **Light is the pixel baseline**
       (it is what the handoffs specify); dark is covered by the 1.3b contrast test plus one manual

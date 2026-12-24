@@ -1,6 +1,7 @@
 //! Project/section management and drag-and-drop in the reminders pane.
 
 use super::*;
+use crate::crash::SpawnGuarded as _;
 
 #[derive(Clone, Copy)]
 pub(super) enum DragItem {
@@ -48,7 +49,7 @@ impl CalendarWorkspace {
         cx: &mut Context<Self>,
     ) {
         let store = self.store();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let before = store.organization_snapshot(removed_section)?;
             change(&store)?;
             Ok::<_, anyhow::Error>(before)
@@ -107,7 +108,7 @@ impl CalendarWorkspace {
         let store = self.store();
         let task = cx
             .background_executor()
-            .spawn(async move { store.place_reminder(id, destination, before) });
+            .spawn_guarded(async move { store.place_reminder(id, destination, before) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -172,7 +173,7 @@ impl CalendarWorkspace {
         editor.pending = true;
         editor.error = None;
         let store = self.store();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let before = store.organization_snapshot(None)?;
             store.update_project(id, &name, Some(&color), parent)?;
             Ok::<_, anyhow::Error>(before)

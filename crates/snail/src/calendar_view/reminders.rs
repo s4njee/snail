@@ -6,6 +6,7 @@
 //! deletes, `Tab`/`Shift+Tab` indent and outdent, `Ctrl/Cmd+Shift+↑/↓` reorder, `Ctrl/Cmd+Z`
 //! undoes, `Esc` leaves the list.
 
+use crate::crash::SpawnGuarded as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -461,7 +462,7 @@ impl CalendarWorkspace {
         let timezone = self.local_timezone.clone();
         let show_declined = self.prefs.show_declined;
         let history_query = self.reminders.schedule.history_query.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             load_pane(
                 &store,
                 list.as_ref(),
@@ -590,7 +591,7 @@ impl CalendarWorkspace {
         cx: &mut Context<Self>,
     ) {
         let store = self.store();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let snapshot = store.reminder_snapshot(&ids)?;
             work(&store)?;
             Ok::<_, anyhow::Error>(snapshot)
@@ -669,7 +670,7 @@ impl CalendarWorkspace {
         let store = self.store();
         let task = cx
             .background_executor()
-            .spawn(async move { (undo.restore)(&store) });
+            .spawn_guarded(async move { (undo.restore)(&store) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -735,9 +736,9 @@ impl CalendarWorkspace {
         let today = self.reminder_today();
         let title = reminder.title.clone();
         let store = self.store();
-        let task = cx
-            .background_executor()
-            .spawn(async move { store.complete_reminder_group(id, with_children, now, today) });
+        let task = cx.background_executor().spawn_guarded(async move {
+            store.complete_reminder_group(id, with_children, now, today)
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -917,7 +918,7 @@ impl CalendarWorkspace {
         let store = self.store();
         let task = cx
             .background_executor()
-            .spawn(async move { store.set_reminder_collapsed(id, collapsed) });
+            .spawn_guarded(async move { store.set_reminder_collapsed(id, collapsed) });
         cx.spawn(async move |this, cx| {
             let _ = task.await;
             this.update(cx, |this, cx| this.load_reminders(cx)).ok();
@@ -930,7 +931,7 @@ impl CalendarWorkspace {
         let reminder = reminder.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { store.reminder_message(&reminder) });
+            .spawn_guarded(async move { store.reminder_message(&reminder) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| match result {
@@ -958,7 +959,7 @@ impl CalendarWorkspace {
         let Some(id) = reminder.event_id else { return };
         let store = self.store();
         let origin = reminder.event_occurrence_start;
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let event = store.event_by_id(id)?;
             Ok::<_, anyhow::Error>(event.and_then(|row| origin.or(row.event.start_utc)))
         });
@@ -1117,7 +1118,7 @@ impl CalendarWorkspace {
                         .as_ref()
                         .map_or(0, |pane| pane.projects.len());
                     let color = (count % 5).to_string();
-                    let task = cx.background_executor().spawn(async move {
+                    let task = cx.background_executor().spawn_guarded(async move {
                         store.insert_project(&name, Some(&color), None, Utc::now().timestamp())
                     });
                     cx.spawn_in(window, async move |this, cx| {
@@ -1167,7 +1168,7 @@ impl CalendarWorkspace {
                 let store = this.store();
                 let task = cx
                     .background_executor()
-                    .spawn(async move { store.insert_section(project, &name) });
+                    .spawn_guarded(async move { store.insert_section(project, &name) });
                 cx.spawn(async move |this, cx| {
                     if let Err(error) = task.await {
                         log::warn!("could not add a section: {error:#}");

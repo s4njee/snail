@@ -5,6 +5,7 @@
 //! episode stopped is saved every few seconds of playback and on pause, seek and close, so it
 //! resumes there. Video still opens in the system's player.
 
+use crate::crash::SpawnGuarded as _;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -94,7 +95,7 @@ impl FeedsWorkspace {
             return;
         }
         let model = self.model.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             urls.into_iter()
                 .filter_map(|url| model.episode(&url).map(|episode| (url, episode)))
                 .collect::<Vec<_>>()
@@ -184,7 +185,7 @@ impl FeedsWorkspace {
         };
         let (url, item_id, feed_url) = (now.url.clone(), now.item_id, now.feed_url.clone());
         let model = self.model.clone();
-        let task = cx.background_executor().spawn({
+        let task = cx.background_executor().spawn_guarded({
             let url = url.clone();
             async move { model.episode_file(&url) }
         });
@@ -256,7 +257,7 @@ impl FeedsWorkspace {
         let limit = settings::feeds(cx).episode_limit_bytes();
         let playing = self.episodes.now.as_ref().map(|now| now.url.clone());
         let model = self.model.clone();
-        let task = cx.background_executor().spawn({
+        let task = cx.background_executor().spawn_guarded({
             let url = url.clone();
             async move {
                 let result = model.download_episode(
@@ -333,7 +334,7 @@ impl FeedsWorkspace {
         let model = self.model.clone();
         let url = url.to_string();
         cx.background_executor()
-            .spawn(async move { model.remove_episode_download(&url) })
+            .spawn_guarded(async move { model.remove_episode_download(&url) })
             .detach();
         self.status = Some("Download removed".into());
         cx.notify();
@@ -441,7 +442,7 @@ impl FeedsWorkspace {
         }
         let model = self.model.clone();
         cx.background_executor()
-            .spawn(async move {
+            .spawn_guarded(async move {
                 model.save_episode_position(
                     &url,
                     Some(item_id),

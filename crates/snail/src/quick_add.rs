@@ -8,6 +8,7 @@
 //! after a highlighted part turns it back into plain text; `Enter` saves and keeps the field open
 //! for the next one; `Esc` closes it.
 
+use crate::crash::SpawnGuarded as _;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -300,7 +301,7 @@ impl QuickAddPanel {
         let store = self.store.clone();
         let calendar = self.calendar.clone();
         self.saving = true;
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let now = Local::now().timestamp();
             match &context.event {
                 Some(target) => {

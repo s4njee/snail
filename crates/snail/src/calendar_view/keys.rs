@@ -5,6 +5,7 @@
 //! Deleting waits: the event leaves the calendar at once, and only after the undo toast has gone
 //! is it deleted for real (and on the server). Undo just puts it back, so nothing is sent twice.
 
+use crate::crash::SpawnGuarded as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -416,7 +417,7 @@ impl CalendarWorkspace {
             return;
         };
         let model = self.model.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             model.delete_event(
                 pending.event_id,
                 pending.occurrence,

@@ -8,6 +8,7 @@
 //! progress and results back to the main thread, where the shell hears about them as
 //! [`SyncChanged`].
 
+use crate::crash::{SpawnGuarded as _, guard, is_panic};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -270,7 +271,7 @@ impl SyncHub {
                 let store = snoozes.clone();
                 let result = cx
                     .background_executor()
-                    .spawn(async move {
+                    .spawn_guarded(async move {
                         let now = current_epoch();
                         if store.next_mail_snooze()?.is_some_and(|due| due <= now) {
                             store.wake_mail_snoozes(now)
@@ -321,8 +322,12 @@ impl SyncHub {
                     let progress = progress.clone();
                     let finished = finished.clone();
                     cx.background_executor()
-                        .spawn(async move {
-                            let result = run_pass(job, &progress);
+                        .spawn_guarded(async move {
+                            // Without a result the loop would wait for this pass forever.
+                            let attempted = job.attempted();
+                            let history_only = job.history_only;
+                            let result = guard(|| Some(run_pass(job, &progress)))
+                                .unwrap_or_else(|| PassResult::panicked(attempted, history_only));
                             *finished.lock().unwrap() = Some(result);
                         })
                         .detach();
@@ -426,7 +431,7 @@ impl SyncHub {
         cx: &App,
     ) -> Task<anyhow::Result<snail_services::remote_search::Listing>> {
         let client = self.search_source(&target, cx);
-        cx.background_executor().spawn(async move {
+        cx.background_executor().spawn_guarded(async move {
             match client.await? {
                 RemoteSource::Gmail(account, store) => {
                     account.search_remote(&store, &criteria, next.as_deref())
@@ -444,7 +449,7 @@ impl SyncHub {
     ) -> Task<anyhow::Result<snail_services::remote_search::Opened>> {
         use snail_services::remote_search::Key;
         let client = self.search_source(&target, cx);
-        cx.background_executor().spawn(async move {
+        cx.background_executor().spawn_guarded(async move {
             match (client.await?, key) {
                 (RemoteSource::Gmail(account, _), Key::Gmail(id)) => account.open_remote(&id),
                 (
@@ -473,7 +478,7 @@ impl SyncHub {
         let icloud = self.imap_live.get(&target.account).cloned();
         let store = self.store.clone();
         let accounts = self.accounts.clone();
-        cx.background_executor().spawn(async move {
+        cx.background_executor().spawn_guarded(async move {
             use anyhow::Context as _;
             anyhow::ensure!(enabled, "Server connections are disabled.");
             let row = store
@@ -799,7 +804,7 @@ impl SyncHub {
     /// The saved OAuth client, read off the main thread: the keychain can block on a prompt.
     pub fn load_client(&self, cx: &mut Context<Self>) -> Task<Option<GoogleOAuth>> {
         let accounts = self.accounts.clone();
-        cx.background_executor().spawn(async move {
+        cx.background_executor().spawn_guarded(async move {
             accounts.google_client().unwrap_or_else(|error| {
                 log::warn!("could not read the Google OAuth client: {error:#}");
                 None
@@ -814,7 +819,7 @@ impl SyncHub {
         cx: &mut Context<Self>,
     ) -> Task<Result<(), String>> {
         let accounts = self.accounts.clone();
-        cx.background_executor().spawn(async move {
+        cx.background_executor().spawn_guarded(async move {
             accounts
                 .set_google_client(&client)
                 .map_err(|error| format!("Could not save to the keychain: {error:#}"))
@@ -831,7 +836,7 @@ impl SyncHub {
     ) -> Task<Result<String, String>> {
         let accounts = self.accounts.clone();
         let store = self.store.clone();
-        let signing_in = cx.background_executor().spawn({
+        let signing_in = cx.background_executor().spawn_guarded({
             let oauth = oauth.clone();
             async move {
                 let connected = mail_sync::connect_google(&accounts, &oauth, &cancel)?;
@@ -877,7 +882,7 @@ impl SyncHub {
         let accounts = self.accounts.clone();
         let store = self.store.clone();
         let live = self.live.get(&account_id).cloned();
-        cx.background_executor().spawn(async move {
+        cx.background_executor().spawn_guarded(async move {
             let read = || {
                 let account = match live {
                     Some(account) => account,
@@ -913,7 +918,7 @@ impl SyncHub {
         cx: &mut Context<Self>,
     ) -> Task<Result<usize, String>> {
         let accounts = self.accounts.clone();
-        let connect = cx.background_executor().spawn(async move {
+        let connect = cx.background_executor().spawn_guarded(async move {
             snail_services::caldav_account::connect(
                 &accounts,
                 &server,
@@ -947,7 +952,7 @@ impl SyncHub {
         cx: &mut Context<Self>,
     ) -> Task<Result<String, String>> {
         let accounts = self.accounts.clone();
-        let connect = cx.background_executor().spawn(async move {
+        let connect = cx.background_executor().spawn_guarded(async move {
             snail_services::icloud_account::connect(
                 &accounts,
                 &address,
@@ -989,7 +994,7 @@ impl SyncHub {
         cx: &mut Context<Self>,
     ) -> Task<Result<snail_services::imap_account::Connected, String>> {
         let accounts = self.accounts.clone();
-        let connect = cx.background_executor().spawn(async move {
+        let connect = cx.background_executor().spawn_guarded(async move {
             snail_services::imap_account::connect(
                 &accounts,
                 &address,
@@ -1026,7 +1031,7 @@ impl SyncHub {
     ) -> Task<Result<(), String>> {
         let accounts = self.accounts.clone();
         let task =
-            cx.background_executor().spawn(async move {
+            cx.background_executor().spawn_guarded(async move {
                 let client = accounts.google_client()?.ok_or_else(|| anyhow::anyhow!(
                 "No Google app client is configured. Add Google from Accounts to configure it."
             ))?;
@@ -1058,7 +1063,7 @@ impl SyncHub {
             }
             let id = row.id;
             let accounts = self.accounts.clone();
-            let task = cx.background_executor().spawn(async move {
+            let task = cx.background_executor().spawn_guarded(async move {
                 snail_services::contacts::sync_account(&accounts, &row, current_epoch(), false)
             });
             cx.spawn(async move |this, cx| {
@@ -1264,7 +1269,7 @@ impl SyncHub {
         self.network_probe_due = Instant::now() + Duration::from_secs(5);
         let probe = cx
             .background_executor()
-            .spawn(async { snail_services::network::is_online() });
+            .spawn_guarded(async { snail_services::network::is_online() });
         cx.spawn(async move |this, cx| {
             let online = probe.await;
             this.update(cx, |hub, cx| {
@@ -1295,7 +1300,7 @@ impl SyncHub {
             .iter()
             .map(|(id, account)| (*id, account.address.clone(), account.clone()))
             .collect::<Vec<_>>();
-        let refresh = cx.background_executor().spawn(async move {
+        let refresh = cx.background_executor().spawn_guarded(async move {
             accounts
                 .into_iter()
                 .map(|(id, address, account)| (id, address, account.refresh_tokens()))
@@ -1628,7 +1633,38 @@ impl SyncHub {
 const NOTIFY_MAX_AGE_SECS: i64 = 2 * 86_400;
 
 /// One pass over every Gmail account. Runs on the background executor.
+impl Job {
+    fn attempted(&self) -> Vec<AccountRow> {
+        self.rows
+            .iter()
+            .chain(&self.imap_rows)
+            .chain(&self.caldav_rows)
+            .cloned()
+            .collect()
+    }
+}
+
+impl PassResult {
+    /// Every account failed, and every connection is made again: one of them may be in a state
+    /// its code never meant to leave it in.
+    fn panicked(attempted: Vec<AccountRow>, history_only: bool) -> Self {
+        Self {
+            live: HashMap::new(),
+            imap_live: HashMap::new(),
+            no_client: false,
+            notification_accounts: Vec::new(),
+            outcomes: attempted
+                .iter()
+                .map(|row| (row.clone(), crate::crash::FromPanic::from_panic()))
+                .collect(),
+            attempted,
+            history_only,
+        }
+    }
+}
+
 fn run_pass(job: Job, progress: &Mutex<Progress>) -> PassResult {
+    let attempted = job.attempted();
     let Job {
         store,
         accounts,
@@ -1640,12 +1676,6 @@ fn run_pass(job: Job, progress: &Mutex<Progress>) -> PassResult {
         history,
         history_only,
     } = job;
-    let attempted = rows
-        .iter()
-        .chain(imap_rows.iter())
-        .chain(caldav_rows.iter())
-        .cloned()
-        .collect::<Vec<_>>();
     let mut outcomes = Vec::new();
     let mut notification_accounts = Vec::new();
 
@@ -1710,17 +1740,23 @@ fn run_pass(job: Job, progress: &Mutex<Progress>) -> PassResult {
             })
             .is_none_or(|state| state.full_resync_needed);
         progress.lock().unwrap().first = first;
-        let mail_outcome = mail.sync(&options, &mut |done, total| {
-            let mut progress = progress.lock().unwrap();
-            progress.done = done;
-            progress.total = total;
-            progress.batches += 1;
+        // One account's bad message must not stop the others (S3.2).
+        let mail_outcome = guard(|| {
+            mail.sync(&options, &mut |done, total| {
+                let mut progress = progress.lock().unwrap();
+                progress.done = done;
+                progress.total = total;
+                progress.batches += 1;
+            })
         });
         filter_new_mail(&store, row.id);
         if first || mail_outcome.is_ok() {
             notification_accounts.push((row.id, !first));
         }
-        if matches!(mail_outcome, Err(SyncError::Auth(_))) {
+        if mail_outcome
+            .as_ref()
+            .is_err_and(|error| matches!(error, SyncError::Auth(_)) || is_panic(error))
+        {
             imap_live.remove(&row.id);
         }
         // A mail failure does not hold the calendar hostage, or the other way round; the pass
@@ -1729,7 +1765,7 @@ fn run_pass(job: Job, progress: &Mutex<Progress>) -> PassResult {
             outcomes.push((row, mail_outcome));
             continue;
         };
-        let calendar_outcome = sync_icloud_calendar(&store, &row, &password);
+        let calendar_outcome = guard(|| sync_icloud_calendar(&store, &row, &password));
         let outcome = match (mail_outcome, calendar_outcome) {
             (Ok(mail), Ok(calendar)) => Ok(SyncReport {
                 calendar_upserted: calendar.calendar_upserted,
@@ -1745,8 +1781,8 @@ fn run_pass(job: Job, progress: &Mutex<Progress>) -> PassResult {
 
     // Other CalDAV servers: calendars only, with the password from the keychain.
     for row in caldav_rows {
-        snail_services::task_sync::sync_account(&accounts, &row);
-        let outcome = sync_caldav_calendar(&store, &accounts, &row);
+        guard(|| snail_services::task_sync::sync_account(&accounts, &row));
+        let outcome = guard(|| sync_caldav_calendar(&store, &accounts, &row));
         outcomes.push((row, outcome));
     }
 
@@ -1793,7 +1829,7 @@ fn run_pass(job: Job, progress: &Mutex<Progress>) -> PassResult {
     };
     for row in rows {
         if !history_only {
-            snail_services::task_sync::sync_account(&accounts, &row);
+            guard(|| snail_services::task_sync::sync_account(&accounts, &row));
         }
         let account = match live.get(&row.id) {
             Some(account) => account.clone(),
@@ -1814,7 +1850,7 @@ fn run_pass(job: Job, progress: &Mutex<Progress>) -> PassResult {
         };
         let options = SyncOptions::for_history(history.get(&row.id).copied().unwrap_or_default());
         if history_only {
-            let outcome = account.sync_history(&store, &options);
+            let outcome = guard(|| account.sync_history(&store, &options));
             outcomes.push((row, outcome));
             continue;
         }
@@ -1824,12 +1860,17 @@ fn run_pass(job: Job, progress: &Mutex<Progress>) -> PassResult {
             .flatten()
             .is_none_or(|state| state.history_id.is_none() || state.full_resync_needed);
         progress.lock().unwrap().first = first;
-        let outcome = account.sync(&store, &options, &mut |done, total| {
-            let mut progress = progress.lock().unwrap();
-            progress.done = done;
-            progress.total = total;
-            progress.batches += 1;
+        let outcome = guard(|| {
+            account.sync(&store, &options, &mut |done, total| {
+                let mut progress = progress.lock().unwrap();
+                progress.done = done;
+                progress.total = total;
+                progress.batches += 1;
+            })
         });
+        if outcome.as_ref().is_err_and(is_panic) {
+            live.remove(&row.id);
+        }
         filter_new_mail(&store, row.id);
         if first || outcome.is_ok() {
             notification_accounts.push((row.id, !first));

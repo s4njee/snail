@@ -3,6 +3,7 @@
 //! Date math and packing live in `snail-ui`; this module only coordinates background loads and
 //! paints the shared focused date into month, time-grid and agenda presentations.
 
+use crate::crash::SpawnGuarded as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -443,7 +444,7 @@ impl CalendarWorkspace {
             let plan = range_plan(self.view, self.focused);
             let timezone = self.local_timezone.clone();
             let show_declined = crate::settings::calendar(cx).show_declined;
-            let task = cx.background_executor().spawn(async move {
+            let task = cx.background_executor().spawn_guarded(async move {
                 model.ensure_standalone_calendar(Utc::now().timestamp())?;
                 model.load(plan, &timezone, show_declined)
             });
@@ -527,7 +528,7 @@ impl CalendarWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.event_details(event_id, occurrence_start_utc) });
+            .spawn_guarded(async move { model.event_details(event_id, occurrence_start_utc) });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             this.update_in(cx, |this, window, cx| match result {
@@ -798,7 +799,7 @@ impl CalendarWorkspace {
         let show_declined = crate::settings::calendar(cx).show_declined;
         let task = cx
             .background_executor()
-            .spawn(async move { model.load(plan, &timezone, show_declined) });
+            .spawn_guarded(async move { model.load(plan, &timezone, show_declined) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -844,7 +845,7 @@ impl CalendarWorkspace {
         let timezone = self.local_timezone.clone();
         let plan = range_plan(self.view, self.focused);
         let show_declined = crate::settings::calendar(cx).show_declined;
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             model.set_visible(id, visible)?;
             model.load(plan, &timezone, show_declined)
         });
@@ -982,7 +983,7 @@ impl CalendarWorkspace {
         let now = Utc::now().timestamp();
         let task = cx
             .background_executor()
-            .spawn(async move { model.save_event_with_color(&draft, color_change, now) });
+            .spawn_guarded(async move { model.save_event_with_color(&draft, color_change, now) });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             this.update_in(cx, |this, window, cx| match result {
@@ -1019,7 +1020,7 @@ impl CalendarWorkspace {
         };
         let model = self.model.clone();
         let zone = self.local_timezone.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             model.capture_event_reminder(event_id, occurrence, &zone, Utc::now().timestamp())
         });
         self.editor = None;

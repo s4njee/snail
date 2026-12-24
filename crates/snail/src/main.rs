@@ -6,6 +6,7 @@
 
 //! Snail's GPUI app: views, models, theme application, actions/keymap (plan.md §2).
 
+use crate::crash::SpawnGuarded as _;
 use std::borrow::Cow;
 use std::time::Instant;
 
@@ -15,7 +16,7 @@ use gpui_kit::*;
 use snail_core::fixture::FixtureSpec;
 use snail_core::paths::Paths;
 use snail_core::providers::gmail::{FixedToken, GmailClient};
-use snail_core::store::{NewMessage, ProviderRef, Store};
+use snail_core::store::{NewMessage, OpenOptions, ProviderRef, Store};
 use snail_services::auth::GoogleOAuth;
 use std::sync::Arc;
 
@@ -27,6 +28,7 @@ mod commands;
 mod compose;
 mod compression_view;
 mod compression_worker;
+mod crash;
 mod dev_overlay;
 mod dock;
 mod feeds_model;
@@ -39,6 +41,7 @@ mod local_message;
 mod mail_model;
 mod mailboxes;
 mod message_actions;
+mod notices;
 mod notify;
 mod onboarding;
 mod pdf_message;
@@ -53,6 +56,7 @@ mod settings_view;
 mod shell;
 mod smime_keys;
 mod startup;
+mod store_problem;
 mod style;
 mod sync_model;
 mod system_open;
@@ -65,8 +69,12 @@ fn main() {
     // Identity and paths first, so every later log line lands in the file and nothing ever touches
     // the real mailbox when SNAIL_CONFIG_DIR / SNAIL_CACHE_DIR point at a fixture (plan.md E0.5).
     let paths = Paths::resolve();
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == store_problem::WIPE) {
+        std::process::exit(store_problem::wipe(&paths));
+    }
     let _ = paths.ensure();
     let _ = snail_core::paths::init_logging(&paths);
+    crash::install(&paths);
     log::info!(
         "snail starting; config={:?} cache={:?}",
         paths.config,
@@ -89,6 +97,7 @@ fn main() {
                     | "--drain-sends"
             )
         });
+    store_problem::wait_if_relaunched();
     let desktop_args = system_open::arguments(std::env::args_os().skip(1));
     let primary = if tool_mode {
         None
@@ -105,12 +114,32 @@ fn main() {
     let theme_pref = settings::load(&paths);
     let settings_store = snail_core::settings::SettingsStore::new(&paths);
 
-    // One store, opened before the window. A failure falls back to in-memory so the UI still opens.
-    let store = match Store::open(&paths) {
-        Ok(store) => Arc::new(store),
+    // One store, opened before the window. Only the running app repairs a damaged one: a
+    // command can run beside it (backlogv2 S3.1).
+    let options = OpenOptions {
+        repair: !tool_mode,
+        without_backup: args.iter().any(|arg| arg == store_problem::WITHOUT_BACKUP),
+    };
+    let (store, repair) = match Store::open_with(&paths, options) {
+        Ok((store, repair)) => (Arc::new(store), repair),
         Err(error) => {
-            log::warn!("could not open the store ({error:#}); using an in-memory one");
-            Arc::new(Store::open_in_memory().expect("in-memory store"))
+            log::error!("could not open the store: {error}");
+            if tool_mode {
+                eprintln!("Could not open Snail’s database: {error}");
+                std::process::exit(1);
+            }
+            gpui_kit::application()
+                .with_assets(gpui_kit::assets::Assets)
+                .run(move |cx| {
+                    gpui_kit::init(cx);
+                    cx.text_system()
+                        .add_fonts(bundled_fonts())
+                        .expect("the bundled fonts load");
+                    settings::install(settings_store, theme_pref, cx);
+                    store_problem::open(paths, &error, cx);
+                    cx.activate(true);
+                });
+            return;
         }
     };
     // New stored mail is written at the chosen zstd level (backlog E20.5).
@@ -233,7 +262,7 @@ fn main() {
                     let store = index_store.clone();
                     let result = cx
                         .background_executor()
-                        .spawn(async move { snail_services::system_search::refresh(&store) })
+                        .spawn_guarded(async move { snail_services::system_search::refresh(&store) })
                         .await;
                     if let Err(error) = result {
                         // The directory and file names may themselves contain mail metadata.
@@ -251,6 +280,13 @@ fn main() {
             })
             .detach();
         }
+        notices::Notices::install(
+            paths.clone(),
+            settings_model.clone(),
+            repair,
+            crash::take_unseen(&paths),
+            cx,
+        );
         let sync = sync_model::SyncHub::install(store.clone(), sync_enabled, cx);
         updates::UpdateHub::install(&paths, sync_enabled, cx);
         // Before anything posts: GPUI's own permission request leaves out badges.

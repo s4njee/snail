@@ -1,5 +1,6 @@
 //! C4 reminder scheduling, day lists, saved-filter and date sheets.
 
+use crate::crash::SpawnGuarded as _;
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Days};
@@ -155,7 +156,7 @@ impl CalendarWorkspace {
         let today = self.reminder_today();
         let timezone = self.local_timezone.clone();
         let store = self.store();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             match target {
                 DateTarget::Item(id) => store.postpone_reminders(&[id], day, &timezone),
                 DateTarget::Overdue => store.reschedule_overdue(today, day, &timezone),
@@ -580,9 +581,9 @@ impl CalendarWorkspace {
 
     fn reopen_completion(&mut self, id: i64, cx: &mut Context<Self>) {
         let store = self.store();
-        let task = cx
-            .background_executor()
-            .spawn(async move { store.reopen_reminder_completion(id, Utc::now().timestamp()) });
+        let task = cx.background_executor().spawn_guarded(async move {
+            store.reopen_reminder_completion(id, Utc::now().timestamp())
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -711,7 +712,7 @@ impl CalendarWorkspace {
         let store = self.store();
         let task = cx
             .background_executor()
-            .spawn(async move { store.save_reminder_filter(id, &name, &query) });
+            .spawn_guarded(async move { store.save_reminder_filter(id, &name, &query) });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             this.update_in(cx, |this, window, cx| match result {
@@ -735,7 +736,7 @@ impl CalendarWorkspace {
         let store = self.store();
         let task = cx
             .background_executor()
-            .spawn(async move { store.delete_reminder_filter(id) });
+            .spawn_guarded(async move { store.delete_reminder_filter(id) });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             this.update_in(cx, |this, window, cx| match result {

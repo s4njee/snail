@@ -4,6 +4,7 @@
 //! logs "not running from an app bundle" and drops them. The first one asks for permission;
 //! Do Not Disturb and Focus are the system's to apply.
 
+use crate::crash::SpawnGuarded as _;
 use gpui_kit::{SharedString, SystemNotification};
 
 use crate::feeds_model::FeedItemRow;
@@ -204,7 +205,7 @@ pub fn respond_mail_alert(
     };
     let tag = mail_alert_tag(&token);
     let model = mail.clone();
-    let job = cx.background_executor().spawn(async move {
+    let job = cx.background_executor().spawn_guarded(async move {
         let found = model.respond_mail_alert(&token, action)?;
         let mut draft = None;
         if let Some(AlertResponse::Reply { sender, raw_hash }) = &found {

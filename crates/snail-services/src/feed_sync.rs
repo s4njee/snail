@@ -15,7 +15,7 @@ use crate::feeds::RefreshReport;
 use crate::secrets::SecretStore;
 
 /// The keychain entry with the service's password or API key.
-const SECRET: &str = "feed-service";
+pub(crate) const SECRET: &str = "feed-service";
 /// How often Snail asks the service for news.
 const SYNC_EVERY: i64 = 15 * 60;
 /// How soon to carry on after a pass that left articles waiting.

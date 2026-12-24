@@ -1,3 +1,4 @@
+use crate::crash::SpawnGuarded as _;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -196,9 +197,9 @@ impl Manager {
             "Choose {} in the Google sign-in window.",
             sender.account_name
         ));
-        let task = cx
-            .background_executor()
-            .spawn(async move { mail.edit_gmail_block_filter(&accounts, &sender, &cancel) });
+        let task = cx.background_executor().spawn_guarded(async move {
+            mail.edit_gmail_block_filter(&accounts, &sender, &cancel)
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {

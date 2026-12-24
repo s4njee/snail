@@ -1,6 +1,7 @@
 //! Desktop activation. The per-profile lock prevents a second shell from opening the same store.
 //! An activation from a different process leaves only a bounded, local request for the first one.
 
+use crate::crash::SpawnGuarded as _;
 use anyhow::{Context as _, Result, ensure};
 use gpui_kit::*;
 use std::{
@@ -245,7 +246,7 @@ pub fn install(
             let inbox = primary.inbox.clone();
             let queued = cx
                 .background_executor()
-                .spawn(async move { take(&inbox) })
+                .spawn_guarded(async move { take(&inbox) })
                 .await;
             let native = std::mem::take(&mut *native.borrow_mut());
             if !native.is_empty() || !queued.is_empty() {
@@ -430,7 +431,7 @@ pub fn request_default(cx: &mut App) {
     cx.open_url("ms-settings:defaultapps?registeredAppUser=Snail");
     #[cfg(target_os = "linux")]
     {
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let output = std::process::Command::new("xdg-mime")
                 .args([
                     "default",

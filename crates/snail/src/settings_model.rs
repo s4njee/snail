@@ -386,6 +386,80 @@ impl SettingsModel {
         })
     }
 
+    /// The text of *Copy diagnostics* (S3.2): counts and sizes, never names, then the latest
+    /// crash report and the end of the log, with addresses and links taken out.
+    pub fn diagnostics(&self) -> String {
+        let mut facts = vec![format!(
+            "Database schema {} of {}",
+            self.store
+                .schema_version()
+                .map_or_else(|_| "unreadable".into(), |version| version.to_string()),
+            snail_core::store::schema::latest_version()
+        )];
+        match self.store.accounts() {
+            Ok(accounts) => {
+                let mut kinds = std::collections::BTreeMap::<String, usize>::new();
+                for account in accounts {
+                    *kinds.entry(account.kind).or_default() += 1;
+                }
+                let kinds: Vec<_> = kinds
+                    .iter()
+                    .map(|(kind, count)| format!("{count} {kind}"))
+                    .collect();
+                facts.push(format!(
+                    "Accounts: {}",
+                    if kinds.is_empty() {
+                        "none".into()
+                    } else {
+                        kinds.join(", ")
+                    }
+                ));
+            }
+            Err(error) => facts.push(format!("Accounts could not be read: {error:#}")),
+        }
+        match self.storage() {
+            Ok(storage) => facts.push(format!(
+                "{} messages, {} events, {} tasks, database {} MB",
+                storage.messages,
+                storage.events,
+                storage.tasks,
+                storage.database_bytes / (1024 * 1024)
+            )),
+            Err(error) => facts.push(format!("Storage could not be read: {error:#}")),
+        }
+        snail_core::diagnostics::report(&self.paths, env!("CARGO_PKG_VERSION"), &facts)
+    }
+
+    /// Mail and changes that only exist here because they have not reached a server yet.
+    pub fn unsent(&self) -> i64 {
+        self.store
+            .with_db(|conn| {
+                Ok(conn.query_row(
+                    "SELECT count(*) FROM pending_op WHERE state IN ('pending', 'failed')",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap_or(0)
+    }
+
+    /// The part of *Remove all data* that needs the running app: saved passwords and the files
+    /// written for the system's own search. The folders go after Snail quits (S3.6).
+    pub fn forget_everything(&self) -> Vec<String> {
+        let keys: Vec<String> = self
+            .pgp_keys()
+            .into_iter()
+            .map(|key| key.fingerprint)
+            .collect();
+        let mut left = self.accounts.forget_everything(&keys);
+        if let Err(error) = self.disable_system_search() {
+            left.push(format!(
+                "The system search files could not be deleted: {error:#}"
+            ));
+        }
+        left
+    }
+
     /// Clear cache (E20.8): remote images and other objects nothing refers to. Stored mail,
     /// drafts, queued sends and feed articles stay.
     pub fn clear_cache(&self) -> Result<()> {

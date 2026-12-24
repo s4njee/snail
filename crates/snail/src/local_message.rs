@@ -1,5 +1,6 @@
 //! Read a local .eml in a separate window. No account, cache entry, or import is involved.
 
+use crate::crash::SpawnGuarded as _;
 use anyhow::{Context as _, Result, ensure};
 use gpui_kit::component::{Root, TitleBar};
 use gpui_kit::prelude::*;
@@ -16,7 +17,7 @@ use crate::{
 const MAX_MESSAGE_BYTES: u64 = 64 * 1024 * 1024;
 
 pub fn open(path: PathBuf, mail: crate::mail_model::MailModel, cx: &mut App) {
-    let job = cx.background_executor().spawn(async move {
+    let job = cx.background_executor().spawn_guarded(async move {
         let mut message = load(path)?;
         message.show_smime(&mail);
         Ok::<_, anyhow::Error>(message)
@@ -52,7 +53,7 @@ fn open_stored_by(
     cx: &mut App,
 ) {
     let load = mail.clone();
-    let job = cx.background_executor().spawn(async move {
+    let job = cx.background_executor().spawn_guarded(async move {
         let id = choose(&load)?;
         let raw = load
             .raw(id)
@@ -84,7 +85,7 @@ pub fn open_remote(
     mail: crate::mail_model::MailModel,
     cx: &mut App,
 ) {
-    let job = cx.background_executor().spawn(async move {
+    let job = cx.background_executor().spawn_guarded(async move {
         let remote = task.await?;
         let mut message = parse(remote.bytes, None)?;
         if remote.received_gmail {
@@ -281,7 +282,7 @@ impl Reader {
             return;
         };
         let raw = message.raw.clone();
-        let work = cx.background_executor().spawn(async move {
+        let work = cx.background_executor().spawn_guarded(async move {
             let data = mime::attachment_bytes(&raw, index).context("Missing attachment data")?;
             std::fs::write(destination, data)?;
             Ok::<_, anyhow::Error>(())

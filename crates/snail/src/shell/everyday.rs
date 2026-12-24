@@ -1,4 +1,5 @@
 use super::*;
+use crate::crash::SpawnGuarded as _;
 use crate::mail_model::{MailSort, SearchQuery, SmartMailbox};
 use gpui_kit::prelude::*;
 
@@ -337,7 +338,7 @@ impl Shell {
         let mail = self.mail.clone();
         let mark = cx
             .background_executor()
-            .spawn(async move { mail.mark_matching_read(&criteria) });
+            .spawn_guarded(async move { mail.mark_matching_read(&criteria) });
         cx.spawn(async move |this, cx| {
             let result = mark.await;
             this.update(cx, |this, cx| {
@@ -408,7 +409,7 @@ impl Shell {
         let move_name = folder.name.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { mail.move_to_folder(&ids, folder, source) });
+            .spawn_guarded(async move { mail.move_to_folder(&ids, folder, source) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| match result {

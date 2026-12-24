@@ -1,4 +1,5 @@
 //! Build a paginated PDF from the same sanitized display list that draws the mail reader.
+use crate::crash::SpawnGuarded as _;
 use std::{collections::HashMap, path::Path, sync::LazyLock};
 
 use anyhow::Result;
@@ -400,7 +401,7 @@ pub fn print(path: &Path, cx: &mut App) {
     use std::os::fd::AsFd;
     let path = path.to_path_buf();
     let task_path = path.clone();
-    let task = cx.background_executor().spawn(async move {
+    let task = cx.background_executor().spawn_guarded(async move {
         let file = std::fs::File::open(task_path)?;
         let proxy = PrintProxy::new().await?;
         let dialog = proxy

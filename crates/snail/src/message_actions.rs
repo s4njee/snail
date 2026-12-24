@@ -1,3 +1,4 @@
+use crate::crash::SpawnGuarded as _;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -125,7 +126,7 @@ fn save_file(name: &str, bytes: Vec<u8>, cx: &mut App) {
         Ok(Ok(Some(path))) => {
             let task = cx
                 .background_executor()
-                .spawn(async move { snail_core::atomic_file::atomic_write(&path, &bytes) });
+                .spawn_guarded(async move { snail_core::atomic_file::atomic_write(&path, &bytes) });
             if let Err(error) = task.await {
                 cx.update(|cx| {
                     crate::local_message::show_error(

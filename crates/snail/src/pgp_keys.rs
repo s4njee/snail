@@ -2,6 +2,7 @@
 //! secret key for this session with optional OS-keychain persistence. Key generation is
 //! intentionally absent in v1.
 
+use crate::crash::SpawnGuarded as _;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Root, TitleBar};
 use gpui_kit::prelude::*;
@@ -78,7 +79,7 @@ impl KeyManager {
         let mail = self.mail.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { mail.import_pgp_key(&path) });
+            .spawn_guarded(async move { mail.import_pgp_key(&path) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -128,7 +129,7 @@ impl KeyManager {
         let mail = self.mail.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { mail.discover_pgp_key(&address) });
+            .spawn_guarded(async move { mail.discover_pgp_key(&address) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {

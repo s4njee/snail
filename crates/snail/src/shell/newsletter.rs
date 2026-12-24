@@ -1,6 +1,7 @@
 //! The newsletter banner in Mail's reading pane (backlog-rss R9; backlog-prod D5.1): read a
 //! newsletter in Feeds, follow its site's feed instead, or unsubscribe.
 
+use crate::crash::SpawnGuarded as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -67,7 +68,7 @@ impl Shell {
         let model = self.newsletters.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.newsletter_for_message(id) });
+            .spawn_guarded(async move { model.newsletter_for_message(id) });
         cx.spawn(async move |this, cx| {
             let letter = task.await;
             this.update(cx, |this, cx| {
@@ -108,7 +109,7 @@ impl Shell {
         let model = self.newsletters.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.newsletter_site_feed(&letter) });
+            .spawn_guarded(async move { model.newsletter_site_feed(&letter) });
         cx.spawn(async move |this, cx| {
             let found = task.await;
             this.update(cx, |this, cx| match found {
@@ -130,7 +131,7 @@ impl Shell {
         let name = letter.name.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.read_in_feeds(&letter) });
+            .spawn_guarded(async move { model.read_in_feeds(&letter) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -153,9 +154,9 @@ impl Shell {
     fn follow_newsletter_site(&mut self, candidate: Candidate, cx: &mut Context<Self>) {
         self.set_newsletter_stage(Stage::Working("Subscribing…"), cx);
         let model = self.newsletters.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { model.subscribe(&candidate.url, candidate.title.clone(), None) });
+        let task = cx.background_executor().spawn_guarded(async move {
+            model.subscribe(&candidate.url, candidate.title.clone(), None)
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| match result {
@@ -202,7 +203,7 @@ impl Shell {
                 let model = self.newsletters.clone();
                 let task = cx
                     .background_executor()
-                    .spawn(async move { model.unsubscribe_one_click(&url) });
+                    .spawn_guarded(async move { model.unsubscribe_one_click(&url) });
                 cx.spawn(async move |this, cx| {
                     let result = task.await;
                     this.update(cx, |this, cx| {
