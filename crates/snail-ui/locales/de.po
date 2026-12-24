@@ -173,6 +173,10 @@ msgstr "Woche"
 msgid "Day"
 msgstr "Tag"
 
+#: calendar.rs
+msgid "3-day"
+msgstr "3 Tage"
+
 #: calendar_model.rs
 msgid "That message is no longer available."
 msgstr "Diese Nachricht ist nicht mehr verfügbar."
@@ -732,6 +736,14 @@ msgstr "Samstag"
 #: calendar_view.rs
 msgid "Sunday"
 msgstr "Sonntag"
+
+#: calendar_view.rs
+msgid "W{number}"
+msgstr "KW {number}"
+
+#: calendar_view.rs
+msgid "%a %H:%M"
+msgstr "%a %H:%M"
 
 #: calendar_view/keys.rs
 msgid "Could not find a writable calendar."
@@ -2649,6 +2661,10 @@ msgstr "(kein Betreff)"
 msgid "stored raw"
 msgstr "unkomprimiert gespeichert"
 
+#: compression_view.rs
+msgid "account"
+msgstr "Konto"
+
 #: date
 msgid "%a %-d %b %Y"
 msgstr "%a, %-d. %b %Y"
@@ -2744,54 +2760,6 @@ msgstr "%a, %-d. %b · %H:%M UTC"
 #: date
 msgid "%b %-d, %Y"
 msgstr "%-d. %b %Y"
-
-#: dates.rs
-msgid "Jan"
-msgstr "Jan"
-
-#: dates.rs
-msgid "Feb"
-msgstr "Feb"
-
-#: dates.rs
-msgid "Mar"
-msgstr "Mär"
-
-#: dates.rs
-msgid "Apr"
-msgstr "Apr"
-
-#: dates.rs
-msgid "May"
-msgstr "Mai"
-
-#: dates.rs
-msgid "Jun"
-msgstr "Jun"
-
-#: dates.rs
-msgid "Jul"
-msgstr "Jul"
-
-#: dates.rs
-msgid "Aug"
-msgstr "Aug"
-
-#: dates.rs
-msgid "Sep"
-msgstr "Sep"
-
-#: dates.rs
-msgid "Oct"
-msgstr "Okt"
-
-#: dates.rs
-msgid "Nov"
-msgstr "Nov"
-
-#: dates.rs
-msgid "Dec"
-msgstr "Dez"
 
 #: dock.rs
 msgid "{count} unread items"
@@ -3185,11 +3153,11 @@ msgstr "Suchen"
 msgid "loading…"
 msgstr "wird geladen …"
 
-#: feeds_view.rs
+#: shell.rs
 msgid "{count} result"
 msgid_plural "{count} results"
-msgstr[0] "{count} Treffer"
-msgstr[1] "{count} Treffer"
+msgstr[0] "{count} Ergebnis"
+msgstr[1] "{count} Ergebnisse"
 
 #: feeds_view.rs
 msgid "{count} unread"
@@ -4703,6 +4671,10 @@ msgstr "„{title}“ zu {project} hinzugefügt{when}"
 msgid "Yesterday"
 msgstr "Gestern"
 
+#: quick_add.rs
+msgid "# {name} (new)"
+msgstr "# {name} (neu)"
+
 #: reminder_model.rs
 msgid "Calendar reminder · delivered after wake"
 msgstr "Kalendererinnerung · nach dem Aufwachen zugestellt"
@@ -5778,6 +5750,14 @@ msgstr " · {count} noch nicht komprimiert"
 #: settings_view.rs
 msgid " · {count} fetched again when opened"
 msgstr " · {count} werden beim Öffnen neu geholt"
+
+#: settings_view.rs
+msgid "connected"
+msgstr "verbunden"
+
+#: settings_view.rs
+msgid "ready"
+msgstr "bereit"
 
 #: settings_view/addresses_pane.rs
 msgid "{address} saved"
@@ -7460,10 +7440,6 @@ msgid "not downloaded"
 msgstr "nicht heruntergeladen"
 
 #: shell.rs
-msgid "{hits}{more} {noun} · partly downloaded"
-msgstr "{hits}{more} {noun} · teilweise heruntergeladen"
-
-#: shell.rs
 msgid "Clear contact filter"
 msgstr "Kontaktfilter aufheben"
 
@@ -7652,6 +7628,10 @@ msgstr "Kopieren nach"
 #: shell.rs
 msgid "Move to"
 msgstr "Verschieben nach"
+
+#: shell.rs
+msgid "{found} · partly downloaded"
+msgstr "{found} · teilweise geladen"
 
 #: shell/attachment_preview.rs
 msgid "Page {page} of {pages}"
@@ -9328,3 +9308,181 @@ msgstr "Das vorbereitete Installationsprogramm fehlt."
 #: updates.rs
 msgid "Could not launch the installer"
 msgstr "Das Installationsprogramm konnte nicht gestartet werden"
+
+#: triage.rs
+msgctxt "mailbox"
+msgid "Inbox"
+msgstr "Posteingang"
+
+#: triage.rs
+msgctxt "mailbox"
+msgid "Sent"
+msgstr "Gesendet"
+
+#: triage.rs
+msgctxt "mailbox"
+msgid "Drafts"
+msgstr "Entwürfe"
+
+#: triage.rs
+msgctxt "mailbox"
+msgid "Archive"
+msgstr "Archiv"
+
+#: triage.rs
+msgctxt "mailbox"
+msgid "Trash"
+msgstr "Papierkorb"
+
+#: triage.rs
+msgctxt "mailbox"
+msgid "Junk"
+msgstr "Spam"
+
+#: palette.rs
+msgid "Go to {date}"
+msgstr "Gehe zu {date}"
+
+#: palette.rs
+msgid "Search mail for “{query}”"
+msgstr "E-Mails nach „{query}“ durchsuchen"
+
+#: palette.rs
+msgid "Search articles for “{query}”"
+msgstr "Artikel nach „{query}“ durchsuchen"
+
+#: palette.rs
+msgid "Search reminders for “{query}”"
+msgstr "Erinnerungen nach „{query}“ durchsuchen"
+
+#: palette.rs
+msgid "Mail from {month}"
+msgstr "E-Mails vom {month}"
+
+#: palette.rs
+msgid "Command"
+msgstr "Befehl"
+
+#: settings_model.rs
+msgid "Accounts could not be read: {error}"
+msgstr "Die Konten konnten nicht gelesen werden: {error}"
+
+#: settings_model.rs
+msgid "Accounts: {what}"
+msgstr "Konten: {what}"
+
+#: settings_model.rs
+msgid "Could not import {name}"
+msgstr "{name} konnte nicht importiert werden"
+
+#: settings_model.rs
+msgid "Database schema {what} of {latest_version}"
+msgstr "Datenbankschema {what} von {latest_version}"
+
+#: settings_model.rs
+msgid "Storage could not be read: {error}"
+msgstr "Der Speicher konnte nicht gelesen werden: {error}"
+
+#: settings_model.rs
+msgid "The system search files could not be deleted: {error}"
+msgstr "Die Dateien für die Systemsuche konnten nicht gelöscht werden: {error}"
+
+#: settings_model.rs
+msgid "{messages} messages, {events} events, {tasks} tasks, database {database_bytes} MB"
+msgstr "{messages} Nachrichten, {events} Termine, {tasks} Aufgaben, Datenbank {database_bytes} MB"
+
+#: directory.json
+msgid "World news"
+msgstr "Weltnachrichten"
+
+#: directory.json
+msgid "Technology"
+msgstr "Technik"
+
+#: directory.json
+msgid "Science"
+msgstr "Wissenschaft"
+
+#: directory.json
+msgid "Business"
+msgstr "Wirtschaft"
+
+#: directory.json
+msgid "Sport"
+msgstr "Sport"
+
+#: directory.json
+msgid "The BBC's main headlines, UK and world."
+msgstr "Die wichtigsten Schlagzeilen der BBC aus Großbritannien und der Welt."
+
+#: directory.json
+msgid "International news from the BBC."
+msgstr "Internationale Nachrichten der BBC."
+
+#: directory.json
+msgid "The Times's front page."
+msgstr "Die Titelseite der Times."
+
+#: directory.json
+msgid "International news from the Times."
+msgstr "Internationale Nachrichten der Times."
+
+#: directory.json
+msgid "World news from the Guardian."
+msgstr "Weltnachrichten des Guardian."
+
+#: directory.json
+msgid "Top stories from NPR."
+msgstr "Die Topthemen von NPR."
+
+#: directory.json
+msgid "All stories from Al Jazeera English."
+msgstr "Alle Beiträge von Al Jazeera English."
+
+#: directory.json
+msgid "Technology news from the BBC."
+msgstr "Technik-Nachrichten der BBC."
+
+#: directory.json
+msgid "Technology coverage from the Times."
+msgstr "Technik-Berichte der Times."
+
+#: directory.json
+msgid "Technology, science and policy, in depth."
+msgstr "Technik, Wissenschaft und Politik, ausführlich."
+
+#: directory.json
+msgid "Technology, science and culture."
+msgstr "Technik, Wissenschaft und Kultur."
+
+#: directory.json
+msgid "Links on Hacker News's front page."
+msgstr "Links von der Startseite von Hacker News."
+
+#: directory.json
+msgid "Science and environment news from the BBC."
+msgstr "Nachrichten der BBC aus Wissenschaft und Umwelt."
+
+#: directory.json
+msgid "Science coverage from the Times."
+msgstr "Wissenschafts-Berichte der Times."
+
+#: directory.json
+msgid "News and features from NASA."
+msgstr "Nachrichten und Beiträge der NASA."
+
+#: directory.json
+msgid "Business news from the BBC."
+msgstr "Wirtschaftsnachrichten der BBC."
+
+#: directory.json
+msgid "Business coverage from the Times."
+msgstr "Wirtschafts-Berichte der Times."
+
+#: directory.json
+msgid "Sport headlines from the BBC."
+msgstr "Sportschlagzeilen der BBC."
+
+#: directory.json
+msgid "Sport from the Guardian."
+msgstr "Sport vom Guardian."

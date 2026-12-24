@@ -587,7 +587,7 @@ impl CalendarWorkspace {
         let input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(match kind {
                 PromptKind::GoTo => "tomorrow, fri, 25 dec, 2027-01-04, next month",
-                PromptKind::Search => "Title, place, notes or someone invited",
+                PromptKind::Search => tr("Title, place, notes or someone invited"),
             })
         });
         let subscriptions = vec![cx.subscribe_in(

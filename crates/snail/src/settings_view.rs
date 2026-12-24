@@ -1092,7 +1092,7 @@ impl SettingsWorkspace {
                                             .min_w_0()
                                             .child(
                                                 style::text(
-                                                    folder.name.clone(),
+                                                    words::mailbox(&folder.name),
                                                     TextRole::ReadingMeta,
                                                     cx,
                                                 )
@@ -1149,7 +1149,7 @@ impl SettingsWorkspace {
         } else if google && state.google_access.is_none() {
             tr("Off until you grant Google Contacts access.").into()
         } else if let Some(error) = &state.last_error {
-            error.clone()
+            words::kept_error_text(error)
         } else if let Some(last) = state.last_success {
             tr!("Last synced {when}", when = relative_time(last))
         } else {
@@ -1889,7 +1889,11 @@ impl SettingsWorkspace {
                                     ),
                             )
                             .when_some(last_error, |this, error| {
-                                this.child(style::text(error, TextRole::ReadingMeta, cx))
+                                this.child(style::text(
+                                    words::kept_error_text(&error),
+                                    TextRole::ReadingMeta,
+                                    cx,
+                                ))
                             }),
                     )
                     .when_some(account.mail_notifications, |this, enabled| {
@@ -3655,11 +3659,12 @@ impl SettingsWorkspace {
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap_1()
                         .child(style::text("Diagnostics", TextRole::EventTitle, cx))
-                        .child(style::text(
+                        .child(style::wrapping_text(
                             "For a bug report: the version, how many accounts and messages \
                              there are, the last crash if there was one, and the end of the log. \
                              Email addresses and links are taken out, server names are not. Read \
@@ -3795,7 +3800,7 @@ impl SettingsWorkspace {
             let id = account.id;
             content = content.child(advanced_action(
                 "Force full resync",
-                &tr!(
+                tr!(
                     "Discard cursors and rebuild {address} from its providers.",
                     address = account.address
                 ),
@@ -4006,7 +4011,7 @@ fn settings_row(
 
 fn advanced_action(
     title: &'static str,
-    helper: &str,
+    helper: impl style::Words,
     action: &'static str,
     listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     palette: &snail_ui::theme::Theme,
@@ -4015,6 +4020,8 @@ fn advanced_action(
     div()
         .min_h(px(62.0))
         .px_4()
+        .py_2()
+        .gap_4()
         .flex()
         .items_center()
         .rounded(px(palette.radii.card))
@@ -4022,12 +4029,13 @@ fn advanced_action(
         .border_color(style::color(palette.colors.border_soft))
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .child(style::text(title, TextRole::EventTitle, cx))
-                .child(style::text(helper.to_string(), TextRole::ReadingMeta, cx)),
+                .child(style::wrapping_text(helper, TextRole::ReadingMeta, cx)),
         )
-        .child(div().flex_1())
         .child(button(action, palette, cx).on_press(listener))
         .into_any_element()
 }
@@ -4043,9 +4051,9 @@ fn account_status(status: &SyncStatus, last_sync: Option<i64>) -> (String, Hsla)
         }
         _ => {
             let text = if last_sync.is_some() {
-                "connected"
+                tr("connected")
             } else {
-                "ready"
+                tr("ready")
             }
             .into();
             (text, rgb(0x0f766e).into())
@@ -4253,7 +4261,10 @@ fn history_status_text(policy: OfflineHistory, job: Option<&HistoryBackfill>) ->
     if job.status == HistoryStatus::Running
         && let Some(error) = &job.last_error
     {
-        text.push_str(&tr!(" Retrying after: {error}", error = error));
+        text.push_str(&tr!(
+            " Retrying after: {error}",
+            error = words::kept_error_text(error)
+        ));
     }
     if job.downloaded > 0 && job.status != HistoryStatus::Complete {
         text.push_str(&tr!(

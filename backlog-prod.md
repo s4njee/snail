@@ -275,6 +275,8 @@ screen-reader support and dozens of languages.
 - [ ] **D10.5 — Localization (P1).** Move strings out of the views, then format dates, times and
       numbers for the locale. Add right-to-left layout in the renderer for Arabic and Hebrew mail
       (bidi text and `dir="rtl"`).
+      *(Texts, dates and numbers are done as backlogv2 S4.6; right to left mail is S4.7. Nothing
+      mirrors the window for languages written from right to left.)*
 
 ## D11 — Reliability and support · **P0**
 

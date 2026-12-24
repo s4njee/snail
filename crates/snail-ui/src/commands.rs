@@ -1,5 +1,7 @@
 //! GPUI-free command catalogue shared by key bindings, menus, the palette and Settings.
 
+use crate::words::tr;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CommandId {
     PreviousMessage,
@@ -1301,7 +1303,7 @@ pub fn bindings_label(
         .into_iter()
         .map(|binding| display_binding(binding, platform))
         .collect::<Vec<_>>()
-        .join(" or ")
+        .join(tr(" or "))
 }
 
 pub fn commands() -> &'static [Command] {
@@ -1350,16 +1352,16 @@ pub fn display_binding(binding: &str, platform: ShortcutPlatform) -> String {
             (ShortcutPlatform::Mac, "backspace") => "⌫",
             (ShortcutPlatform::Mac, "enter") => "↵",
             (ShortcutPlatform::Mac, "escape") => "Esc",
-            (ShortcutPlatform::Other, "cmd") => "Ctrl",
-            (ShortcutPlatform::Other, "shift") => "Shift",
-            (ShortcutPlatform::Other, "alt") => "Alt",
-            (ShortcutPlatform::Other, "backspace") => "Backspace",
-            (ShortcutPlatform::Other, "delete") => "Delete",
-            (ShortcutPlatform::Other, "enter") => "Enter",
-            (ShortcutPlatform::Other, "escape") => "Esc",
+            (ShortcutPlatform::Other, "cmd") => tr("Ctrl"),
+            (ShortcutPlatform::Other, "shift") => tr("Shift"),
+            (ShortcutPlatform::Other, "alt") => tr("Alt"),
+            (ShortcutPlatform::Other, "backspace") => tr("Backspace"),
+            (ShortcutPlatform::Other, "delete") => tr("Delete"),
+            (ShortcutPlatform::Other, "enter") => tr("Enter"),
+            (ShortcutPlatform::Other, "escape") => tr("Esc"),
             (_, "comma") => ",",
-            (_, "end") => "End",
-            (_, "space") => "Space",
+            (_, "end") => tr("End"),
+            (_, "space") => tr("Space"),
             (_, "up") => "↑",
             (_, "down") => "↓",
             (_, "left") => "←",

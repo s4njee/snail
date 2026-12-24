@@ -177,8 +177,8 @@ impl Compose {
             .map_or((None, None, None), |(id, hash, private)| {
                 (Some(id), Some(hash), private)
             });
-        let to_input = cx.new(|cx| InputState::new(window, cx).placeholder("To"));
-        let cc_input = cx.new(|cx| InputState::new(window, cx).placeholder("Cc"));
+        let to_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("To")));
+        let cc_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Cc")));
         let bcc_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(tr("Bcc"))

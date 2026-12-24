@@ -26,6 +26,7 @@ use snail_ui::calendar::{
     CalendarView, CivilDate, EventDrag, GridPitch, Interval, MINI_MONTH_CELL_PX, apply_drag,
     month_grid, now_line, pack_overlaps, range_plan, time_rect,
 };
+use snail_ui::commands::{CommandId, ShortcutPlatform, command, display_binding};
 use snail_ui::text::{Family, TextRole};
 
 use crate::calendar_model::{
@@ -1233,7 +1234,7 @@ impl CalendarWorkspace {
                     .grid()
                     .grid_cols(7)
                     .children(snail_ui::calendar::week_days().map(|day| {
-                        let day = &weekday_name(day)[..1];
+                        let day = words::weekday_letter(day);
                         div()
                             .h(px(20.0))
                             .flex()
@@ -1352,7 +1353,7 @@ impl CalendarWorkspace {
                     ))
                     .when(self.view == CalendarView::Month, |this| {
                         this.child(style::text(
-                            format!("W{}", self.focused.iso_week()),
+                            tr!("W{number}", number = self.focused.iso_week()),
                             TextRole::CalendarYear,
                             cx,
                         ))
@@ -1538,13 +1539,13 @@ impl CalendarWorkspace {
                     .relative()
                     // C2.4: the ISO week number, in the first cell of each row.
                     .when_some(week_number, |this, week| {
-                        this.child(
-                            div()
-                                .absolute()
-                                .bottom(px(4.0))
-                                .right(px(6.0))
-                                .child(style::text(format!("W{week}"), TextRole::SidebarCount, cx)),
-                        )
+                        this.child(div().absolute().bottom(px(4.0)).right(px(6.0)).child(
+                            style::text(
+                                tr!("W{number}", number = week),
+                                TextRole::SidebarCount,
+                                cx,
+                            ),
+                        ))
                     })
                     // E21.7: this day's mail, from a small envelope that appears on hover.
                     .when(crate::settings::mail_by_month(cx), |this| {
@@ -2878,7 +2879,8 @@ impl CalendarWorkspace {
         let scope = editor.scope;
         let recurring =
             editor.event_id.is_some() && (editor.recurring || frequency != RepeatFrequency::Never);
-        let labels = ["S", "M", "T", "W", "T", "F", "S"];
+        let labels =
+            snail_ui::calendar::week_days_from(chrono::Weekday::Sun).map(words::weekday_letter);
         let repeat_days = editor.repeat_days;
         let reminders = editor.reminders.clone();
         let attendees = editor.attendees.clone();
@@ -3741,7 +3743,14 @@ impl CalendarWorkspace {
                                             cx,
                                         ))
                                         .child(style::text(
-                                            "⌘↵",
+                                            display_binding(
+                                                command(CommandId::SaveEvent).default_binding,
+                                                if cfg!(target_os = "macos") {
+                                                    ShortcutPlatform::Mac
+                                                } else {
+                                                    ShortcutPlatform::Other
+                                                },
+                                            ),
                                             TextRole::CalendarButtonLabelFilled,
                                             cx,
                                         )),
@@ -4222,7 +4231,7 @@ fn times_elsewhere(start_utc: i64, end_utc: i64, zones: &[String]) -> Vec<String
             format!(
                 "{} → {} {} · {}",
                 words::date(&start, "%a %-d %b %H:%M"),
-                end.format(end_format),
+                words::date(&end, end_format),
                 start.format("%Z"),
                 zone_city(zone),
             )

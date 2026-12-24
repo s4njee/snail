@@ -251,7 +251,7 @@ impl CalendarModel {
         let mut items = Vec::new();
         for account in self.store.accounts()? {
             let group = match account.kind.as_str() {
-                "local" => LOCAL_GROUP.to_string(),
+                "local" => tr(LOCAL_GROUP).to_string(),
                 // "me · dav.example.com" rather than the address with the username in it.
                 "caldav" => account
                     .display_name
@@ -321,7 +321,7 @@ impl CalendarModel {
             return Ok(None);
         }
         self.store
-            .create_local_calendar(STANDALONE_CALENDAR_NAME, Some(1), now)
+            .create_local_calendar(tr(STANDALONE_CALENDAR_NAME), Some(1), now)
             .map(Some)
     }
 

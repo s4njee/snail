@@ -408,7 +408,7 @@ impl QuickAddPanel {
                 Some(if known {
                     format!("# {}", name.replace('_', " "))
                 } else {
-                    format!("# {} (new)", name.replace('_', " "))
+                    tr!("# {name} (new)", name = name.replace('_', " "))
                 })
             }
             None => self

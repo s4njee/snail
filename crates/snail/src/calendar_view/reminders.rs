@@ -1250,7 +1250,7 @@ impl CalendarWorkspace {
                      cx: &mut Context<Self>| {
             cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder(placeholder)
+                    .placeholder(tr(placeholder))
                     .default_value(value)
             })
         };

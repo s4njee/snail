@@ -4,6 +4,8 @@ use chrono::Weekday;
 
 use crate::calendar::CivilDate;
 use crate::commands::{CommandId, commands};
+use crate::tr;
+use crate::words::{self, tr};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NamedTarget {
@@ -69,10 +71,16 @@ pub fn candidates_with_feeds(
     let mut matches = Vec::new();
 
     for command in commands() {
-        if let Some(score) = match_score(&query, command.title, command.name) {
+        // Either name finds it, the one on the screen and the English one.
+        let title = tr(command.title);
+        let score = [title, command.title]
+            .into_iter()
+            .filter_map(|title| match_score(&query, title, command.name))
+            .min();
+        if let Some(score) = score {
             matches.push(PaletteCandidate {
                 target: PaletteTarget::Command(command.id),
-                title: command.title.into(),
+                title: title.into(),
                 detail: "Command",
                 score,
             });
@@ -125,11 +133,9 @@ pub fn candidates_with_feeds(
     {
         matches.push(PaletteCandidate {
             target: PaletteTarget::Date(date),
-            title: format!(
-                "Go to {}, {} {}",
-                weekday_name(date.weekday()),
-                month_name(date.month),
-                date.day
+            title: tr!(
+                "Go to {date}",
+                date = words::date(&date.to_naive(), "%A, %B %-d")
             ),
             detail: "Date",
             score: 0,
@@ -145,14 +151,14 @@ pub fn candidates_with_feeds(
     if !typed.is_empty() {
         matches.push(PaletteCandidate {
             target: PaletteTarget::SearchMail(typed.clone()),
-            title: format!("Search mail for “{typed}”"),
+            title: tr!("Search mail for “{query}”", query = typed),
             detail: "Search",
             score: u8::MAX,
         });
         if feeds.is_some() {
             matches.push(PaletteCandidate {
                 target: PaletteTarget::SearchFeeds(typed.clone()),
-                title: format!("Search articles for “{typed}”"),
+                title: tr!("Search articles for “{query}”", query = typed),
                 detail: "Search",
                 score: u8::MAX,
             });
@@ -208,7 +214,7 @@ pub fn reminder_candidate(title: String, id: i64) -> PaletteCandidate {
 pub fn reminder_search_candidate(query: &str) -> PaletteCandidate {
     PaletteCandidate {
         target: PaletteTarget::SearchReminders(query.into()),
-        title: format!("Search reminders for “{query}”"),
+        title: tr!("Search reminders for “{query}”", query = query),
         detail: "Search",
         score: 6,
     }
@@ -220,7 +226,10 @@ pub fn month_candidate(query: &str, today: CivilDate) -> Option<PaletteCandidate
     let (year, month) = parse_month(query, today)?;
     Some(PaletteCandidate {
         target: PaletteTarget::Month(year, month),
-        title: format!("Mail from {} {year}", month_name(month)),
+        title: tr!(
+            "Mail from {month}",
+            month = words::date(&CivilDate::new(year, month, 1)?.to_naive(), "%B %Y")
+        ),
         detail: "Month",
         score: 0,
     })
@@ -360,36 +369,6 @@ fn month(input: &str) -> Option<u32> {
         "dec" | "december" => Some(12),
         _ => None,
     }
-}
-
-fn weekday_name(day: Weekday) -> &'static str {
-    match day {
-        Weekday::Mon => "Monday",
-        Weekday::Tue => "Tuesday",
-        Weekday::Wed => "Wednesday",
-        Weekday::Thu => "Thursday",
-        Weekday::Fri => "Friday",
-        Weekday::Sat => "Saturday",
-        Weekday::Sun => "Sunday",
-    }
-}
-
-fn month_name(month: u32) -> &'static str {
-    [
-        "",
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
-    ][month as usize]
 }
 
 #[cfg(test)]

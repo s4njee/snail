@@ -13,6 +13,7 @@ const LOCALES: [(&str, &str); 2] = [
 
 #[derive(Default, Clone, Debug)]
 struct Entry {
+    context: String,
     id: String,
     plural: Option<String>,
     texts: Vec<String>,
@@ -55,6 +56,7 @@ fn entries(po: &str) -> Vec<Entry> {
                 field = keyword;
             }
             match field {
+                "msgctxt" => entry.context += &text,
                 "msgid" => entry.id += &text,
                 "msgid_plural" => *entry.plural.get_or_insert_default() += &text,
                 _ if keyword.is_empty() => *entry.texts.last_mut().expect("a msgstr") += &text,
@@ -156,7 +158,13 @@ fn marked() -> BTreeMap<String, (Option<String>, String)> {
                 "wrapping_text(",
             ]
             .iter()
-            .any(|call| before.ends_with(call));
+            .any(|call| {
+                // `tr(` but not `push_str(`.
+                before.strip_suffix(call).is_some_and(|rest| {
+                    !call.starts_with('t')
+                        || !rest.ends_with(|letter: char| letter.is_alphanumeric() || letter == '_')
+                })
+            });
             let counted = call
                 .rfind("trn!(")
                 .is_some_and(|at| before.ends_with(',') && !call[at..].contains('"'));
@@ -202,9 +210,13 @@ fn translations_keep_the_values_of_the_text() {
 
 #[test]
 fn every_translation_is_of_a_text_in_use() {
+    // The names and descriptions of the suggested feeds are texts too.
+    let directory = include_str!("../../snail/assets/feeds/directory.json");
     let used: BTreeSet<String> = sources()
         .iter()
-        .flat_map(|(_, source)| literals(source))
+        .map(|(_, source)| source.as_str())
+        .chain([directory])
+        .flat_map(literals)
         .map(|(_, text)| text)
         .collect();
     for (language, po) in LOCALES {
@@ -221,7 +233,7 @@ fn every_translation_is_of_a_text_in_use() {
                 entry.plural
             );
             assert!(
-                seen.insert(entry.id.clone()),
+                seen.insert((entry.context.clone(), entry.id.clone())),
                 "{language}: “{}” is twice",
                 entry.id
             );
@@ -237,6 +249,7 @@ fn missing_texts() {
     for (language, po) in LOCALES {
         let done: BTreeSet<_> = entries(po)
             .into_iter()
+            .filter(|entry| entry.context.is_empty())
             .filter(|entry| entry.texts.iter().all(|text| !text.is_empty()))
             .map(|entry| entry.id)
             .collect();

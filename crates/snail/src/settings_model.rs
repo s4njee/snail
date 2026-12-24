@@ -1,6 +1,7 @@
 //! Background-capable model for Settings. Views never reach SQLite, the keychain, or disk paths
 //! directly; every destructive or potentially blocking operation comes through this boundary.
 
+use snail_ui::words::tr;
 use snail_ui::{tr, words};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -182,7 +183,7 @@ impl SettingsModel {
                     collections.push(SettingsCollection {
                         id: mailbox.id,
                         kind: CollectionKind::Mailbox,
-                        name: mailbox.name.clone(),
+                        name: words::mailbox(&mailbox.name),
                         color: None,
                         enabled: self.store.mailbox_sync_enabled(mailbox.id)?,
                         mail_notifications: (mail_notifications.is_some()
@@ -199,7 +200,7 @@ impl SettingsModel {
                             .info
                             .name
                             .clone()
-                            .unwrap_or_else(|| "Calendar".into()),
+                            .unwrap_or_else(|| tr("Calendar").into()),
                         color: calendar.info.color.clone(),
                         enabled: calendar.visible,
                         mail_notifications: None,

@@ -243,10 +243,15 @@ this is the section most dependent on code Snail does not own.
       composition work in Compose, search and Quick Add. Before that the first Chinese, Korean or
       accented word from an input method closed Snail; vendor/xim-ctext replaces the decoder that
       panicked. Still to try: a Japanese engine, Wayland, Windows and macOS.)*
-- [ ] **S4.6 — Localisation scaffolding (P1, D10.5).** Move strings out of the views into
+- [x] **S4.6 — Localisation scaffolding (P1, D10.5).** Move strings out of the views into
       message catalogues, format dates and numbers by locale, and ship two complete languages
       to prove the pipeline. German and French are a sensible first pair given where
       Thunderbird's users are (my assumption; check download statistics).
+      *(Every text goes through the translations in crates/snail-ui/src/words.rs, with a Language
+      setting that follows the computer by default. German and French are complete but written by
+      a machine; nobody who speaks them has read them all. The app was used in both on Linux:
+      every workspace and Settings page, and the main forms. Quick Add still reads English only.
+      The right to left part of D10.5 is separate work. See docs/TRANSLATING.md.)*
 - [ ] **S4.7 — Right-to-left mail (P1).** Bidi text and `dir="rtl"` in the reader and Compose.
       Interface mirroring can wait for an RTL translation.
 

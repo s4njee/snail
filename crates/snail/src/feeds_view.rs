@@ -2267,7 +2267,7 @@ fn health(feed: &FeedRow) -> Option<String> {
         return Some(tr("The site says this feed is gone.").into());
     }
     if let Some(error) = &feed.last_error {
-        return Some(error.clone());
+        return Some(words::kept_error_text(error));
     }
     if let Some(last) = feed.last_new_item_at.or(feed.last_success_at)
         && now_epoch() - last > 180 * 86_400
@@ -3550,13 +3550,18 @@ impl FeedsWorkspace {
             ))
             .child(div().flex().flex_wrap().gap_2().children(
                 directory.topics.iter().enumerate().map(|(index, topic)| {
-                    self.chip(("topic", index), topic.name.clone(), index == add.topic, cx)
-                        .on_press(cx.listener(move |this, _, _, cx| {
-                            if let Some(add) = this.add.as_mut() {
-                                add.topic = index;
-                            }
-                            cx.notify();
-                        }))
+                    self.chip(
+                        ("topic", index),
+                        words::tr_known(&topic.name).into_owned(),
+                        index == add.topic,
+                        cx,
+                    )
+                    .on_press(cx.listener(move |this, _, _, cx| {
+                        if let Some(add) = this.add.as_mut() {
+                            add.topic = index;
+                        }
+                        cx.notify();
+                    }))
                 }),
             ))
             .child(
@@ -3597,7 +3602,11 @@ impl FeedsWorkspace {
                                         cx,
                                     ))
                                     .child(style::text(
-                                        format!("{} · {kind}", feed.description),
+                                        format!(
+                                            "{} · {}",
+                                            words::tr_known(&feed.description),
+                                            tr(kind)
+                                        ),
                                         TextRole::ListHeaderMeta,
                                         cx,
                                     )),

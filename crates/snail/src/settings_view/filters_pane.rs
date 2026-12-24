@@ -82,7 +82,7 @@ impl FiltersPane {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut input = |placeholder: &'static str| {
-            cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr(placeholder)))
         };
         Self {
             from: input("Name or address"),
@@ -440,7 +440,10 @@ impl FiltersPane {
         self.running = true;
         self.choosing_folder = None;
         self.undo.clear();
-        self.note = Some(tr!("Running filters on {name}…", name = folder.name));
+        self.note = Some(tr!(
+            "Running filters on {name}…",
+            name = words::mailbox(&folder.name)
+        ));
         let model = self.model.clone();
         let task = cx.background_executor().spawn_guarded(async move {
             model
@@ -560,7 +563,10 @@ impl FiltersPane {
                     .folders
                     .iter()
                     .find(|folder| folder.id == id)
-                    .map_or(tr("a folder"), |folder| folder.name.as_str())
+                    .map_or_else(
+                        || tr("a folder").into(),
+                        |folder| words::mailbox(&folder.name)
+                    )
             )),
             FilterPlace::Archive => parts.push(tr("Archive").into()),
             FilterPlace::Trash => parts.push(tr("Move to Trash").into()),
@@ -681,7 +687,7 @@ impl FiltersPane {
                 places.child(
                     Self::chip(
                         ("filter-folder", folder.id as usize),
-                        folder.name.clone(),
+                        words::mailbox(&folder.name),
                         filter.place == place,
                         cx,
                     )
@@ -1086,7 +1092,7 @@ impl Render for FiltersPane {
                     chips = chips.child(
                         Self::chip(
                             ("filter-run-folder", folder.id as usize),
-                            folder.name.clone(),
+                            words::mailbox(&folder.name),
                             false,
                             cx,
                         )

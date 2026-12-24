@@ -52,7 +52,7 @@ fn values(text: &str) -> Vec<String> {
 impl ContactsPane {
     pub fn new(model: SettingsModel, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut input = |placeholder: &'static str| {
-            cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr(placeholder)))
         };
         let search = input("Find by name, address or number");
         let name = input("Name");

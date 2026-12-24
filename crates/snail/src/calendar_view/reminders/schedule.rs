@@ -106,9 +106,9 @@ impl CalendarWorkspace {
         let input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(if history {
-                    "Search completed titles and notes"
+                    tr("Search completed titles and notes")
                 } else {
-                    "Search reminder titles and notes"
+                    tr("Search reminder titles and notes")
                 })
                 .default_value(prefill.to_owned())
         });

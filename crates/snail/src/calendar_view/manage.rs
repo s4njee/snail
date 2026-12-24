@@ -202,7 +202,7 @@ impl CalendarWorkspace {
     ) -> Entity<InputState> {
         let input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(placeholder)
+                .placeholder(tr(placeholder))
                 .default_value(value)
         });
         let sub = cx.subscribe_in(
@@ -1485,7 +1485,7 @@ impl CalendarWorkspace {
         chosen: Option<i64>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let homes = std::iter::once((None, crate::calendar_model::LOCAL_GROUP.to_string()))
+        let homes = std::iter::once((None, tr(crate::calendar_model::LOCAL_GROUP).to_string()))
             .chain(accounts.iter().map(|(id, name)| (Some(*id), name.clone())));
         div()
             .flex()

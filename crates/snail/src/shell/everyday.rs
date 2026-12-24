@@ -829,7 +829,7 @@ impl Shell {
                     .flatten()
             });
         let mail = self.mail.clone();
-        let move_name = snail_services::mailboxes::display_imap_name(&folder.name);
+        let move_name = words::mailbox(&snail_services::mailboxes::display_imap_name(&folder.name));
         let local = self.mail.is_local_account(destination);
         let elsewhere = self.mail.account_of(origin) != Some(destination);
         // A server gets its copy on the next sync, and a moved original waits for that.

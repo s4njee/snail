@@ -68,7 +68,7 @@ fn texts_dates_and_numbers_follow_the_language() {
         let texts = (
             tr("Archive"),
             date(&day, "%A, %B %-d"),
-            decimal(1234.5, 1),
+            decimal(1234.5, 1) + &weekday_letter(Weekday::Sun) + &mailbox("Archive"),
             trn!(0, "{count} message", "{count} messages"),
             trn!(1, "{count} message", "{count} messages"),
             trn!(2, "{count} message", "{count} messages"),
@@ -82,7 +82,7 @@ fn texts_dates_and_numbers_follow_the_language() {
         (
             "Archive",
             own("Sunday, March 1"),
-            own("1234.5"),
+            own("1234.5SArchive"),
             own("0 messages"),
             own("1 message"),
             own("2 messages")
@@ -93,7 +93,7 @@ fn texts_dates_and_numbers_follow_the_language() {
         (
             "Archivieren",
             own("Sonntag, 1. März"),
-            own("1234,5"),
+            own("1234,5SArchiv"),
             own("0 Nachrichten"),
             own("1 Nachricht"),
             own("2 Nachrichten")
@@ -104,7 +104,7 @@ fn texts_dates_and_numbers_follow_the_language() {
         (
             "Archiver",
             own("dimanche 1 mars"),
-            own("1234,5"),
+            own("1234,5DArchives"),
             own("0 message"),
             own("1 message"),
             own("2 messages")

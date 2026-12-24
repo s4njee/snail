@@ -51,7 +51,7 @@ pub enum Icon {
 
 /// The icon element, 16×16, tinted by the caller's text colour.
 pub fn icon(name: Icon) -> Svg {
-    svg().data(bytes(name)).w(px(16.0)).h(px(16.0))
+    svg().data(bytes(name)).w(px(16.0)).h(px(16.0)).flex_none()
 }
 
 fn bytes(name: Icon) -> &'static [u8] {

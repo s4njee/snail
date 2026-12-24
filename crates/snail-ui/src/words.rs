@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use chrono::format::{DelayedFormat, StrftimeItems};
-use chrono::{DateTime, Locale, NaiveDate, NaiveDateTime, TimeZone};
+use chrono::{DateTime, Datelike, Days, Locale, NaiveDate, NaiveDateTime, TimeZone, Weekday};
 
 /// The languages Snail has texts for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -95,6 +95,9 @@ pub fn language() -> Language {
         .unwrap_or_default()
 }
 
+/// Between a `msgctxt` and its text in a [`Catalogue`], as gettext writes it.
+const CONTEXT: char = '\u{4}';
+
 /// The translations by their English text. A counted text has two.
 type Catalogue = HashMap<Cow<'static, str>, [Option<Cow<'static, str>>; 2]>;
 
@@ -112,6 +115,14 @@ pub fn tr_known(english: &str) -> Cow<'_, str> {
     lookup(english, 0).map_or(Cow::Borrowed(english), Cow::Borrowed)
 }
 
+/// The name of a mailbox. The fixed ones are kept in English ("Archive"), where the same word is
+/// also a button; a folder of the user's own keeps its name.
+pub fn mailbox(name: &str) -> String {
+    lookup(&format!("mailbox{CONTEXT}{name}"), 0)
+        .unwrap_or(name)
+        .into()
+}
+
 /// An error in the chosen language, as far as the parts of it are known: "Could not reach the
 /// server: connection refused".
 pub fn error_text(error: &anyhow::Error) -> String {
@@ -119,6 +130,12 @@ pub fn error_text(error: &anyhow::Error) -> String {
         .chain()
         .map(|part| tr_known(&part.to_string()).into_owned())
         .collect();
+    parts.join(": ")
+}
+
+/// [`error_text`] for an error that was kept as text, such as why the last sync failed.
+pub fn kept_error_text(error: &str) -> String {
+    let parts: Vec<_> = error.split(": ").map(tr_known).collect();
     parts.join(": ")
 }
 
@@ -211,6 +228,13 @@ pub fn date(at: &impl Dated, format: &'static str) -> String {
     at.in_locale(tr(format), language().locale()).to_string()
 }
 
+/// The first letter of a weekday, for the head of a small calendar.
+pub fn weekday_letter(day: Weekday) -> String {
+    let ahead = day.days_since(NaiveDate::default().weekday());
+    let short = date(&(NaiveDate::default() + Days::new(ahead.into())), "%a");
+    short.chars().take(1).flat_map(char::to_uppercase).collect()
+}
+
 /// A number with the decimal sign of the chosen language.
 pub fn decimal(value: f64, digits: usize) -> String {
     let text = format!("{value:.digits$}");
@@ -240,8 +264,8 @@ fn parse(source: &'static str) -> Catalogue {
 #[derive(Default)]
 struct Entry {
     fuzzy: bool,
-    /// `msgid`, `msgid_plural`, `msgstr` or `msgstr[0]`, `msgstr[1]`.
-    fields: [Option<Cow<'static, str>>; 4],
+    /// `msgid`, `msgid_plural`, `msgstr` or `msgstr[0]`, `msgstr[1]`, `msgctxt`.
+    fields: [Option<Cow<'static, str>>; 5],
     current: usize,
 }
 
@@ -263,17 +287,22 @@ impl Entry {
             "msgid_plural" => self.current = 1,
             "msgstr" | "msgstr[0]" => self.current = 2,
             "msgstr[1]" => self.current = 3,
+            "msgctxt" => self.current = 4,
             _ => return,
         }
         self.fields[self.current] = Some(text);
     }
 
     fn add_to(self, catalogue: &mut Catalogue) {
-        let [id, _, one, many] = self.fields;
+        let [id, _, one, many, context] = self.fields;
         let Some(id) = id.filter(|id| !id.is_empty() && !self.fuzzy) else {
             return;
         };
         let given = |text: Option<Cow<'static, str>>| text.filter(|text| !text.is_empty());
+        let id = match context {
+            Some(context) => format!("{context}{CONTEXT}{id}").into(),
+            None => id,
+        };
         catalogue.insert(id, [given(one), given(many)]);
     }
 }

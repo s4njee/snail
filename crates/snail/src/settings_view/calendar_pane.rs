@@ -223,7 +223,7 @@ impl SettingsWorkspace {
             div().flex().gap_2().children(WeekStart::ALL.map(|day| {
                 pill(
                     format!("week-start-{}", day.label()).into(),
-                    day.label().into(),
+                    tr(day.label()).into(),
                     prefs.week_start == day,
                     cx,
                 )

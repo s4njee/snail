@@ -11,7 +11,7 @@ use crate::reach;
 use crate::reach::Press as _;
 use crate::style::px;
 use snail_ui::words::tr;
-use snail_ui::{tr, words};
+use snail_ui::{tr, trn, words};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -66,7 +66,7 @@ pub fn status_text(status: &Status) -> String {
         Activity::Paused(PauseReason::User) => tr("Paused by you").to_string(),
         Activity::Paused(PauseReason::LowDisk) => tr("Paused: low disk space").to_string(),
         Activity::Working { job, done, total } => {
-            let mut text = format!("{} · {}", job.describe(), count_label(*done));
+            let mut text = format!("{} · {}", tr(job.describe()), count_label(*done));
             match total {
                 Some(total) => text.push_str(&tr!(" of {total}", total = count_label(*total))),
                 None => text.push_str(tr(" so far")),
@@ -979,12 +979,20 @@ pub fn format_line(
         } => {
             let who = match account {
                 Some(address) if !hide_subjects => truncate(&short_address(address), 14),
-                _ => "account".to_string(),
+                _ => tr("account").to_string(),
             };
             format!(
                 "{time}  {:<10} {:<56} {:>9} → {:<9} {:>6}  {:<10} {}",
                 event.job.label(),
-                format!("{who:<14} {month} {} messages", count_label(*messages)),
+                format!(
+                    "{who:<14} {month} {}",
+                    trn!(
+                        *messages,
+                        "{count} message",
+                        "{count} messages",
+                        count = count_label(*messages)
+                    )
+                ),
                 bytes_label(*original),
                 bytes_label(*stored),
                 ratio(*original, *stored),

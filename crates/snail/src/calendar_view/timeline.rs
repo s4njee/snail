@@ -197,7 +197,7 @@ impl CalendarWorkspace {
                             cx,
                         )))
                         .child(style::text(
-                            format!("○  {title}"),
+                            format!("○  {}", tr(title)),
                             TextRole::WeekdayLabel,
                             cx,
                         )),
@@ -759,8 +759,9 @@ impl CalendarWorkspace {
                                     .child(self.timeline_button(
                                         ("timeline-tray-group", ix),
                                         format!(
-                                            "{} {name}  {}",
+                                            "{} {}  {}",
                                             if collapsed { "▸" } else { "▾" },
+                                            tr(name),
                                             items.len()
                                         ),
                                         move |this, _, _, cx| {

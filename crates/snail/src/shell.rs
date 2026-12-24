@@ -256,8 +256,8 @@ impl TimeScope {
     /// "March 2021", or "Mar 14, 2021" for one day.
     fn label(self) -> String {
         match self.day {
-            Some(day) => format!("{} {day}, {}", self.month.short_name(), self.month.year),
-            None => self.month.label(),
+            Some(day) => words::date(&self.month.date(day), "%b %-d, %Y"),
+            None => words::date(&self.month.date(1), "%B %Y"),
         }
     }
 }
@@ -1267,7 +1267,7 @@ impl Shell {
             .iter()
             .map(|mailbox| NamedTarget {
                 id: mailbox.id,
-                title: mailbox.name.clone(),
+                title: words::mailbox(&mailbox.name),
             })
             .collect::<Vec<_>>();
         let calendars = self
@@ -1560,6 +1560,13 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // Whatever runs closes the menu, and Escape does only that.
+        if std::mem::take(&mut self.app_menu_open) {
+            cx.notify();
+            if id == CommandId::Cancel {
+                return true;
+            }
+        }
         if self.compression.is_some()
             && matches!(id, CommandId::Cancel | CommandId::ShowCompressionActivity)
         {
@@ -2445,7 +2452,7 @@ impl Shell {
         let mailbox = self
             .mailboxes
             .get(self.selected_mailbox)
-            .map(|mailbox| mailbox.name.clone());
+            .map(|mailbox| words::mailbox(&mailbox.name));
         Some(Reading {
             subject: row.subject.unwrap_or_else(|| tr("(no subject)").into()),
             from: row
@@ -2733,7 +2740,7 @@ impl Shell {
             let detail = match candidate.target {
                 PaletteTarget::Command(id) => format!(
                     "{}  ·  {}",
-                    candidate.detail,
+                    tr(candidate.detail),
                     crate::commands::binding_label(
                         command(id),
                         if cfg!(target_os = "macos") {
@@ -4015,6 +4022,7 @@ impl Shell {
             )
             .child(style::text(meta, TextRole::SidebarCount, cx).truncate())
             .when_some(account.last_error, |this, error| {
+                let error = words::kept_error_text(&error);
                 this.tooltip(move |window, cx| {
                     gpui_kit::component::tooltip::Tooltip::new(error.clone()).build(window, cx)
                 })
@@ -4094,7 +4102,9 @@ impl Shell {
                         if matches!(mailbox.kind.as_str(), "label" | "tag") {
                             mailbox.name
                         } else {
-                            snail_services::mailboxes::display_imap_name(&mailbox.name)
+                            words::mailbox(&snail_services::mailboxes::display_imap_name(
+                                &mailbox.name,
+                            ))
                         },
                         role,
                         cx,
@@ -4345,7 +4355,7 @@ impl Shell {
                         this.set_time_scope(Some(TimeScope::month(ym)), cx)
                     }))
                     .child(style::text(
-                        ym.short_name(),
+                        words::date(&ym.date(1), "%b"),
                         if missing {
                             TextRole::SidebarItem
                         } else {
@@ -4448,10 +4458,13 @@ impl Shell {
                     } else {
                         ""
                     };
-                    let noun = if search.browsing {
-                        "messages"
+                    // "50+" means there are more, so it counts as many.
+                    let hits = search.hits.len();
+                    let count = format!("{hits}{more}");
+                    let found = if search.browsing {
+                        trn!(hits, "{count} message", "{count} messages", count = count)
                     } else {
-                        "results"
+                        trn!(hits, "{count} result", "{count} results", count = count)
                     };
                     match search.coverage {
                         // An empty month before local mail is not "0 messages" (E21.4).
@@ -4459,14 +4472,9 @@ impl Shell {
                             tr("not downloaded").to_string()
                         }
                         Some(Coverage::Partial | Coverage::NotDownloaded) => {
-                            tr!(
-                                "{hits}{more} {noun} · partly downloaded",
-                                hits = search.hits.len(),
-                                more = more,
-                                noun = noun
-                            )
+                            tr!("{found} · partly downloaded", found = found)
                         }
-                        _ => format!("{}{more} {noun}", search.hits.len()),
+                        _ => found,
                     }
                 },
             ),
@@ -4474,7 +4482,7 @@ impl Shell {
                 let title = self
                     .mailboxes
                     .get(self.selected_mailbox)
-                    .map(|mailbox| mailbox.name.clone())
+                    .map(|mailbox| words::mailbox(&mailbox.name))
                     .unwrap_or_else(|| tr("Mail").into());
                 let unread = self
                     .mailboxes
@@ -4636,8 +4644,8 @@ impl Shell {
         while index < search.hits.len() {
             let name = search.hits[index]
                 .mailbox_name
-                .clone()
-                .unwrap_or_else(|| tr("Other").into());
+                .as_deref()
+                .map_or_else(|| tr("Other").into(), words::mailbox);
             let start = index;
             while index < search.hits.len()
                 && search.hits[index].mailbox_name == search.hits[start].mailbox_name
@@ -5217,7 +5225,7 @@ impl Shell {
         let mailbox = self
             .mailboxes
             .get(self.selected_mailbox)
-            .map(|mailbox| mailbox.name.clone())
+            .map(|mailbox| words::mailbox(&mailbox.name))
             .unwrap_or_else(|| tr("Mail").into());
 
         // Mini-month: a Sunday-first grid of the month's days, shaded by mail.
@@ -5230,7 +5238,8 @@ impl Shell {
             .unwrap_or(0)
             .max(1);
         let mut grid = div().flex().flex_wrap();
-        for letter in ["S", "M", "T", "W", "T", "F", "S"] {
+        for day in snail_ui::calendar::week_days_from(chrono::Weekday::Sun) {
+            let letter = words::weekday_letter(day);
             grid = grid.child(
                 div()
                     .w(px(28.0))
@@ -5425,7 +5434,7 @@ impl Shell {
                             .flex()
                             .flex_col()
                             .child(style::text(
-                                scope.month.label(),
+                                words::date(&scope.month.date(1), "%B %Y"),
                                 TextRole::ListHeaderTitle,
                                 cx,
                             ))
@@ -5554,7 +5563,7 @@ impl Shell {
                     None => self
                         .mailboxes
                         .get(self.selected_mailbox)
-                        .map(|mailbox| mailbox.name.clone())
+                        .map(|mailbox| words::mailbox(&mailbox.name))
                         .unwrap_or_else(|| tr("Mail").into()),
                 };
             }
@@ -5663,7 +5672,7 @@ impl Shell {
                 let name = if mailbox.kind == "label" {
                     mailbox.name.clone()
                 } else {
-                    snail_services::mailboxes::display_imap_name(&mailbox.name)
+                    words::mailbox(&snail_services::mailboxes::display_imap_name(&mailbox.name))
                 };
                 match self.mailbox_accounts.get(&mailbox.account_id) {
                     Some(account) if Some(mailbox.account_id) != here => {
@@ -7146,6 +7155,7 @@ impl Render for Shell {
             // single generic command so palettes, searches and editors close while typing.
             .on_action(cx.listener(move |this, _: &InputEscape, window, cx| {
                 if this.quick_add.is_some()
+                    || this.app_menu_open
                     || this.palette_open
                     || this.move_picker.is_some()
                     || this.tag_picker.is_some()

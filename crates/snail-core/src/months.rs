@@ -37,31 +37,12 @@ impl YearMonth {
         (next_first - first).num_days() as u32
     }
 
-    /// "March 2021".
-    pub fn label(self) -> String {
-        format!("{} {}", MONTH_NAMES[self.month as usize - 1], self.year)
-    }
-
-    /// "Mar".
-    pub fn short_name(self) -> &'static str {
-        &MONTH_NAMES[self.month as usize - 1][..3]
+    /// The month's `day`, or its last one if it has fewer.
+    pub fn date(self, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(self.year, self.month, day.clamp(1, self.days()))
+            .expect("a day of the month")
     }
 }
-
-pub const MONTH_NAMES: [&str; 12] = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-];
 
 /// The UTC epoch of the first instant of a local calendar day.
 pub fn day_start(date: NaiveDate, tz: Tz) -> i64 {
@@ -190,8 +171,6 @@ mod tests {
         assert_eq!(ym(2021, 3).add(-27), ym(2018, 12));
         assert_eq!(ym(2021, 3).add(24), ym(2023, 3));
         assert_eq!(YearMonth::new(2021, 13), None);
-        assert_eq!(ym(2021, 3).label(), "March 2021");
-        assert_eq!(ym(2021, 9).short_name(), "Sep");
     }
 
     #[test]

@@ -355,8 +355,10 @@ impl AccountForm {
         self.error = None;
         self.untrusted = None;
         self.notice = Some(if self.preset == Preset::Microsoft {
-            "Complete sign-in in your browser. Snail will check incoming and outgoing mail access."
-        } else { "Checking sign-in on both mail servers…" }.into());
+            tr("Complete sign-in in your browser. Snail will check incoming and outgoing mail access.")
+        } else {
+            tr("Checking sign-in on both mail servers…")
+        }.into());
         let password = read(&self.password, cx);
         let reconnect = self.reconnect.as_ref().map(|(id, _)| *id);
         let task = self.hub.update(cx, |hub, cx| {
@@ -684,7 +686,7 @@ fn field(
 ) -> Entity<InputState> {
     cx.new(|cx| {
         let mut state = InputState::new(window, cx)
-            .placeholder(placeholder)
+            .placeholder(tr(placeholder))
             .masked(masked);
         if !value.is_empty() {
             state.set_value(value.to_string(), window, cx);
