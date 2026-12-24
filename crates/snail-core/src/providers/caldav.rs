@@ -261,6 +261,13 @@ impl CalDavClient {
     }
 
     fn discover_resources(&self) -> Result<(Vec<DavResource>, bool)> {
+        let (home, supports_scheduling) = self.calendar_home()?;
+        let collections = self.dav(propfind(), home, "1", DISCOVERY_BODY)?;
+        Ok((collections.responses, supports_scheduling))
+    }
+
+    /// Where the user's calendars are, and whether the server schedules meetings.
+    fn calendar_home(&self) -> Result<(Url, bool)> {
         // A server given with a path (Nextcloud's `/remote.php/dav/`) is asked there first;
         // otherwise, or if that says nothing useful, the well-known address (RFC 6764).
         let given = self.discovery_root.clone();
@@ -298,8 +305,7 @@ impl CalDavClient {
         let supports_scheduling = home.responses.iter().any(|resource| {
             resource.schedule_inbox_href.is_some() && resource.schedule_outbox_href.is_some()
         });
-        let collections = self.dav(propfind(), self.resolve(home_href)?, "1", DISCOVERY_BODY)?;
-        Ok((collections.responses, supports_scheduling))
+        Ok((self.resolve(home_href)?, supports_scheduling))
     }
 
     fn discover(&self) -> Result<Vec<CalendarInfo>> {
@@ -579,6 +585,109 @@ impl CalendarProvider for CalDavClient {
         }
         Ok(outcomes)
     }
+
+    fn create_calendar(&self, name: &str, colour: &str) -> Result<CalendarInfo> {
+        let (home, _) = self.calendar_home()?;
+        let id = format!("snail-{:032x}", rand::random::<u128>());
+        let mut url = home;
+        if !url.path().ends_with('/') {
+            url.set_path(&format!("{}/", url.path()));
+        }
+        let url = url.join(&format!("{id}/"))?;
+        let response = self.request(
+            Method::from_bytes(b"MKCALENDAR").unwrap(),
+            url,
+            None,
+            Some(&make_calendar_body(name, colour)),
+            Some("application/xml; charset=utf-8"),
+            WritePrecondition::None,
+        )?;
+        if !response.status().is_success() {
+            return Err(refusal(response, "make a calendar"));
+        }
+        self.discover()?
+            .into_iter()
+            .find(|calendar| calendar.remote_id.contains(&id))
+            .context("The server made the calendar but does not list it.")
+    }
+
+    fn update_calendar(
+        &self,
+        calendar: &CalendarInfo,
+        name: Option<&str>,
+        colour: Option<&str>,
+    ) -> Result<()> {
+        let response = self.request(
+            Method::from_bytes(b"PROPPATCH").unwrap(),
+            calendar_url(calendar)?,
+            None,
+            Some(&change_calendar_body(name, colour)),
+            Some("application/xml; charset=utf-8"),
+            WritePrecondition::None,
+        )?;
+        if !response.status().is_success() {
+            return Err(refusal(response, "change this calendar"));
+        }
+        // Every property has its own status in a 207.
+        let answer = response.text()?;
+        if answer.len() > MAX_DAV_BYTES || !every_status_ok(&answer)? {
+            bail!("The server does not let you change this calendar.");
+        }
+        Ok(())
+    }
+}
+
+/// Why the server would not do it, in words when the reason is a plain refusal.
+fn refusal(response: Response, what: &str) -> anyhow::Error {
+    match response.status().as_u16() {
+        403 | 405 | 501 => anyhow!("The server does not let you {what}."),
+        507 => anyhow!("The server has no room left."),
+        _ => status_error(response),
+    }
+}
+
+/// Whether every `status` in a multistatus is a success.
+fn every_status_ok(xml: &str) -> Result<bool> {
+    let mut reader = Reader::from_str(xml);
+    let mut in_status = false;
+    loop {
+        match reader.read_event()? {
+            Event::Start(start) => in_status = local_name(start.name().as_ref()) == "status",
+            Event::End(_) => in_status = false,
+            Event::Text(text) if in_status => {
+                let status = status_code(&text.decode()?);
+                if !status.is_some_and(|code| (200..300).contains(&code)) {
+                    return Ok(false);
+                }
+            }
+            Event::Eof => return Ok(true),
+            _ => {}
+        }
+    }
+}
+
+fn calendar_props(name: Option<&str>, colour: Option<&str>) -> String {
+    let name = name
+        .map(|name| format!("<d:displayname>{}</d:displayname>", xml_escape(name)))
+        .unwrap_or_default();
+    let colour = colour
+        .map(|colour| format!("<a:calendar-color>{}FF</a:calendar-color>", xml_escape(colour)))
+        .unwrap_or_default();
+    format!("{name}{colour}")
+}
+
+fn make_calendar_body(name: &str, colour: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\"?><c:mkcalendar xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\" xmlns:a=\"http://apple.com/ns/ical/\"><d:set><d:prop>{}<c:supported-calendar-component-set><c:comp name=\"VEVENT\"/></c:supported-calendar-component-set></d:prop></d:set></c:mkcalendar>",
+        calendar_props(Some(name), Some(colour))
+    )
+}
+
+fn change_calendar_body(name: Option<&str>, colour: Option<&str>) -> String {
+    format!(
+        "<?xml version=\"1.0\"?><d:propertyupdate xmlns:d=\"DAV:\" xmlns:a=\"http://apple.com/ns/ical/\"><d:set><d:prop>{}</d:prop></d:set></d:propertyupdate>",
+        calendar_props(name, colour)
+    )
 }
 
 fn calendar_url(calendar: &CalendarInfo) -> Result<Url> {
@@ -940,6 +1049,20 @@ mod tests {
         let body = sync_collection_body(None);
         assert!(!body.contains("sync-token"));
         assert!(body.contains("sync-level>1"));
+    }
+
+    #[test]
+    fn a_refused_property_is_noticed_inside_a_multistatus() {
+        let answer = |status: &str| {
+            format!(
+                "<multistatus xmlns=\"DAV:\"><response><href>/c/</href><propstat><prop>\
+                 <displayname/></prop><status>HTTP/1.1 200 OK</status></propstat><propstat>\
+                 <prop/><status>HTTP/1.1 {status}</status></propstat></response></multistatus>"
+            )
+        };
+        assert!(every_status_ok(&answer("200 OK")).unwrap());
+        assert!(!every_status_ok(&answer("403 Forbidden")).unwrap());
+        assert!(change_calendar_body(Some("a<b"), None).contains("a&lt;b"));
     }
 
     #[test]

@@ -328,6 +328,53 @@ pub trait CalendarProvider: Send + Sync {
         cursor: &CalendarCursor,
     ) -> Result<CalendarBatch>;
     fn apply(&self, writes: &[CalendarWrite]) -> Result<Vec<WriteOutcome>>;
+
+    /// Make a calendar. `colour` is `#rrggbb`.
+    fn create_calendar(&self, _name: &str, _colour: &str) -> Result<CalendarInfo> {
+        anyhow::bail!("Calendars can’t be made in this account.")
+    }
+
+    /// Give a calendar another name or colour for every device that shows it.
+    fn update_calendar(
+        &self,
+        _calendar: &CalendarInfo,
+        _name: Option<&str>,
+        _colour: Option<&str>,
+    ) -> Result<()> {
+        anyhow::bail!("This account keeps its own names and colours.")
+    }
+}
+
+/// The five calendar colours as sent to a provider: the light theme's red, blue, green, purple
+/// and brown, in the order of the swatches.
+pub const SWATCH_COLOURS: [&str; 5] = ["#b8432c", "#1765c2", "#1e7b34", "#6a4cc4", "#7f611c"];
+
+/// The swatch closest in hue to a provider's colour. `None` for greys and unreadable colours.
+pub fn nearest_swatch(colour: &str) -> Option<u8> {
+    let wanted = hue(colour)?;
+    (0..SWATCH_COLOURS.len() as u8).min_by_key(|swatch| {
+        let distance = (wanted - hue(SWATCH_COLOURS[usize::from(*swatch)]).unwrap_or(0)).abs();
+        distance.min(360 - distance)
+    })
+}
+
+fn hue(colour: &str) -> Option<i32> {
+    let hex = colour.strip_prefix('#')?.get(..6)?;
+    let value = i32::from_str_radix(hex, 16).ok()?;
+    let (r, g, b) = (value >> 16, value >> 8 & 0xff, value & 0xff);
+    let (high, low) = (r.max(g).max(b), r.min(g).min(b));
+    let spread = high - low;
+    if spread * 8 < high.max(1) {
+        return None;
+    }
+    let degrees = if high == r {
+        60 * (g - b) / spread
+    } else if high == g {
+        120 + 60 * (b - r) / spread
+    } else {
+        240 + 60 * (r - g) / spread
+    };
+    Some(degrees.rem_euclid(360))
 }
 
 /// The foreground polling interval with Google's recommended ±25% jitter (E11.22).
@@ -345,6 +392,21 @@ pub fn poll_interval_secs(base_secs: u64, jitter_unit: f64, on_battery: bool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_providers_colour_shows_as_the_closest_swatch() {
+        for (swatch, colour) in SWATCH_COLOURS.iter().enumerate() {
+            assert_eq!(nearest_swatch(colour), Some(swatch as u8));
+        }
+        // Google's tomato, peacock, basil and grape; Apple's yellow; a grey.
+        assert_eq!(nearest_swatch("#d50000"), Some(0));
+        assert_eq!(nearest_swatch("#039be5"), Some(1));
+        assert_eq!(nearest_swatch("#0b8043"), Some(2));
+        assert_eq!(nearest_swatch("#8e24aa"), Some(3));
+        assert_eq!(nearest_swatch("#FFCC00FF"), Some(4));
+        assert_eq!(nearest_swatch("#616161"), None);
+        assert_eq!(nearest_swatch("blue"), None);
+    }
 
     #[test]
     fn moved_instances_keep_their_original_identity() {

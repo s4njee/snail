@@ -121,6 +121,27 @@ impl Store {
         })
     }
 
+    /// Record a name and colour the provider has accepted, in place of any kept only here.
+    pub fn set_provider_calendar(
+        &self,
+        calendar_id: i64,
+        name: Option<&str>,
+        colour: Option<&str>,
+    ) -> Result<()> {
+        self.with_db(|conn| {
+            conn.execute(
+                "UPDATE calendar SET
+                    name = COALESCE(?2, name),
+                    display_name = CASE WHEN ?2 IS NULL THEN display_name END,
+                    color = COALESCE(?3, color),
+                    swatch = CASE WHEN ?3 IS NULL THEN swatch END
+                 WHERE id = ?1",
+                params![calendar_id, name, colour],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Pick one of the theme's calendar colours, or `None` for the one chosen by id.
     pub fn set_calendar_swatch(&self, calendar_id: i64, swatch: Option<u8>) -> Result<()> {
         self.with_db(|conn| {

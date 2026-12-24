@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use snail_core::calendar::{
     CalendarAttendee, CalendarEvent, CalendarReminder, CalendarWrite, EventEditScope,
-    scoped_event_delete,
+    nearest_swatch, scoped_event_delete,
 };
 use snail_core::ical::{
     ParsedCalendar, expand_event_between, parse_calendar_file, serialize_calendar, serialize_event,
@@ -19,6 +19,7 @@ use snail_core::ical::{
 use snail_core::store::{
     AttendeeRow, CalendarRow, EventRow, LOCAL_PROVIDER, ReminderKind, SUBSCRIPTION_PROVIDER,
 };
+use snail_services::calendar_management;
 use snail_services::calendar_subscriptions::{self, SubscriptionReport};
 use snail_ui::calendar::CivilDate;
 
@@ -277,7 +278,11 @@ impl CalendarModel {
                     } else {
                         calendar.info.name.unwrap_or_else(|| "Calendar".into())
                     },
-                    color: calendar.info.color.unwrap_or_else(|| "#2c5fb8".into()),
+                    color: calendar
+                        .info
+                        .color
+                        .clone()
+                        .unwrap_or_else(|| "#2c5fb8".into()),
                     visible: calendar.visible,
                     event_count: calendar.event_count,
                     supports_scheduling: calendar.info.supports_scheduling,
@@ -285,7 +290,12 @@ impl CalendarModel {
                     swatch: calendar.swatch.unwrap_or(if birthdays {
                         3
                     } else {
-                        calendar.id.rem_euclid(5) as u8
+                        calendar
+                            .info
+                            .color
+                            .as_deref()
+                            .and_then(nearest_swatch)
+                            .unwrap_or(calendar.id.rem_euclid(5) as u8)
                     }),
                     read_only: calendar.info.read_only || birthdays,
                     kind,
@@ -336,12 +346,20 @@ impl CalendarModel {
         self.store.create_local_calendar(name, swatch, now)
     }
 
-    pub fn rename_calendar(&self, calendar_id: i64, name: &str) -> Result<()> {
-        self.store.rename_calendar(calendar_id, name)
-    }
-
-    pub fn set_calendar_swatch(&self, calendar_id: i64, swatch: u8) -> Result<()> {
-        self.store.set_calendar_swatch(calendar_id, Some(swatch))
+    /// The accounts a calendar can be made in, besides this computer.
+    pub fn calendar_accounts(&self) -> Vec<(i64, String)> {
+        self.store
+            .accounts()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|account| calendar_management::can_create(&account.kind))
+            .map(|account| {
+                let shown = (account.kind == "caldav")
+                    .then_some(account.display_name)
+                    .flatten();
+                (account.id, shown.unwrap_or(account.address))
+            })
+            .collect()
     }
 
     /// Delete a local calendar or end a subscription.

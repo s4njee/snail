@@ -12,6 +12,7 @@ use chrono::Utc;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use snail_services::calendar_management;
 use snail_services::pinned_tls::{TrustedCertificate, UntrustedCertificate};
 
 use snail_ui::text::TextRole;
@@ -60,6 +61,10 @@ pub(super) enum ManageSheet {
     NewCalendar {
         name: Entity<InputState>,
         swatch: u8,
+        /// The accounts that can hold it, and the chosen one; `None` is this computer.
+        accounts: Vec<(i64, String)>,
+        account: Option<i64>,
+        busy: bool,
         error: Option<String>,
     },
     Subscribe {
@@ -99,8 +104,8 @@ pub(super) enum ManageSheet {
 impl ManageSheet {
     fn set_error(&mut self, message: String) {
         match self {
-            Self::NewCalendar { error, .. } => *error = Some(message),
-            Self::Subscribe { error, busy, .. }
+            Self::NewCalendar { error, busy, .. }
+            | Self::Subscribe { error, busy, .. }
             | Self::ConnectCalDav { error, busy, .. }
             | Self::Edit { error, busy, .. }
             | Self::Import { error, busy, .. } => {
@@ -229,6 +234,13 @@ impl CalendarWorkspace {
         self.sheet = Some(ManageSheet::NewCalendar {
             name,
             swatch,
+            accounts: if self.sync.is_some() {
+                self.model.calendar_accounts()
+            } else {
+                Vec::new()
+            },
+            account: None,
+            busy: false,
             error: None,
         });
         cx.notify();
@@ -636,20 +648,41 @@ impl CalendarWorkspace {
             ManageSheet::NewCalendar {
                 name,
                 swatch,
+                account,
+                busy,
                 error,
+                ..
             } => {
+                if *busy {
+                    return;
+                }
                 let name = name.read(cx).value().trim().to_string();
                 if name.is_empty() {
                     *error = Some("A calendar needs a name.".into());
                     cx.notify();
                     return;
                 }
-                let swatch = *swatch;
+                let (swatch, account) = (*swatch, *account);
+                *busy = true;
+                *error = None;
+                let accounts = self
+                    .sync
+                    .as_ref()
+                    .map(|hub| hub.read(cx).reminder_accounts());
                 self.run_then_reload(
-                    move |model| model.create_calendar(&name, Some(swatch), Utc::now().timestamp()),
+                    move |model| {
+                        let now = Utc::now().timestamp();
+                        match account.zip(accounts) {
+                            Some((account, accounts)) => {
+                                calendar_management::create(&accounts, account, &name, swatch, now)
+                            }
+                            None => model.create_calendar(&name, Some(swatch), now),
+                        }
+                    },
                     |this, _, cx| this.close_sheet(cx),
                     cx,
                 );
+                cx.notify();
             }
             ManageSheet::Subscribe {
                 address,
@@ -704,20 +737,32 @@ impl CalendarWorkspace {
                 let new_name = name.read(cx).value().trim().to_string();
                 let rename = (new_name != calendar.name).then_some(new_name);
                 let recolour = (*swatch != calendar.swatch).then_some(*swatch);
+                if *busy {
+                    return;
+                }
+                let Some(accounts) = self
+                    .sync
+                    .as_ref()
+                    .map(|hub| hub.read(cx).reminder_accounts())
+                else {
+                    return;
+                };
+                if rename.is_none() && recolour.is_none() {
+                    self.close_sheet(cx);
+                    return;
+                }
                 *busy = true;
                 self.run_then_reload(
-                    move |model| {
-                        if let Some(name) = rename {
-                            model.rename_calendar(id, &name)?;
+                    move |_| calendar_management::edit(&accounts, id, rename.as_deref(), recolour),
+                    |this, refused, cx| {
+                        if let Some(reason) = refused {
+                            this.notice = Some(format!("Changed on this computer only. {reason}"));
                         }
-                        if let Some(swatch) = recolour {
-                            model.set_calendar_swatch(id, swatch)?;
-                        }
-                        Ok(())
+                        this.close_sheet(cx);
                     },
-                    |this, _, cx| this.close_sheet(cx),
                     cx,
                 );
+                cx.notify();
             }
             ManageSheet::Import {
                 preview,
@@ -991,6 +1036,9 @@ impl CalendarWorkspace {
                 ManageSheet::NewCalendar {
                     name,
                     swatch,
+                    accounts,
+                    account,
+                    busy,
                     error,
                 } => (
                     "New calendar",
@@ -1000,14 +1048,21 @@ impl CalendarWorkspace {
                         .gap_3()
                         .child(self.field(Input::new(name).into_any_element(), cx))
                         .child(self.swatch_picker(*swatch, cx))
+                        .when(!accounts.is_empty(), |this| {
+                            this.child(self.calendar_homes(accounts, *account, cx))
+                        })
                         .child(style::text(
-                            "Kept on this computer. Export it any time from its ⋯ menu.",
+                            if account.is_some() {
+                                "Made in that account, so your other devices show it too."
+                            } else {
+                                "Kept on this computer. Export it any time from its ⋯ menu."
+                            },
                             TextRole::SettingsRowHelper,
                             cx,
                         ))
                         .into_any_element(),
-                    "Create",
-                    false,
+                    if *busy { "Creating…" } else { "Create" },
+                    *busy,
                     error.clone(),
                 ),
                 ManageSheet::Subscribe {
@@ -1219,7 +1274,7 @@ impl CalendarWorkspace {
                 None => "Subscribed, read-only. Refreshed automatically.".to_string(),
             },
             CalendarKind::Provider => format!(
-                "From {}. The new name and colour show on this computer only.",
+                "From {}. A new name or colour is changed there too, if the account allows it.",
                 calendar.group
             ),
         };
@@ -1396,6 +1451,36 @@ impl CalendarWorkspace {
             .border_1()
             .border_color(style::color(palette.colors.border_soft))
             .child(div().flex_1().child(input))
+            .into_any_element()
+    }
+
+    /// Where a new calendar goes: this computer, or an account.
+    fn calendar_homes(
+        &self,
+        accounts: &[(i64, String)],
+        chosen: Option<i64>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let homes = std::iter::once((None, crate::calendar_model::LOCAL_GROUP.to_string()))
+            .chain(accounts.iter().map(|(id, name)| (Some(*id), name.clone())));
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .children(homes.enumerate().map(|(index, (home, name))| {
+                self.chip(
+                    ("calendar-home", index),
+                    &name,
+                    home == chosen,
+                    cx.listener(move |this, _, _, cx| {
+                        if let Some(ManageSheet::NewCalendar { account, .. }) = &mut this.sheet {
+                            *account = home;
+                        }
+                        cx.notify();
+                    }),
+                    cx,
+                )
+            }))
             .into_any_element()
     }
 

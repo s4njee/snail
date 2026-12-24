@@ -148,13 +148,14 @@ Calendar.
       makes "Personal" and opens Calendar, and Snail opens on Calendar from then on while no
       mail account exists. Adding the first event with no writable calendar also makes
       "Personal". Mail still shows the connect screen, which is the calm state.)*
-- [ ] **C1.3 — Create, rename and recolour calendars where the provider allows.** Google allows
+- [x] **C1.3 — Create, rename and recolour calendars where the provider allows.** Google allows
       all three. iCloud creation stays out (E11.19), but renaming and recolouring are tried and,
       if refused, kept as a local display override.
       *(Partly done. Any calendar can be renamed and given one of the five theme colours;
       local and subscribed calendars take the new name, provider calendars keep it as a local
       display override (`calendar.display_name`, `calendar.swatch`, migration v15). Not done:
       writing the name or colour back to Google or iCloud, and creating calendars on Google.)*
+      *(Done with backlogv2 S8.3. iCloud calendars still can't be made here (E11.19).)*
 - [x] **C1.4 — Import and export ICS.** Import a `.ics` file (or several events from one) into
       a chosen calendar, with a preview and duplicate detection by `UID`. Export a calendar or a
       date range to `.ics`. Opening a `.ics` from the file manager or a mail attachment offers
@@ -185,6 +186,7 @@ Calendar.
       `/remote.php/dav/`) before `/.well-known/caldav`. Calendars sync in the normal pass; a
       refused password shows as needs sign-in. Still to do: try Fastmail, Nextcloud and
       Radicale (Radicale needs HTTPS in front, since Snail refuses plain http).)*
+      *(Radicale is tested, see backlogv2 S8.1; Fastmail and Nextcloud are not.)*
 - [x] **C1.7 — Move and copy events between calendars**, including from a synced calendar to a
       local one and back, through the editor's calendar picker and by drag onto a sidebar
       calendar.

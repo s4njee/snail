@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
-use reqwest::StatusCode;
 use reqwest::blocking::{Client, Response};
+use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use url::form_urlencoded::byte_serialize;
@@ -113,6 +113,28 @@ impl GoogleCalendarClient {
         self.budget.charge()?;
         let token = self.tokens.access_token()?;
         Ok(self.http.get(url).bearer_auth(token).send()?)
+    }
+
+    fn send(&self, method: Method, url: &str, body: &Value) -> Result<Response> {
+        self.budget.charge()?;
+        let token = self.tokens.access_token()?;
+        Ok(self
+            .http
+            .request(method, url)
+            .bearer_auth(token)
+            .json(body)
+            .send()?)
+    }
+
+    /// Change how a calendar appears in this account's list.
+    fn patch_list_entry(&self, id: &str, mut entry: Value, colour: Option<&str>) -> Result<Value> {
+        let mut url = format!("{}/users/me/calendarList/{}", self.base, encode(id));
+        if let Some(colour) = colour {
+            url.push_str("?colorRgbFormat=true");
+            entry["backgroundColor"] = colour.into();
+            entry["foregroundColor"] = "#ffffff".into();
+        }
+        Self::checked_json(self.send(Method::PATCH, &url, &entry)?)
     }
 
     fn checked_json(response: Response) -> Result<Value> {
@@ -423,6 +445,57 @@ impl CalendarProvider for GoogleCalendarClient {
             }
         }
         Ok(outcomes)
+    }
+
+    fn create_calendar(&self, name: &str, colour: &str) -> Result<CalendarInfo> {
+        let made = Self::checked_json(self.send(
+            Method::POST,
+            &format!("{}/calendars", self.base),
+            &serde_json::json!({ "summary": name }),
+        )?)?;
+        let id = text(&made, "id").context("Google made a calendar without an id")?;
+        // The colour is a separate request; without it the calendar is still made.
+        let entry =
+            self.patch_list_entry(&id, serde_json::json!({ "selected": true }), Some(colour));
+        let mut calendar = match entry {
+            Ok(entry) => parse_calendar(&entry),
+            Err(error) => {
+                log::warn!("the new Google calendar has no colour yet: {error:#}");
+                parse_calendar(&made)
+            }
+        };
+        calendar.read_only = false;
+        calendar.access_role = Some("owner".into());
+        Ok(calendar)
+    }
+
+    fn update_calendar(
+        &self,
+        calendar: &CalendarInfo,
+        name: Option<&str>,
+        colour: Option<&str>,
+    ) -> Result<()> {
+        if is_birthday_calendar(&calendar.remote_id) {
+            bail!("Google keeps the name and colour of its birthday calendar.");
+        }
+        let mut entry = serde_json::json!({});
+        if let Some(name) = name {
+            if calendar.access_role.as_deref() == Some("owner") {
+                let url = format!("{}/calendars/{}", self.base, encode(&calendar.remote_id));
+                Self::checked_json(self.send(
+                    Method::PATCH,
+                    &url,
+                    &serde_json::json!({ "summary": name }),
+                )?)?;
+                // A name given earlier for this account alone would hide the new one.
+                entry["summaryOverride"] = Value::Null;
+            } else {
+                // Someone else's calendar: the name is changed for this account.
+                entry["summaryOverride"] = name.into();
+            }
+        }
+        self.patch_list_entry(&calendar.remote_id, entry, colour)?;
+        Ok(())
     }
 }
 
@@ -1004,6 +1077,84 @@ mod tests {
                 .as_deref(),
             Some("after-delete")
         );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn making_and_renaming_a_calendar_sends_what_google_expects() {
+        use crate::providers::gmail::FixedToken;
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = GoogleCalendarClient::new(Arc::new(FixedToken("fixture".into()))).unwrap();
+        client.base = format!("http://{}", listener.local_addr().unwrap());
+        let entry = json!({"id": "new@group", "summary": "Trips", "backgroundColor": "#1e7b34",
+            "selected": true, "accessRole": "owner"});
+        let exchanges = [
+            (
+                "POST /calendars HTTP/1.1",
+                json!({"summary": "Trips"}),
+                json!({"id": "new@group", "summary": "Trips"}),
+            ),
+            (
+                "PATCH /users/me/calendarList/new%40group?colorRgbFormat=true HTTP/1.1",
+                json!({"selected": true, "backgroundColor": "#1e7b34",
+                    "foregroundColor": "#ffffff"}),
+                entry.clone(),
+            ),
+            (
+                "PATCH /calendars/new%40group HTTP/1.1",
+                json!({"summary": "Travel"}),
+                json!({"id": "new@group", "summary": "Travel"}),
+            ),
+            (
+                "PATCH /users/me/calendarList/new%40group HTTP/1.1",
+                json!({"summaryOverride": null}),
+                entry.clone(),
+            ),
+            (
+                "PATCH /users/me/calendarList/shared HTTP/1.1",
+                json!({"summaryOverride": "Theirs"}),
+                entry,
+            ),
+        ];
+        let server = std::thread::spawn(move || {
+            for (first, sent, response) in exchanges {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut lines = BufReader::new(&mut stream);
+                let mut line = String::new();
+                lines.read_line(&mut line).unwrap();
+                assert_eq!(line.trim_end(), first);
+                let mut size = 0;
+                while !line.trim_end().is_empty() {
+                    line.clear();
+                    assert_ne!(lines.read_line(&mut line).unwrap(), 0);
+                    let header = line.trim().to_ascii_lowercase();
+                    if let Some(value) = header.strip_prefix("content-length: ") {
+                        size = value.parse().unwrap();
+                    }
+                }
+                let mut raw = vec![0; size];
+                lines.read_exact(&mut raw).unwrap();
+                assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap(), sent);
+                let body = response.to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let made = client.create_calendar("Trips", "#1e7b34").unwrap();
+        assert_eq!(made.remote_id, "new@group");
+        assert_eq!(made.color.as_deref(), Some("#1e7b34"));
+        assert!(!made.read_only && made.subscribed);
+        client.update_calendar(&made, Some("Travel"), None).unwrap();
+        let shared = CalendarInfo {
+            remote_id: "shared".into(),
+            access_role: Some("reader".into()),
+            ..Default::default()
+        };
+        client
+            .update_calendar(&shared, Some("Theirs"), None)
+            .unwrap();
         server.join().unwrap();
     }
 

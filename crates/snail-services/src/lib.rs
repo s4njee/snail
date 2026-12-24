@@ -5,6 +5,7 @@
 
 pub mod auth;
 pub mod caldav_account;
+pub mod calendar_management;
 pub mod calendar_subscriptions;
 pub mod calendar_sync;
 pub mod contacts;

@@ -308,12 +308,19 @@ assumption), where open standards matter more than Google and Apple integrations
 
 - [ ] **S8.1 — Verify generic CalDAV (C1.6).** Built, never tested against a live server. Test
       against Fastmail, Nextcloud and Radicale, including tasks.
+      *(Radicale 3.9 done: calendars, events, conflicts, deletions and tasks, by
+      `scripts/caldav-test/run.sh`. An account with no calendars yet can now be connected. Still to do: Fastmail
+      and Nextcloud, which need live accounts.)*
 - [ ] **S8.2 — Generic CardDAV and a local address book (Adapt).** Contacts sync only for Google
       and iCloud. Add any CardDAV server, and a local book that can be edited: name, addresses,
       phone, note. This reverses D7's "no address book editor" in its narrowest form, because
       imported contacts with no server need somewhere to live.
-- [ ] **S8.3 — Calendar management (C1.3).** Create, rename and recolour calendars where the
+- [x] **S8.3 — Calendar management (C1.3).** Create, rename and recolour calendars where the
       provider allows.
+      *(Done. A new calendar can go to a Google or CalDAV account (`calendar_management.rs`), and
+      a new name or colour is sent to the provider first. When it refuses, the change stays on
+      this computer and Snail says so. Checked live on Radicale; Google against a stand-in
+      server only, and iCloud not at all.)*
 - [ ] **S8.4 — Invitation round trip.** Send an invitation from Snail and answer one in Snail,
       with the other side on Outlook, Google Calendar and Thunderbird. Confirm each side shows
       the right state.

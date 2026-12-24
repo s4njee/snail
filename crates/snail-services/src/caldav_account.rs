@@ -186,14 +186,6 @@ pub fn connect(
             error.context("Snail couldn't find calendars at that address")
         }
     })?;
-    if batch.calendars.is_empty() {
-        use snail_core::reminder_sync::TaskProvider;
-        ensure!(
-            !client.lists()?.is_empty(),
-            "The server answered, but has no calendars or writable task lists for this user."
-        );
-    }
-
     let store = accounts.store();
     let existed = store.account_by_address(CALDAV_KIND, &address)?.is_some();
     accounts.set_caldav_password(&address, password)?;
