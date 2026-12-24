@@ -239,6 +239,10 @@ this is the section most dependent on code Snail does not own.
 - [ ] **S4.5 — Input methods (P0 to verify).** Confirm that CJK IME composition, dead keys and
       emoji input work in Compose, search and Quick Add on all three platforms. A client that
       cannot type Japanese is not usable in Japan regardless of translation.
+      *(Linux done 2026-12-24 on X11 with IBus: Chinese (libpinyin), Korean (hangul), dead keys and Enter during a
+      composition work in Compose, search and Quick Add. Before that the first Chinese, Korean or
+      accented word from an input method closed Snail; vendor/xim-ctext replaces the decoder that
+      panicked. Still to try: a Japanese engine, Wayland, Windows and macOS.)*
 - [ ] **S4.6 — Localisation scaffolding (P1, D10.5).** Move strings out of the views into
       message catalogues, format dates and numbers by locale, and ship two complete languages
       to prove the pipeline. German and French are a sensible first pair given where
