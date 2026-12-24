@@ -1,3 +1,6 @@
 # Parser fixtures are exact bytes: mail needs its CRLF and some files are not UTF-8.
 crates/snail-core/tests/fixtures/odd-mail/** -text
 crates/snail-core/tests/fixtures/feeds/** -text
+# The translation check reads both and counts on plain line ends, on Windows too.
+*.rs text eol=lf
+*.po text eol=lf

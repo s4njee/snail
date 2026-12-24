@@ -270,8 +270,10 @@ mod tests {
             .concat(),
         )
         .unwrap();
+        // Windows allows no colon in a name.
+        let flags = if cfg!(windows) { ";2,FS" } else { ":2,FS" };
         fs::write(
-            mail.join("Projects.sbd/Old/cur/1.host:2,FS"),
+            mail.join(format!("Projects.sbd/Old/cur/1.host{flags}")),
             "Subject: maildir\r\n\r\nHello\r\n",
         )
         .unwrap();
