@@ -5,6 +5,7 @@
 
 use crate::crash::SpawnGuarded as _;
 use crate::style::px;
+mod attachment_preview;
 mod everyday;
 mod hygiene;
 mod newsletter;
@@ -384,6 +385,8 @@ pub struct Shell {
     reading_reply_marked: bool,
     /// What *Save all* did, shown beside the attachment count.
     attachments_status: Option<String>,
+    preview: Option<attachment_preview::AttachmentPreview>,
+    preview_requests: u64,
     /// Set when the user clicks "Load images" for the current message (E6.2), independent of the
     /// global switch and the per-sender allowance.
     forced_message: Option<i64>,
@@ -862,6 +865,8 @@ impl Shell {
             reading_selection: String::new(),
             reading_reply_marked: false,
             attachments_status: None,
+            preview: None,
+            preview_requests: 0,
             forced_message: None,
             html_width: None,
             html_relayout: None,
@@ -1823,6 +1828,7 @@ impl Shell {
         self.sender_card_busy = false;
         self.sender_card_status = None;
         self.attachments_status = None;
+        self.close_preview(cx);
         self.link_status.update(cx, |status, cx| status.clear(cx));
         self.reading_selection.clear();
         self.generation = self.generation.wrapping_add(1);
@@ -5888,6 +5894,7 @@ impl Shell {
     ) -> AnyElement {
         let filename = attachment_name(index, attachment);
         let open_name = filename.clone();
+        let preview = Self::preview_kind(attachment);
         let drag = everyday::AttachmentDrag {
             raw: self.reading.as_ref().map(|reading| reading.raw.clone()),
             index,
@@ -5930,8 +5937,9 @@ impl Shell {
             .bg(style::color(palette.colors.card))
             .cursor_pointer()
             .hover(|this| this.bg(style::color(palette.colors.sunken)))
-            .on_click(cx.listener(move |this, _, _window, cx| {
-                this.open_attachment(index, open_name.clone(), cx)
+            .on_click(cx.listener(move |this, _, _window, cx| match preview {
+                Some(kind) => this.toggle_preview(index, kind, open_name.clone(), cx),
+                None => this.open_attachment(index, open_name.clone(), cx),
             }))
             .on_drag(drag, |item, _, _, cx| {
                 cx.new(|_| everyday::DragLabel(item.name.clone()))
@@ -6435,7 +6443,8 @@ impl Shell {
                                                     )
                                                 },
                                             ),
-                                        )),
+                                        ))
+                                        .children(self.attachment_preview(cx)),
                                 )
                             }),
                     ),

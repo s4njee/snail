@@ -244,8 +244,11 @@ and a way out.
 - [ ] **S5.3 — Close the largest gaps the corpus shows (P1).** Likely candidates: `float` for
       image-beside-text layouts, `max-width` media queries so responsive newsletters take their
       narrow layout, and `@media (prefers-color-scheme)` or a dark-mode adaptation for HTML mail.
-- [ ] **S5.4 — Attachments (P1).** Save all, open with the default app, and inline preview for
+- [x] **S5.4 — Attachments (P1).** Save all, open with the default app, and inline preview for
       images and PDFs. *(Save all and opening are done; inline preview is not.)*
+      *(Done. Clicking an image or PDF shows it under the message, page by page; Open still hands
+      it to the default app. A PDF is drawn by a separate, short-lived copy of Snail (hayro, safe
+      Rust).)*
 - [ ] **S5.5 — Odd mail (P1).** A fixture set for `multipart/related` nesting, TNEF
       (`winmail.dat`), `message/rfc822` attachments, calendar invitations from Outlook and
       Google, broken charsets, and very large messages.

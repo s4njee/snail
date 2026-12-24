@@ -43,6 +43,9 @@ rfd = "0.17"
 tempfile = "3"
 fontdb = "0.23"
 ttf-parser = "0.25"
+# PDF previews (backlogv2 S5.4): a CPU renderer in safe Rust by krilla's author, run in a separate
+# process because the file comes from a stranger.
+hayro = "0.10"
 krilla = { version = "0.8", default-features = false, features = ["raster-images", "simple-text"] }
 # The episode player (backlog-rss R8.2): rodio decodes and plays; wsola changes speed without
 # changing pitch (it measured cleaner than libsonic on speech, and has no unsafe code).

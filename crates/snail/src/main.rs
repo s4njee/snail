@@ -49,6 +49,7 @@ mod onboarding;
 mod pdf_message;
 mod pgp_keys;
 mod player;
+mod preview;
 mod quick_add;
 mod reminder_model;
 mod rss;
@@ -67,6 +68,13 @@ mod updates;
 
 fn main() {
     startup::begin();
+
+    // A copy started to draw one page of a PDF reads and writes nothing else.
+    let mut words = std::env::args_os().skip(1);
+    if words.next().is_some_and(|word| word == preview::RENDER_PDF) {
+        let page = words.next().unwrap_or_default();
+        std::process::exit(i32::from(!preview::render_pdf_command(&page.to_string_lossy())));
+    }
 
     // Identity and paths first, so every later log line lands in the file and nothing ever touches
     // the real mailbox when SNAIL_CONFIG_DIR / SNAIL_CACHE_DIR point at a fixture (plan.md E0.5).
