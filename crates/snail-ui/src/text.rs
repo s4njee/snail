@@ -353,7 +353,7 @@ mod tests {
         assert_eq!(unique.len(), ALL_ROLES.len(), "duplicate in ALL_ROLES");
         // Every variant that `spec` handles must be in the list: this count is the guard that a
         // newly added role is also added to ALL_ROLES.
-        assert_eq!(ALL_ROLES.len(), 44);
+        assert_eq!(ALL_ROLES.len(), 45);
     }
 
     #[test]
