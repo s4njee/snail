@@ -20,6 +20,7 @@ pub mod icloud_mail;
 pub mod imap;
 pub mod imap_account;
 mod mail_discovery;
+pub mod mail_import;
 pub mod mailboxes;
 pub mod microsoft;
 pub mod network;
@@ -37,3 +38,4 @@ pub mod system_search;
 
 pub mod task_sync;
 pub mod thunderbird;
+pub mod transfer;

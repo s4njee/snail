@@ -1320,6 +1320,15 @@ impl GmailClient {
         read_json(response)
     }
 
+    /// Put a message into the mailbox without sending it, dated by its own Date header.
+    pub fn insert_message(&self, raw: &[u8], labels: &[String]) -> Result<()> {
+        self.post_json(
+            &format!("{BASE}/messages?internalDateSource=dateHeader"),
+            serde_json::json!({ "raw": encode_raw(raw), "labelIds": labels }),
+        )?;
+        Ok(())
+    }
+
     pub fn list_ids(&self, query: &str, page_token: Option<&str>) -> Result<MessageList> {
         let mut url = format!("{BASE}/messages?maxResults=500&q={}", urlencode(query));
         if query.split_ascii_whitespace().any(|term| {

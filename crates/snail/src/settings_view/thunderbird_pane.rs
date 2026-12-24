@@ -14,8 +14,13 @@ use super::labelled_button;
 use crate::settings_model::{SettingsModel, ThunderbirdFilters};
 use crate::style;
 
-/// Open the account form filled in from this account.
-pub struct SetUp(pub Account);
+/// What the pane asks the Settings window to do.
+pub enum Wanted {
+    /// Open the account form filled in from this account.
+    SetUp(Account),
+    /// Import a mail directory into folders on this computer, below `under`.
+    Mail { folder: PathBuf, under: String },
+}
 
 pub struct ThunderbirdPane {
     model: SettingsModel,
@@ -28,7 +33,7 @@ pub struct ThunderbirdPane {
     report: Vec<String>,
 }
 
-impl EventEmitter<SetUp> for ThunderbirdPane {}
+impl EventEmitter<Wanted> for ThunderbirdPane {}
 
 impl ThunderbirdPane {
     pub fn new(model: SettingsModel, cx: &mut Context<Self>) -> Self {
@@ -147,7 +152,9 @@ impl ThunderbirdPane {
                 let account = account.clone();
                 buttons = buttons.child(
                     labelled_button(format!("thunderbird-setup-{index}"), "Set up…", palette, cx)
-                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(SetUp(account.clone())))),
+                        .on_click(
+                            cx.listener(move |_, _, _, cx| cx.emit(Wanted::SetUp(account.clone()))),
+                        ),
                 );
             }
             Some(id) => {
@@ -194,6 +201,23 @@ impl ThunderbirdPane {
                     );
                 }
             }
+        }
+        if let Some(folder) = account.mail.clone() {
+            let under = account.address.clone();
+            buttons = buttons.child(
+                labelled_button(
+                    format!("thunderbird-mail-{index}"),
+                    "Import its mail",
+                    palette,
+                    cx,
+                )
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(Wanted::Mail {
+                        folder: folder.clone(),
+                        under: under.clone(),
+                    })
+                })),
+            );
         }
         div()
             .flex()
@@ -264,6 +288,7 @@ impl Render for ThunderbirdPane {
             )),
             Some(profile) => {
                 let folder = profile.folder.clone();
+                let local = profile.local_folders.clone();
                 content
                     .child(style::text(
                         format!(
@@ -280,6 +305,23 @@ impl Render for ThunderbirdPane {
                             .enumerate()
                             .map(|(index, account)| self.row(index, account, cx)),
                     )
+                    .when_some(local, |card, local| {
+                        card.child(
+                            labelled_button(
+                                "thunderbird-local".into(),
+                                "Import Local Folders",
+                                palette,
+                                cx,
+                            )
+                            .self_start()
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(Wanted::Mail {
+                                    folder: local.clone(),
+                                    under: String::new(),
+                                })
+                            })),
+                        )
+                    })
                     .child(
                         labelled_button(
                             "thunderbird-contacts".into(),

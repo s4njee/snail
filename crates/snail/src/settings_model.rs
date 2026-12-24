@@ -325,6 +325,24 @@ impl SettingsModel {
         thunderbird::import_identities(&self.store, account, from)
     }
 
+    pub fn import_mail(
+        &self,
+        sources: &[snail_services::mail_import::Source],
+        cancel: &std::sync::atomic::AtomicBool,
+        progress: &mut dyn FnMut(&str, usize),
+    ) -> Result<snail_services::mail_import::Report> {
+        let now = chrono::Utc::now().timestamp();
+        snail_services::mail_import::import(&self.store, sources, now, cancel, progress)
+    }
+
+    pub fn local_trash_count(&self) -> usize {
+        self.store.local_trash_count().unwrap_or(0)
+    }
+
+    pub fn empty_local_trash(&self) -> Result<usize> {
+        self.store.empty_local_trash()
+    }
+
     pub fn import_thunderbird_contacts(&self, profile: &Path) -> Result<ContactImport> {
         self.store.import_local_contacts(
             thunderbird::contacts(profile)?,

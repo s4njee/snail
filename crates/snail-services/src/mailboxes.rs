@@ -28,7 +28,8 @@ impl Edit {
                 "Choose a folder from this account."
             );
             ensure!(
-                matches!(folder.kind.as_str(), "other" | "label"),
+                matches!(folder.kind.as_str(), "other" | "label")
+                    || account.kind == "local" && folder.kind == "archive",
                 "Built-in folders can’t be renamed or deleted here."
             );
         }
@@ -81,6 +82,13 @@ pub fn apply(
         "imap" | "microsoft" => {
             crate::imap_account::open(store, accounts, account)?.change_mailbox(edit)?
         }
+        "local" => match edit {
+            Edit::Create { name } => {
+                store.local_folder(&name, chrono::Utc::now().timestamp())?;
+            }
+            Edit::Rename { folder, name } => store.rename_local_folder(&folder, &name)?,
+            Edit::Delete { folder } => store.delete_local_folder(&folder)?,
+        },
         _ => anyhow::bail!("This account does not have server mailboxes."),
     }
     Ok(())

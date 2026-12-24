@@ -611,6 +611,7 @@ impl SyncHub {
                 .remote_accounts()
                 .iter()
                 .all(|account| account.kind == CALDAV_KIND)
+                && !self.store.has_local_mail().unwrap_or(false)
     }
 
     pub fn has_accounts(&self) -> bool {

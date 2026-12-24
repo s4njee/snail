@@ -7,6 +7,7 @@ mod calendar_pane;
 pub mod contacts_pane;
 mod feed_service_pane;
 mod filters_pane;
+mod local_mail_pane;
 mod reminders_exchange;
 mod storage;
 mod thunderbird_pane;
@@ -142,6 +143,7 @@ pub struct SettingsWorkspace {
     /// The account whose Gmail addresses are being read.
     reading_addresses: Option<i64>,
     contacts: Entity<contacts_pane::ContactsPane>,
+    local_mail: Entity<local_mail_pane::LocalMailPane>,
     thunderbird: Option<(Entity<thunderbird_pane::ThunderbirdPane>, Subscription)>,
     filters: Entity<filters_pane::FiltersPane>,
     icloud_address: Entity<InputState>,
@@ -254,6 +256,7 @@ impl SettingsWorkspace {
         let filters =
             cx.new(|cx| filters_pane::FiltersPane::new(model.clone(), sync.clone(), window, cx));
         let contacts = cx.new(|cx| contacts_pane::ContactsPane::new(model.clone(), window, cx));
+        let local_mail = cx.new(|_| local_mail_pane::LocalMailPane::new(model.clone()));
         let address = cx.new(|cx| InputState::new(window, cx).placeholder("name@icloud.com"));
         let password = cx.new(|cx| {
             InputState::new(window, cx)
@@ -274,6 +277,9 @@ impl SettingsWorkspace {
                 .clean_on_escape()
         });
         let subscriptions = vec![
+            cx.subscribe(&local_mail, |this, _, _: &local_mail_pane::Changed, cx| {
+                this.sync.update(cx, |hub, cx| hub.local_mail_changed(cx));
+            }),
             cx.subscribe(&signature, |this, _, event, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.notice = None;
@@ -327,6 +333,7 @@ impl SettingsWorkspace {
             new_address,
             reading_addresses: None,
             contacts,
+            local_mail,
             thunderbird: None,
             filters,
             icloud_address: address,
@@ -1250,16 +1257,21 @@ impl SettingsWorkspace {
         self.add_icloud = false;
         let model = self.model.clone();
         let pane = cx.new(|cx| thunderbird_pane::ThunderbirdPane::new(model, cx));
-        let subscription = cx.subscribe_in(
-            &pane,
-            window,
-            |this, _, thunderbird_pane::SetUp(account), window, cx| {
-                this.open_mail_form(None, window, cx);
-                if let Some(form) = &this.mail_form {
-                    form.update(cx, |form, cx| form.use_thunderbird(account, window, cx));
+        let subscription = cx.subscribe_in(&pane, window, |this, _, event, window, cx| {
+            let account = match event {
+                thunderbird_pane::Wanted::SetUp(account) => account,
+                thunderbird_pane::Wanted::Mail { folder, under } => {
+                    this.local_mail.update(cx, |pane, cx| {
+                        pane.import_thunderbird(folder.clone(), under.clone(), cx)
+                    });
+                    return;
                 }
-            },
-        );
+            };
+            this.open_mail_form(None, window, cx);
+            if let Some(form) = &this.mail_form {
+                form.update(cx, |form, cx| form.use_thunderbird(account, window, cx));
+            }
+        });
         self.thunderbird = Some((pane, subscription));
         cx.notify();
     }
@@ -2034,7 +2046,7 @@ impl SettingsWorkspace {
         if self.add_icloud {
             content = content.child(self.icloud_form(cx));
         }
-        content.into_any_element()
+        content.child(self.local_mail.clone()).into_any_element()
     }
 
     fn mail_form_panel(

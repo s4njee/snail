@@ -29,6 +29,7 @@ pub enum CommandId {
     ArchiveConversation,
     ToggleRead,
     MoveToMailbox,
+    CopyToMailbox,
     TagMessages,
     ToggleThreadGrouping,
     ToggleRemoteImages,
@@ -491,6 +492,16 @@ pub const COMMANDS: &[Command] = &[
         "Move to mailbox",
         "m",
         menu(MenuGroup::Message, 80),
+        List,
+        Block,
+        HasSelection
+    ),
+    command!(
+        CopyToMailbox,
+        "mail.copy",
+        "Copy to mailbox",
+        "shift-m",
+        menu(MenuGroup::Message, 82),
         List,
         Block,
         HasSelection
@@ -1324,7 +1335,8 @@ mod tests {
             bindings_label(command(CommandId::FeedsNextArticle), ShortcutPlatform::Mac),
             "j or ↓"
         );
-        for (id, _) in ALIASES {
+        // A key with Cmd or Ctrl types nothing, so only the plain ones stay out of inputs.
+        for (id, _) in ALIASES.iter().filter(|(_, key)| !key.contains("cmd-")) {
             assert!(context_predicate(command(*id)).ends_with("&& !Input"));
         }
     }

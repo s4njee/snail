@@ -266,10 +266,15 @@ and a way out.
       Set up fills in the form, and names, reply-to addresses and signatures follow once it
       connects. First run offers the same accounts. Address books are imported from there too.
       Tried on a made-up profile, not on a real one.)*
-- [ ] **S6.2 — Local mail** *(decision 6)*. Add an **On This Computer** account that holds mail
+- [x] **S6.2 — Local mail** *(decision 6)*. Add an **On This Computer** account that holds mail
       Snail does not sync anywhere, stored in the existing archive packs. Import mbox files and
       Thunderbird's Local Folders into it, and allow moving messages into it from any account.
       This is also the answer for POP users (see Declined).
+      *(Done. Folders on this computer hang off the same local account as local calendars.
+      Settings → Accounts imports mbox files, .eml messages and Thunderbird's folders, and the
+      Thunderbird import offers Local Folders and a POP account's mail. Importing again adds only
+      what is new. Manage folders makes, renames and deletes them, and their Trash is emptied by
+      hand only.)*
 - [x] **S6.3 — Address book import.** vCard and CSV into a local address book, which requires
       S8.2.
       *(Done. Settings → Contacts → Import a file reads vCard, CSV (Thunderbird, Google and
@@ -305,7 +310,11 @@ and a way out.
 - [ ] **S7.4 — Keep working when the window is closed.** An option to close to the tray or menu
       bar and to start at login, so Send Later, snooze and notifications do not depend on a
       visible window. The Send Later text already admits this limitation.
-- [ ] **S7.5 — Move and copy between accounts.** Drag and drop moves within one account today.
+- [x] **S7.5 — Move and copy between accounts.** Drag and drop moves within one account today.
+      *(Done. Move (m), Copy (Shift-m) and drag and drop reach every account's folders. Mail for
+      another server is uploaded on the next sync, and a moved original goes to the Trash only
+      once the server has the copy. Tested against Dovecot; Gmail's upload has not run against
+      Gmail.)*
 - [ ] **S7.6 — Finish drag-out (D3.2, D3.8)** on Windows and X11.
 - [ ] **S7.7 — Saved searches (P2, Adapt).** Pin a search to the sidebar. This is the narrow
       form of the smart folders `plan.md` declined.

@@ -640,6 +640,25 @@ impl GmailAccount {
         let (pushed, rejected) = self.push_triage(store, now - options.settle_secs, now)?;
         report.pushed = pushed;
         report.rejected = rejected;
+        report.pushed += crate::transfer::push(store, self.account_id, now, |transfer| {
+            if let Some(id) = crate::transfer::sent_before(transfer)
+                && !self
+                    .client
+                    .list_ids(&format!("in:anywhere rfc822msgid:{id}"), None)?
+                    .ids
+                    .is_empty()
+            {
+                return Ok(None);
+            }
+            match self
+                .client
+                .insert_message(&transfer.raw, &gmail_transfer_labels(transfer))
+            {
+                Ok(()) => Ok(None),
+                Err(error) if is_rejection(&error.to_string()) => Ok(Some(error.to_string())),
+                Err(error) => Err(error),
+            }
+        })?;
         let sends = outbox::drain_sends_for(store, &self.client, Some(self.account_id), 20, now)?;
         if let Some(auth) = self.tokens.failure() {
             // A send that failed only because the token did is not the message's fault.
@@ -988,6 +1007,24 @@ fn selected_mail_terms(mailboxes: &[(String, String)]) -> Option<String> {
 /// A 4xx from Gmail other than throttling: the change itself was refused, so retrying is useless.
 fn is_rejection(error: &str) -> bool {
     error.starts_with("Gmail 4") && !error.starts_with("Gmail 429")
+}
+
+/// The labels that put a message from another account into the folder it was moved to.
+fn gmail_transfer_labels(transfer: &snail_core::store::Transfer) -> Vec<String> {
+    let place = match transfer.folder.kind.as_str() {
+        "inbox" => Some("INBOX"),
+        "sent" => Some("SENT"),
+        "trash" => Some("TRASH"),
+        "junk" => Some("SPAM"),
+        "label" => transfer.label.as_deref(),
+        _ => None,
+    };
+    place
+        .into_iter()
+        .chain(transfer.unread.then_some("UNREAD"))
+        .chain(transfer.starred.then_some("STARRED"))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Rows the store invented rather than fetched: a sent message's stand-in (E7.11) and imports.

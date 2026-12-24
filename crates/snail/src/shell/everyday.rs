@@ -390,12 +390,40 @@ impl Shell {
         &mut self,
         origin: i64,
         target: i64,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(folder) = self.mailboxes.iter().find(|row| row.id == target).cloned() else {
+        // The key that copies in the system's file manager.
+        let held = window.modifiers();
+        let copy = if cfg!(target_os = "macos") {
+            held.alt
+        } else {
+            held.control
+        };
+        self.file_mail(origin, target, copy, cx);
+    }
+
+    /// Move or copy the dragged or selected messages to a folder of any account.
+    pub(super) fn file_mail(
+        &mut self,
+        origin: i64,
+        target: i64,
+        copy: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let folder = if target == super::SAVED_MAIL {
+            match self.mail.saved_mail_folder() {
+                Ok(folder) => Some(folder),
+                Err(error) => return self.mail_action_notice(format!("{error:#}"), cx),
+            }
+        } else {
+            self.mailboxes.iter().find(|row| row.id == target).cloned()
+        };
+        let Some(folder) = folder else {
             return;
         };
+        let accounts = self.sync.clone();
+        let destination = folder.account_id;
         let ids = self.dragged_messages(origin);
         // Dropping on a tag tags; the messages stay in their folder.
         if folder.kind == "tag" {
@@ -414,26 +442,38 @@ impl Shell {
                     .flatten()
             });
         let mail = self.mail.clone();
-        let move_name = folder.name.clone();
+        let move_name = snail_services::mailboxes::display_imap_name(&folder.name);
+        let local = self.mail.is_local_account(destination);
+        let elsewhere = self.mail.account_of(origin) != Some(destination);
+        // A server gets its copy on the next sync, and a moved original waits for that.
+        let uploads = !local && (elsewhere || copy && folder.kind != "label");
         let task = cx
             .background_executor()
-            .spawn_guarded(async move { mail.move_to_folder(&ids, folder, source) });
+            .spawn_guarded(async move { mail.move_to_folder(&ids, folder, source, copy) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| match result {
                 Ok(ops) if !ops.is_empty() => {
                     this.undo = Some(UndoBar {
                         ops,
-                        label: format!("Moved to {move_name}"),
+                        label: match (copy, uploads) {
+                            (false, false) => format!("Moved to {move_name}"),
+                            (true, false) => format!("Copied to {move_name}"),
+                            (false, true) => format!("Moving to {move_name}…"),
+                            (true, true) => format!("Copying to {move_name}…"),
+                        },
                         at: Instant::now(),
                     });
+                    if uploads {
+                        accounts.update(cx, |hub, cx| hub.sync_account_now(destination, cx));
+                    }
                     this.reload(cx);
                 }
-                Ok(_) => this.mail_action_notice(
-                    "No messages from this folder’s account to move".into(),
-                    cx,
-                ),
-                Err(error) => this.mail_action_notice(error.to_string(), cx),
+                Ok(_) => this.mail_action_notice("Those messages are there already.".into(), cx),
+                Err(error) => {
+                    this.reload(cx);
+                    this.mail_action_notice(error.to_string(), cx)
+                }
             })
             .ok();
         })

@@ -1645,3 +1645,72 @@ fn tags_come_from_and_go_to_the_servers_keywords() {
     assert_eq!(names(archived).len(), 2);
     assert_eq!(account.store.search(&query, 10).unwrap().len(), 1);
 }
+
+#[test]
+#[ignore = "needs the Dovecot test server: scripts/imap-test/run.sh"]
+fn a_message_from_this_computer_moves_to_a_server_folder_once() {
+    use snail_core::store::LocalMessage;
+    let user = unique_user("transfer");
+    let account = account(&user, None);
+    sync(&account);
+    let folder = account.store.local_folder("Saved", now()).unwrap();
+    let raw = message("From another account", "transfer@example.com");
+    let id = account
+        .store
+        .import_local(
+            folder,
+            &LocalMessage {
+                raw: &raw,
+                starred: true,
+                received: Some(1_764_252_180),
+                tags: vec!["$label2".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let archive = mailbox(&account, "archive");
+    let target = account
+        .store
+        .mailboxes()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.id == archive)
+        .unwrap();
+    let op = account
+        .store
+        .transfer_message(id, &target, true, now())
+        .unwrap()[0];
+    // A try that reached the server but whose answer was lost does not make a second copy.
+    let mut other = Other::new(&user);
+    other.append(&target.name, &raw, "(\\Seen \\Flagged $label2)", None);
+    let started = account.store.next_transfer(account.id, 0, now()).unwrap();
+    assert_eq!(started.unwrap().op, op);
+    sync(&account);
+    sync(&account);
+    assert_eq!(other.uids(&target.name).len(), 1);
+    let stored = account.store.page(archive, 10, 0).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(account.store.page(folder, 10, 0).unwrap().len(), 0);
+
+    // And one that goes up for the first time keeps its flags and tags.
+    account.store.undo_triage(op + 1, now()).unwrap();
+    let inbox = mailbox(&account, "inbox");
+    let target = account
+        .store
+        .mailboxes()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.id == inbox)
+        .unwrap();
+    account
+        .store
+        .transfer_message(id, &target, false, now())
+        .unwrap();
+    sync(&account);
+    let copy = account.store.page(inbox, 10, 0).unwrap().remove(0);
+    assert!(!copy.unread && account.store.message_flagged(copy.id).unwrap());
+    let tags = account.store.message_tags(&[copy.id]).unwrap();
+    assert_eq!(tags[&copy.id][0].name, "Work");
+    assert_eq!(account.store.raw_bytes(copy.id).unwrap().unwrap(), raw);
+}

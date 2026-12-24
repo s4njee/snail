@@ -12,6 +12,7 @@ mod feeds;
 mod filters;
 mod hygiene;
 mod identities;
+mod local_mail;
 mod newsletters;
 mod notifications;
 mod offline_history;
@@ -35,6 +36,7 @@ pub use feed_sync::*;
 pub use feeds::*;
 pub use hygiene::{BlockedSender, MessageHygiene};
 pub use identities::{IdentityRow, NewIdentity};
+pub use local_mail::{LocalMessage, Transfer};
 pub use newsletters::{MailFeedSync, Newsletter};
 pub use offline_history::*;
 pub use reminders::*;
@@ -796,7 +798,7 @@ impl Store {
                  FROM mailbox m
                  JOIN account a ON a.id = m.account_id
                  WHERE m.sync_enabled = 1 OR a.kind = 'local'
-                 ORDER BY m.account_id, m.id",
+                 ORDER BY a.kind = 'local', m.account_id, m.id",
             )?;
             let rows = statement.query_map([], |row| {
                 Ok(MailboxRow {
@@ -980,6 +982,7 @@ impl Store {
                     now
                 ],
             )?;
+            local_mail::settle(tx, account_id)?;
             Ok(tx.query_row(
                 "SELECT id FROM pending_op WHERE idempotency_key = ?1",
                 [key],
@@ -1036,6 +1039,7 @@ impl Store {
                          VALUES(?1, 'message', ?2, 'mark_read', ?3, ?4, 0, 'pending', ?5, ?5)",
                         params![account,message,before_undo.to_json(),format!("undo:{op}"),now],
                     )?;
+                    local_mail::settle(tx, account)?;
                 } else {
                     tx.execute("UPDATE pending_op SET state='cancelled', updated_at=?2 WHERE id=?1", params![op,now])?;
                 }
@@ -1050,6 +1054,9 @@ impl Store {
     pub fn undo_triage(&self, op_id: i64, now: i64) -> Result<bool> {
         use crate::triage::{TriageAction, TriagePayload};
         self.transaction(|tx| {
+            if local_mail::undo(tx, op_id, now)?.is_some() {
+                return Ok(false);
+            }
             let (state, payload_json, target_id): (String, Option<String>, Option<i64>) = tx
                 .query_row(
                     "SELECT state, payload_json, target_id FROM pending_op WHERE id = ?1",
@@ -1109,6 +1116,7 @@ impl Store {
                         now
                     ],
                 )?;
+                local_mail::settle(tx, account_id)?;
                 return Ok(true);
             }
             Ok(false)
@@ -1230,6 +1238,7 @@ impl Store {
         use rusqlite::OptionalExtension as _;
         self.transaction(|tx| {
             let mut mailboxes = std::collections::HashSet::new();
+            let mut accounts = std::collections::HashSet::new();
             let mut ops = Vec::new();
             for id in ids {
                 let current: Option<(i64, Option<i64>, Option<String>, bool)> = tx.query_row(
@@ -1249,9 +1258,11 @@ impl Store {
                      VALUES(?1, 'message', ?2, 'mark_read', ?3, ?4, 0, 'pending', ?5, ?5)",
                      params![account, id, payload.to_json(), format!("{key}:{id}"), now],
                 )?;
+                accounts.insert(account);
                 ops.push(tx.last_insert_rowid());
                 if let Some(mailbox) = mailbox { mailboxes.insert(mailbox); }
             }
+            for account in accounts { local_mail::settle(tx, account)?; }
             for mailbox in mailboxes { recount_touch(tx, mailbox)?; }
             Ok(ops)
         })
@@ -2297,7 +2308,7 @@ impl Store {
                 "SELECT id, account_id, target_kind, target_id, operation, payload_json,
                         idempotency_key, attempts, state, last_error
                  FROM pending_op
-                 WHERE account_id = ?1 AND operation <> 'send'
+                 WHERE account_id = ?1 AND operation NOT IN ('send', 'transfer')
                    AND state IN ('pending', 'failed') AND created_at <= ?2
                  ORDER BY created_at, id LIMIT ?3",
             )?;

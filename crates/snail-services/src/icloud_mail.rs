@@ -376,6 +376,20 @@ impl ICloudMail {
         report.pushed = pushed.pushed;
         report.rejected = pushed.rejected;
 
+        // Mail moved here from another account.
+        report.pushed += crate::transfer::push(store, self.account_id, now, |transfer| {
+            let mut slot = self.conn.lock().unwrap();
+            self.runtime.block_on(async {
+                match append(self.open(&mut slot).await?, transfer).await {
+                    Ok(()) => Ok(None),
+                    Err(error) if error.kind == ImapErrorKind::Rejected => {
+                        Ok(Some(error.to_string()))
+                    }
+                    Err(error) => Err(error.into()),
+                }
+            })
+        })?;
+
         // 2. Up: queued sends. The outbox calls back into `send` below.
         let sends = outbox::drain_sends_for(store, self, Some(self.account_id), 20, now)?;
         report.sent = sends.sent;
@@ -665,6 +679,51 @@ impl ICloudMail {
         }
         Ok(())
     }
+}
+
+/// Put a message from another account into a folder.
+async fn append(
+    conn: &mut Connection,
+    transfer: &snail_core::store::Transfer,
+) -> crate::imap::ImapResult<()> {
+    let label = transfer.folder.kind == "label";
+    let folder = if label {
+        crate::mailboxes::imap_wire_name(&transfer.folder.name)
+    } else {
+        transfer.folder.name.clone()
+    };
+    if let Some(message_id) = crate::transfer::sent_before(transfer) {
+        conn.select(&folder).await?;
+        let found = conn
+            .uid_search(&format!("HEADER Message-ID {}", quote(&message_id)))
+            .await?;
+        if !found.is_empty() {
+            return Ok(());
+        }
+    }
+    let mut flags = Vec::new();
+    if !transfer.unread {
+        flags.push("\\Seen");
+    }
+    if transfer.starred {
+        flags.push("\\Flagged");
+    }
+    flags.extend(transfer.tags.iter().map(String::as_str));
+    let flags = format!("({})", flags.join(" "));
+    let received = transfer
+        .received
+        .and_then(|at| chrono::DateTime::from_timestamp(at, 0))
+        .map(|at| at.format("\"%d-%b-%Y %H:%M:%S +0000\"").to_string());
+    // Longer than a command gets, for a large attachment on a slow line.
+    let timeout = conn.config.timeout + Duration::from_secs(transfer.raw.len() as u64 / 20_000);
+    with_timeout(
+        timeout,
+        conn.session
+            .append(&folder, Some(&flags), received.as_deref(), &transfer.raw),
+        "APPEND",
+    )
+    .await?
+    .map_err(|error| crate::imap::session::classify(error, "APPEND"))
 }
 
 /// Bring the local mailbox list in line with the server's (new folders appear; E4.18).

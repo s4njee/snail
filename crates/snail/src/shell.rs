@@ -200,7 +200,11 @@ struct UndoBar {
 struct MovePicker {
     mailboxes: Vec<(i64, String)>,
     selected: usize,
+    copy: bool,
 }
+
+/// The picker's entry for mail on this computer while there are no folders for it yet.
+const SAVED_MAIL: i64 = 0;
 
 /// Search state (E9.3): the results and whether the background query is still running.
 struct SearchResults {
@@ -1653,7 +1657,8 @@ impl Shell {
             ),
             CommandId::ArchiveConversation => self.archive_thread(window, cx),
             CommandId::ToggleRead => self.toggle_read(window, cx),
-            CommandId::MoveToMailbox => self.open_move_picker(cx),
+            CommandId::MoveToMailbox => self.open_move_picker(false, cx),
+            CommandId::CopyToMailbox => self.open_move_picker(true, cx),
             CommandId::TagMessages => self.open_tag_picker(cx),
             CommandId::ToggleThreadGrouping => {
                 self.group_threads = !self.group_threads;
@@ -3457,8 +3462,7 @@ impl Shell {
         } else {
             Vec::new()
         };
-        let mut mailboxes: Vec<_> = self.mailboxes.iter().cloned().enumerate().collect();
-        mailboxes.sort_by_key(|(_, folder)| folder.account_id);
+        let mailboxes: Vec<_> = self.mailboxes.iter().cloned().enumerate().collect();
         let many_accounts = mailboxes
             .first()
             .zip(mailboxes.last())
@@ -5583,23 +5587,39 @@ impl Shell {
     }
 
     /// Open the move picker over the mailboxes other than the one being read (E8.4).
-    fn open_move_picker(&mut self, cx: &mut Context<Self>) {
-        let current = self
-            .mailboxes
-            .get(self.selected_mailbox)
-            .map(|mailbox| mailbox.id);
-        let mailboxes: Vec<(i64, String)> = self
-            .mailboxes
-            .iter()
-            .filter(|mailbox| Some(mailbox.id) != current && mailbox.kind != "tag")
-            .map(|mailbox| (mailbox.id, mailbox.name.clone()))
+    fn open_move_picker(&mut self, copy: bool, cx: &mut Context<Self>) {
+        let open = self.mailboxes.get(self.selected_mailbox);
+        let current = open.map(|mailbox| mailbox.id);
+        let here = open.map(|mailbox| mailbox.account_id);
+        // This account's folders first, by name alone; the others say whose they are.
+        let mut choices: Vec<_> = self.mailboxes.iter().collect();
+        choices.sort_by_key(|mailbox| Some(mailbox.account_id) != here);
+        let mut mailboxes: Vec<(i64, String)> = choices
+            .into_iter()
+            .filter(|mailbox| {
+                Some(mailbox.id) != current && !matches!(mailbox.kind.as_str(), "tag" | "drafts")
+            })
+            .map(|mailbox| {
+                let name = if mailbox.kind == "label" {
+                    mailbox.name.clone()
+                } else {
+                    snail_services::mailboxes::display_imap_name(&mailbox.name)
+                };
+                match self.mailbox_accounts.get(&mailbox.account_id) {
+                    Some(account) if Some(mailbox.account_id) != here => {
+                        (mailbox.id, format!("{name} · {account}"))
+                    }
+                    _ => (mailbox.id, name),
+                }
+            })
             .collect();
-        if mailboxes.is_empty() {
-            return;
+        if !self.mail.has_local_mail() {
+            mailboxes.push((SAVED_MAIL, "Saved · On this computer".into()));
         }
         self.move_picker = Some(MovePicker {
             mailboxes,
             selected: 0,
+            copy,
         });
         cx.notify();
     }
@@ -5624,7 +5644,8 @@ impl Shell {
         let Some(origin) = self.selection.cursor() else {
             return;
         };
-        self.drop_mail_on_folder(origin, *target, window, cx);
+        let _ = window;
+        self.file_mail(origin, *target, picker.copy, cx);
     }
 
     /// Highlight a clicked picker row and commit it (E8.4).
@@ -6968,7 +6989,7 @@ impl Render for Shell {
         let move_picker = self.move_picker.as_ref().map(|picker| {
             let mut card = div()
                 .id("move-picker")
-                .w(px(260.0))
+                .w(px(320.0))
                 .max_h(px(380.0))
                 .overflow_y_scroll()
                 .rounded(px(palette.radii.card))
@@ -6979,6 +7000,11 @@ impl Render for Shell {
                 .flex()
                 .flex_col()
                 .gap_1();
+            card = card.child(div().px_3().py_1().child(style::text(
+                if picker.copy { "Copy to" } else { "Move to" },
+                TextRole::SectionLabel,
+                cx,
+            )));
             for (index, (id, name)) in picker.mailboxes.iter().enumerate() {
                 let id = *id;
                 let name = name.clone();

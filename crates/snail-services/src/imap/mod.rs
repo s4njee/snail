@@ -11,5 +11,5 @@ pub use folder::{Folder, FolderReport, sync_folder};
 pub use idle::{IdleEvent, IdleWatcher};
 pub use session::{
     Backoff, Capabilities, Connection, ConnectionBudget, ImapConfig, ImapError, ImapErrorKind,
-    Security,
+    ImapResult, Security,
 };

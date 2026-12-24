@@ -8,6 +8,7 @@
 //! [`crate::store::Store`] (`store/archive.rs`).
 
 pub mod export;
+pub mod mbox;
 pub mod pack;
 
 use std::collections::VecDeque;

@@ -379,7 +379,10 @@ impl MailModel {
             .accounts()
             .unwrap_or_default()
             .into_iter()
-            .map(|row| (row.id, row.address))
+            .map(|row| match row.display_name {
+                Some(name) if row.kind == "local" => (row.id, name),
+                _ => (row.id, row.address),
+            })
             .collect();
         let rows = match mailboxes.get(selected_mailbox) {
             Some(mailbox) if group_threads => self
@@ -680,29 +683,68 @@ impl MailModel {
         self.store.message_flagged(id).unwrap_or(false)
     }
 
+    /// The account that folders on this computer belong to.
+    pub fn local_mail_account(&self) -> Option<snail_core::store::AccountRow> {
+        let id = self.store.local_calendar_account(now_epoch()).ok()?;
+        let rows = self.store.accounts().ok()?;
+        rows.into_iter().find(|row| row.id == id)
+    }
+
+    pub fn is_local_account(&self, account: i64) -> bool {
+        self.store.is_local_account(account).unwrap_or(false)
+    }
+
+    pub fn has_local_mail(&self) -> bool {
+        self.store.has_local_mail().unwrap_or(false)
+    }
+
+    /// The folder for mail that is moved to this computer before there is any.
+    pub fn saved_mail_folder(&self) -> anyhow::Result<MailboxRow> {
+        use anyhow::Context as _;
+        let id = self.store.local_folder("Saved", now_epoch())?;
+        self.store
+            .mailboxes()?
+            .into_iter()
+            .find(|row| row.id == id)
+            .context("The folder was not made.")
+    }
+
+    /// Move messages to a folder of any account, or copy them there. Returns the operations, for
+    /// Undo.
     pub fn move_to_folder(
         &self,
         ids: &[i64],
         folder: MailboxRow,
         source: Option<i64>,
+        copy: bool,
     ) -> anyhow::Result<Vec<i64>> {
         if source == Some(folder.id) {
             return Ok(Vec::new());
         }
         let mut ops = Vec::new();
         for &id in ids {
-            if self.account_of(id) == Some(folder.account_id)
-                && self.mailbox_of(id) != Some(folder.id)
-            {
-                if let Some(op) = self.triage(
+            let here = self.account_of(id) == Some(folder.account_id);
+            if here && copy && folder.kind == "label" {
+                ops.extend(self.triage(
+                    id,
+                    &snail_core::triage::TriageAction::Tag {
+                        tag: folder.id,
+                        on: true,
+                    },
+                ));
+            } else if copy || !here {
+                ops.extend(
+                    self.store
+                        .transfer_message(id, &folder, !copy, now_epoch())?,
+                );
+            } else if self.mailbox_of(id) != Some(folder.id) {
+                ops.extend(self.triage(
                     id,
                     &snail_core::triage::TriageAction::MoveTo {
                         target: folder.id,
                         source,
                     },
-                ) {
-                    ops.push(op);
-                }
+                ));
             }
         }
         Ok(ops)
@@ -1154,9 +1196,13 @@ impl MailModel {
     /// The From address for answering or passing on a message: the one it was sent to, else its
     /// account's default.
     pub fn from_for_message(&self, account: Option<i64>, parsed: &ParsedMessage) -> Option<String> {
-        let own = account
+        let mut own = account
             .map(|id| self.account_addresses(id))
             .unwrap_or_default();
+        if own.is_empty() {
+            // Mail on this computer: whichever address it was sent to.
+            own.extend(self.from_addresses().into_iter().map(|from| from.address));
+        }
         snail_core::compose::addressed_to(parsed, &own)
             .map(str::to_owned)
             .or_else(|| own.first().cloned())
