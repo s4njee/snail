@@ -1,5 +1,6 @@
-//! iCloud CardDAV uses the same DAV transport and bounded shard redirects as CalDAV, with
-//! an independent service root. Only explicit contact creation ever issues a PUT.
+//! CardDAV on iCloud and on any other server. It uses the same DAV transport and bounded shard
+//! redirects as CalDAV, with an independent service root. Only explicit contact creation ever
+//! issues a PUT.
 
 use anyhow::{Context, Result, ensure};
 use calcard::vcard::{VCard, VCardParameterName, VCardParameterValue, VCardProperty, VCardValue};
@@ -10,7 +11,7 @@ use sha2::{Digest, Sha256};
 use super::{CalDavClient, WritePrecondition, propfind, report, status_error, trusted_redirect};
 use crate::contacts::{Contact, ContactBatch, MAX_PHOTO_BYTES, email_key, field_text};
 
-const ROOT: &str = "https://contacts.icloud.com/";
+const ICLOUD_ROOT: &str = "https://contacts.icloud.com/";
 const DAV: &str = "DAV:";
 const CARD: &str = "urn:ietf:params:xml:ns:carddav";
 const CS: &str = "http://calendarserver.org/ns/";
@@ -22,7 +23,19 @@ const DISCOVER_HOME: &str = r#"<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:para
 const DISCOVER_BOOKS: &str = r#"<d:propfind xmlns:d="DAV:" xmlns:cs="http://calendarserver.org/ns/"><d:prop><d:resourcetype/><d:displayname/><d:current-user-privilege-set/><cs:getctag/></d:prop></d:propfind>"#;
 const ALL_CARDS: &str = r#"<c:addressbook-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav"><d:prop><c:address-data/></d:prop><c:filter/></c:addressbook-query>"#;
 
-pub struct ICloudContacts(CalDavClient);
+pub struct DavContacts(CalDavClient);
+
+/// The server answered and keeps no address book for this user.
+#[derive(Debug)]
+pub struct NoAddressBook;
+
+impl std::fmt::Display for NoAddressBook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The server has no address book for this user.")
+    }
+}
+
+impl std::error::Error for NoAddressBook {}
 
 struct Book {
     url: url::Url,
@@ -32,9 +45,23 @@ struct Book {
     default: bool,
 }
 
-impl ICloudContacts {
-    pub fn new(username: &str, app_password: &str) -> Result<Self> {
-        Ok(Self(CalDavClient::with_root(username, app_password, ROOT)?))
+impl DavContacts {
+    pub fn icloud(username: &str, app_password: &str) -> Result<Self> {
+        Ok(Self(CalDavClient::with_root(
+            username,
+            app_password,
+            ICLOUD_ROOT,
+        )?))
+    }
+
+    /// The address books on the server `client` was made for.
+    pub fn on_server(client: CalDavClient) -> Self {
+        Self(client)
+    }
+
+    /// Whether the server keeps address books for this user.
+    pub fn has_books(&self) -> Result<bool> {
+        Ok(!self.books()?.is_empty())
     }
 
     fn xml(
@@ -61,35 +88,41 @@ impl ICloudContacts {
         response.take(MAX_XML as u64 + 1).read_to_end(&mut bytes)?;
         ensure!(
             bytes.len() <= MAX_XML,
-            "iCloud returned too much contact data at once."
+            "The server returned too much contact data at once."
         );
         Ok((final_url, String::from_utf8(bytes)?))
     }
 
-    fn books(&self) -> Result<Vec<Book>> {
-        let root = self.0.discovery_root.clone();
-        let discovery = self.xml(
-            propfind(),
-            root.join("/.well-known/carddav")?,
-            "0",
-            DISCOVER_PRINCIPAL,
-        );
-        let (at, xml) = match discovery {
-            Ok(result) => result,
-            Err(error)
-                if error
-                    .downcast_ref::<super::CalDavError>()
-                    .is_some_and(|error| matches!(error.status, 404 | 405 | 501)) =>
-            {
-                self.xml(propfind(), root.clone(), "0", DISCOVER_PRINCIPAL)?
-            }
-            Err(error) => return Err(error),
-        };
+    /// Where this user's things are, by the principal `at` names.
+    fn principal(&self, at: url::Url) -> Result<url::Url> {
+        let (at, xml) = self.xml(propfind(), at, "0", DISCOVER_PRINCIPAL)?;
         let doc = multistatus(&xml)?;
         let principal = props(doc.root_element())
             .find_map(|p| href(child(p, DAV, "current-user-principal")?))
-            .context("iCloud did not return a contact principal.")?;
-        let (at, xml) = self.xml(propfind(), resolve(&at, principal)?, "0", DISCOVER_HOME)?;
+            .context("The server did not say where the contacts are.")?;
+        resolve(&at, principal)
+    }
+
+    fn books(&self) -> Result<Vec<Book>> {
+        let root = self.0.discovery_root.clone();
+        // A path the user typed says where to look; a bare server has a well-known address
+        // (RFC 6764), and some small servers answer at their root alone.
+        let mut principal = Err(anyhow::anyhow!("no path was given"));
+        if root.path() != "/" {
+            principal = self.principal(root.clone());
+        }
+        if principal.is_err() {
+            principal = self.principal(root.join("/.well-known/carddav")?);
+        }
+        let missing = principal.as_ref().is_err_and(|error| {
+            error
+                .downcast_ref::<super::CalDavError>()
+                .is_none_or(|error| matches!(error.status, 404 | 405 | 501))
+        });
+        if missing && root.path() == "/" {
+            principal = self.principal(root);
+        }
+        let (at, xml) = self.xml(propfind(), principal?, "0", DISCOVER_HOME)?;
         let doc = multistatus(&xml)?;
         let homes: Vec<_> = props(doc.root_element())
             .filter_map(|p| child(p, CARD, "addressbook-home-set"))
@@ -100,8 +133,8 @@ impl ICloudContacts {
             })
             .collect();
         ensure!(
-            !homes.is_empty() && homes.len() <= 32,
-            "iCloud did not return a usable contacts home."
+            homes.len() <= 32,
+            "The server did not return a usable contacts home."
         );
         let default = props(doc.root_element())
             .find_map(|p| href(child(p, CS, "default-addressbook-URL")?))
@@ -148,7 +181,7 @@ impl ICloudContacts {
                     ctag: text(CS, "getctag"),
                     create,
                 });
-                ensure!(books.len() <= 128, "Too many iCloud address books.");
+                ensure!(books.len() <= 128, "Too many address books.");
             }
         }
         books.sort_by(|a, b| a.url.as_str().cmp(b.url.as_str()));
@@ -157,6 +190,10 @@ impl ICloudContacts {
 
     pub fn pull(&self, previous: Option<&str>) -> Result<ContactBatch> {
         let books = self.books()?;
+        // Not an empty batch: that would remove every contact over one odd answer.
+        if books.is_empty() {
+            return Err(NoAddressBook.into());
+        }
         let cursor = book_cursor(&books);
         if cursor.is_some() && cursor.as_deref() == previous {
             return Ok(ContactBatch {
@@ -170,17 +207,18 @@ impl ICloudContacts {
             let (at, xml) = self.xml(report(), book.url, "1", ALL_CARDS)?;
             for response in responses(multistatus(&xml)?.root_element()) {
                 check_status(response)?;
-                let path = href(response).context("iCloud returned a contact without a path.")?;
+                let path =
+                    href(response).context("The server returned a contact without a path.")?;
                 let data = response_props(response)
                     .find_map(|p| child(p, CARD, "address-data")?.text())
-                    .context("iCloud did not return a complete address book.")?;
+                    .context("The server did not return a complete address book.")?;
                 let mut card = parse_card(resolve(&at, path)?.path().into(), data)?;
                 photo_bytes += card.photo.as_ref().map_or(0, Vec::len);
                 if photo_bytes > 32 * 1024 * 1024 {
                     card.photo = None;
                 }
                 contacts.push(card);
-                ensure!(contacts.len() <= MAX_CONTACTS, "Too many iCloud contacts.");
+                ensure!(contacts.len() <= MAX_CONTACTS, "Too many contacts.");
             }
         }
         Ok(ContactBatch {
@@ -207,7 +245,7 @@ impl ICloudContacts {
         let mut collection = books
             .into_iter()
             .next()
-            .context("iCloud did not report an address book Snail can add to.")?
+            .context("The server did not report an address book Snail can add to.")?
             .url;
         let random = rand::random::<u128>();
         let uid = format!(
@@ -220,7 +258,7 @@ impl ICloudContacts {
         );
         collection
             .path_segments_mut()
-            .map_err(|_| anyhow::anyhow!("iCloud returned an invalid address book path."))?
+            .map_err(|_| anyhow::anyhow!("The server returned an invalid address book path."))?
             .pop_if_empty()
             .push(&format!("{uid}.vcf"));
         let body = make_card(&uid, address, name)?;
@@ -243,7 +281,7 @@ fn resolve(base: &url::Url, value: &str) -> Result<url::Url> {
     let url = base.join(value.trim())?;
     ensure!(
         trusted_redirect(base, &url) && url.username().is_empty() && url.password().is_none(),
-        "iCloud Contacts refused a location outside its service."
+        "The contacts server gave a location outside its own address."
     );
     Ok(url)
 }
@@ -264,7 +302,7 @@ fn multistatus(xml: &str) -> Result<Document<'_>> {
     let doc = Document::parse(xml)?;
     ensure!(
         doc.root_element().has_tag_name((DAV, "multistatus")),
-        "Invalid iCloud address book response."
+        "Invalid address book response."
     );
     Ok(doc)
 }
@@ -282,7 +320,7 @@ fn check_status(node: Node<'_, '_>) -> Result<()> {
     if let Some(status) = child(node, DAV, "status").and_then(|n| n.text()) {
         ensure!(
             code(status).is_some_and(|code| (200..300).contains(&code)),
-            "iCloud returned an incomplete address book."
+            "The server returned an incomplete address book."
         );
     }
     Ok(())
@@ -308,13 +346,13 @@ fn props<'a, 'i>(node: Node<'a, 'i>) -> impl Iterator<Item = Node<'a, 'i>> {
         .flat_map(response_props)
 }
 
-fn parse_card(id: String, source: &str) -> Result<Contact> {
+pub(crate) fn parse_card(id: String, source: &str) -> Result<Contact> {
     ensure!(
         source.len() <= 4 * 1024 * 1024,
-        "That iCloud contact is too large."
+        "That contact is too large."
     );
-    let vcard =
-        VCard::parse(source).map_err(|_| anyhow::anyhow!("iCloud returned an invalid vCard."))?;
+    let vcard = VCard::parse(source)
+        .map_err(|_| anyhow::anyhow!("The server returned an invalid vCard."))?;
     let mut contact = Contact {
         remote_id: id,
         ..Default::default()
@@ -366,6 +404,13 @@ fn parse_card(id: String, source: &str) -> Result<Contact> {
                     .filter_map(VCardValue::as_text)
                     .map(|value| value.strip_prefix("tel:").unwrap_or(value).to_owned()),
             ),
+            VCardProperty::Note if contact.note.is_none() => {
+                contact.note = property
+                    .values
+                    .iter()
+                    .find_map(VCardValue::as_text)
+                    .map(str::to_owned);
+            }
             VCardProperty::Photo if contact.photo.is_none() => {
                 // A URI in a vCard is untrusted. Only embedded binary images are rendered.
                 contact.photo = property.values.into_iter().find_map(|value| match value {
@@ -514,7 +559,7 @@ END:VCARD
             traffic
         });
         // The production constructor requires HTTPS. This fake server exercises DAV methods only.
-        let provider = ICloudContacts(CalDavClient {
+        let provider = DavContacts(CalDavClient {
             http: reqwest::blocking::Client::builder()
                 .no_proxy()
                 .timeout(Duration::from_secs(4))
@@ -558,12 +603,13 @@ END:VCARD
         let card = parse_card("/book/person.vcf".into(),concat!(
             "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ada\\, Example\r\n",
             "EMAIL:second@example.test\r\nitem1.EMAIL;TYPE=INTERNET,PREF:ada@example.test\r\n",
-            "item2.TEL;TYPE=HOME:tel:+1-555-0100\r\nPHOTO;VALUE=uri:https://example.test/pixel\r\n",
+            "NOTE:Likes tea\\nand maths\r\nitem2.TEL;TYPE=HOME:tel:+1-555-0100\r\nPHOTO;VALUE=uri:https://example.test/pixel\r\n",
             "PHOTO;ENCODING=b:iVBORw0K\r\n Ggo=\r\nEND:VCARD\r\n",
         )).unwrap();
         assert_eq!(card.name.as_deref(), Some("Ada, Example"));
         assert_eq!(card.emails, ["ada@example.test", "second@example.test"]);
         assert_eq!(card.phones, ["+1-555-0100"]);
+        assert_eq!(card.note.as_deref(), Some("Likes tea\nand maths"));
         assert!(card.photo.is_some());
     }
 
@@ -585,7 +631,7 @@ END:VCARD
 
     #[test]
     fn discovery_preserves_apple_shards_and_ignores_failed_or_lookalike_properties() {
-        let root = url::Url::parse(ROOT).unwrap();
+        let root = url::Url::parse(ICLOUD_ROOT).unwrap();
         assert!(resolve(&root, "https://p42-contacts.icloud.com/account/contacts/").is_ok());
         for outside in [
             "https://p42-contacts.icloud.com.example.test/",

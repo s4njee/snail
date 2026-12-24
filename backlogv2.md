@@ -259,8 +259,10 @@ and a way out.
       Snail does not sync anywhere, stored in the existing archive packs. Import mbox files and
       Thunderbird's Local Folders into it, and allow moving messages into it from any account.
       This is also the answer for POP users (see Declined).
-- [ ] **S6.3 — Address book import.** vCard and CSV into a local address book, which requires
+- [x] **S6.3 — Address book import.** vCard and CSV into a local address book, which requires
       S8.2.
+      *(Done. Settings → Contacts → Import a file reads vCard, CSV (Thunderbird, Google and
+      Outlook headings) and Thunderbird's LDIF. Importing the same file again adds nothing.)*
 - [ ] **S6.4 — Filter import.** Read `msgFilterRules.dat` into S7.1's rules, and list what could
       not be translated.
 - [x] **S6.5 — Calendar import (C1.4).** `.ics` import and export.
@@ -311,10 +313,14 @@ assumption), where open standards matter more than Google and Apple integrations
       *(Radicale 3.9 done: calendars, events, conflicts, deletions and tasks, by
       `scripts/caldav-test/run.sh`. An account with no calendars yet can now be connected. Still to do: Fastmail
       and Nextcloud, which need live accounts.)*
-- [ ] **S8.2 — Generic CardDAV and a local address book (Adapt).** Contacts sync only for Google
+- [x] **S8.2 — Generic CardDAV and a local address book (Adapt).** Contacts sync only for Google
       and iCloud. Add any CardDAV server, and a local book that can be edited: name, addresses,
       phone, note. This reverses D7's "no address book editor" in its narrowest form, because
       imported contacts with no server need somewhere to live.
+      *(Done. Settings → Contacts lists every contact and edits the ones on this computer (name,
+      addresses, phones, note). A calendar server's address books are read too, also when a
+      provider gives contacts an address of their own. Both are offered when writing from any
+      account, and a sender can be added to the book on this computer. Checked live on Radicale.)*
 - [x] **S8.3 — Calendar management (C1.3).** Create, rename and recolour calendars where the
       provider allows.
       *(Done. A new calendar can go to a Google or CalDAV account (`calendar_management.rs`), and

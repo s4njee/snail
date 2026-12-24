@@ -9,6 +9,7 @@ use std::time::Duration;
 use url::Url;
 
 use snail_core::calendar::CalendarProvider;
+use snail_core::providers::caldav::carddav::DavContacts;
 use snail_core::providers::caldav::{CalDavClient, CalDavError, CalDavErrorKind};
 
 use crate::auth::AccountStore;
@@ -87,6 +88,10 @@ struct Settings {
     /// The certificate the user trusted for this server (backlogv2 S2.5).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     trusted: Vec<TrustedCertificate>,
+    /// The server has address books and no calendars, as when a provider splits them over two
+    /// addresses.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    contacts_only: bool,
 }
 
 fn settings(accounts: &AccountStore, address: &str) -> Result<Settings> {
@@ -150,7 +155,12 @@ pub fn client(accounts: &AccountStore, address: &str) -> Result<CalDavClient> {
     open(&username, &password, &server, settings.trusted.first())
 }
 
-/// Check the server, find its calendars, and keep the account. Connecting the same server and
+/// Whether the server is only used for contacts, so there are no calendars to sync.
+pub fn contacts_only(accounts: &AccountStore, address: &str) -> Result<bool> {
+    Ok(settings(accounts, address)?.contacts_only)
+}
+
+/// Check the server, find its calendars or address books, and keep the account. Connecting the same server and
 /// username again updates the password. `trust` is a certificate the user just chose to trust,
 /// after an [`UntrustedCertificate`] error; without it the one trusted earlier is used.
 pub fn connect(
@@ -173,7 +183,22 @@ pub fn connect(
         None => settings(accounts, &address)?.trusted.into_iter().next(),
     };
     let client = open(username, password, &server, trusted.as_ref())?;
-    let batch = client.discover_calendars(None).map_err(|error| {
+    let mut contacts_only = false;
+    let discovered = client.discover_calendars(None).or_else(|error| {
+        let refused = error
+            .downcast_ref::<CalDavError>()
+            .is_some_and(|error| error.kind == CalDavErrorKind::CredentialRevoked);
+        if !refused && untrusted(&error, &host, port, trusted.as_ref()).is_none() {
+            let books = open(username, password, &server, trusted.as_ref())
+                .and_then(|client| DavContacts::on_server(client).has_books());
+            if matches!(books, Ok(true)) {
+                contacts_only = true;
+                return Ok(Default::default());
+            }
+        }
+        Err(error)
+    });
+    let batch = discovered.map_err(|error| {
         if let Some(untrusted) = untrusted(&error, &host, port, trusted.as_ref()) {
             return untrusted.into();
         }
@@ -183,7 +208,7 @@ pub fn connect(
         {
             anyhow!("The server refused that username or password.")
         } else {
-            error.context("Snail couldn't find calendars at that address")
+            error.context("Snail couldn’t find calendars or contacts at that address")
         }
     })?;
     let store = accounts.store();
@@ -200,6 +225,7 @@ pub fn connect(
             account_id,
             &serde_json::to_string(&Settings {
                 trusted: trusted.into_iter().collect(),
+                contacts_only,
             })?,
         )?;
         store.apply_calendar_discovery(account_id, "caldav", &batch, now)?;

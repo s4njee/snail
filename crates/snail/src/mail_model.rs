@@ -21,9 +21,9 @@ use snail_services::secrets::KeyringStore;
 // The shell sees these through the model, so it never names the store.
 pub use snail_core::store::Tag;
 pub use snail_core::store::{
-    AccountRow, AlertAction, BlockedSender, ContactAccess, ContactSyncState, Correspondent,
-    CountScope, DraftEncryption, MailSort, MailboxRow, MessageHygiene, MessageRow, SearchHit,
-    SearchQuery, SmartMailbox,
+    AccountRow, AlertAction, BlockedSender, BookContact, ContactAccess, ContactImport,
+    ContactSyncState, Correspondent, CountScope, DraftEncryption, MailSort, MailboxRow,
+    MessageHygiene, MessageRow, SearchHit, SearchQuery, SmartMailbox,
 };
 
 /// An address the user can send from (backlogv2 S7.2), and the account that sends it.

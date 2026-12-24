@@ -9,8 +9,8 @@ use std::sync::{
 
 use anyhow::{Context, Result, ensure};
 use snail_core::{
-    contacts::{Contact, email_key},
-    providers::caldav::carddav::ICloudContacts,
+    contacts::{Contact, ContactBatch, email_key},
+    providers::caldav::carddav::{DavContacts, NoAddressBook},
     store::{AccountRow, ContactAccess, ContactSyncState},
 };
 
@@ -104,11 +104,22 @@ fn google(
     google::GoogleContacts::new(refreshed.access_token)
 }
 
-fn icloud(accounts: &AccountStore, row: &AccountRow) -> Result<ICloudContacts> {
+/// Kinds of account whose contacts are kept in step.
+pub fn has_contacts(account_kind: &str) -> bool {
+    matches!(account_kind, "gmail" | "icloud" | "caldav")
+}
+
+fn dav(accounts: &AccountStore, row: &AccountRow) -> Result<DavContacts> {
+    if row.kind == "caldav" {
+        return Ok(DavContacts::on_server(crate::caldav_account::client(
+            accounts,
+            &row.address,
+        )?));
+    }
     let password = accounts
         .icloud_app_password(&row.address)?
         .context("Reconnect iCloud in Accounts settings.")?;
-    ICloudContacts::new(&row.address, &password)
+    DavContacts::icloud(&row.address, &password)
 }
 
 fn account_lock(id: i64) -> Arc<Mutex<()>> {
@@ -137,7 +148,7 @@ pub fn sync_account(
     now: i64,
     force: bool,
 ) -> Result<bool> {
-    if !matches!(row.kind.as_str(), "gmail" | "icloud") {
+    if !has_contacts(&row.kind) {
         return Ok(false);
     }
     let store = accounts.store();
@@ -161,7 +172,17 @@ pub fn sync_account(
         let cursor = state.cursor.as_deref();
         let batch = match (row.kind.as_str(), state.google_access) {
             ("gmail", Some(access)) => google(accounts, row, access)?.pull(cursor)?,
-            ("icloud", _) => icloud(accounts, row)?.pull(cursor)?,
+            ("icloud" | "caldav", _) => match dav(accounts, row)?.pull(cursor) {
+                // Most calendar servers also keep contacts; one that never did is not a failure.
+                Err(error)
+                    if row.kind == "caldav"
+                        && cursor.is_none()
+                        && error.downcast_ref::<NoAddressBook>().is_some() =>
+                {
+                    ContactBatch::default()
+                }
+                batch => batch?,
+            },
             _ => return Ok(()),
         };
         store.apply_contact_batch(row, batch, now)
@@ -209,8 +230,18 @@ pub fn add_contact(
             );
             google(accounts, row, ContactAccess::Create)?.add(address, name)?
         }
-        "icloud" => icloud(accounts, row)?.add(address, name)?,
-        _ => anyhow::bail!("This mail account has no supported address book."),
+        "icloud" | "caldav" => dav(accounts, row)?.add(address, name)?,
+        // Mail accounts without contacts of their own use the book on this computer.
+        _ => {
+            return store.save_local_contact(
+                Contact {
+                    name: name.map(str::to_owned),
+                    emails: vec![address.to_owned()],
+                    ..Default::default()
+                },
+                chrono::Utc::now().timestamp(),
+            );
+        }
     };
     store.record_created_contact(row, contact.clone())?;
     Ok(contact)

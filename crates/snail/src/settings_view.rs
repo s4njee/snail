@@ -4,8 +4,9 @@ use crate::crash::SpawnGuarded as _;
 use crate::style::px;
 mod addresses_pane;
 mod calendar_pane;
+pub mod contacts_pane;
 mod feed_service_pane;
-pub mod filters_pane;
+mod filters_pane;
 mod reminders_exchange;
 mod storage;
 
@@ -43,6 +44,7 @@ enum Pane {
     Accounts,
     General,
     Addresses,
+    Contacts,
     Filters,
     Pgp,
     Appearance,
@@ -54,10 +56,11 @@ enum Pane {
 }
 
 impl Pane {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Accounts,
         Self::General,
         Self::Addresses,
+        Self::Contacts,
         Self::Filters,
         Self::Pgp,
         Self::Appearance,
@@ -73,6 +76,7 @@ impl Pane {
             Self::Accounts => "Accounts",
             Self::General => "General",
             Self::Addresses => "From addresses",
+            Self::Contacts => "Contacts",
             Self::Filters => "Filters",
             Self::Pgp => "PGP",
             Self::Appearance => "Appearance",
@@ -90,6 +94,9 @@ impl Pane {
             Self::General => "Shared mail and calendar behaviour.",
             Self::Addresses => {
                 "The addresses you send from, each with its own name, reply-to and signature."
+            }
+            Self::Contacts => {
+                "Your address book on this computer, and the contacts from your accounts."
             }
             Self::Filters => {
                 "File, flag or quieten mail as it arrives. The first filter that matches is the one used."
@@ -133,6 +140,7 @@ pub struct SettingsWorkspace {
     new_address: Entity<InputState>,
     /// The account whose Gmail addresses are being read.
     reading_addresses: Option<i64>,
+    contacts: Entity<contacts_pane::ContactsPane>,
     filters: Entity<filters_pane::FiltersPane>,
     icloud_address: Entity<InputState>,
     icloud_password: Entity<InputState>,
@@ -243,6 +251,7 @@ impl SettingsWorkspace {
         });
         let filters =
             cx.new(|cx| filters_pane::FiltersPane::new(model.clone(), sync.clone(), window, cx));
+        let contacts = cx.new(|cx| contacts_pane::ContactsPane::new(model.clone(), window, cx));
         let address = cx.new(|cx| InputState::new(window, cx).placeholder("name@icloud.com"));
         let password = cx.new(|cx| {
             InputState::new(window, cx)
@@ -315,6 +324,7 @@ impl SettingsWorkspace {
             identity_reply_to,
             new_address,
             reading_addresses: None,
+            contacts,
             filters,
             icloud_address: address,
             icloud_password: password,
@@ -1545,6 +1555,9 @@ impl SettingsWorkspace {
                         this.pane = pane;
                         this.notice = None;
                         this.error = None;
+                        if pane == Pane::Contacts {
+                            this.contacts.update(cx, |contacts, cx| contacts.reload(cx));
+                        }
                         if pane == Pane::Filters {
                             this.filters.update(cx, |filters, cx| filters.reload(cx));
                         }
@@ -1610,6 +1623,7 @@ impl SettingsWorkspace {
             Pane::Accounts => self.accounts_pane(cx),
             Pane::General => self.general_pane(cx),
             Pane::Addresses => self.addresses_pane(cx),
+            Pane::Contacts => self.contacts.clone().into_any_element(),
             Pane::Filters => self.filters.clone().into_any_element(),
             Pane::Pgp => self.pgp_pane(cx),
             Pane::Appearance => self.appearance_pane(cx),
@@ -1799,7 +1813,7 @@ impl SettingsWorkspace {
                         this.child(self.mail_form_panel(form, cx))
                     })
                     .when(
-                        matches!(account.kind.as_str(), "gmail" | "icloud"),
+                        snail_services::contacts::has_contacts(&account.kind),
                         |this| this.child(self.contacts_settings(&account, cx)),
                     )
                     .when_some(password_form, |this, row| {

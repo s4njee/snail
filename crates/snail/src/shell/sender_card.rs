@@ -91,6 +91,7 @@ impl Shell {
             );
             phones.extend(saved.phones.clone());
         }
+        let note = contact.saved.as_ref().and_then(|saved| saved.note.clone());
         let compose_from = contact
             .account
             .as_ref()
@@ -103,7 +104,8 @@ impl Shell {
         let add_label = match (provider, contact.access) {
             (Some("gmail"), Some(ContactAccess::Create)) => Some("Add to Google Contacts"),
             (Some("icloud"), _) => Some("Add to iCloud Contacts"),
-            _ => None,
+            (Some("gmail") | None, _) => None,
+            _ => Some("Add to contacts"),
         };
         let search_name = name.clone().unwrap_or_else(|| address.clone());
         let search_addresses = addresses.clone();
@@ -142,7 +144,10 @@ impl Shell {
                     .children(phones.into_iter().map(|phone| {
                         style::text(format!("Phone · {phone}"), TextRole::ReadingMeta, cx)
                             .truncate()
-                    })),
+                    }))
+                    .when_some(note, |this, note| {
+                        this.child(style::text(note, TextRole::ReadingMeta, cx))
+                    }),
             )
             .child(
                 div()

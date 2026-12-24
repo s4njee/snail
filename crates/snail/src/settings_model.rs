@@ -7,6 +7,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 
 use snail_core::archive::pack::PackCodec;
+use snail_core::contacts::Contact;
 use snail_core::filters::MailFilter;
 use snail_core::paths::Paths;
 use snail_core::store::{
@@ -17,7 +18,7 @@ use snail_services::auth::AccountStore;
 use snail_services::secrets::KeyringStore;
 use snail_services::sync::RepairReport;
 
-use crate::mail_model::{ContactAccess, ContactSyncState, MailModel};
+use crate::mail_model::{BookContact, ContactAccess, ContactImport, ContactSyncState, MailModel};
 
 #[derive(Clone)]
 pub struct SettingsModel {
@@ -259,11 +260,43 @@ impl SettingsModel {
         .map(|_| ())
     }
 
+    pub fn address_book(&self, query: &str, limit: u32) -> Result<(Vec<BookContact>, usize)> {
+        self.store.address_book(query, limit)
+    }
+
+    pub fn save_contact(&self, contact: Contact) -> Result<()> {
+        self.store
+            .save_local_contact(contact, chrono::Utc::now().timestamp())
+            .map(|_| ())
+    }
+
+    pub fn delete_contact(&self, id: &str) -> Result<()> {
+        self.store.delete_local_contact(id)
+    }
+
+    /// Import exported address books. Every file is read before anything is kept.
+    pub fn import_contacts(&self, paths: &[std::path::PathBuf]) -> Result<ContactImport> {
+        let mut people = Vec::new();
+        for path in paths {
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let read = || {
+                snail_core::contacts::parse_address_book(&snail_core::contacts::read_file(path)?)
+            };
+            people.extend(read().with_context(|| format!("Could not import {name}"))?);
+        }
+        self.store
+            .import_local_contacts(people, chrono::Utc::now().timestamp())
+    }
+
     pub fn contact_states(&self) -> Result<Vec<(i64, ContactSyncState)>> {
         self.store
             .accounts()?
             .into_iter()
-            .filter(|row| matches!(row.kind.as_str(), "gmail" | "icloud"))
+            .filter(|row| snail_services::contacts::has_contacts(&row.kind))
             .map(|row| {
                 self.store
                     .contact_sync_state(row.id)

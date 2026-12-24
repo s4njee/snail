@@ -1057,7 +1057,7 @@ impl SyncHub {
             return;
         }
         for row in self.remote_accounts() {
-            if !matches!(row.kind.as_str(), "gmail" | "icloud")
+            if !snail_services::contacts::has_contacts(&row.kind)
                 || self.pending_setup == Some(row.id)
                 || !self.contacts_running.insert(row.id)
             {
@@ -1930,6 +1930,11 @@ fn sync_caldav_calendar(
     row: &AccountRow,
 ) -> Result<SyncReport, SyncError> {
     use snail_core::providers::caldav::{CalDavError, CalDavErrorKind};
+    if snail_services::caldav_account::contacts_only(accounts, &row.address)
+        .map_err(SyncError::Other)?
+    {
+        return Ok(SyncReport::default());
+    }
     let client =
         snail_services::caldav_account::client(accounts, &row.address).map_err(SyncError::Other)?;
     snail_services::calendar_sync::sync_account(store, row.id, "caldav", &client, current_epoch())

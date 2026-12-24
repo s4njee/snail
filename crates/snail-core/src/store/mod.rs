@@ -286,7 +286,7 @@ pub struct ContactRow {
     pub score: i64,
 }
 
-pub use contacts::{ContactAccess, ContactSyncState};
+pub use contacts::{BookContact, ContactAccess, ContactImport, ContactSyncState};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadRow {

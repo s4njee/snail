@@ -50,6 +50,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("v38", V38),
     ("v39", V39),
     ("v40", V40),
+    ("v41", V41),
 ];
 
 /// Migrations that rebuild a table other tables reference. SQLite cannot change a table
@@ -1220,6 +1221,14 @@ ALTER TABLE identity ADD COLUMN reply_to TEXT;
 const V40: &str = r#"
 ALTER TABLE mail_filter ADD COLUMN tag_id INTEGER REFERENCES mailbox(id) ON DELETE SET NULL;
 UPDATE sync_state SET highest_modseq = NULL WHERE kind = 'imap';
+"#;
+
+/// v41 (backlogv2 S8.2): a note on a contact, for the address book kept on this computer. iCloud
+/// books synced before this have none, so they are read again.
+const V41: &str = r#"
+ALTER TABLE provider_contact ADD COLUMN note TEXT;
+UPDATE provider_contact_sync SET cursor = NULL
+ WHERE account_id IN (SELECT id FROM account WHERE kind = 'icloud');
 "#;
 
 /// v39 (backlog-rss R10): one feed service, what each feed and item is called there, and the

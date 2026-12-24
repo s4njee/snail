@@ -357,9 +357,11 @@ pub struct ApplyResult {
     pub updated_items: usize,
 }
 
+/// The `+` keeps SQLite off the index of every unread item, which it would walk once per feed: with
+/// 1,000 feeds and 67,000 unread items that took over a minute.
 const FEED_COLUMNS: &str = "f.id, f.url, f.site_url, f.title, f.custom_title, f.icon_url, \
     f.folder_id, \
-    (SELECT count(*) FROM feed_item i WHERE i.feed_id = f.id AND i.read = 0 AND i.muted = 0), \
+    (SELECT count(*) FROM feed_item i WHERE i.feed_id = f.id AND +i.read = 0 AND i.muted = 0), \
     f.refresh_minutes, f.load_images, f.retention_days, f.oldest_first, f.is_default, \
     f.last_fetch_at, f.last_success_at, f.last_new_item_at, f.last_error, f.http_status, \
     f.error_count, f.dead, f.next_fetch_at, f.full_article, f.notify, f.mail_list, f.mail_archive, \
@@ -1019,7 +1021,11 @@ impl Store {
             "SELECT {ITEM_COLUMNS} FROM feed_item i JOIN feed f ON f.id = i.feed_id WHERE {scope}"
         );
         if query.unread_only || query.unread == Some(true) {
-            sql.push_str(" AND i.read = 0");
+            // One feed is found by its own index, not by walking everything unread.
+            sql.push_str(match query.scope {
+                FeedScope::Feed(_) => " AND +i.read = 0",
+                _ => " AND i.read = 0",
+            });
         } else if query.unread == Some(false) {
             sql.push_str(" AND i.read = 1");
         }

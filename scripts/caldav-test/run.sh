@@ -38,6 +38,13 @@ curl -sk -u me:secret -X MKCALENDAR "https://localhost:$port/me/tasks/" --data-b
 <C:mkcalendar xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:set><D:prop>
 <D:displayname>Errands</D:displayname><C:supported-calendar-component-set><C:comp name="VTODO"/>
 </C:supported-calendar-component-set></D:prop></D:set></C:mkcalendar>'
+# An address book with one person in it.
+curl -sk -u me:secret -X MKCOL "https://localhost:$port/me/people/" --data-binary '<?xml version="1.0"?>
+<D:mkcol xmlns:D="DAV:" xmlns:R="urn:ietf:params:xml:ns:carddav"><D:set><D:prop><D:resourcetype>
+<D:collection/><R:addressbook/></D:resourcetype><D:displayname>People</D:displayname></D:prop></D:set>
+</D:mkcol>'
+curl -sk -u me:secret -X PUT "https://localhost:$port/me/people/ada.vcf" -H 'Content-Type: text/vcard' \
+  --data-binary $'BEGIN:VCARD\r\nVERSION:3.0\r\nUID:ada\r\nFN:Ada Lovelace\r\nN:Lovelace;Ada;;;\r\nEMAIL:ada@example.test\r\nNOTE:Likes tea\r\nEND:VCARD\r\n'
 cd "$root"
 SNAIL_TEST_DAV="https://localhost:$port/" \
   cargo test -p snail-services --test dav_live -- --ignored --test-threads 1 "$@" || {

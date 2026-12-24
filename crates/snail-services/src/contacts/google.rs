@@ -284,6 +284,7 @@ impl Person {
         self.phone_numbers
             .sort_by_key(|value| !value.metadata.primary);
         let mut contact = Contact {
+            note: None,
             remote_id: self.resource_name,
             name: self
                 .names

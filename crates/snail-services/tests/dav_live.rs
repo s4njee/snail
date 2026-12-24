@@ -1,4 +1,4 @@
-//! CalDAV against a real server (backlogv2 S8.1, S8.3). `scripts/caldav-test/run.sh` starts a
+//! CalDAV and CardDAV against a real server (backlogv2 S8.1 to S8.3). `scripts/caldav-test/run.sh` starts a
 //! throwaway Radicale and runs these; they write to the account they are given.
 use std::sync::Arc;
 
@@ -13,7 +13,7 @@ use snail_core::store::Store;
 use snail_services::auth::AccountStore;
 use snail_services::pinned_tls::UntrustedCertificate;
 use snail_services::secrets::MemoryStore;
-use snail_services::{caldav_account, calendar_management};
+use snail_services::{caldav_account, calendar_management, contacts};
 
 /// An account on the test server, with its self-signed certificate trusted.
 fn connect() -> (Arc<AccountStore>, i64, CalDavClient) {
@@ -203,4 +203,27 @@ fn tasks_are_written_finished_and_deleted() {
     );
     client.delete(&list.id, &saved).unwrap();
     assert!(client.tasks(&list.id).unwrap().is_empty());
+}
+
+#[test]
+#[ignore = "needs scripts/caldav-test/run.sh"]
+fn contacts_are_read_and_offered_to_mail_accounts() {
+    let (accounts, account, _) = connect();
+    let store = accounts.store();
+    let mail = store
+        .insert_account("imap", "me@example.test", None, 0)
+        .unwrap();
+    let rows = store.accounts().unwrap();
+    let row = rows.iter().find(|row| row.id == account).unwrap();
+    assert!(contacts::sync_account(&accounts, row, 10, true).unwrap());
+    let ada = store.saved_contact(mail, "ada@example.test").unwrap();
+    let ada = ada.unwrap();
+    assert_eq!(ada.name.as_deref(), Some("Ada Lovelace"));
+    assert_eq!(ada.note.as_deref(), Some("Likes tea"));
+
+    contacts::add_contact(&accounts, row, "bob@example.test", Some("Bob")).unwrap();
+    contacts::sync_account(&accounts, row, 20, true).unwrap();
+    let (people, total) = store.address_book("", 10).unwrap();
+    assert_eq!(total, 2, "{people:?}");
+    assert!(people.iter().all(|person| person.account.is_some()));
 }
