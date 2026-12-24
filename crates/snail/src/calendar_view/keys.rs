@@ -486,6 +486,7 @@ impl CalendarWorkspace {
             details.draft.title,
             bindings_label(
                 snail_ui::commands::command(CommandId::CalendarPasteEvent),
+                crate::settings::shortcut_preset(cx),
                 shortcut_platform()
             )
         ));

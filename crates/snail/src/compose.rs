@@ -82,6 +82,7 @@ fn open_window(
             ..TitleBar::window_options()
         },
         move |window, cx| {
+            window.set_window_title(&window_title(draft.subject.as_str()));
             let view = cx.new(|cx| Compose::new(mail, draft, existing, window, cx));
             let compose = view.downgrade();
             window.on_window_should_close(cx, move |_, cx| {
@@ -93,6 +94,15 @@ fn open_window(
         },
     )
     .ok();
+}
+
+fn window_title(subject: &str) -> String {
+    let subject = subject.trim();
+    if subject.is_empty() {
+        "New message".into()
+    } else {
+        subject.replace(['\r', '\n'], " ")
+    }
 }
 
 struct Compose {
@@ -213,11 +223,14 @@ impl Compose {
                 }
             },
         ));
-        subscriptions.push(cx.subscribe(&subject, |this, _state, event, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.mark_dirty(cx);
-            }
-        }));
+        subscriptions.push(
+            cx.subscribe_in(&subject, window, |this, state, event, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    window.set_window_title(&window_title(&state.read(cx).value()));
+                    this.mark_dirty(cx);
+                }
+            }),
+        );
         subscriptions.push(cx.subscribe(&bcc_input, |this, _state, event, cx| {
             if matches!(event, InputEvent::Change) {
                 this.mark_dirty(cx);

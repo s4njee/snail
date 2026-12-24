@@ -10,6 +10,7 @@ use snail_core::paths::Paths;
 use snail_core::proxy::ProxySettings;
 use snail_core::settings::SettingsStore;
 use snail_core::store::OfflineHistory;
+use snail_ui::commands::ShortcutPreset;
 use snail_ui::theme::Tint;
 
 use crate::style::{self, ThemePref, XcaliburLook};
@@ -100,7 +101,41 @@ pub fn set_quick_add_shortcut(value: QuickAddShortcut, cx: &mut App) {
         log::warn!("could not save quick add shortcut: {error:#}");
     }
     cx.set_global(value);
-    crate::commands::rebind_quick_add(cx);
+    crate::commands::rebind(cx);
+}
+
+/// The saved choice of keys (backlogv2 S6.7).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ShortcutKeys {
+    #[default]
+    Snail,
+    Thunderbird,
+}
+
+struct ShortcutKeysState(ShortcutPreset);
+
+impl Global for ShortcutKeysState {}
+
+/// Which program's keys Snail answers to.
+pub fn shortcut_preset(cx: &App) -> ShortcutPreset {
+    cx.global::<ShortcutKeysState>().0
+}
+
+pub fn set_shortcut_preset(value: ShortcutPreset, cx: &mut App) {
+    if value == shortcut_preset(cx) {
+        return;
+    }
+    let store = cx.global::<ThemeSettings>().0.clone();
+    let saved = match value {
+        ShortcutPreset::Snail => ShortcutKeys::Snail,
+        ShortcutPreset::Thunderbird => ShortcutKeys::Thunderbird,
+    };
+    if let Err(error) = store.save("shortcut_keys", &saved) {
+        log::warn!("could not save the choice of keyboard shortcuts: {error:#}");
+    }
+    cx.set_global(ShortcutKeysState(value));
+    crate::commands::rebind(cx);
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -405,6 +440,10 @@ fn stepped(size: u32, step: i32) -> u32 {
 
 pub fn install(store: SettingsStore, pref: ThemePref, cx: &mut App) {
     cx.set_global(store.load::<QuickAddShortcut>("quick_add_shortcut"));
+    cx.set_global(ShortcutKeysState(match store.load("shortcut_keys") {
+        ShortcutKeys::Snail => ShortcutPreset::Snail,
+        ShortcutKeys::Thunderbird => ShortcutPreset::Thunderbird,
+    }));
     let calendar: CalendarSettings = store.load("calendar");
     snail_ui::calendar::set_week_start(calendar.week_start.weekday());
     cx.set_global(CalendarPrefs(calendar));

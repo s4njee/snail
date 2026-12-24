@@ -3,9 +3,11 @@
 use gpui::Action;
 use gpui_kit::{App, KeyBinding, Menu, MenuItem};
 use snail_ui::commands::{
-    Command, CommandContext, CommandId, InputGuard, MenuGroup, ShortcutPlatform, aliases, commands,
-    context_predicate, display_binding,
+    Command, CommandContext, CommandId, InputGuard, MenuGroup, ShortcutPlatform, ShortcutPreset,
+    bindings, bindings_label, commands, context_predicate, display_binding,
 };
+
+use crate::settings::QuickAddShortcut;
 
 /// Every shortcut, native menu item and palette command dispatches this one action type.
 #[derive(Action, Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,57 +51,55 @@ fn binding_predicates(command: &Command) -> Vec<String> {
     predicates
 }
 
-pub fn key_bindings() -> Vec<KeyBinding> {
-    let mut bindings = Vec::new();
+/// Every binding, with the reminder shortcut the person picked.
+pub fn key_bindings(preset: ShortcutPreset, quick_add: QuickAddShortcut) -> Vec<KeyBinding> {
+    let mut key_bindings = Vec::new();
     for command in commands() {
+        let keys = if command.id == CommandId::QuickAddReminder {
+            vec![quick_add.binding()]
+        } else {
+            bindings(command, preset)
+        };
         for predicate in binding_predicates(command) {
-            for binding in std::iter::once(command.default_binding).chain(aliases(command.id)) {
-                if binding.is_empty() {
-                    continue;
-                }
-                bindings.push(KeyBinding::new(
-                    &native_binding(binding),
+            key_bindings.extend(keys.iter().map(|key| {
+                KeyBinding::new(
+                    &native_binding(key),
                     RunCommand(command.id),
                     Some(&predicate),
-                ));
-            }
+                )
+            }));
         }
     }
-    bindings
+    key_bindings
 }
 
 pub fn binding_label(command: &Command, platform: ShortcutPlatform, cx: &App) -> String {
     if command.id == CommandId::QuickAddReminder {
         display_binding(crate::settings::quick_add_shortcut(cx).binding(), platform)
     } else {
-        snail_ui::commands::bindings_label(command, platform)
+        bindings_label(command, crate::settings::shortcut_preset(cx), platform)
     }
 }
 
-pub fn rebind_quick_add(cx: &mut App) {
-    let mut bindings: Vec<_> = cx
+fn chosen_bindings(cx: &App) -> Vec<KeyBinding> {
+    key_bindings(
+        crate::settings::shortcut_preset(cx),
+        crate::settings::quick_add_shortcut(cx),
+    )
+}
+
+/// Put the chosen keys in place of the current ones, leaving the text fields' own alone.
+pub fn rebind(cx: &mut App) {
+    let mut kept: Vec<_> = cx
         .key_bindings()
         .borrow()
         .bindings()
-        .filter(|binding| {
-            !matches!(
-                binding.action().as_any().downcast_ref::<RunCommand>(),
-                Some(RunCommand(CommandId::QuickAddReminder))
-            )
-        })
+        .filter(|binding| !binding.action().as_any().is::<RunCommand>())
         .cloned()
         .collect();
-    let command = snail_ui::commands::command(CommandId::QuickAddReminder);
-    let chord = crate::settings::quick_add_shortcut(cx).binding();
-    bindings.extend(binding_predicates(command).into_iter().map(|predicate| {
-        KeyBinding::new(
-            &native_binding(chord),
-            RunCommand(command.id),
-            Some(&predicate),
-        )
-    }));
+    kept.extend(chosen_bindings(cx));
     cx.clear_key_bindings();
-    cx.bind_keys(bindings);
+    cx.bind_keys(kept);
     #[cfg(target_os = "macos")]
     cx.set_menus(native_menus());
 }
@@ -138,10 +138,7 @@ pub fn native_menus() -> Vec<Menu> {
 }
 
 pub fn install(cx: &mut App) {
-    cx.bind_keys(key_bindings());
-    if crate::settings::quick_add_shortcut(cx) != crate::settings::QuickAddShortcut::default() {
-        rebind_quick_add(cx);
-    }
+    cx.bind_keys(chosen_bindings(cx));
     #[cfg(target_os = "macos")]
     cx.set_menus(native_menus());
 }
@@ -154,7 +151,7 @@ mod tests {
     fn quick_add_keys_match_calendar_and_other_workspaces_without_stealing_typed_q() {
         use gpui_kit::{KeyContext, Keymap, Keystroke};
 
-        let map = Keymap::new(key_bindings());
+        let map = Keymap::new(key_bindings(ShortcutPreset::Snail, Default::default()));
         let matched = |map: &Keymap, chord: &str, contexts: &[&str], id: CommandId| {
             let stack: Vec<_> = contexts
                 .iter()
@@ -201,16 +198,17 @@ mod tests {
 
     #[test]
     fn every_catalogue_binding_constructs_in_gpui() {
-        let bindings = key_bindings();
-        assert_eq!(
-            bindings.len(),
+        let every = |preset| key_bindings(preset, Default::default());
+        let expected = |preset| {
             commands()
                 .iter()
-                .map(|command| binding_predicates(command).len()
-                    * (usize::from(!command.default_binding.is_empty())
-                        + aliases(command.id).count()))
+                .map(|command| binding_predicates(command).len() * bindings(command, preset).len())
                 .sum::<usize>()
-        );
+        };
+        for preset in [ShortcutPreset::Snail, ShortcutPreset::Thunderbird] {
+            assert_eq!(every(preset).len(), expected(preset));
+        }
+        let bindings = every(ShortcutPreset::Thunderbird);
         assert!(
             bindings
                 .iter()

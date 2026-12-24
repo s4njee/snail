@@ -25,7 +25,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use snail_services::pinned_tls::{TrustedCertificate, UntrustedCertificate};
-use snail_ui::commands::{CommandId, ShortcutPlatform, commands, display_binding};
+use snail_ui::commands::{CommandId, ShortcutPlatform, ShortcutPreset, commands, display_binding};
 use snail_ui::text::TextRole;
 use snail_ui::theme::{self, Tint};
 
@@ -3051,7 +3051,62 @@ impl SettingsWorkspace {
                     }),
             );
         }
-        table.into_any_element()
+        let chosen = settings::shortcut_preset(cx);
+        let choice = |label: &'static str, id: &'static str, value: ShortcutPreset| {
+            div()
+                .id(id)
+                .h(px(28.0))
+                .px_3()
+                .flex()
+                .items_center()
+                .rounded(px(palette.radii.button))
+                .cursor_pointer()
+                .bg(style::color(if chosen == value {
+                    palette.colors.accent_tint
+                } else {
+                    palette.colors.sunken
+                }))
+                .child(style::text(label, TextRole::ButtonLabel, cx))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    settings::set_shortcut_preset(value, cx);
+                    cx.notify();
+                }))
+        };
+        let keys = div()
+            .p_4()
+            .rounded(px(palette.radii.card))
+            .border_1()
+            .border_color(style::color(palette.colors.border_soft))
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(style::text("Shortcuts", TextRole::EventTitle, cx))
+                    .child(style::text(
+                        "Choose Thunderbird to use its keys wherever both programs do the same thing.",
+                        TextRole::ReadingMeta,
+                        cx,
+                    )),
+            )
+            .child(choice("Snail", "keys-snail", ShortcutPreset::Snail))
+            .child(choice(
+                "Thunderbird",
+                "keys-thunderbird",
+                ShortcutPreset::Thunderbird,
+            ));
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(keys)
+            .child(table)
+            .into_any_element()
     }
 
     /// Downloaded podcast episodes (R8.3): how much they take, the limit, and clean-up.

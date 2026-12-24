@@ -27,6 +27,7 @@ pub fn open(mail: MailModel, cx: &mut App) {
             ..TitleBar::window_options()
         },
         move |window, cx| {
+            window.set_window_title("Folders and labels");
             let view = cx.new(|cx| {
                 let name =
                     cx.new(|cx| InputState::new(window, cx).placeholder("Folder or label name"));

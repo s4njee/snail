@@ -547,6 +547,61 @@ impl Shell {
             .into_any_element()
     }
 
+    /// Go to the nearest unread message below or above the current one, coming round from the
+    /// other end of the list. False when nothing else is unread.
+    pub(super) fn step_to_unread(
+        &mut self,
+        forward: bool,
+        ids: &[i64],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let unread: Vec<bool> = match &self.search {
+            Some(search) => search.hits.iter().map(|hit| hit.unread).collect(),
+            None => self.rows.iter().map(|row| row.unread).collect(),
+        };
+        let at = self
+            .selection
+            .cursor()
+            .and_then(|id| ids.iter().position(|other| *other == id));
+        let Some(found) = nearest_unread(&unread, at, forward) else {
+            return false;
+        };
+        self.selection.select(ids[found]);
+        self.reveal_cursor();
+        self.load_reading(cx);
+        true
+    }
+
+    /// Scroll the list just far enough to show the message the keyboard moved to.
+    pub(super) fn reveal_cursor(&self) {
+        let Some(id) = self.selection.cursor() else {
+            return;
+        };
+        match &self.search {
+            Some(search) => {
+                let Some(at) = search.hits.iter().position(|hit| hit.id == id) else {
+                    return;
+                };
+                // Each mailbox's results start with a header row.
+                let headers = if search.grouped {
+                    1 + search.hits[..=at]
+                        .windows(2)
+                        .filter(|pair| pair[0].mailbox_name != pair[1].mailbox_name)
+                        .count()
+                } else {
+                    0
+                };
+                self.search_scroll
+                    .scroll_to_item(at + headers, ScrollStrategy::Nearest);
+            }
+            None => {
+                if let Some(at) = self.rows.iter().position(|row| row.id == id) {
+                    self.list_scroll.scroll_to_item(at, ScrollStrategy::Nearest);
+                }
+            }
+        }
+    }
+
     pub(super) fn mark_all_mail_read(&mut self, cx: &mut Context<Self>) {
         if self.search.as_ref().is_some_and(|search| search.running) {
             return;
@@ -767,5 +822,35 @@ impl Shell {
             window,
             cx,
         );
+    }
+}
+
+/// The next unread row after `at`, wrapping round, never `at` itself.
+fn nearest_unread(unread: &[bool], at: Option<usize>, forward: bool) -> Option<usize> {
+    let count = unread.len();
+    let mut order: Vec<usize> = match at {
+        Some(at) => (at + 1..count).chain(0..at).collect(),
+        None => (0..count).collect(),
+    };
+    if !forward {
+        order.reverse();
+    }
+    order.into_iter().find(|row| unread[*row])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nearest_unread;
+
+    #[test]
+    fn the_nearest_unread_message_comes_round_the_end_and_skips_the_current_one() {
+        let unread = [true, false, true, false, false];
+        assert_eq!(nearest_unread(&unread, Some(0), true), Some(2));
+        assert_eq!(nearest_unread(&unread, Some(3), true), Some(0));
+        assert_eq!(nearest_unread(&unread, Some(1), false), Some(0));
+        assert_eq!(nearest_unread(&unread, Some(0), false), Some(2));
+        assert_eq!(nearest_unread(&unread, None, true), Some(0));
+        assert_eq!(nearest_unread(&[false, true], Some(1), true), None);
+        assert_eq!(nearest_unread(&[], None, true), None);
     }
 }

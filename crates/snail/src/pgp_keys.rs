@@ -27,6 +27,7 @@ pub fn open(mail: MailModel, cx: &mut App) {
             ..TitleBar::window_options()
         },
         move |window, cx| {
+            window.set_window_title("PGP keys");
             let view = cx.new(|cx| KeyManager::new(mail, window, cx));
             cx.new(|cx| Root::new(view, window, cx))
         },

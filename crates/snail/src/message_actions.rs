@@ -334,6 +334,7 @@ fn redirect_window(
         .position(|a| Some(a.id) == preferred)
         .unwrap_or(0);
     cx.open_window(options(570., 390., cx), move |window, cx| {
+        window.set_window_title("Redirect message");
         let view = cx.new(|cx| Redirect {
             mail,
             accounts,

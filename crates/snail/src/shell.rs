@@ -320,6 +320,7 @@ pub struct Shell {
     rows: Arc<Vec<MessageRow>>,
     row_ids: Arc<Vec<i64>>,
     list_scroll: UniformListScrollHandle,
+    search_scroll: UniformListScrollHandle,
     list_collapsed: bool,
     list_loading: bool,
     list_generation: u64,
@@ -818,6 +819,7 @@ impl Shell {
             rows: Arc::new(Vec::new()),
             row_ids: Arc::new(Vec::new()),
             list_scroll: UniformListScrollHandle::new(),
+            search_scroll: UniformListScrollHandle::new(),
             list_collapsed: false,
             list_loading: true,
             list_generation: 0,
@@ -1619,12 +1621,20 @@ impl Shell {
         match id {
             CommandId::PreviousMessage => {
                 self.selection.move_by(-1, &ids);
+                self.reveal_cursor();
                 self.load_reading(cx);
             }
             CommandId::NextMessage => {
                 self.selection.move_by(1, &ids);
+                self.reveal_cursor();
                 self.load_reading(cx);
             }
+            CommandId::PreviousUnread | CommandId::NextUnread => {
+                if !self.step_to_unread(id == CommandId::NextUnread, &ids, cx) {
+                    return false;
+                }
+            }
+            CommandId::GetNewMail => self.sync.update(cx, |hub, cx| hub.sync_now(cx)),
             CommandId::ConfirmSelection => return false,
             CommandId::Compose => crate::compose::open(self.mail.clone(), Default::default(), cx),
             CommandId::Reply => self.compose_reply(false, false, window, cx),
@@ -2888,7 +2898,10 @@ impl Shell {
                     .child(style::text(item.title, TextRole::ButtonLabel, cx))
                     .child(div().flex_1())
                     .child(style::text(
-                        display_binding(item.default_binding, ShortcutPlatform::Other),
+                        snail_ui::commands::bindings(item, settings::shortcut_preset(cx))
+                            .first()
+                            .map(|key| display_binding(key, ShortcutPlatform::Other))
+                            .unwrap_or_default(),
                         TextRole::EventTime,
                         cx,
                     )),
@@ -3014,11 +3027,18 @@ impl Shell {
                                     }
                                 }))
                                 .child(style::text(
-                                    if cfg!(target_os = "macos") {
-                                        "Search…  ⌘K"
-                                    } else {
-                                        "Search…  Ctrl+K"
-                                    },
+                                    format!(
+                                        "Search…  {}",
+                                        crate::commands::binding_label(
+                                            command(CommandId::OpenPalette),
+                                            if cfg!(target_os = "macos") {
+                                                ShortcutPlatform::Mac
+                                            } else {
+                                                ShortcutPlatform::Other
+                                            },
+                                            cx,
+                                        )
+                                    ),
                                     TextRole::ButtonLabel,
                                     cx,
                                 )),
@@ -4493,7 +4513,14 @@ impl Shell {
         {
             self.scope_empty_state(palette, search, cx)
         } else if let Some(search) = &self.search {
-            Self::search_results(palette, search, self.row_tags.clone(), selection, weak, cx)
+            Self::search_results(
+                &self.search_scroll,
+                search,
+                self.row_tags.clone(),
+                selection,
+                weak,
+                cx,
+            )
         } else if self.rows.is_empty() {
             let state = if self.list_loading || self.sync.read(cx).is_first_sync() {
                 EmptyState::FirstSync
@@ -4563,7 +4590,7 @@ impl Shell {
     /// The grouped search results: a mailbox header, then its hits, all in one `uniform_list`
     /// because headers and hits share a height (E9.4).
     fn search_results(
-        _palette: &snail_ui::theme::Theme,
+        scroll: &UniformListScrollHandle,
         search: &SearchResults,
         tags: Arc<std::collections::HashMap<i64, Vec<Tag>>>,
         selection: Selection,
@@ -4643,6 +4670,7 @@ impl Shell {
                         })
                         .collect::<Vec<_>>()
                 })
+                .track_scroll(scroll)
                 .size_full(),
             )
             .into_any_element()

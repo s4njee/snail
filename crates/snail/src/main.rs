@@ -439,6 +439,10 @@ fn main() {
             |window, cx| {
                 startup::mark("window_opened");
                 dock::attach(window);
+                // On macOS a title would be painted over the shell's own bar.
+                if !cfg!(target_os = "macos") {
+                    window.set_window_title("Snail");
+                }
                 // `Root` as the shell's parent so popovers, dialogs and context menus have
                 // somewhere to render (plan.md E1.1).
                 let shell = cx.new(|cx| {

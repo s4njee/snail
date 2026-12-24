@@ -287,8 +287,10 @@ and a way out.
 - [ ] **S6.6 — "Coming from Thunderbird" guide.** One page mapping concepts (tags, Local Folders,
       unified folders, quick filter, saved searches, the shortcuts that differ) and stating
       plainly what Snail does not do.
-- [ ] **S6.7 — Thunderbird shortcut preset (P2).** The Keyboard pane already reads from one
+- [x] **S6.7 — Thunderbird shortcut preset (P2).** The Keyboard pane already reads from one
       command catalogue; add a preset.
+      *(Done: Settings, Keyboard, Thunderbird. Number keys for tags and marking a thread read are
+      not included.)*
 
 ## S7 — Mail features Thunderbird users rely on · **P1**
 
