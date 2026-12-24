@@ -159,9 +159,17 @@ fn a_connection_lost_before_the_end_of_the_message_is_tried_again() {
     ]);
     let account = Account::new(Store::open_in_memory().unwrap(), port);
     account.queue();
-    for _ in 0..3 {
-        assert_eq!(account.drain(1).failed, 1);
+    assert_eq!(account.drain(1).failed, 1);
+    let half_way = account.drain(1);
+    if cfg!(windows) && half_way.uncertain == 1 {
+        // Windows takes a message of any size at once and says nothing of what arrived, so Snail
+        // asks, as it does whenever it can't tell.
+        let id = account.store.stuck_sends().unwrap()[0].id;
+        assert!(account.store.send_again(id, 1).unwrap());
+    } else {
+        assert_eq!(half_way.failed, 1);
     }
+    assert_eq!(account.drain(1).failed, 1);
     assert_eq!(account.drain(2).sent, 1);
     assert_eq!(account.drain(3), SendReport::default());
     assert_eq!(delivered.lock().unwrap().len(), 1);
