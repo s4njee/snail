@@ -10,6 +10,21 @@ To start a build, update the workspace version if needed, commit it, and push a 
 
 These portable downloads do not use the signed updater feed. The macOS app is ad-hoc signed, not notarized, and the Windows ZIP is unsigned. The Linux archive is built on Ubuntu 24.04 and needs a compatible desktop and Vulkan driver. The signed distribution steps below are separate from this workflow.
 
+## Release rhythm
+
+- **Previews** come out about once a month while there are changes worth trying, and sooner for a
+  security fix or a bug that can lose mail. Their tags have a suffix, such as `v0.1.0-preview.2`, and
+  GitHub marks them as prereleases.
+- **Stable releases** start when signed packages and the updater have been proven on a real release.
+  Their tags have no suffix, such as `v0.2.0`. After that, a preview comes before each stable release.
+- **The update feed** reads GitHub's latest release, which leaves out prereleases, so stable users are
+  never offered a preview. A preview channel needs its own feed address, set with
+  **SNAIL_UPDATE_FEED**. It isn't set up yet.
+
+Every pull request that changes something people will notice adds a line under **Unreleased** in the
+[changelog](../CHANGELOG.md). To release, rename that heading to the version and date, add a new empty
+**Unreleased**, and commit before pushing the tag.
+
 ## Release packages
 
 Set **SNAIL_UPDATE_PUBLIC_KEY** to the 64-hex-digit Ed25519 public key for the signed release feed before building all packages. The private key is used only to sign the feed, never to build the app.

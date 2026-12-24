@@ -6,8 +6,9 @@ it (backlog E20).
 ## Gmail is the source of truth
 
 Snail's copy of your mail is an **offline replica**, not a backup. Mail you delete in Gmail is
-deleted here on the next sync. If Gmail loses a message, Snail's copy is not a recovery path, and
-Snail has no export format of its own. Use Google Takeout for a backup.
+deleted here on the next sync. If Gmail loses a message, Snail's copy is not a recovery path. To keep
+a separate copy, use Google Takeout, or **Settings → Storage → Export all mail…**, which writes the
+mail on this computer as a standard mbox file.
 
 ## Last 30 days and All mail
 

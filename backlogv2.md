@@ -259,9 +259,9 @@ and a way out.
 - [ ] **S6.4 — Filter import.** Read `msgFilterRules.dat` into S7.1's rules, and list what could
       not be translated.
 - [x] **S6.5 — Calendar import (C1.4).** `.ics` import and export.
-- [ ] **S6.6 — "Coming from Thunderbird" guide.** One page mapping concepts (tags, Local Folders,
+- [x] **S6.6 — "Coming from Thunderbird" guide.** One page mapping concepts (tags, Local Folders,
       unified folders, quick filter, saved searches, the shortcuts that differ) and stating
-      plainly what Snail does not do.
+      plainly what Snail does not do. *Done: `docs/FROM_THUNDERBIRD.md`. Update it as features land.*
 - [ ] **S6.7 — Thunderbird shortcut preset (P2).** The Keyboard pane already reads from one
       command catalogue; add a preset.
 
@@ -337,14 +337,18 @@ budgets in `plan.md` §4 have not been measured end to end.
 
 - [ ] **S10.1 — A website** with downloads, a privacy policy and a contact address. Google and
       Microsoft verification both require it.
-- [ ] **S10.2 — `SECURITY.md`** with a disclosure address and a response commitment, and a short
+- [x] **S10.2 — `SECURITY.md`** with a disclosure address and a response commitment, and a short
       threat model: what the sanitiser, the image policy and the keychain do and do not protect
-      against.
-- [ ] **S10.3 — User documentation in one place.** The `docs/` pages are good and scattered.
-      Give them an index and a "first hour" guide.
+      against. *Done. The report form needs private vulnerability reporting turned on in the
+      repository's settings; until then `SECURITY.md` gives a fallback.*
+- [x] **S10.3 — User documentation in one place.** The `docs/` pages are good and scattered.
+      Give them an index and a "first hour" guide. *Done: `docs/README.md`, `docs/FIRST_HOUR.md`.*
 - [ ] **S10.4 — Release rhythm.** A changelog, a stated cadence, and a stable and preview
-      channel (the update feed already supports a separate endpoint).
-- [ ] **S10.5 — Issue intake.** Templates that ask for *Copy diagnostics* output (S3.2).
+      channel (the update feed already supports a separate endpoint). *The changelog and the
+      cadence are written (`docs/DISTRIBUTION.md`). The channels wait for signed releases (S1.1,
+      S1.2).*
+- [x] **S10.5 — Issue intake.** Templates that ask for *Copy diagnostics* output (S3.2). *Done, with
+      the log as the fallback until S3.2 ships.*
 - [ ] **S10.6 — GPUI dependency watch.** Snail pins pre-release GPUI. Record the upgrade
       procedure and which upstream issues Snail is waiting on: accessibility, the OpenGL path,
       fractional scaling.

@@ -1,0 +1,84 @@
+name: Something doesn't work
+description: A bug, a crash, or a message that looks wrong
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue will be public. Leave out passwords, and names, addresses or mail you wouldn't post publicly.
+        Found a security problem? [Report it privately](https://github.com/s4njee/snail/security/policy) instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: Say what you expected too, if it isn't obvious.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we make it happen?
+      placeholder: |
+        1. Open a message with…
+        2. Click…
+        3. …
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Which part of Snail?
+      options:
+        - Mail
+        - Calendar
+        - Reminders
+        - Feeds
+        - Accounts and sign-in
+        - Installing or starting Snail
+        - Something else
+    validations:
+      required: true
+  - type: dropdown
+    id: provider
+    attributes:
+      label: Which account does it involve?
+      options:
+        - Not about an account
+        - Gmail or Google Calendar
+        - iCloud
+        - Microsoft 365 or Outlook.com
+        - Fastmail
+        - Yahoo
+        - Proton Bridge
+        - Another IMAP or CalDAV server
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Snail version
+      description: The download's name, or the commit if you built it.
+      placeholder: 0.1.0-preview.2
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Operating system
+      description: On Linux, add the desktop, Wayland or X11, and the graphics card.
+      placeholder: Windows 11, macOS 26 on Apple Silicon, or Fedora 43 with GNOME on Wayland
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics
+      description: |
+        If your version has **Copy diagnostics** in **Settings → Advanced**, press it and paste the result here. Read it before you submit: it includes recent log lines and the names of the servers you connect to.
+        If your version doesn't have that button, use **Open log** in the same place and paste only the lines from around the time of the problem. The log contains your email addresses, so replace them first.
+      render: text
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else?
+      description: Screenshots help with layout problems. Hide anything private first.
