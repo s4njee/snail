@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+<title>Whitespace</title><link>
+   https://ws.example/
+  </link><description>x</description>
+<item><title>
+   Padded
+   title
+  </title><guid>
+  1
+ </guid><link>
+    https://ws.example/1
+   </link><description>x</description></item>
+</channel></rss>

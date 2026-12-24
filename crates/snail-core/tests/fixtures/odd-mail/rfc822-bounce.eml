@@ -1,0 +1,47 @@
+From: MAILER-DAEMON@mx.example.com (Mail Delivery System)
+To: Sam <sam@example.net>
+Date: Tue, 02 Dec 2025 10:00:00 +0000
+Message-ID: <bounce@example.com>
+Subject: Undelivered Mail Returned to Sender
+MIME-Version: 1.0
+Auto-Submitted: auto-replied
+Content-Type: multipart/report; report-type=delivery-status; boundary="rep"
+
+--rep
+Content-Description: Notification
+Content-Type: text/plain; charset=us-ascii
+
+I'm sorry to have to inform you that your message could not be delivered.
+--rep
+Content-Description: Delivery report
+Content-Type: message/delivery-status
+
+Reporting-MTA: dns; mx.example.com
+
+Final-Recipient: rfc822; nobody@example.net
+Action: failed
+Status: 5.1.1
+--rep
+Content-Description: Undelivered Message
+Content-Type: message/rfc822
+
+From: Original Sender <orig@example.org>
+To: maya@example.com
+Date: Mon, 01 Dec 2025 09:00:00 +0000
+Message-ID: <inner@example.org>
+Subject: The original
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="in"
+
+--in
+Content-Type: text/html; charset=utf-8
+
+<p>Inner body, which must not become the outer one.</p>
+--in
+Content-Type: text/csv; name="inner.csv"
+Content-Disposition: attachment; filename="inner.csv"
+
+a,b
+--in--
+
+--rep--

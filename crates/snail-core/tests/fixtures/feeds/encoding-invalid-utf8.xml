@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+<title>Liar</title><link>https://liar.example/</link><description>Says UTF-8</description>
+<item><title>Café is Latin-1</title><guid>1</guid><link>https://liar.example/1</link><description>Oops</description></item>
+</channel></rss>

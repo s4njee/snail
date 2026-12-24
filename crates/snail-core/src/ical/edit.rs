@@ -282,7 +282,10 @@ pub fn caldav_series_with(series: &CalendarEvent, one: &str) -> Result<CalendarE
 }
 
 pub(super) fn parse(source: &str) -> Result<ICalendar> {
-    ICalendar::parse(source).map_err(|error| anyhow!("invalid CalDAV event: {error:?}"))
+    let mut raw =
+        ICalendar::parse(source).map_err(|error| anyhow!("invalid CalDAV event: {error:?}"))?;
+    super::zones::name_custom_zones(&mut raw);
+    Ok(raw)
 }
 
 pub(super) fn resolver(raw: &ICalendar) -> TzResolver<&str> {

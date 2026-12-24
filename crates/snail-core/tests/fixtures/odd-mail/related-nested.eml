@@ -1,0 +1,50 @@
+From: Maya Okonkwo <maya@example.com>
+To: Sam <sam@example.net>
+Date: Tue, 02 Dec 2025 10:00:00 +0000
+Message-ID: <nested@example.com>
+Subject: Quarterly report
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="mix"
+
+--mix
+Content-Type: multipart/related; boundary="rel"; type="multipart/alternative"
+
+--rel
+Content-Type: multipart/alternative; boundary="alt"
+
+--alt
+Content-Type: text/plain; charset=utf-8
+
+The plain report.
+--alt
+Content-Type: multipart/related; boundary="inner"
+
+--inner
+Content-Type: text/html; charset=utf-8
+
+<p>The <b>HTML</b> report.</p><img src="cid:chart@inner"><img src="cid:logo@outer">
+--inner
+Content-Type: image/png
+Content-ID: <chart@inner>
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9
+awAAAABJRU5ErkJggg==
+--inner--
+--alt--
+--rel
+Content-Type: image/png; name="logo.png"
+Content-ID: <logo@outer>
+Content-Disposition: inline; filename="logo.png"
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9
+awAAAABJRU5ErkJggg==
+--rel--
+--mix
+Content-Type: application/pdf; name="report.pdf"
+Content-Disposition: attachment; filename="report.pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQgbm90IHJlYWxseQ==
+--mix--

@@ -113,8 +113,13 @@ pub fn parse_raw_with_preference(
     let message = MessageParser::default()
         .parse(bytes)
         .context("mail-parser rejected the message")?;
+    let mended = mended_headers(&message, bytes);
+    let mended = mended
+        .as_deref()
+        .and_then(|headers| MessageParser::default().parse(headers));
+    let headers = mended.as_ref().unwrap_or(&message);
 
-    let (from_name, from_addr) = match message.from().and_then(|address| address.first()) {
+    let (from_name, from_addr) = match headers.from().and_then(|address| address.first()) {
         Some(addr) => (
             addr.name().map(str::to_string),
             addr.address().map(str::to_string),
@@ -137,12 +142,12 @@ pub fn parse_raw_with_preference(
             })
             .unwrap_or_default()
     };
-    let reply_to = recipients(message.reply_to());
-    let to = recipients(message.to());
-    let cc = recipients(message.cc());
-    let bcc = recipients(message.bcc());
+    let reply_to = recipients(headers.reply_to());
+    let to = recipients(headers.to());
+    let cc = recipients(headers.cc());
+    let bcc = recipients(headers.bcc());
 
-    let html = message.html_bodies().find_map(|part| {
+    let read_html = |part: &MessagePart<'_>| {
         if !part.is_text_html() {
             return None;
         }
@@ -150,6 +155,14 @@ pub fn parse_raw_with_preference(
             PartType::Html(html) => Some(html.to_string()),
             _ => None,
         })
+    };
+    let html = message.html_bodies().find_map(read_html).or_else(|| {
+        // `multipart/related` with its pictures before its page: the parser takes only a first
+        // part for the body, which left the message blank.
+        let no_text = !message
+            .text_bodies()
+            .any(|part| matches!(part.body, PartType::Text(_)));
+        no_text.then(|| related_page(&message).and_then(read_html))?
     });
     let plain = message.text_bodies().find_map(|part| match &part.body {
         PartType::Text(text) => {
@@ -226,7 +239,7 @@ pub fn parse_raw_with_preference(
         message_id: message.message_id().map(normalize_id),
         in_reply_to: header_text(message.in_reply_to()).map(|value| normalize_id(&value)),
         references: header_text(message.references()).map(|value| normalize_references(&value)),
-        subject: message.subject().map(str::to_string),
+        subject: headers.subject().map(str::to_string),
         from_name,
         from_addr,
         reply_to,
@@ -241,6 +254,135 @@ pub fn parse_raw_with_preference(
     })
 }
 
+/// The first HTML page inside a `multipart/related` that is not a file.
+fn related_page<'a, 'x>(message: &'a mail_parser::Message<'x>) -> Option<&'a MessagePart<'x>> {
+    message
+        .parts
+        .iter()
+        .filter(|part| {
+            part.content_type().is_some_and(|kind| {
+                kind.ctype().eq_ignore_ascii_case("multipart")
+                    && kind
+                        .subtype()
+                        .is_some_and(|subtype| subtype.eq_ignore_ascii_case("related"))
+            })
+        })
+        .filter_map(|part| match &part.body {
+            PartType::Multipart(children) => Some(children),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|id| message.parts.get(*id as usize))
+        .find(|part| {
+            part.is_text_html()
+                && !part
+                    .content_disposition()
+                    .is_some_and(|value| value.is_attachment())
+        })
+}
+
+/// The header block again, when a subject or a name in it came out garbled, with the two usual
+/// causes mended: bytes sent raw in Windows-1252, and a character split between two encoded
+/// words, which some senders do to every long Japanese or Chinese subject.
+fn mended_headers(message: &mail_parser::Message<'_>, raw: &[u8]) -> Option<Vec<u8>> {
+    let garbled = |text: Option<&str>| text.is_some_and(|text| text.contains('\u{fffd}'));
+    let lists = [
+        message.from(),
+        message.reply_to(),
+        message.to(),
+        message.cc(),
+        message.bcc(),
+    ];
+    let any = garbled(message.subject())
+        || lists
+            .into_iter()
+            .flatten()
+            .flat_map(|list| list.iter())
+            .any(|address| garbled(address.name()));
+    if !any {
+        return None;
+    }
+    let block = raw.get(..message.root_part().offset_body as usize)?;
+    Some(join_encoded_words(&decode_mislabelled(block)).into_bytes())
+}
+
+/// Turn neighbouring encoded words in the same charset into one, so a character split between
+/// them is whole again before it is decoded.
+fn join_encoded_words(text: &str) -> String {
+    let engine = &base64::engine::general_purpose::STANDARD;
+    let mut out = String::with_capacity(text.len());
+    // The word being built: its charset and its bytes so far.
+    let mut word: Option<(&str, Vec<u8>)> = None;
+    let finish = |out: &mut String, word: &mut Option<(&str, Vec<u8>)>| {
+        if let Some((charset, bytes)) = word.take() {
+            out.push_str(&format!("=?{charset}?B?{}?=", engine.encode(bytes)));
+        }
+    };
+    let mut rest = text;
+    while let Some(start) = rest.find("=?") {
+        let Some((charset, bytes, len)) = encoded_word(&rest[start..]) else {
+            finish(&mut out, &mut word);
+            out.push_str(&rest[..start + 2]);
+            rest = &rest[start + 2..];
+            continue;
+        };
+        match &mut word {
+            Some((known, joined))
+                if known.eq_ignore_ascii_case(charset) && rest[..start].trim().is_empty() =>
+            {
+                joined.extend(bytes);
+            }
+            _ => {
+                finish(&mut out, &mut word);
+                out.push_str(&rest[..start]);
+                word = Some((charset, bytes));
+            }
+        }
+        rest = &rest[start + len..];
+    }
+    finish(&mut out, &mut word);
+    out.push_str(rest);
+    out
+}
+
+/// The encoded word `text` starts with: its charset, decoded bytes and length.
+fn encoded_word(text: &str) -> Option<(&str, Vec<u8>, usize)> {
+    let mut parts = text.strip_prefix("=?")?.splitn(3, '?');
+    let (charset, encoding, rest) = (parts.next()?, parts.next()?, parts.next()?);
+    let value = &rest[..rest.find("?=")?];
+    if charset.is_empty() || (charset.len() + value.len()) > 1000 || value.contains(['\r', '\n']) {
+        return None;
+    }
+    let bytes = match encoding {
+        "B" | "b" => base64::engine::general_purpose::STANDARD
+            .decode(value)
+            .ok()?,
+        "Q" | "q" => quoted_printable::decode(
+            value.replace('_', "=20"),
+            quoted_printable::ParseMode::Robust,
+        )
+        .ok()?,
+        _ => return None,
+    };
+    let len = "=?".len() + charset.len() + 1 + encoding.len() + 1 + value.len() + "?=".len();
+    Some((charset, bytes, len))
+}
+
+/// Text that is not in the charset it claims, or claims none Snail knows. What is valid UTF-8
+/// stays, and each other byte is read as Windows-1252, which is what it nearly always is.
+pub fn decode_mislabelled(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        out.push_str(chunk.valid());
+        out.push_str(
+            &encoding_rs::WINDOWS_1252
+                .decode_without_bom_handling(chunk.invalid())
+                .0,
+        );
+    }
+    out
+}
+
 fn decode_text_part(part: &MessagePart<'_>, raw_message: &[u8]) -> Option<String> {
     let decoded_by_parser = match &part.body {
         PartType::Text(text) | PartType::Html(text) => text,
@@ -249,8 +391,10 @@ fn decode_text_part(part: &MessagePart<'_>, raw_message: &[u8]) -> Option<String
     if !part.is_encoding_problem && !decoded_by_parser.contains('\u{fffd}') {
         return None;
     }
-    let charset = part.content_type()?.attribute("charset")?;
-    let encoding = encoding_rs::Encoding::for_label(charset.trim().as_bytes())?;
+    let encoding = part
+        .content_type()
+        .and_then(|content_type| content_type.attribute("charset"))
+        .and_then(|charset| encoding_rs::Encoding::for_label(charset.trim().as_bytes()));
     let body = raw_message.get(part.offset_body as usize..part.offset_end as usize)?;
     let decoded_transfer = match part.encoding {
         Encoding::None => Cow::Borrowed(body),
@@ -270,8 +414,12 @@ fn decode_text_part(part: &MessagePart<'_>, raw_message: &[u8]) -> Option<String
             Cow::Owned(quoted_printable::decode(body, quoted_printable::ParseMode::Robust).ok()?)
         }
     };
-    let (decoded, _, _) = encoding.decode(&decoded_transfer);
-    Some(decoded.into_owned())
+    Some(match encoding {
+        Some(encoding) if encoding != encoding_rs::UTF_8 => {
+            encoding.decode(&decoded_transfer).0.into_owned()
+        }
+        _ => decode_mislabelled(&decoded_transfer),
+    })
 }
 
 /// Decode RFC 3676 `format=flowed` text. Soft line breaks are joined only when quote depth is

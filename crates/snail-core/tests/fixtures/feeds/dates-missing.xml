@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+<title>Undated</title><link>https://nd.example/</link><description>x</description>
+<item><title>No date</title><guid>1</guid><link>https://nd.example/1</link></item>
+<item><title>Empty date</title><guid>2</guid><link>https://nd.example/2</link><pubDate></pubDate></item>
+</channel></rss>

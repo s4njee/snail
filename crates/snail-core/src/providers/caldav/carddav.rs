@@ -346,7 +346,8 @@ fn props<'a, 'i>(node: Node<'a, 'i>) -> impl Iterator<Item = Node<'a, 'i>> {
         .flat_map(response_props)
 }
 
-pub(crate) fn parse_card(id: String, source: &str) -> Result<Contact> {
+/// One vCard as a contact. `id` is its address on the server. The text is untrusted (S3.3).
+pub fn parse_card(id: String, source: &str) -> Result<Contact> {
     ensure!(
         source.len() <= 4 * 1024 * 1024,
         "That contact is too large."
@@ -524,6 +525,8 @@ END:VCARD
                         Err(error) => panic!("Missing fixture request: {error}"),
                     }
                 };
+                // macOS hands the listener's non-blocking mode on to what it accepts.
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(3)))
                     .unwrap();

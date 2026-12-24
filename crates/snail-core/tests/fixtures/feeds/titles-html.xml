@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+<title>HTML in titles</title><link>https://ht.example/</link><description>x</description>
+<item><title>&lt;em&gt;Escaped&lt;/em&gt; markup</title><guid>1</guid></item>
+<item><title><![CDATA[<b>CDATA</b> &amp; markup]]></title><guid>2</guid></item>
+<item><title>Is 3 &lt; 5 and 7 &gt; 2?</title><guid>3</guid></item>
+<item><title>&lt;script&gt;alert(1)&lt;/script&gt;</title><guid>4</guid></item>
+<item><title></title><guid>5</guid><description>An empty title</description></item>
+</channel></rss>

@@ -111,8 +111,8 @@ pub fn escape_html(text: &str) -> String {
     out
 }
 
-/// Decode the HTML entities feeds actually use: the XML five, `&nbsp;`, a few typographic ones,
-/// and numeric references. Unknown names are left as written.
+/// Decode HTML entities: every name HTML defines, and numeric references. Unknown names are left
+/// as written, and `&nbsp;` becomes an ordinary space.
 pub fn decode_entities(text: &str) -> String {
     if !text.contains('&') {
         return text.to_string();
@@ -142,13 +142,7 @@ pub fn decode_entities(text: &str) -> String {
             "quot" => Some('"'),
             "apos" | "#39" => Some('\''),
             "nbsp" => Some(' '),
-            "mdash" => Some('—'),
-            "ndash" => Some('–'),
-            "hellip" => Some('…'),
-            "lsquo" => Some('‘'),
-            "rsquo" => Some('’'),
-            "ldquo" => Some('“'),
-            "rdquo" => Some('”'),
+            _ if !name.starts_with('#') => named_entity(name),
             _ => name.strip_prefix('#').and_then(|number| {
                 let code = match number.strip_prefix(['x', 'X']) {
                     Some(hex) => u32::from_str_radix(hex, 16).ok(),
@@ -170,6 +164,16 @@ pub fn decode_entities(text: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// A name from HTML's own table. The few that stand for two characters are left as written.
+fn named_entity(name: &str) -> Option<char> {
+    match html5ever::data::NAMED_ENTITIES.get(format!("{name};").as_str())? {
+        // The table also lists the prefixes of every name, as zeros.
+        (0, _) => None,
+        (code, 0) => char::from_u32(*code),
+        _ => None,
+    }
 }
 
 /// Text with `<script>`/`<style>` bodies removed and block ends turned into spaces, so words from

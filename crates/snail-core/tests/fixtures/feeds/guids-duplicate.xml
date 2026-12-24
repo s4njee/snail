@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+<title>Duplicates</title><link>https://dup.example/</link><description>x</description>
+<item><title>First copy</title><guid>same</guid><link>https://dup.example/1</link></item>
+<item><title>Second copy</title><guid>same</guid><link>https://dup.example/2</link></item>
+<item><title>Other</title><guid>other</guid><link>https://dup.example/3</link></item>
+</channel></rss>

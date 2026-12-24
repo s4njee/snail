@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/"><channel>
+<title>A Vidcast</title><link>https://vid.example/</link><description>Moving pictures.</description>
+<item><title>Pilot</title><guid>v1</guid><pubDate>Mon, 01 Dec 2025 06:00:00 GMT</pubDate><enclosure url="https://vid.example/1.mp4" length="1000" type="video/mp4"/><media:content url="https://vid.example/1.mp4" fileSize="1000" type="video/mp4" duration="61"/><media:thumbnail url="https://vid.example/1.jpg"/><description>Video.</description></item>
+</channel></rss>

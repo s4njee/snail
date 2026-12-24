@@ -1,0 +1,18 @@
+From: Maya Okonkwo <maya@example.com>
+To: Sam <sam@example.net>
+Date: Tue, 02 Dec 2025 10:00:00 +0000
+Message-ID: <open@example.com>
+Subject: Cut off
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=x
+
+--x
+Content-Type: text/plain
+
+The text survives.
+--x
+Content-Type: application/pdf; name=cut.pdf
+Content-Disposition: attachment; filename=cut.pdf
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQ

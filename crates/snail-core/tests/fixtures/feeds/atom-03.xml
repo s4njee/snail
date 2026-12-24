@@ -1,0 +1,2 @@
+<?xml version="1.0"?>
+<feed version="0.3" xmlns="http://purl.org/atom/ns#"><title>Atom 0.3</title><link rel="alternate" type="text/html" href="https://zerothree.example/"/><modified>2025-12-01T00:00:00Z</modified><entry><title>An old draft</title><link rel="alternate" type="text/html" href="https://zerothree.example/1"/><id>tag:zerothree.example,2003:1</id><issued>2025-12-01T00:00:00Z</issued><modified>2025-12-01T00:00:00Z</modified></entry></feed>

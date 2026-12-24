@@ -138,8 +138,9 @@ pub fn caldav_event_motion(
         Some(source) => source.to_string(),
         None => serialize_event(event)?,
     };
-    let raw =
+    let mut raw =
         ICalendar::parse(&source).map_err(|error| anyhow!("invalid CalDAV event: {error:?}"))?;
+    zones::name_custom_zones(&mut raw);
     let resolver = raw
         .build_tz_resolver()
         .with_default(Tz::from_str("Etc/UTC").unwrap());

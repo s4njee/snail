@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+<title>Relative</title><link>/blog/</link><description>x</description>
+<item><title>Rooted</title><guid isPermaLink="false">1</guid><link>/blog/1</link><description>&lt;a href="/x"&gt;x&lt;/a&gt;</description></item>
+<item><title>Bare</title><guid isPermaLink="false">2</guid><link>2.html</link><description>x</description></item>
+<item><title>Scheme-relative</title><guid isPermaLink="false">3</guid><link>//cdn.example/3</link><description>x</description></item>
+<item><title>Query only</title><guid isPermaLink="false">4</guid><link>?p=4</link><description>x</description></item>
+</channel></rss>

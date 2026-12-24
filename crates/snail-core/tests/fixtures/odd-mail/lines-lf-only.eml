@@ -1,0 +1,15 @@
+From: maya@example.com
+Subject: LF only
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=x
+
+--x
+Content-Type: text/plain
+
+Unix lines.
+--x
+Content-Type: text/plain; name=a.txt
+Content-Disposition: attachment; filename=a.txt
+
+attached
+--x--

@@ -782,6 +782,11 @@ pub fn refresh_feed(
             }
         }
     };
+    // A move counts only once a feed answers there. A hotel's sign-in page redirects every
+    // address "permanently", and following it for good would lose the subscription.
+    if record.error.is_some() {
+        record.moved_to = None;
+    }
     let hints = record.hints.clone().unwrap_or_else(|| due.hints.clone());
     record.state = schedule::after_fetch(due.state, outcome, &hints, due.refresh_minutes, now);
     if let Err(error) = store.record_feed_fetch(due.id, &record) {

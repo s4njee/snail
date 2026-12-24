@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+<title>Odd dates</title><link>https://od.example/</link><description>x</description>
+<item><title>Named zone</title><guid isPermaLink="false">0</guid><pubDate>Mon, 01 Dec 2025 10:00:00 EST</pubDate></item>
+<item><title>Two-digit year</title><guid isPermaLink="false">1</guid><pubDate>Mon, 01 Dec 25 10:00:00 GMT</pubDate></item>
+<item><title>Wrong weekday</title><guid isPermaLink="false">2</guid><pubDate>Fri, 01 Dec 2025 10:00:00 GMT</pubDate></item>
+<item><title>No weekday or seconds</title><guid isPermaLink="false">3</guid><pubDate>1 Dec 2025 10:00 +0000</pubDate></item>
+<item><title>ISO in RSS</title><guid isPermaLink="false">4</guid><pubDate>2025-12-01T10:00:00Z</pubDate></item>
+<item><title>SQL style</title><guid isPermaLink="false">5</guid><pubDate>2025-12-01 10:00:00</pubDate></item>
+<item><title>Long month</title><guid isPermaLink="false">6</guid><pubDate>Mon, 01 December 2025 10:00:00 GMT</pubDate></item>
+<item><title>Single-digit hour</title><guid isPermaLink="false">7</guid><pubDate>Mon, 1 Dec 2025 9:05:00 GMT</pubDate></item>
+<item><title>UTC offset with colon</title><guid isPermaLink="false">8</guid><pubDate>Mon, 01 Dec 2025 10:00:00 +01:00</pubDate></item>
+<item><title>Not a date</title><guid isPermaLink="false">9</guid><pubDate>yesterday-ish</pubDate></item>
+<item><title>Zero</title><guid isPermaLink="false">10</guid><pubDate>Mon, 01 Jan 0001 00:00:00 +0000</pubDate></item>
+<item><title>Epoch</title><guid isPermaLink="false">11</guid><pubDate>Thu, 01 Jan 1970 00:00:00 GMT</pubDate></item>
+<item><title>Far future</title><guid isPermaLink="false">12</guid><pubDate>Fri, 31 Dec 9999 23:59:59 GMT</pubDate></item>
+</channel></rss>

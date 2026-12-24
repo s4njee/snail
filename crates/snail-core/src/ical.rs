@@ -17,6 +17,7 @@ use crate::calendar::{CalendarAttendee, CalendarEvent, CalendarReminder};
 mod edit;
 mod invitation;
 mod motion;
+mod zones;
 pub use edit::{
     caldav_event_removal, caldav_event_revision, caldav_occurrence, caldav_series_with,
 };
@@ -78,8 +79,9 @@ pub fn expand_event_between(
         Some(raw) if raw.contains("RRULE") || raw.contains("RDATE") => raw.to_string(),
         _ => synthetic_calendar(event)?,
     };
-    let calendar = ICalendar::parse(&source)
+    let mut calendar = ICalendar::parse(&source)
         .map_err(|error| anyhow!("invalid recurring iCalendar: {error:?}"))?;
+    zones::name_custom_zones(&mut calendar);
     let utc = Tz::from_str("Etc/UTC").expect("calcard knows UTC");
     let expanded = calendar.expand_dates(utc, MAX_RANGE_OCCURRENCES);
     if !expanded.errors.is_empty() {
@@ -297,8 +299,9 @@ pub fn parse_event_resource(href: &str, etag: Option<&str>, input: &str) -> Resu
     if input.len() > MAX_ICAL_BYTES {
         bail!("iCalendar resource exceeds {MAX_ICAL_BYTES} bytes");
     }
-    let calendar =
+    let mut calendar =
         ICalendar::parse(input).map_err(|error| anyhow!("invalid iCalendar: {error:?}"))?;
+    zones::name_custom_zones(&mut calendar);
     let component_id = calendar
         .components
         .iter()
