@@ -72,7 +72,12 @@ pub enum CalendarRequest {
 
 impl EventEmitter<CalendarRequest> for CalendarWorkspace {}
 
+/// Below this window width a day's title is written short, to leave room for the buttons.
+const SHORT_TITLE_BELOW: f32 = 1260.0;
+
 pub struct CalendarWorkspace {
+    /// The window is too narrow for "Wednesday, September 23" beside the header's buttons.
+    short_title: bool,
     focus: FocusHandle,
     model: CalendarModel,
     view: CalendarView,
@@ -255,6 +260,7 @@ impl CalendarWorkspace {
             initial_scroll_pending: true,
             minute_scheduled: false,
             now_minute,
+            short_title: false,
             show_tasks: false,
             drag_preview: None,
             drag_preview_day: None,
@@ -1334,10 +1340,15 @@ impl CalendarWorkspace {
 
     fn header(&self, height: f32, cx: &mut Context<Self>) -> AnyElement {
         let palette = style::palette(cx);
+        let short =
+            self.short_title && matches!(self.view, CalendarView::Day | CalendarView::Timeline);
         let title = match self.view {
             CalendarView::Month => words::date(&self.focused.to_naive(), "%B"),
             CalendarView::Week => tr!("Week {number}", number = self.focused.iso_week()),
             CalendarView::ThreeDay => words::date(&self.focused.to_naive(), "%b %-d"),
+            CalendarView::Day | CalendarView::Timeline if short => {
+                words::date(&self.focused.to_naive(), "%a, %b %-d")
+            }
             CalendarView::Day => words::date(&self.focused.to_naive(), "%A, %B %-d"),
             CalendarView::Agenda => tr("Agenda").into(),
             CalendarView::Timeline => words::date(&self.focused.to_naive(), "%A, %B %-d"),
@@ -1352,24 +1363,37 @@ impl CalendarWorkspace {
             .border_b_1()
             .border_color(style::color(palette.colors.border_soft))
             .child(
+                // A long date gives way to the buttons in a narrow window.
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .items_baseline()
                     .gap_3()
-                    .child(style::text(
-                        title,
-                        if self.view == CalendarView::Month {
-                            TextRole::CalendarMonthTitle
-                        } else {
-                            TextRole::CalendarTitle
-                        },
-                        cx,
-                    ))
-                    .child(style::text(
-                        self.focused.year.to_string(),
-                        TextRole::CalendarYear,
-                        cx,
-                    ))
+                    .child(
+                        style::text(
+                            title,
+                            if self.view == CalendarView::Month {
+                                TextRole::CalendarMonthTitle
+                            } else if short {
+                                TextRole::CalendarTitleShort
+                            } else {
+                                TextRole::CalendarTitle
+                            },
+                            cx,
+                        )
+                        .min_w_0()
+                        .truncate(),
+                    )
+                    // The month beside it says the year when there is no room here.
+                    .when(!short, |this| {
+                        this.child(style::text(
+                            self.focused.year.to_string(),
+                            TextRole::CalendarYear,
+                            cx,
+                        ))
+                    })
                     .when(self.view == CalendarView::Month, |this| {
                         this.child(style::text(
                             tr!("W{number}", number = self.focused.iso_week()),
@@ -1396,6 +1420,7 @@ impl CalendarWorkspace {
             )
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap_1()
@@ -2393,7 +2418,6 @@ impl CalendarWorkspace {
             .occurrences()
             .iter()
             .filter(|event| event.rendered.local_date == self.focused)
-            .take(4)
             .cloned()
             .collect();
         let tasks = self.grid_reminders(self.prefs.reminders_in_day);
@@ -3879,6 +3903,7 @@ impl CalendarWorkspace {
 impl Render for CalendarWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.schedule_minute_tick(window, cx);
+        self.short_title = style::units(window.viewport_size().width) < SHORT_TITLE_BELOW;
         let palette = style::palette(cx);
         let main = match self.view {
             _ if self.reminders_open() => self.reminders_main(cx),

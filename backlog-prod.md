@@ -297,8 +297,8 @@ What lets other people trust it with their mail, and lets you help them when som
     stand-in server; not yet seen with a live account.
   - E21: the per-day envelope's own click, and the "Keep all mail offline" link, which waits for
     E20.
-- [ ] **D11.4 — The plan's unfinished milestones.** M5 has not started: performance budgets (E17),
-      the Linux functional pass and fractional scaling (E18.5 and E18.6), and the Windows port
+- [ ] **D11.4 — The plan's unfinished milestones.** Performance budgets (E17), the rest of the
+      Linux functional pass and scaling (E18.5 and E18.6), and the Windows port on real hardware
       (E19). Ship-quality on three platforms is these epics; this backlog does not repeat them.
 - [x] **D11.5 — Uninstall and data export.** Document where data lives (store, cache, keychain
       entries), and add *Remove all local data* that also clears Snail's keychain items.

@@ -91,6 +91,8 @@ pub enum TextRole {
     // Calendar.
     CalendarMonthTitle,
     CalendarTitle,
+    /// The same where the window is too narrow for the large one.
+    CalendarTitleShort,
     CalendarButtonLabelFilled,
     MonthDayNumeral,
     MonthDayOutside,
@@ -141,6 +143,7 @@ pub const ALL_ROLES: &[TextRole] = &[
     TextRole::SettingsRowHelper,
     TextRole::CalendarMonthTitle,
     TextRole::CalendarTitle,
+    TextRole::CalendarTitleShort,
     TextRole::CalendarButtonLabelFilled,
     TextRole::MonthDayNumeral,
     TextRole::MonthDayOutside,
@@ -275,6 +278,10 @@ pub fn spec(role: TextRole) -> TextSpec {
         TextRole::CalendarTitle => TextSpec {
             tracking_em: -0.025,
             ..ui(34.0, 400, Ink)
+        },
+        TextRole::CalendarTitleShort => TextSpec {
+            tracking_em: -0.02,
+            ..ui(22.0, 400, Ink)
         },
         TextRole::CalendarButtonLabelFilled => ui(12.0, 500, OnAccent),
         TextRole::MonthDayNumeral => TextSpec {

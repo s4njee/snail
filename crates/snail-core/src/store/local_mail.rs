@@ -194,18 +194,13 @@ impl Store {
         }
         // Keep a message that can't be read: its bytes are all there is of it.
         let parsed = mime::parse_raw(message.raw).unwrap_or_default();
-        let ancestors: Vec<String> = parsed
-            .references
-            .iter()
-            .flat_map(|references| references.split_whitespace())
-            .chain(parsed.in_reply_to.as_deref())
-            .map(mime::normalize_id)
-            .filter(|id| !id.is_empty())
-            .collect();
-        let thread = match self.thread_for_references(account, &ancestors)? {
-            Some(thread) => thread,
-            None => self.ensure_thread(account, None, parsed.subject.as_deref())?,
-        };
+        let thread = self.thread_by_headers(
+            account,
+            parsed.message_id.as_deref(),
+            parsed.references.as_deref(),
+            parsed.in_reply_to.as_deref(),
+            parsed.subject.as_deref(),
+        )?;
         let raw_hash = self.cache().put(message.raw)?;
         let mut tags = Vec::new();
         for tag in &message.tags {

@@ -52,6 +52,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("v40", V40),
     ("v41", V41),
     ("v42", V42),
+    ("v43", V43),
 ];
 
 /// Migrations that rebuild a table other tables reference. SQLite cannot change a table
@@ -1222,6 +1223,18 @@ ALTER TABLE identity ADD COLUMN reply_to TEXT;
 const V40: &str = r#"
 ALTER TABLE mail_filter ADD COLUMN tag_id INTEGER REFERENCES mailbox(id) ON DELETE SET NULL;
 UPDATE sync_state SET highest_modseq = NULL WHERE kind = 'imap';
+"#;
+
+/// v43 (plan.md E8.1): which conversation each Message-ID belongs to, its own and the ones it
+/// names, so mail joins its conversation whatever order it arrives in.
+const V43: &str = r#"
+CREATE TABLE thread_reference (
+  account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+  message_key TEXT NOT NULL,
+  thread_id INTEGER NOT NULL REFERENCES thread(id) ON DELETE CASCADE,
+  PRIMARY KEY (account_id, message_key)
+) WITHOUT ROWID;
+CREATE INDEX thread_reference_thread ON thread_reference(thread_id);
 "#;
 
 /// v42 (backlogv2 S7.7, S7.8, S7.10): searches kept in the sidebar, message templates, what

@@ -380,18 +380,13 @@ pub fn import(
         // Our own sent message's local stand-in, now that the real copy has arrived (E7.11).
         store.delete_sent_placeholder(folder.account_id, message_id)?;
     }
-    let ancestors: Vec<String> = parsed
-        .references
-        .iter()
-        .flat_map(|references| references.split_whitespace())
-        .chain(parsed.in_reply_to.as_deref())
-        .map(mime::normalize_id)
-        .filter(|id| !id.is_empty())
-        .collect();
-    let thread_id = match store.thread_for_references(folder.account_id, &ancestors)? {
-        Some(thread) => thread,
-        None => store.ensure_thread(folder.account_id, None, parsed.subject.as_deref())?,
-    };
+    let thread_id = store.thread_by_headers(
+        folder.account_id,
+        parsed.message_id.as_deref(),
+        parsed.references.as_deref(),
+        parsed.in_reply_to.as_deref(),
+        parsed.subject.as_deref(),
+    )?;
     let raw_hash = store.cache().put(raw)?;
     let new = NewMessage {
         account_id: folder.account_id,

@@ -22,6 +22,7 @@ mod saved_searches;
 mod templates;
 mod search_support;
 mod tags;
+mod threads;
 pub use tags::Tag;
 pub use search_support::{DesktopSearchRow, SuggestionPool};
 pub use notifications::{AlertAction, AlertResponse, MailAlert, NotificationRange, notification_account_kind, notification_mailbox_kind, valid_alert_token};
@@ -922,6 +923,10 @@ impl Store {
                 previous_mailbox: mailbox_name,
                 previous_unread: unread,
                 previous_flagged: flagged,
+                previous_tagged: match &action {
+                    TriageAction::Tag { tag, .. } => Some(tags::has_tag(tx, message_id, *tag)?),
+                    _ => None,
+                },
             };
 
             let target = match &action {
@@ -1035,7 +1040,7 @@ impl Store {
                     let before_undo = TriagePayload {
                         action: TriageAction::MarkRead(!payload.previous_unread),
                         previous_mailbox: None, previous_unread: !payload.previous_unread,
-                        previous_flagged: payload.previous_flagged,
+                        previous_flagged: payload.previous_flagged, previous_tagged: None,
                     };
                     tx.execute(
                         "INSERT OR IGNORE INTO pending_op(account_id, target_kind, target_id, operation,
@@ -1056,7 +1061,7 @@ impl Store {
     /// Undo a triage op: restore the row, and either cancel the queued op (still pending) or queue
     /// its inverse (already dispatched). Returns true when an inverse was queued (E8.5).
     pub fn undo_triage(&self, op_id: i64, now: i64) -> Result<bool> {
-        use crate::triage::{TriageAction, TriagePayload};
+        use crate::triage::TriagePayload;
         self.transaction(|tx| {
             if local_mail::undo(tx, op_id, now)?.is_some() {
                 return Ok(false);
@@ -1075,21 +1080,7 @@ impl Store {
             };
             let account_id = restore_triage_row(tx, message_id, &payload)?;
 
-            let inverse = match &payload.action {
-                TriageAction::MoveTo {
-                    target,
-                    source: Some(source),
-                } => Some(TriageAction::MoveTo {
-                    target: *source,
-                    source: Some(*target),
-                }),
-                _ => payload.action.toggle_inverse().or_else(|| {
-                    payload
-                        .previous_mailbox
-                        .clone()
-                        .map(|mailbox| TriageAction::Move { mailbox })
-                }),
-            };
+            let inverse = payload.inverse();
             if state == "pending" {
                 // Still local: cancel it and we are done.
                 tx.execute(
@@ -1104,6 +1095,7 @@ impl Store {
                     previous_mailbox: None,
                     previous_unread: !payload.previous_unread,
                     previous_flagged: !payload.previous_flagged,
+                    previous_tagged: None,
                 };
                 let key = format!("undo:{op_id}");
                 tx.execute(
@@ -1253,7 +1245,7 @@ impl Store {
                 let Some((account, mailbox, name, starred)) = current else { continue };
                 let payload = TriagePayload {
                     action: TriageAction::MarkRead(true), previous_mailbox: name,
-                    previous_unread: true, previous_flagged: starred,
+                    previous_unread: true, previous_flagged: starred, previous_tagged: None,
                 };
                 tx.execute("UPDATE message SET unread = 0, local_read_override=0 WHERE id = ?1", [id])?;
                 tx.execute(
@@ -1909,34 +1901,6 @@ impl Store {
                 )?;
             }
             Ok(deleted)
-        })
-    }
-
-    /// The thread an incoming message joins: the thread of the nearest ancestor we hold, by the
-    /// `In-Reply-To` and `References` ids (E8.1). IMAP has no server thread id, so without this
-    /// every iCloud reply would sit in a thread of its own.
-    pub fn thread_for_references(
-        &self,
-        account_id: i64,
-        ancestors: &[String],
-    ) -> Result<Option<i64>> {
-        use rusqlite::OptionalExtension as _;
-        self.with_db(|conn| {
-            for id in ancestors.iter().rev() {
-                let thread: Option<Option<i64>> = conn
-                    .query_row(
-                        "SELECT thread_id FROM message
-                         WHERE account_id = ?1 AND message_id = ?2 AND thread_id IS NOT NULL
-                         LIMIT 1",
-                        params![account_id, id],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                if let Some(Some(thread)) = thread {
-                    return Ok(Some(thread));
-                }
-            }
-            Ok(None)
         })
     }
 
@@ -3652,12 +3616,31 @@ fn restore_triage_row(
     message_id: i64,
     payload: &crate::triage::TriagePayload,
 ) -> Result<i64> {
+    use crate::triage::TriageAction;
     let account_id: i64 = tx.query_row(
         "SELECT account_id FROM message WHERE id = ?1",
         [message_id],
         |row| row.get(0),
     )?;
     let mailbox_before = mailbox_of(tx, message_id)?;
+    // Only what the action changed: a star or a read mark set since then stays.
+    match &payload.action {
+        TriageAction::MarkRead(_) => {
+            tx.execute(
+                "UPDATE message SET unread = ?2 WHERE id = ?1",
+                params![message_id, payload.previous_unread],
+            )?;
+        }
+        TriageAction::MarkFlagged(_) => {
+            tx.execute(
+                "UPDATE message SET starred = ?2 WHERE id = ?1",
+                params![message_id, payload.previous_flagged],
+            )?;
+        }
+        TriageAction::Tag { tag, on } => {
+            tags::set_tag(tx, message_id, *tag, payload.previous_tagged.unwrap_or(!on))?;
+        }
+        _ => {
     if let Some(name) = &payload.previous_mailbox {
         tx.execute(
             "INSERT OR IGNORE INTO mailbox (account_id, name, kind) VALUES (?1, ?2, ?3)",
@@ -3673,16 +3656,7 @@ fn restore_triage_row(
             params![message_id, mailbox_id],
         )?;
     }
-    tx.execute(
-        "UPDATE message SET unread = ?2, starred = ?3 WHERE id = ?1",
-        params![
-            message_id,
-            payload.previous_unread as i64,
-            payload.previous_flagged as i64
-        ],
-    )?;
-    if let crate::triage::TriageAction::Tag { tag, on } = payload.action {
-        tags::set_tag(tx, message_id, tag, !on)?;
+        }
     }
     recount_touched(tx, message_id, mailbox_before)?;
     Ok(account_id)
@@ -5404,30 +5378,6 @@ mod tests {
         assert_eq!(store.delete_imap_rows(&[kept, gone]).unwrap(), 1);
         assert!(store.message(kept).unwrap().is_some());
         assert!(store.message(gone).unwrap().is_none());
-    }
-
-    #[test]
-    fn a_reply_joins_its_parents_thread_by_headers() {
-        let (store, account, inbox) = icloud_with_inbox();
-        let thread = store.ensure_thread(account, None, Some("Plans")).unwrap();
-        store
-            .insert_message(&NewMessage {
-                thread_id: Some(thread),
-                ..imap_message(account, inbox, 1, "<root@x>")
-            })
-            .unwrap();
-        assert_eq!(
-            store
-                .thread_for_references(account, &["<root@x>".into(), "<unknown@x>".into()])
-                .unwrap(),
-            Some(thread)
-        );
-        assert_eq!(
-            store
-                .thread_for_references(account, &["<unknown@x>".into()])
-                .unwrap(),
-            None
-        );
     }
 
     #[test]

@@ -1803,6 +1803,8 @@ impl SettingsWorkspace {
             let card_account = account.clone();
             content = content.child(
                 div()
+                    // Each account has the same buttons, so their ids are kept apart by this one.
+                    .id(("account-card", account.id as u64))
                     .rounded(px(palette.radii.panel))
                     .border_1()
                     .border_color(style::color(palette.colors.border_soft))

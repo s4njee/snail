@@ -396,6 +396,9 @@ impl ICloudMail {
         report.sent = sends.sent;
         report.send_failed = sends.failed + sends.dead;
 
+        // Mail stored before conversations were joined in both directions.
+        store.join_older_threads(self.account_id)?;
+
         // 3. Down: every enabled folder, Inbox first so new mail shows soonest.
         let mut folders: Vec<_> = store
             .enabled_mailboxes()?

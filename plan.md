@@ -79,9 +79,9 @@ no story in this plan re-learns them:
 | `request_animation_frame` panics outside render | Continuous loops use `cx.notify()` + `cx.on_next_frame` called *from* render. Matters for the calendar now-line. E12.6. |
 | GPUI panics if a hover style is set twice | Build hover closures conditionally; never chain two `.hover()`. |
 | `[profile.dev.package."*"] opt-level = 2` | GPUI is unusable in a plain debug build. Day one. |
-| Linux **requires Vulkan** | GPUI ignores `WGPU_BACKEND`; the GL path panics in the quads pipeline (zed#50996). A Linux box without a Vulkan driver cannot run Snail. Documented in BUILDING.md, detected at startup. |
+| Linux **prefers Vulkan** | Without a Vulkan driver GPUI now draws with OpenGL (tried with Mesa on 2026-12-24; earlier snapshots panicked, zed#50996). With neither, Snail says so in a dialog. See `docs/GPUI.md`. |
 | Linux file dialogs are portal-only (`ashpd`) | Needs `xdg-desktop-portal-gtk` or equivalent installed; show a real error if no portal answers. Attachments depend on this. |
-| AccessKit **has landed** in GPUI (merged 2026-05-27) but is gated behind `ZED_EXPERIMENTAL_A11Y=1`, the tree is empty until components annotate themselves, and Windows screen readers are openly broken | Better than "no accessibility", still not usable. gpui-kit 0.6.1+ does expose roles/labels/values across its components, so using its widgets is the cheapest path to any a11y at all. See §7. |
+| AccessKit **is on** in the pinned GPUI, and views name their own controls | The tree was read on Linux with AT-SPI; no one has listened to it with a real screen reader yet. See `docs/ACCESSIBILITY.md`. |
 | GPUI has **no `z-index`** — stacking is paint order | Escapes are `deferred(child).with_priority(n)` and `anchored()`. Needed for the event-editor scrim (E13.1), overlapping calendar blocks (E12.2), and absolutely-positioned boxes in the HTML renderer (E6.7). |
 | Taffy on this snapshot **does** support CSS Grid (`grid()`, `grid_cols(n)`, `grid_rows(n)`, `GridPlacement::Line`) | The month view's 6×7 grid and the weekday strip are a direct fit — don't hand-roll them out of nested flex. E12.3. |
 | `uniform_list` **requires uniform row heights** (it measures the first element and extrapolates); `list(ListState, …)` handles variable heights but ships no scrollbar and reports a wrong thumb until you scroll unless you set `with_uniform_item_height` | Decides list strategy everywhere: fixed-height message rows get `uniform_list`; the HTML document and agenda need `list` or normalized row heights. E5.1, E9.4, E12.7. |
@@ -579,10 +579,11 @@ its own workspace so the app's lockfile is untouched, and each writes its result
 - [x] 1.3 — Named theme tokens in `snail-ui/src/theme.rs` share a typed schema across Light, Dark,
       Blackbird, Blackbird Light and Xcalibur. The schema requires each palette to define every
       token. Views use shared tokens and text roles for standard component styling.
-- [ ] 1.3b — Contrast guard: a test computing WCAG contrast for every (text token, surface token)
+- [x] 1.3b — Contrast guard: a test computing WCAG contrast for every (text token, surface token)
       pair actually used, failing below 4.5:1 for body text and 3:1 for large text and UI
       boundaries — **in both themes**. This is how a dark theme stops rotting the first time
       somebody nudges a grey.
+      *(Done: `snail-ui/src/theme.rs` tests every palette.)*
 - [x] 1.4 — `TextRole` in `snail-ui` defines the shared typography. `style::text(content, role, cx)`
       applies it to UI text. Unit tests cover complete role registration and valid specs.
 - [x] 1.5 — Letter-spacing element (§1.2): shape once via `window.text_system().shape_line`, then
@@ -1619,6 +1620,8 @@ passes.
       pass per screen, not by its own baseline set.
 - [ ] 17.8 — Property tests for the parts where bugs are silent: threading, recurrence expansion,
       the pending-op queue's convergence, and HTML box layout.
+      *(Partly: threading in any arrival order, recurrence expansion, and the pending-op queue
+      with undo are tested with random cases. HTML box layout is left.)*
 
 ### E18 — Packaging and cross-platform hardening
 
@@ -1640,9 +1643,12 @@ passes.
 - [ ] 18.6 — Fractional-scale pass at 100 / 125 / 150 / 200 %, which is where GPUI's pixel rounding
       shows (§1.2's letter-spacing note came out of exactly this). Windows owns its pass in E19.7;
       this story retains the macOS/Linux pass.
-- [ ] 18.7 — Data safety: the store survives a kill -9 mid-sync, a full disk, and a schema
+      *(Partly: 125% and 150% looked at on X11 on 2026-12-24. Wayland, macOS and 200% are left.)*
+- [x] 18.7 — Data safety: the store survives a kill -9 mid-sync, a full disk, and a schema
       downgrade attempt. A backup/export path — at minimum, "the store is these two directories,
       copy them."
+      *(Done: `imap_dovecot.rs` kills a sync half way and fills the disk under one; opening a
+      newer store is refused (backlogv2 S3.1), and `docs/` says what to back up.)*
 
 ### E19 — Windows port
 
@@ -1662,6 +1668,11 @@ RDP/VDI are not release gates. Windows is done only when a clean, non-developer 
 unzip Snail, connect Gmail and iCloud, restart without losing credentials or state, and complete the
 mail/calendar/PGP flows in 19.13 at every supported scale. The Windows benchmark must meet the
 Linux floors in §4 on the recorded reference machine; a green compile alone never closes a story.
+
+*Already in the code but not yet proven on Windows hardware (2026-12-24): the app identity,
+manifest and GUI-subsystem executable (19.2), `scripts/package-windows.ps1` (19.3), atomic
+replacement of settings (19.4), opening links with `ShellExecuteW` (19.6), the taskbar overlay
+(19.9) and memory figures (19.11). What is left of those is the acceptance pass.*
 
 - [ ] 19.1 — Establish the hardware baseline before changing code. On a physical Windows 11 x64
       machine, check out the exact lockfile, install the documented MSVC + Spectre toolchain, run

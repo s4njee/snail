@@ -709,8 +709,22 @@ fn a_reply_threads_with_its_parent() {
         "(\\Seen)",
         None,
     );
+    // A conversation begun here: its first message is in Sent, which syncs after the Inbox.
+    other.append("INBOX", &reply("Lunch", "yes@x", "lunch@x"), "()", None);
+    other.append(
+        "Sent Messages",
+        &message("Lunch", "lunch@x"),
+        "(\\Seen)",
+        None,
+    );
     let account = account(&user, None);
     sync(&account);
+    let thread = |subject: &str| {
+        let id = message_by_subject(&account, subject);
+        account.store.thread_id_of(id).unwrap()
+    };
+    assert!(thread("Lunch").is_some());
+    assert_eq!(thread("Lunch"), thread("Re: Lunch"));
     let parent = account
         .store
         .thread_id_of(message_by_subject(&account, "Plans"))
@@ -1274,6 +1288,59 @@ fn killed_mid_sync_converges_without_duplicates() {
     let seen = rows.iter().filter(|row| !row.unread).count();
     assert_eq!(seen, 50, "flags converge too");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "needs the Dovecot test server: scripts/imap-test/run.sh"]
+fn a_full_disk_stops_the_sync_and_loses_nothing() {
+    let user = unique_user("full");
+    let mut other = Other::new(&user);
+    for index in 0..120 {
+        let body = format!("{index} ").repeat(400);
+        let mut mail = message(&format!("Bulk {index:03}"), &format!("bulk-{index}@x"));
+        mail.extend(body.as_bytes());
+        other.append("INBOX", &mail, "()", None);
+    }
+    let account = account(&user, None);
+    // SQLite answers a store that may not grow just as it answers a full disk.
+    let limit = |pages: i64| {
+        account
+            .store
+            .with_db(|conn| {
+                let used: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+                conn.query_row(
+                    &format!("PRAGMA max_page_count = {}", used + pages),
+                    [],
+                    |_| Ok(()),
+                )?;
+                Ok(())
+            })
+            .unwrap()
+    };
+    let options = SyncOptions {
+        backfill_limit: 1000,
+        ..eager()
+    };
+    limit(60);
+    for _ in 0..2 {
+        let error = account
+            .mail
+            .sync(&options, &mut |_, _| {})
+            .expect_err("the store is full");
+        assert!(format!("{error:?}").contains("full"), "{error:?}");
+    }
+    let inbox = mailbox(&account, "inbox");
+    let kept = subjects(&account, inbox).len();
+    assert!(
+        kept < 120,
+        "{kept} fitted, so the limit is too large to test with"
+    );
+
+    limit(1_000_000);
+    account.mail.sync(&options, &mut |_, _| {}).unwrap();
+    let stored = subjects(&account, inbox);
+    let unique: HashSet<&String> = stored.iter().collect();
+    assert_eq!((stored.len(), unique.len()), (120, 120));
 }
 
 #[test]
