@@ -10,12 +10,17 @@ use std::time::Instant;
 
 use crate::store::Store;
 
+mod day;
+
 #[derive(Clone, Copy, Debug)]
 pub struct FixtureSpec {
     pub accounts: usize,
     pub mailboxes: usize,
     pub messages: usize,
     pub events: usize,
+    /// Also add local calendars, projects, repeating reminders and a full schedule for this day
+    /// (backlog-calendar C8.5). `None` keeps the rows the same whatever the date.
+    pub day: Option<(chrono::NaiveDate, chrono_tz::Tz)>,
 }
 
 impl Default for FixtureSpec {
@@ -25,6 +30,7 @@ impl Default for FixtureSpec {
             mailboxes: 8,
             messages: 200_000,
             events: 20_000,
+            day: None,
         }
     }
 }
@@ -35,6 +41,7 @@ pub struct FixtureReport {
     pub mailboxes: usize,
     pub messages: usize,
     pub events: usize,
+    pub reminders: usize,
     pub elapsed_ms: u128,
 }
 
@@ -85,7 +92,7 @@ pub fn generate(store: &Store, spec: &FixtureSpec) -> Result<FixtureReport> {
     store.with_db(|conn| {
         conn.execute_batch(
             "DELETE FROM message; DELETE FROM mailbox; DELETE FROM calendar; DELETE FROM event;
-             DELETE FROM account;",
+             DELETE FROM reminder_item; DELETE FROM project; DELETE FROM account;",
         )?;
         Ok(())
     })?;
@@ -200,11 +207,17 @@ pub fn generate(store: &Store, spec: &FixtureSpec) -> Result<FixtureReport> {
         Ok(())
     })?;
 
+    let added = match spec.day {
+        Some((date, zone)) => Some(day::add(store, date, zone)?),
+        None => None,
+    };
+
     Ok(FixtureReport {
         accounts: spec.accounts,
         mailboxes: total_mailboxes,
         messages: spec.messages,
-        events: spec.events,
+        events: spec.events + added.as_ref().map_or(0, |day| day.events),
+        reminders: added.map_or(0, |day| day.reminders),
         elapsed_ms: started.elapsed().as_millis(),
     })
 }
@@ -297,4 +310,46 @@ pub fn benchmark(store: &Store) -> Result<BenchReport> {
         search_ms,
         messages,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_day_is_full_and_generating_again_does_not_double_it() {
+        let store = Store::open_in_memory().unwrap();
+        // The clocks go forward in Chicago that morning.
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 3, 8).unwrap();
+        let spec = FixtureSpec {
+            accounts: 1,
+            mailboxes: 1,
+            messages: 3,
+            events: 2,
+            day: Some((date, chrono_tz::America::Chicago)),
+        };
+        generate(&store, &spec).unwrap();
+        let report = generate(&store, &spec).unwrap();
+        let count = |table: &str| -> usize {
+            store
+                .with_db(|conn| {
+                    Ok(
+                        conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                            row.get::<_, i64>(0)
+                        })?,
+                    )
+                })
+                .unwrap() as usize
+        };
+        assert_eq!(count("event"), report.events);
+        assert_eq!(count("reminder_item"), report.reminders);
+        assert_eq!((count("calendar"), count("project")), (3, 3));
+        let midnight = crate::reminders::Due::at(date, 0)
+            .instant("America/Chicago")
+            .unwrap();
+        let today = store
+            .calendar_events_for_range(midnight, midnight + 23 * 3_600, false)
+            .unwrap();
+        assert!(today.len() >= 7, "{}", today.len());
+    }
 }

@@ -405,16 +405,21 @@ The morning summary, titlebar preview and reminder badge count are opt-in under
 - [ ] **C8.2 — Budgets.** Quick add parses and highlights in under 1 ms per keystroke. Timeline
       lays out a day of 50 items in under 2 ms. Reminder lists of 10,000 items scroll at full
       frame rate (virtualized like the mail list).
-- [ ] **C8.3 — Time-zone and DST tests** for floating and zoned reminders, recurring reminders
+- [x] **C8.3 — Time-zone and DST tests** for floating and zoned reminders, recurring reminders
       across DST in both directions, "every! N days" across a DST change, and alerts while the
       laptop was asleep (E13.7's rules).
+      *(Done: tests in snail-services/src/reminders.rs cover both clock changes, a time that comes
+      twice, travelling, counting from completion, sleeping through alerts and weekly events. They
+      found one defect, now fixed: an all-day alert at a midnight the clocks skip was lost.)*
 - [x] **C8.4 — Accessibility.** The Timeline and lists are reachable and operable by keyboard
       alone, with focus rings and screen-reader labels ("Draft Q1 plan, 11:00 for 1 hour,
       priority 1, Work").
       *(Done with backlogv2 S4.4: an item reads as "Reminder: Draft plan, 11:00 for 1 hour,
       priority 1, Work". Moving through a month with the arrows is not announced yet.)*
-- [ ] **C8.5 — Fixture data.** The fixture store gains local calendars, projects, recurring
+- [x] **C8.5 — Fixture data.** The fixture store gains local calendars, projects, recurring
       reminders and a full day, so screenshots and benchmarks need no account.
+      *(Done: snail --generate-fixture also makes two local calendars, three projects, repeating
+      reminders and a full schedule for today.)*
 
 ---
 

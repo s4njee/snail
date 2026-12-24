@@ -4,10 +4,11 @@
 //! Each ledger records acknowledgements across process restarts and sleep.
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 
 use snail_core::ical::expand_event_between;
+use snail_core::reminders::wall_instant;
 use snail_core::store::{DueReminder, ReminderItemDelivery, ReminderKind, Store};
 
 pub const MATERIALIZE_AHEAD_SECS: i64 = 45 * 24 * 60 * 60;
@@ -215,11 +216,7 @@ fn reminder_due(
                 .naive_utc()
                 .checked_sub_signed(chrono::Duration::minutes(*minutes))
                 .context("invalid all-day reminder time")?;
-            zone()?
-                .from_local_datetime(&wall)
-                .earliest()
-                .context("all-day reminder falls in a missing local time")
-                .map(|at| at.timestamp())
+            wall_instant(zone()?, wall).context("all-day reminder falls in a missing local time")
         }
         ReminderKind::MinutesBefore(minutes) => {
             Ok(occurrence_start.saturating_sub(minutes.saturating_mul(60)))
@@ -235,10 +232,7 @@ fn reminder_due(
             let time = date
                 .and_hms_opt((*minute / 60) as u32, (*minute % 60) as u32, 0)
                 .context("invalid same-day reminder time")?;
-            zone.from_local_datetime(&time)
-                .earliest()
-                .context("same-day reminder falls in a missing local time")
-                .map(|value| value.timestamp())
+            wall_instant(zone, time).context("same-day reminder falls in a missing local time")
         }
     }
 }
@@ -380,6 +374,219 @@ mod tests {
                 .to_rfc3339(),
             "2026-03-08T12:00:00+00:00"
         );
+    }
+}
+
+/// Time zones, clock changes and sleep (backlog-calendar C8.3).
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+    use chrono::NaiveDate;
+    use snail_core::calendar::{CalendarEvent, CalendarReminder};
+    use snail_core::reminders::{Due, Repeat};
+    use snail_core::store::NewReminder;
+
+    const CHICAGO: &str = "America/Chicago";
+
+    fn at(text: &str) -> i64 {
+        DateTime::parse_from_rfc3339(text).unwrap().timestamp()
+    }
+
+    fn day(month: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, month, day).unwrap()
+    }
+
+    fn add(store: &Store, due: Due, repeat: Option<(&str, bool)>, created: i64) -> i64 {
+        store
+            .insert_reminder(
+                &NewReminder {
+                    title: "Water the plants".into(),
+                    due: Some(due),
+                    repeat: repeat.map(|(rrule, from_completion)| Repeat {
+                        rrule: rrule.into(),
+                        from_completion,
+                    }),
+                    ..Default::default()
+                },
+                created,
+            )
+            .unwrap()
+    }
+
+    /// When the reminder's next alert goes off: nothing a second earlier, one then.
+    fn assert_fires(store: &Store, zone: &str, when: i64) {
+        let before = tick_in_zone(store, when - 1, zone).unwrap();
+        assert!(before.reminder_items.is_empty(), "too early");
+        let pass = tick_in_zone(store, when, zone).unwrap();
+        let times: Vec<i64> = pass
+            .reminder_items
+            .iter()
+            .map(|item| item.due_utc)
+            .collect();
+        assert_eq!(times, [when]);
+        store
+            .acknowledge_reminder_item_deliveries(&pass.reminder_items, when)
+            .unwrap();
+        let again = tick_in_zone(store, when + 3_600, zone).unwrap();
+        assert!(again.reminder_items.is_empty(), "once only");
+    }
+
+    #[test]
+    fn a_daily_reminder_keeps_its_wall_time_across_both_clock_changes() {
+        let store = Store::open_in_memory().unwrap();
+        for (first, times) in [
+            // Forward at 2:00 on 8 March: 2:30 does not exist, so 3:00 stands in for it once.
+            (
+                day(3, 7),
+                [
+                    "2026-03-07T02:30:00-06:00",
+                    "2026-03-08T03:00:00-05:00",
+                    "2026-03-09T02:30:00-05:00",
+                ],
+            ),
+            // Back at 2:00 on 1 November.
+            (
+                day(10, 31),
+                [
+                    "2026-10-31T02:30:00-05:00",
+                    "2026-11-01T02:30:00-06:00",
+                    "2026-11-02T02:30:00-06:00",
+                ],
+            ),
+        ] {
+            let created = at(times[0]) - 86_400;
+            let id = add(
+                &store,
+                Due::at(first, 150),
+                Some(("FREQ=DAILY", false)),
+                created,
+            );
+            let mut date = first;
+            for time in times {
+                assert_fires(&store, CHICAGO, at(time));
+                store.complete_reminder(id, at(time) + 60, date).unwrap();
+                date = date.succ_opt().unwrap();
+            }
+            store.delete_reminders(&[id]).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_time_that_comes_twice_alerts_once_the_first_time() {
+        let store = Store::open_in_memory().unwrap();
+        let first = at("2026-11-01T01:30:00-05:00");
+        add(&store, Due::at(day(11, 1), 90), None, first - 86_400);
+        // `assert_fires` looks again an hour later, when it is 1:30 for the second time.
+        assert_fires(&store, CHICAGO, first);
+    }
+
+    #[test]
+    fn a_floating_time_follows_the_traveller_and_a_zoned_one_does_not() {
+        let store = Store::open_in_memory().unwrap();
+        let now = at("2026-06-01T00:00:00Z");
+        let date = day(6, 2);
+        add(&store, Due::at(date, 9 * 60), None, now);
+        // Already queued for Chicago when the computer arrives in Paris.
+        tick_in_zone(&store, now, CHICAGO).unwrap();
+        assert_fires(&store, "Europe/Paris", at("2026-06-02T09:00:00+02:00"));
+
+        let zoned = Due {
+            tz: Some(CHICAGO.into()),
+            ..Due::at(date, 9 * 60)
+        };
+        add(&store, zoned, None, now);
+        assert_fires(&store, "Europe/Paris", at("2026-06-02T09:00:00-05:00"));
+    }
+
+    #[test]
+    fn counting_days_from_completion_ignores_the_missing_or_extra_hour() {
+        let store = Store::open_in_memory().unwrap();
+        // Done late in the evening, when three times 24 hours would land on another date.
+        for (start, done, next) in [
+            (
+                day(3, 6),
+                "2026-03-06T23:30:00-06:00",
+                "2026-03-09T09:00:00-05:00",
+            ),
+            (
+                day(10, 30),
+                "2026-10-30T00:30:00-05:00",
+                "2026-11-02T09:00:00-06:00",
+            ),
+        ] {
+            let rule = Some(("FREQ=DAILY;INTERVAL=3", true));
+            let id = add(&store, Due::at(start, 9 * 60), rule, at(done) - 86_400);
+            store.complete_reminder(id, at(done), start).unwrap();
+            assert_fires(&store, CHICAGO, at(next));
+            store.delete_reminders(&[id]).unwrap();
+        }
+    }
+
+    #[test]
+    fn waking_up_gives_one_late_alert_and_forgets_what_is_over_a_day_old() {
+        let store = Store::open_in_memory().unwrap();
+        let slept = at("2026-03-07T12:00:00-06:00");
+        add(&store, Due::at(day(3, 7), 13 * 60), None, slept);
+        let daily = Some(("FREQ=DAILY", false));
+        add(&store, Due::at(day(3, 8), 9 * 60), daily, slept);
+        assert!(
+            tick_in_zone(&store, slept, CHICAGO)
+                .unwrap()
+                .reminder_items
+                .is_empty()
+        );
+        // Two nights later, over the clock change.
+        let woke = at("2026-03-09T08:00:00-05:00");
+        let pass = tick_in_zone(&store, woke, CHICAGO).unwrap();
+        let times: Vec<i64> = pass
+            .reminder_items
+            .iter()
+            .map(|item| item.due_utc)
+            .collect();
+        assert_eq!(times, [at("2026-03-08T09:00:00-05:00")]);
+    }
+
+    #[test]
+    fn a_weekly_meeting_alerts_ten_minutes_before_its_wall_time_all_year() {
+        let store = Store::open_in_memory().unwrap();
+        let start = at("2026-03-02T09:00:00-06:00");
+        let calendar = store.create_local_calendar("Work", None, start).unwrap();
+        store
+            .put_local_event(
+                calendar,
+                &CalendarEvent {
+                    remote_id: "standup".into(),
+                    summary: Some("Stand-up".into()),
+                    start_utc: Some(start),
+                    end_utc: Some(start + 900),
+                    tz: Some(CHICAGO.into()),
+                    rrule: Some("FREQ=WEEKLY".into()),
+                    reminders: vec![CalendarReminder::MinutesBefore(10)],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        for time in ["2026-03-09T08:50:00-05:00", "2026-11-02T08:50:00-06:00"] {
+            let when = at(time);
+            assert!(tick(&store, when - 1).unwrap().due.is_empty());
+            let due = tick(&store, when).unwrap().due;
+            assert_eq!(due.len(), 1);
+            assert_eq!(due[0].due_utc, when);
+            acknowledge(&store, &due, when).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_all_day_alert_at_a_midnight_the_clocks_skip_still_comes() {
+        // Chile goes forward at midnight, so 6 September 2026 starts at 1:00 there.
+        let midnight = at("2026-09-06T00:00:00Z");
+        for kind in [
+            ReminderKind::MinutesBefore(0),
+            ReminderKind::SameDayMinute(0),
+        ] {
+            let due = reminder_due(&kind, midnight, Some("America/Santiago"), true).unwrap();
+            assert_eq!(due, at("2026-09-06T01:00:00-03:00"));
+        }
     }
 }
 

@@ -17,6 +17,19 @@ pub struct Due {
     pub tz: Option<String>,
 }
 
+/// The instant a wall-clock time falls on, in UTC seconds. Where the clocks go back the first of
+/// the two is meant. Where they go forward past it, it is the first minute that exists that day,
+/// so a repeating alert is late once rather than missed.
+pub fn wall_instant(zone: chrono_tz::Tz, naive: chrono::NaiveDateTime) -> Option<i64> {
+    (0..=180).find_map(|step| {
+        let wall = naive.checked_add_signed(chrono::Duration::minutes(step))?;
+        (wall.date() == naive.date()).then_some(())?;
+        zone.from_local_datetime(&wall)
+            .earliest()
+            .map(|time| time.timestamp())
+    })
+}
+
 impl Due {
     pub fn on(date: NaiveDate) -> Self {
         Self {
@@ -41,15 +54,7 @@ impl Due {
         let naive = self
             .date
             .and_hms_opt(u32::from(minute / 60), u32::from(minute % 60), 0)?;
-        (0..=180).find_map(|step| {
-            // If a recurring wall time falls in a spring-forward gap, deliver at the first
-            // valid local minute rather than dropping that day's occurrence.
-            let wall = naive.checked_add_signed(chrono::Duration::minutes(step))?;
-            (wall.date() == self.date).then_some(())?;
-            zone.from_local_datetime(&wall)
-                .earliest()
-                .map(|time| time.timestamp())
-        })
+        wall_instant(zone, naive)
     }
 
     /// Present a timed due date in the viewing zone. Date-only reminders never shift.

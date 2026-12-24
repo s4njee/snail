@@ -212,9 +212,13 @@ fn main() {
                     mailboxes: 1,
                     messages: 200_000,
                     events: 0,
+                    ..FixtureSpec::default()
                 }
             } else {
-                FixtureSpec::default()
+                FixtureSpec {
+                    day: fixture_day(),
+                    ..FixtureSpec::default()
+                }
             };
             let report =
                 snail_core::fixture::generate(&store, &spec).expect("generate the fixture");
@@ -568,6 +572,14 @@ fn env_var(name: &str) -> anyhow::Result<String> {
     std::env::var(name).map_err(|_| anyhow::anyhow!("{name} is not set"))
 }
 
+/// Today, here: the day the fixture fills (backlog-calendar C8.5).
+fn fixture_day() -> Option<(chrono::NaiveDate, chrono_tz::Tz)> {
+    let zone = calendar_model::CalendarModel::local_timezone()
+        .parse()
+        .unwrap_or(chrono_tz::UTC);
+    Some((chrono::Local::now().date_naive(), zone))
+}
+
 fn run_store_cli(paths: &Paths, args: &[String]) -> anyhow::Result<()> {
     let count = |flag: &str| -> Option<usize> {
         args.iter()
@@ -580,13 +592,19 @@ fn run_store_cli(paths: &Paths, args: &[String]) -> anyhow::Result<()> {
         let spec = FixtureSpec {
             messages: count("--messages").unwrap_or(200_000),
             events: count("--events").unwrap_or(20_000),
+            day: fixture_day(),
             ..FixtureSpec::default()
         };
         let store = Store::open(paths)?;
         let report = snail_core::fixture::generate(&store, &spec)?;
         println!(
-            "fixture: {} accounts, {} mailboxes, {} messages, {} events in {} ms",
-            report.accounts, report.mailboxes, report.messages, report.events, report.elapsed_ms
+            "fixture: {} accounts, {} mailboxes, {} messages, {} events, {} reminders in {} ms",
+            report.accounts,
+            report.mailboxes,
+            report.messages,
+            report.events,
+            report.reminders,
+            report.elapsed_ms
         );
     }
 
