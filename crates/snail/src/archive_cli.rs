@@ -240,7 +240,7 @@ pub fn describe(message: &DamagedMessage) -> String {
     )
 }
 
-fn account_id(store: &Store, address: &str) -> Result<i64> {
+pub(crate) fn account_id(store: &Store, address: &str) -> Result<i64> {
     store
         .accounts()?
         .into_iter()
@@ -263,7 +263,7 @@ fn mailbox_id(store: &Store, name: &str) -> Result<i64> {
 }
 
 /// Midnight UTC at the start of `YYYY-MM-DD`.
-fn day_start(text: &str) -> Result<i64> {
+pub(crate) fn day_start(text: &str) -> Result<i64> {
     let day = chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
         .with_context(|| format!("{text} is not a YYYY-MM-DD date"))?;
     Ok(day

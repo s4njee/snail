@@ -12,6 +12,10 @@ use markup5ever_rcdom::{Handle, NodeData, RcDom, SerializableHandle};
 
 pub const REMOTE_TOKEN_PREFIX: &str = "snail-remote:";
 
+/// The class of the `<div>` that stands in for a `<body>` with attributes of its own, so rules
+/// written for `body` can find it.
+pub const BODY_CLASS: &str = "snail-body";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteResource {
     pub token: String,
@@ -38,6 +42,9 @@ pub struct SanitizedDocument {
     pub html: String,
     /// CSS extracted before ammonia removes `<style>` elements, with remote URLs rewritten too.
     pub stylesheet: String,
+    /// The sender says the message is designed for a dark page too (`color-scheme`), so one may
+    /// be put under it.
+    pub dark_page: bool,
     pub roots: Vec<HtmlNode>,
     pub remote_resources: Vec<RemoteResource>,
     /// Distinct remote pixels or known open-tracking endpoints that will not be requested.
@@ -51,8 +58,19 @@ pub struct SanitizedDocument {
 /// image URL; callers must explicitly fetch `remote_resources` and associate decoded bytes with
 /// the corresponding inert token.
 pub fn sanitize_document(source: &str) -> SanitizedDocument {
-    let without_head = carry_body_style(&strip_document_head(source));
-    let properties = supported_style_properties();
+    sanitize_with(source, &[])
+}
+
+/// [`sanitize_document`], keeping these further CSS properties in `style` attributes. For tools
+/// that measure what the renderer leaves out; the renderer itself ignores them.
+pub fn sanitize_keeping(source: &str, extra_properties: &[&'static str]) -> SanitizedDocument {
+    sanitize_with(source, extra_properties)
+}
+
+fn sanitize_with(source: &str, extra_properties: &[&'static str]) -> SanitizedDocument {
+    let without_head = carry_body_style(&strip_document_head(source), html_direction(source));
+    let mut properties = supported_style_properties();
+    properties.extend(extra_properties);
 
     let mut builder = ammonia::Builder::default();
     builder
@@ -60,6 +78,8 @@ pub fn sanitize_document(source: &str) -> SanitizedDocument {
             "a",
             "article",
             "b",
+            "bdi",
+            "bdo",
             "big",
             "blockquote",
             "br",
@@ -116,6 +136,7 @@ pub fn sanitize_document(source: &str) -> SanitizedDocument {
             "style",
             "class",
             "id",
+            "dir",
             "align",
             "valign",
             "bgcolor",
@@ -130,6 +151,9 @@ pub fn sanitize_document(source: &str) -> SanitizedDocument {
             "color",
             "face",
             "size",
+            "clear",
+            "hspace",
+            "vspace",
             "src",
             "alt",
             "href",
@@ -150,9 +174,11 @@ pub fn sanitize_document(source: &str) -> SanitizedDocument {
 
     let clean = builder.clean(&without_head).to_string();
     let dom = html5ever::parse_document(RcDom::default(), Default::default()).one(clean);
+    limit_depth(&dom.document);
     let mut privacy = RemotePrivacy::default();
     protect_children(&dom.document, &mut privacy);
     let stylesheet = rewrite_css_remote_urls(&extract_styles(source), &mut privacy);
+    let dark_page = declares_dark_page(source, &stylesheet);
     let html = serialize_body(&dom.document);
     let mut roots = Vec::new();
     let mut node_count = 0;
@@ -161,6 +187,7 @@ pub fn sanitize_document(source: &str) -> SanitizedDocument {
     SanitizedDocument {
         html,
         stylesheet,
+        dark_page,
         roots,
         remote_resources: privacy.resources,
         blocked_trackers: privacy.trackers.len(),
@@ -170,11 +197,68 @@ pub fn sanitize_document(source: &str) -> SanitizedDocument {
     }
 }
 
+/// Which of `tags` the message contains, outside comments. For finding elements that
+/// [`sanitize_document`] drops.
+pub fn elements_present<'a>(source: &str, tags: &[&'a str]) -> Vec<&'a str> {
+    let lower = strip_comments(source).to_ascii_lowercase();
+    let present = |tag: &str| {
+        lower.match_indices(&format!("<{tag}")).any(|(at, open)| {
+            lower
+                .as_bytes()
+                .get(at + open.len())
+                .is_some_and(|byte| matches!(byte, b'>' | b'/') || byte.is_ascii_whitespace())
+        })
+    };
+    tags.iter().copied().filter(|tag| present(tag)).collect()
+}
+
+/// Whether the message opts in to a dark page: `<meta name="color-scheme" content="light dark">`,
+/// its older name `supported-color-schemes`, or the same property in its stylesheet. A
+/// `prefers-color-scheme` query is not enough by itself; browsers keep the page white for it.
+fn declares_dark_page(source: &str, stylesheet: &str) -> bool {
+    let source = strip_comments(source);
+    let lower = source.to_ascii_lowercase();
+    let mut cursor = 0;
+    while let Some(found) = lower[cursor..].find("<meta") {
+        let start = cursor + found;
+        let Some(end) = tag_end(&source, start) else {
+            break;
+        };
+        let attributes = parse_attributes(&source[start + 5..end]);
+        let get = |wanted: &str| {
+            attributes
+                .iter()
+                .find(|(name, _)| name == wanted)
+                .map(|(_, value)| value.to_ascii_lowercase())
+        };
+        if get("name")
+            .is_some_and(|name| matches!(name.trim(), "color-scheme" | "supported-color-schemes"))
+            && get("content").is_some_and(|content| content.contains("dark"))
+        {
+            return true;
+        }
+        cursor = end;
+    }
+    let css = stylesheet.to_ascii_lowercase();
+    css.match_indices("color-scheme").any(|(at, name)| {
+        // Not the tail of `prefers-color-scheme`, which asks rather than declares.
+        !css[..at].ends_with("prefers-")
+            && css[at + name.len()..]
+                .trim_start()
+                .strip_prefix(':')
+                .and_then(|value| value.split([';', '}']).next())
+                .is_some_and(|value| value.contains("dark"))
+    })
+}
+
 /// Make only literal web or mail URLs clickable in text/plain. Escaping the whole body first
 /// prevents Markdown-like text from hiding the destination of a link in a plain-text message.
+/// `None` when the text has neither links nor right-to-left writing and needs none of this.
 pub fn linked_plain_document(text: &str, quoted: Option<&str>) -> Option<SanitizedDocument> {
-    let mut html =
-        String::from("<div style=\"font-family:Georgia,serif;font-size:15px;line-height:25.5px\">");
+    let mut html = String::from(
+        "<div style=\"font-family:Georgia,serif;font-size:15px;line-height:25.5px;\
+                      unicode-bidi:plaintext\">",
+    );
     let mut links = 0;
     let escape = |text: &str| {
         text.replace('&', "&amp;")
@@ -226,12 +310,21 @@ pub fn linked_plain_document(text: &str, quoted: Option<&str>) -> Option<Sanitiz
     };
     write(text, &mut html);
     if let Some(history) = quoted {
-        html.push_str("<blockquote>");
+        html.push_str("<blockquote style=\"unicode-bidi:plaintext\">");
         write(history, &mut html);
         html.push_str("</blockquote>");
     }
     html.push_str("</div>");
-    (links > 0).then(|| sanitize_document(&html))
+    // Right-to-left text comes here without links too: the plain view sets every line from the
+    // left.
+    let right_to_left = |text: &str| {
+        text.chars().any(|character| {
+            matches!(character as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF
+                | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF)
+        })
+    };
+    (links > 0 || right_to_left(text) || quoted.is_some_and(right_to_left))
+        .then(|| sanitize_document(&html))
 }
 
 /// A no-link fallback for literal plain text, including characters that look like Markdown.
@@ -265,6 +358,37 @@ fn web_resource(url: &str) -> Option<String> {
         && parsed.username().is_empty()
         && parsed.password().is_none())
     .then_some(url)
+}
+
+/// The deepest elements may nest. Everything after this, here and in layout, walks the tree by
+/// recursion, and running out of stack ends the program. Real mail stays far below it: a dozen
+/// nested tables is about fifty levels.
+const MAX_DEPTH: usize = 200;
+
+/// Lift whatever is nested deeper than [`MAX_DEPTH`] up to that level, in reading order, as
+/// browsers do at a limit of their own. No text is lost, only the boxes around it. Works without
+/// recursion, since it is what makes recursion safe.
+fn limit_depth(document: &Handle) {
+    let mut pending = vec![(document.clone(), 0)];
+    while let Some((node, depth)) = pending.pop() {
+        if depth < MAX_DEPTH {
+            pending.extend(
+                node.children
+                    .borrow()
+                    .iter()
+                    .map(|child| (child.clone(), depth + 1)),
+            );
+            continue;
+        }
+        let mut lifted = Vec::new();
+        let mut stack: Vec<Handle> = node.children.take().into_iter().rev().collect();
+        while let Some(child) = stack.pop() {
+            stack.extend(child.children.take().into_iter().rev());
+            child.parent.set(Some(std::rc::Rc::downgrade(&node)));
+            lifted.push(child);
+        }
+        node.children.replace(lifted);
+    }
 }
 
 fn protect_children(handle: &Handle, privacy: &mut RemotePrivacy) {
@@ -412,6 +536,11 @@ fn supported_style_properties() -> HashSet<&'static str> {
         "display",
         "visibility",
         "background-image",
+        "float",
+        "clear",
+        "overflow",
+        "direction",
+        "unicode-bidi",
     ]
     .into_iter()
     .collect()
@@ -504,14 +633,18 @@ fn rewrite_css_remote_urls(input: &str, privacy: &mut RemotePrivacy) -> String {
 
 /// `<body>` is not an allowed tag, so its attributes would be lost with it — and senders put the
 /// message's base font and colour there (`<body style="font-family: SpotifyMixUI, Helvetica">`).
-/// Re-home the first body's `style`, and a legacy `bgcolor`, on a `<div>` that wraps the body's
-/// content. The div goes through the same style filter as every other element.
-fn carry_body_style(html: &str) -> String {
+/// Re-home the first body's `style`, `dir` and legacy `bgcolor` on a `<div>` that wraps the body's
+/// content. The div goes through the same style filter as every other element. `direction` is the
+/// `<html dir>` around it, which a body without its own takes on.
+fn carry_body_style(html: &str, direction: Option<String>) -> String {
     let lowercase = html.to_ascii_lowercase();
     let mut cursor = 0;
     let (start, end) = loop {
         let Some(relative) = lowercase[cursor..].find("<body") else {
-            return html.to_string();
+            return match direction {
+                Some(direction) => format!("<div dir=\"{direction}\">{html}</div>"),
+                None => html.to_string(),
+            };
         };
         let candidate = cursor + relative;
         let terminator = lowercase.as_bytes().get(candidate + 5).copied();
@@ -531,15 +664,41 @@ fn carry_body_style(html: &str) -> String {
     if let Some((_, inline)) = attributes.iter().find(|(name, _)| name == "style") {
         style.push_str(inline);
     }
-    if style.trim().is_empty() {
+    let direction = attributes
+        .iter()
+        .find(|(name, _)| name == "dir")
+        .and_then(|(_, value)| known_direction(value))
+        .or(direction);
+    if style.trim().is_empty() && direction.is_none() {
         return html.to_string();
     }
     let escaped = style.replace('&', "&amp;").replace('"', "&quot;");
-    let mut output = String::with_capacity(html.len() + escaped.len() + 32);
+    let direction = direction
+        .map(|direction| format!(" dir=\"{direction}\""))
+        .unwrap_or_default();
+    let mut output = String::with_capacity(html.len() + escaped.len() + 48);
     output.push_str(&html[..=end]);
-    output.push_str(&format!("<div style=\"{escaped}\">"));
+    output.push_str(&format!(
+        "<div class=\"{BODY_CLASS}\" style=\"{escaped}\"{direction}>"
+    ));
     output.push_str(&html[end + 1..]);
     output
+}
+
+fn known_direction(value: &str) -> Option<String> {
+    let value = value.trim().to_ascii_lowercase();
+    matches!(value.as_str(), "rtl" | "ltr" | "auto").then_some(value)
+}
+
+/// The `dir` of the document's `<html>` tag, which is dropped with the tag.
+fn html_direction(html: &str) -> Option<String> {
+    let lowercase = html.to_ascii_lowercase();
+    let start = lowercase.find("<html")?;
+    let end = tag_end(html, start)?;
+    parse_attributes(html.get(start + 5..end)?)
+        .iter()
+        .find(|(name, _)| name == "dir")
+        .and_then(|(_, value)| known_direction(value))
 }
 
 /// The index of the `>` closing the tag that starts at `start`, skipping quoted values.
@@ -749,16 +908,22 @@ fn build_children(handle: &Handle, output: &mut Vec<HtmlNode>, count: &mut usize
 }
 
 fn flatten_text(nodes: &[HtmlNode]) -> String {
+    fn separate(output: &mut String) {
+        if !output.is_empty() && !output.ends_with([' ', '\n']) {
+            output.push(' ');
+        }
+    }
     fn visit(nodes: &[HtmlNode], output: &mut String) {
         for node in nodes {
             match node {
                 HtmlNode::Text(text) => {
-                    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                    if !text.is_empty() {
-                        if !output.is_empty() && !output.ends_with([' ', '\n']) {
-                            output.push(' ');
-                        }
-                        output.push_str(&text);
+                    if text.starts_with(char::is_whitespace) {
+                        separate(output);
+                    }
+                    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    output.push_str(&words);
+                    if text.ends_with(char::is_whitespace) {
+                        separate(output);
                     }
                 }
                 HtmlNode::Element(element) => {
@@ -777,13 +942,42 @@ fn flatten_text(nodes: &[HtmlNode]) -> String {
                             | "h6"
                             | "br"
                     );
-                    if block && !output.is_empty() && !output.ends_with('\n') {
-                        output.push('\n');
-                    }
+                    // Runs of text inside a line touch: `<b>Hello</b>!`. Anything else, such as
+                    // a table cell or an image, keeps what is on either side of it apart.
+                    let inline = matches!(
+                        element.tag.as_str(),
+                        "a" | "b"
+                            | "bdi"
+                            | "bdo"
+                            | "big"
+                            | "code"
+                            | "del"
+                            | "em"
+                            | "font"
+                            | "i"
+                            | "label"
+                            | "s"
+                            | "small"
+                            | "span"
+                            | "strike"
+                            | "strong"
+                            | "sub"
+                            | "sup"
+                            | "u"
+                    );
+                    let edge = |output: &mut String| {
+                        if block {
+                            output.truncate(output.trim_end_matches(' ').len());
+                            if !output.is_empty() && !output.ends_with('\n') {
+                                output.push('\n');
+                            }
+                        } else if !inline {
+                            separate(output);
+                        }
+                    };
+                    edge(output);
                     visit(&element.children, output);
-                    if block && !output.ends_with('\n') {
-                        output.push('\n');
-                    }
+                    edge(output);
                 }
             }
         }
@@ -954,5 +1148,88 @@ mod tests {
         let document = sanitize_document("<header>Brand</header><main>Body</main>");
         assert!(document.plain_text.contains("Brand"));
         assert!(document.plain_text.contains("Body"));
+    }
+
+    #[test]
+    fn direction_survives_from_the_page_the_body_and_elements() {
+        let page = sanitize_document("<html dir=RTL><body><p>שלום</p></body></html>");
+        assert!(page.html.contains("dir=\"rtl\""), "{}", page.html);
+        let body = sanitize_document("<html dir='ltr'><body dir='rtl'><p>שלום</p></body></html>");
+        assert!(body.html.contains("dir=\"rtl\""), "{}", body.html);
+        assert!(!body.html.contains("dir=\"ltr\""), "{}", body.html);
+        let bare = sanitize_document("<p dir=\"rtl\">a <bdo dir=\"ltr\">b</bdo></p>");
+        assert!(bare.html.contains("<bdo dir=\"ltr\">"), "{}", bare.html);
+        let odd = sanitize_document("<html dir='\"><script>'><body><p>x</p></body></html>");
+        assert!(!odd.html.contains("script"), "{}", odd.html);
+    }
+
+    #[test]
+    fn right_to_left_plain_text_is_set_by_the_renderer() {
+        let document = linked_plain_document("שלום\nHello", None).unwrap();
+        assert!(document.html.contains("unicode-bidi"), "{}", document.html);
+        assert!(linked_plain_document("Grüße\nこんにちは", None).is_none());
+    }
+
+    #[test]
+    fn a_dark_page_must_be_declared() {
+        let dark = |html: &str| sanitize_document(html).dark_page;
+        assert!(dark(
+            "<head><meta name=\"color-scheme\" content=\"light dark\"></head><p>x</p>"
+        ));
+        assert!(dark(
+            "<meta content='light dark' name='supported-color-schemes'><p>x</p>"
+        ));
+        assert!(dark(
+            "<style>:root { color-scheme: light dark; }</style><p>x</p>"
+        ));
+        assert!(!dark(
+            "<style>@media (prefers-color-scheme: dark) { p { color: #fff } }</style><p>x</p>"
+        ));
+        assert!(!dark(
+            "<meta name=\"color-scheme\" content=\"light\"><p>x</p>"
+        ));
+        assert!(!dark("<p>x</p>"));
+    }
+
+    #[test]
+    fn unsupported_properties_are_kept_only_for_measuring() {
+        let html = "<p style=\"position:absolute;color:red\">x</p>";
+        assert!(!sanitize_document(html).html.contains("position"));
+        let kept = sanitize_keeping(html, &["position"]);
+        assert!(kept.html.contains("position"), "{}", kept.html);
+    }
+
+    /// One received message must not be able to stop the app, and a stack overflow does: it
+    /// aborts, whatever catches panics.
+    #[test]
+    fn deep_nesting_is_flattened_without_losing_text() {
+        let work = || {
+            for (open, close) in [("<div>", ""), ("<b><a href='https://x.test'>", "</a></b>")] {
+                let html = format!(
+                    "{}deep{}<p>after</p>",
+                    open.repeat(20_000),
+                    close.repeat(20_000)
+                );
+                let document = sanitize_document(&html);
+                assert!(document.plain_text.contains("deep"));
+                assert!(document.plain_text.contains("after"));
+            }
+        };
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(work)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn plain_text_has_the_spaces_the_message_had() {
+        let text = |html: &str| sanitize_document(html).plain_text;
+        assert_eq!(text("<b>Café catch-up</b>."), "Café catch-up.");
+        assert_eq!(text("<b>one</b> <i>two</i>\n three"), "one two three");
+        assert_eq!(text("<table><tr><td>a</td><td>b</td></tr></table>"), "a b");
+        assert_eq!(text("<p>one </p><p> two</p>"), "one\ntwo");
+        assert_eq!(text("a<img src='cid:x'>b"), "a b");
     }
 }
