@@ -7,6 +7,7 @@
 //! message; the packing, compaction, verification and export jobs live on
 //! [`crate::store::Store`] (`store/archive.rs`).
 
+pub mod bench;
 pub mod export;
 pub mod mbox;
 pub mod pack;

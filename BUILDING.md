@@ -79,6 +79,7 @@ Run `cargo test --workspace --locked` for the default suite. The following tests
 | Default feeds and subscription directory | Run `cargo test --locked -p snail-services --test feed_defaults -- --ignored` with network access. |
 | Podcast audio playback | With a working audio output, run `cargo test --locked -p snail --bin snail the_engine_plays_pauses_seeks_and_finishes -- --ignored`. |
 | Large-store benchmarks | Follow the setup and commands in [e20_bench.rs](crates/snail-core/tests/e20_bench.rs), [e21_bench.rs](crates/snail-core/tests/e21_bench.rs) and [e26_cpu.rs](crates/snail-core/tests/e26_cpu.rs). The CPU test is Unix-only. |
+| Startup, list, message open, feeds, calendar and IMAP benchmarks | Run [bench-app.py](scripts/bench-app.py) for the app itself. Follow the commands in [BENCH.md](BENCH.md) for the rest, on a computer that is doing nothing else. The feed refresh test is Linux-only, and the message-open test does not run on macOS. |
 
 ## Mail account setup
 

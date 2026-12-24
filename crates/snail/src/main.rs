@@ -49,6 +49,8 @@ mod no_graphics;
 mod notices;
 mod notify;
 mod onboarding;
+#[cfg(test)]
+mod open_bench;
 mod pdf_message;
 mod pgp_keys;
 mod player;
