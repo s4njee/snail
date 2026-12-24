@@ -1230,10 +1230,6 @@ impl MailModel {
             .collect()
     }
 
-    pub fn enqueue_send(&self, raw: &[u8]) -> Option<String> {
-        self.enqueue_send_as(raw, None)
-    }
-
     /// Every address the user can send from, by account, each account's default first. An
     /// address that is an account of its own is sent by that account, not as another's alias.
     pub fn from_addresses(&self) -> Vec<FromAddress> {

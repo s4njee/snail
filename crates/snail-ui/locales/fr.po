@@ -745,6 +745,18 @@ msgstr "S{number}"
 msgid "%a %H:%M"
 msgstr "%a %H:%M"
 
+#: calendar_view.rs
+msgid "Guests hear about this event by mail from {address}."
+msgstr "Les invités sont informés de cet événement par un e-mail de {address}."
+
+#: calendar_view.rs
+msgid "Guests hear nothing until you add a mail account."
+msgstr "Les invités ne sont pas informés tant qu’aucun compte de messagerie n’est ajouté."
+
+#: calendar_view.rs
+msgid "No answer yet"
+msgstr "Pas encore de réponse"
+
 #: calendar_view/keys.rs
 msgid "Could not find a writable calendar."
 msgstr "Aucun calendrier modifiable trouvé."
@@ -2752,10 +2764,6 @@ msgstr "%-d %b %Y"
 #: date
 msgid "%b %e · %H:%M"
 msgstr "%-d %b · %H:%M"
-
-#: date
-msgid "%a, %b %-d · %H:%M UTC"
-msgstr "%a %-d %b · %H:%M UTC"
 
 #: date
 msgid "%b %-d, %Y"
@@ -7504,16 +7512,8 @@ msgid "Accepted"
 msgstr "Accepté"
 
 #: shell.rs
-msgid "Tentatively accepted"
-msgstr "Accepté provisoirement"
-
-#: shell.rs
 msgid "Declined"
 msgstr "Refusé"
-
-#: shell.rs
-msgid "Responded"
-msgstr "Répondu"
 
 #: shell.rs
 msgid "Save attachment"
@@ -9494,3 +9494,131 @@ msgstr "Snail n’a trouvé aucun pilote graphique pour dessiner sa fenêtre. Il
 #: no_graphics.rs
 msgid "Snail could not start drawing its window. Update the graphics driver of this computer, then start Snail again."
 msgstr "Snail n’a pas pu dessiner sa fenêtre. Mettez à jour le pilote graphique de cet ordinateur, puis relancez Snail."
+
+#: invitation.rs
+msgid "%a, %b %-d"
+msgstr "%a %-d %b"
+
+#: invitation.rs
+msgid "%a, %b %-d · %H:%M"
+msgstr "%a %-d %b · %H:%M"
+
+#: invitation.rs
+msgid "It is not in your calendar."
+msgstr "Il n’est pas dans votre calendrier."
+
+#: invitation.rs
+msgid "Removed from your calendar"
+msgstr "Retiré de votre calendrier"
+
+#: invitation.rs
+msgid "That did not work. {error}"
+msgstr "Cela n’a pas fonctionné. {error}"
+
+#: invitation.rs
+msgid "This date was cancelled."
+msgstr "Cette date est annulée."
+
+#: invitation.rs
+msgid "This event was cancelled."
+msgstr "Cet événement est annulé."
+
+#: invitation.rs
+msgid "This was not sent from the organizer’s address."
+msgstr "Ce message ne vient pas de l’adresse de l’organisateur."
+
+#: invitation.rs
+msgid "This was not sent from {address}, so your calendar was not changed."
+msgstr "Ce message ne vient pas de {address}, votre calendrier n’a donc pas été modifié."
+
+#: invitation.rs
+msgid "You accepted."
+msgstr "Vous avez accepté."
+
+#: invitation.rs
+msgid "You answered maybe."
+msgstr "Vous avez répondu « peut-être »."
+
+#: invitation.rs
+msgid "You declined."
+msgstr "Vous avez refusé."
+
+#: invitation.rs
+msgid "You are not on its guest list."
+msgstr "Vous n’êtes pas sur la liste des invités."
+
+#: invitation.rs
+msgid "Your answer is on its way."
+msgstr "Votre réponse est en route."
+
+#: invitation.rs
+msgid "Your answer is on its way. The event is in {calendar}."
+msgstr "Votre réponse est en route. L’événement est dans {calendar}."
+
+#: invitation.rs
+msgid "Your calendar shows this answer."
+msgstr "Votre calendrier affiche cette réponse."
+
+#: invitation.rs
+msgid "{name} accepted."
+msgstr "{name} a accepté."
+
+#: invitation.rs
+msgid "{name} answered maybe."
+msgstr "{name} a répondu « peut-être »."
+
+#: invitation.rs
+msgid "{name} declined."
+msgstr "{name} a refusé."
+
+#: invitation.rs
+msgid "{name} has not decided."
+msgstr "{name} n’a pas encore décidé."
+
+#: invitation.rs
+msgid "Add to calendar"
+msgstr "Ajouter au calendrier"
+
+#: invitation.rs
+msgid "Remove from calendar"
+msgstr "Retirer du calendrier"
+
+#: invitations.rs
+msgid "%a, %b %-d, %Y"
+msgstr "%a %-d %b %Y"
+
+#: invitations.rs
+msgid "%a, %b %-d, %Y, %H:%M"
+msgstr "%a %-d %b %Y, %H:%M"
+
+#: invitations.rs
+msgid "Accepted: {title}"
+msgstr "Accepté : {title}"
+
+#: invitations.rs
+msgid "Declined: {title}"
+msgstr "Refusé : {title}"
+
+#: invitations.rs
+msgid "Maybe: {title}"
+msgstr "Peut-être : {title}"
+
+#: invitations.rs
+msgid "Cancelled: {title}"
+msgstr "Annulé : {title}"
+
+#: invitations.rs
+msgid "Invitation: {title}"
+msgstr "Invitation : {title}"
+
+#: invitations.rs
+msgid "Updated invitation: {title}"
+msgstr "Invitation modifiée : {title}"
+
+#: invitations.rs
+msgid "{address} was invited, and no mail account here sends from that address."
+msgstr "L’invitation est adressée à {address}, et aucun compte de messagerie n’envoie depuis cette adresse ici."
+
+#: invitations.rs
+msgid "The invitation does not say who sent it, so it cannot be answered."
+msgstr "L’invitation n’indique pas qui l’a envoyée, il est donc impossible d’y répondre."

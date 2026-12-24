@@ -334,6 +334,7 @@ impl CalendarWorkspace {
                         this.timeline.selected = Some(ItemKey::Event(*id, new_start));
                         this.keys.selected = Some((*id, new_start));
                     }
+                    cx.emit(super::super::CalendarRequest::Sync);
                     this.request_load(cx);
                 }
                 Err(error) => {

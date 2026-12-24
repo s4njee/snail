@@ -16,29 +16,36 @@ use chrono::{DateTime, NaiveDate, TimeZone, Timelike};
 use chrono_tz::Tz;
 
 use snail_core::calendar::{
-    CalendarAttendee, CalendarEvent, CalendarReminder, CalendarWrite, EventEditScope,
-    scoped_event_delete, scoped_event_edit,
+    CalendarEvent, CalendarWrite, EventEditScope, scoped_event_delete, scoped_event_revision,
 };
 use snail_core::ical::{
-    caldav_event_motion, expand_event_between, organizer_address, serialize_attendee_reply,
-    serialize_event,
+    caldav_event_motion, caldav_event_removal, caldav_event_revision, caldav_occurrence,
+    expand_event_between, serialize_event, serialize_event_after,
 };
 use snail_core::store::{
     AttendeeRow, LOCAL_PROVIDER, NewReminder, Reminder, ReminderKind, ReminderList, Store,
 };
 use snail_services::feeds::Fetcher;
+
+use crate::mail_model::MailModel;
+use invitations::GuestChange;
 use snail_ui::calendar::{CivilDate, RangePlan, RenderedInterval, render_in_zone};
 
+mod invitations;
 mod standalone;
 
+use invitations::Told;
+pub use invitations::{GuestMail, InvitationView};
 pub use standalone::{CalendarKind, ExportRange, ImportPreview, ImportTarget, LOCAL_GROUP};
-use standalone::{calendar_attendee, calendar_reminder};
+use standalone::{attendee_rows, calendar_attendee, calendar_reminder, reminder_kind};
 
 #[derive(Clone)]
 pub struct CalendarModel {
     store: Arc<Store>,
     /// For subscribed calendars (C1.5). `None` only if the HTTP client could not be built.
     fetcher: Option<Fetcher>,
+    /// Invites and answers by mail where the calendar's server does not (backlogv2 S8.4).
+    mail: Option<MailModel>,
 }
 
 /// The colours an event can have of its own (C2.8): `"swatch:<n>"`, one of the theme's five.
@@ -128,6 +135,7 @@ pub struct CalendarListItem {
     pub visible: bool,
     pub event_count: i64,
     pub supports_scheduling: bool,
+    pub guest_mail: GuestMail,
     pub google_colors: bool,
     /// One of the theme's five calendar colours (C1.3).
     pub swatch: u8,
@@ -198,21 +206,21 @@ pub struct EventDetails {
     pub conference: Option<snail_core::meeting::MeetingLink>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RsvpDelivery {
-    ServerScheduled,
-    Imip {
-        recipient: String,
-        calendar_reply: String,
-    },
-}
-
 impl CalendarModel {
     pub fn new(store: Arc<Store>) -> Self {
         let fetcher = Fetcher::new()
             .map_err(|error| log::warn!("calendar: no HTTP client: {error}"))
             .ok();
-        Self { store, fetcher }
+        Self {
+            store,
+            fetcher,
+            mail: None,
+        }
+    }
+
+    pub fn with_mail(mut self, mail: MailModel) -> Self {
+        self.mail = Some(mail);
+        self
     }
 
     pub fn local_timezone() -> String {
@@ -299,13 +307,32 @@ impl CalendarModel {
         let Some(row) = self.store.event_by_id(event_id)? else {
             return Ok(None);
         };
+        let is_recurring = row.event.rrule.is_some() || row.event.rdate.is_some();
+        let color = event_color(&row);
+        let mut attendees = self.store.attendees_for_event(row.id)?;
+        let mut reminders: Vec<ReminderKind> = self
+            .store
+            .reminders_for_event(row.id)?
+            .into_iter()
+            .map(|reminder| reminder.kind)
+            .collect();
+        let mut row = row;
+        let mut scope = EventEditScope::All;
+        if let Some(changed) = caldav_occurrence(&row.event, occurrence_start_utc)? {
+            attendees = attendee_rows(&changed.attendees, &attendees);
+            reminders = changed.reminders.iter().map(reminder_kind).collect();
+            row.event.summary = changed.summary;
+            row.event.location = changed.location;
+            row.event.description = changed.description;
+            row.event.start_utc = changed.start_utc;
+            row.event.end_utc = changed.end_utc;
+            scope = EventEditScope::This;
+        }
         let duration = row
             .event
             .end_utc
             .unwrap_or(occurrence_start_utc + 3600)
             .saturating_sub(row.event.start_utc.unwrap_or(occurrence_start_utc));
-        let is_recurring = row.event.rrule.is_some() || row.event.rdate.is_some();
-        let color = event_color(&row);
         let mut conference = row.event.clone();
         conference.location = None;
         conference.description = None;
@@ -322,14 +349,9 @@ impl CalendarModel {
                 all_day: row.event.all_day,
                 timezone: row.event.tz.unwrap_or_else(Self::local_timezone),
                 rrule: row.event.rrule,
-                reminders: self
-                    .store
-                    .reminders_for_event(row.id)?
-                    .into_iter()
-                    .map(|r| r.kind)
-                    .collect(),
-                attendees: self.store.attendees_for_event(row.id)?,
-                scope: EventEditScope::All,
+                reminders,
+                attendees,
+                scope,
             },
             is_recurring,
             color,
@@ -358,20 +380,8 @@ impl CalendarModel {
             .store
             .calendar_by_id(row.calendar_id)?
             .context("That calendar is no longer available.")?;
-        let mut original = row.event;
         // Stored rows omit the normalized children. The time-only write must keep them.
-        original.attendees = self
-            .store
-            .attendees_for_event(id)?
-            .iter()
-            .map(calendar_attendee)
-            .collect();
-        original.reminders = self
-            .store
-            .reminders_for_event(id)?
-            .iter()
-            .map(|reminder| calendar_reminder(&reminder.kind))
-            .collect();
+        let original = self.whole_event(&row)?;
         let mut mutation = if calendar.provider == "caldav" {
             caldav_event_motion(&original, occurrence, start, end, scope)?
         } else {
@@ -386,17 +396,61 @@ impl CalendarModel {
         .flatten()
         {
             if event.raw_ical.is_none() || calendar.provider != "caldav" {
-                event.raw_ical = Some(serialize_event(event)?);
+                event.raw_ical = Some(serialize_event_after(event, original.raw_ical.as_deref())?);
             }
         }
-        self.store
-            .put_calendar_motion(&calendar, &mutation, row.color.as_deref(), now)
+        let ids =
+            self.store
+                .put_calendar_motion(&calendar, &mutation, row.color.as_deref(), now)?;
+        let before = opened_part(&original, occurrence, scope)?;
+        let mut after = before.clone();
+        (after.start_utc, after.end_utc) = (Some(start), Some(end));
+        self.tell_guests(
+            GuestChange {
+                calendar: &calendar,
+                before: Some(&before),
+                after: &after,
+                scope,
+                mutation: &mut mutation,
+            },
+            now,
+        );
+        Ok(ids)
+    }
+
+    /// A stored event with its guests and alarms, which have tables of their own.
+    fn whole_event(&self, row: &snail_core::store::EventRow) -> Result<CalendarEvent> {
+        let mut event = row.event.clone();
+        event.attendees = self
+            .store
+            .attendees_for_event(row.id)?
+            .iter()
+            .map(calendar_attendee)
+            .collect();
+        event.reminders = self
+            .store
+            .reminders_for_event(row.id)?
+            .iter()
+            .map(|reminder| calendar_reminder(&reminder.kind))
+            .collect();
+        Ok(event)
     }
 
     pub fn save_event_with_color(
         &self,
         draft: &EventDraft,
         color_change: Option<Option<u8>>,
+        now: i64,
+    ) -> Result<Vec<i64>> {
+        self.write_event(draft, color_change, Told::Mail, now)
+    }
+
+    /// `told` says whether guests or the organizer still have to hear about it by mail.
+    fn write_event(
+        &self,
+        draft: &EventDraft,
+        color_change: Option<Option<u8>>,
+        told: Told,
         now: i64,
     ) -> Result<Vec<i64>> {
         let calendar = self
@@ -424,29 +478,13 @@ impl CalendarModel {
                     color_change.map(|choice| choice.and_then(google_color).unwrap_or_default())
                 })
                 .flatten(),
-            attendees: draft
-                .attendees
-                .iter()
-                .map(|attendee| CalendarAttendee {
-                    email: attendee.email.clone(),
-                    display_name: attendee.display_name.clone(),
-                    role: attendee.role.clone(),
-                    status: attendee.status.clone(),
-                    is_self: attendee.is_self,
-                })
-                .collect(),
-            reminders: draft
-                .reminders
-                .iter()
-                .map(|reminder| match reminder {
-                    ReminderKind::MinutesBefore(value) => CalendarReminder::MinutesBefore(*value),
-                    ReminderKind::SameDayMinute(value) => CalendarReminder::SameDayMinute(*value),
-                    ReminderKind::Absolute(value) => CalendarReminder::Absolute(*value),
-                })
-                .collect(),
+            attendees: draft.attendees.iter().map(calendar_attendee).collect(),
+            reminders: draft.reminders.iter().map(calendar_reminder).collect(),
             ..Default::default()
         };
-        let mutation = if let Some(event_id) = draft.event_id {
+        let mut before = None;
+        let mut earlier_text = None;
+        let mut mutation = if let Some(event_id) = draft.event_id {
             let mut original = self
                 .store
                 .event_by_id(event_id)?
@@ -460,39 +498,52 @@ impl CalendarModel {
                     .event_by_id(moved)?
                     .context("event no longer exists")?;
             }
-            replacement.remote_id.clone_from(&original.event.remote_id);
-            replacement.href.clone_from(&original.event.href);
-            replacement.etag.clone_from(&original.event.etag);
-            replacement.ical_uid.clone_from(&original.event.ical_uid);
-            replacement.sequence = Some(original.event.sequence.unwrap_or(0) + 1);
+            let original = self.whole_event(&original)?;
+            if original.tz.is_none() && draft.timezone == Self::local_timezone() {
+                // The form shows the local zone for an event that has none.
+                replacement.tz = None;
+            }
+            replacement.remote_id.clone_from(&original.remote_id);
+            replacement.href.clone_from(&original.href);
+            replacement.etag.clone_from(&original.etag);
+            replacement.ical_uid.clone_from(&original.ical_uid);
+            replacement.sequence = Some(original.sequence.unwrap_or(0) + 1);
             replacement
                 .conference_url
-                .clone_from(&original.event.conference_url);
+                .clone_from(&original.conference_url);
             if color_change.is_none() {
                 replacement
                     .provider_color
-                    .clone_from(&original.event.provider_color);
+                    .clone_from(&original.provider_color);
             }
             let occurrence = draft.occurrence_start_utc.unwrap_or(draft.start_utc);
-            scoped_event_edit(&original.event, occurrence, &replacement, draft.scope)
+            before = Some(opened_part(&original, occurrence, draft.scope)?);
+            earlier_text.clone_from(&original.raw_ical);
+            if calendar.provider == "caldav" {
+                caldav_event_revision(&original, occurrence, &replacement, draft.scope)?
+            } else {
+                scoped_event_revision(&original, occurrence, &replacement, draft.scope)?
+            }
         } else {
             snail_core::calendar::ScopedEventMutation {
-                master: Some(replacement),
+                master: Some(replacement.clone()),
                 ..Default::default()
             }
         };
         let mut ids = Vec::new();
         for (suffix, event) in [
-            ("master", mutation.master),
-            ("exception", mutation.exception),
-            ("successor", mutation.successor),
+            ("master", &mut mutation.master),
+            ("exception", &mut mutation.exception),
+            ("successor", &mut mutation.successor),
         ] {
-            let Some(mut event) = event else { continue };
-            event.raw_ical = Some(serialize_event(&event)?);
+            let Some(event) = event else { continue };
+            if event.raw_ical.is_none() || calendar.provider != "caldav" {
+                event.raw_ical = Some(serialize_event_after(event, earlier_text.as_deref())?);
+            }
+            self.name_organizer(&calendar, event)?;
+            let event = &*event;
             if calendar.provider == LOCAL_PROVIDER {
-                let id = self.store.put_local_event(draft.calendar_id, &event)?;
-                self.store.replace_event_reminders(id, &draft.reminders)?;
-                self.store.replace_event_attendees(id, &draft.attendees)?;
+                let id = self.store.put_local_event(draft.calendar_id, event)?;
                 ids.push(id);
                 continue;
             }
@@ -504,7 +555,7 @@ impl CalendarModel {
             let id = self.store.queue_calendar_write(
                 calendar.account_id,
                 draft.calendar_id,
-                &event,
+                event,
                 &write,
                 &format!(
                     "event:{}:{suffix}:{}",
@@ -513,9 +564,19 @@ impl CalendarModel {
                 ),
                 now,
             )?;
-            self.store.replace_event_reminders(id, &draft.reminders)?;
-            self.store.replace_event_attendees(id, &draft.attendees)?;
             ids.push(id);
+        }
+        if told == Told::Mail {
+            self.tell_guests(
+                GuestChange {
+                    calendar: &calendar,
+                    before: before.as_ref(),
+                    after: &replacement,
+                    scope: draft.scope,
+                    mutation: &mut mutation,
+                },
+                now,
+            );
         }
         if let Some(choice) = color_change {
             let color = if calendar.provider == "google" {
@@ -551,17 +612,40 @@ impl CalendarModel {
         if calendar.info.read_only {
             anyhow::bail!("calendar is read-only");
         }
-        let local = calendar.provider == LOCAL_PROVIDER;
-        if local {
-            return self.delete_local_occurrence(&row, occurrence_start_utc, scope);
+        let original = self.whole_event(&row)?;
+        self.remove_event(&calendar, &row, occurrence_start_utc, scope, now)?;
+        self.tell_guests_of_removal(&calendar, &original, occurrence_start_utc, scope, now);
+        Ok(())
+    }
+
+    fn remove_event(
+        &self,
+        calendar: &snail_core::store::CalendarRow,
+        row: &snail_core::store::EventRow,
+        occurrence_start_utc: i64,
+        scope: EventEditScope,
+        now: i64,
+    ) -> Result<()> {
+        if calendar.provider == LOCAL_PROVIDER {
+            return self.delete_local_occurrence(row, occurrence_start_utc, scope);
         }
         let recurring = row.event.rrule.is_some() || row.event.rdate.is_some();
         if recurring && scope != EventEditScope::All {
-            let mutation = scoped_event_delete(&row.event, occurrence_start_utc, scope);
-            if let Some(mut event) = mutation.master {
-                event.raw_ical = Some(serialize_event(&event)?);
+            let left = if calendar.provider == "caldav" {
+                Some(caldav_event_removal(
+                    &self.whole_event(row)?,
+                    occurrence_start_utc,
+                    scope,
+                )?)
+            } else {
+                scoped_event_delete(&self.whole_event(row)?, occurrence_start_utc, scope).master
+            };
+            if let Some(mut event) = left {
+                if calendar.provider != "caldav" {
+                    event.raw_ical = Some(serialize_event(&event)?);
+                }
                 let write = CalendarWrite::Put {
-                    calendar: calendar.info,
+                    calendar: calendar.info.clone(),
                     base_etag: row.event.etag.clone(),
                     event: event.clone(),
                 };
@@ -581,7 +665,7 @@ impl CalendarModel {
             let mut hidden = row.event.clone();
             hidden.status = Some("cancelled".into());
             let write = CalendarWrite::Delete {
-                calendar: calendar.info,
+                calendar: calendar.info.clone(),
                 event: row.event.clone(),
                 base_etag: row.event.etag.clone(),
             };
@@ -726,123 +810,6 @@ impl CalendarModel {
         })
     }
 
-    pub fn rsvp_invite(
-        &self,
-        invite: &CalendarEvent,
-        status: &str,
-        now: i64,
-    ) -> Result<RsvpDelivery> {
-        let organizer = invite.raw_ical.as_deref().and_then(organizer_address);
-        let accounts = self.store.accounts()?;
-        let self_addresses: HashSet<_> = accounts
-            .iter()
-            .map(|account| account.address.to_ascii_lowercase())
-            .collect();
-        let existing = invite
-            .ical_uid
-            .as_deref()
-            .map(|uid| self.store.event_by_ical_uid(uid))
-            .transpose()?
-            .flatten();
-        let (calendar, mut event) = if let Some(row) = existing.as_ref() {
-            (
-                self.store
-                    .calendar_by_id(row.calendar_id)?
-                    .context("calendar no longer exists")?,
-                row.event.clone(),
-            )
-        } else {
-            let calendar = accounts
-                .iter()
-                .flat_map(|account| {
-                    self.store
-                        .calendars_for_account(account.id)
-                        .unwrap_or_default()
-                })
-                .find(|calendar| !calendar.info.read_only)
-                .context("no writable calendar for invitation")?;
-            let mut event = invite.clone();
-            event.remote_id = format!("local-invite-{}-{}", now, std::process::id());
-            event.href = None;
-            event.etag = None;
-            (calendar, event)
-        };
-        let mut attendees = existing
-            .as_ref()
-            .map(|row| self.store.attendees_for_event(row.id))
-            .transpose()?
-            .unwrap_or_else(|| {
-                invite
-                    .attendees
-                    .iter()
-                    .map(|attendee| AttendeeRow {
-                        id: 0,
-                        event_id: 0,
-                        email: attendee.email.clone(),
-                        display_name: attendee.display_name.clone(),
-                        role: attendee.role.clone(),
-                        status: attendee.status.clone(),
-                        is_self: self_addresses.contains(&attendee.email.to_ascii_lowercase()),
-                    })
-                    .collect()
-            });
-        let target_index = attendees
-            .iter()
-            .position(|attendee| attendee.is_self)
-            .or_else(|| {
-                attendees.iter().position(|attendee| {
-                    self_addresses.contains(&attendee.email.to_ascii_lowercase())
-                })
-            })
-            .context("invitation does not include this account")?;
-        let target = &mut attendees[target_index];
-        target.is_self = true;
-        target.status = status.into();
-        let attendee_email = target.email.clone();
-        event.attendees = attendees
-            .iter()
-            .map(|attendee| CalendarAttendee {
-                email: attendee.email.clone(),
-                display_name: attendee.display_name.clone(),
-                role: attendee.role.clone(),
-                status: attendee.status.clone(),
-                is_self: attendee.is_self,
-            })
-            .collect();
-        event.sequence = Some(event.sequence.unwrap_or(0) + 1);
-        event.raw_ical = Some(serialize_event(&event)?);
-        if !calendar.info.supports_scheduling {
-            let recipient = organizer.context(
-                "this server does not schedule invitations and the invite has no organizer",
-            )?;
-            let calendar_reply =
-                serialize_attendee_reply(invite, &attendee_email, status, &recipient)?;
-            return Ok(RsvpDelivery::Imip {
-                recipient,
-                calendar_reply,
-            });
-        }
-        let write = CalendarWrite::Put {
-            calendar: calendar.info.clone(),
-            base_etag: event.etag.clone(),
-            event: event.clone(),
-        };
-        let event_id = self.store.queue_calendar_write(
-            calendar.account_id,
-            calendar.id,
-            &event,
-            &write,
-            &format!(
-                "event:{}:rsvp:{status}:{}",
-                event.remote_id,
-                event.sequence.unwrap_or(0)
-            ),
-            now,
-        )?;
-        self.store.replace_event_attendees(event_id, &attendees)?;
-        Ok(RsvpDelivery::ServerScheduled)
-    }
-
     pub fn load(
         &self,
         plan: RangePlan,
@@ -978,12 +945,15 @@ impl CalendarModel {
                     // C2.8: the event's own colour, over its calendar's.
                     swatch: calendar.swatch,
                     event_color: event_color(&row),
-                    title: row
-                        .event
-                        .summary
-                        .clone()
-                        .unwrap_or_else(|| tr("Untitled event").into()),
-                    location: row.event.location.clone(),
+                    title: match &occurrence.changed {
+                        Some(changed) => changed.summary.clone(),
+                        None => row.event.summary.clone(),
+                    }
+                    .unwrap_or_else(|| tr("Untitled event").into()),
+                    location: match occurrence.changed {
+                        Some(changed) => changed.location,
+                        None => row.event.location.clone(),
+                    },
                     timezone: row.event.tz.clone(),
                     rendered,
                     meeting: meeting.clone(),
@@ -1003,6 +973,28 @@ impl CalendarModel {
         });
         Ok(occurrences)
     }
+}
+
+/// The part of an event that was opened and is about to be changed: one occurrence, or the
+/// series as seen from the opened occurrence.
+fn opened_part(
+    event: &CalendarEvent,
+    occurrence: i64,
+    scope: EventEditScope,
+) -> Result<CalendarEvent> {
+    if scope == EventEditScope::This
+        && let Some(changed) = caldav_occurrence(event, occurrence)?
+    {
+        return Ok(changed);
+    }
+    let mut part = event.clone();
+    let length = event
+        .end_utc
+        .zip(event.start_utc)
+        .map_or(3600, |(end, start)| end - start);
+    part.start_utc = Some(occurrence);
+    part.end_utc = Some(occurrence.saturating_add(length));
+    Ok(part)
 }
 
 fn follow_up_due(

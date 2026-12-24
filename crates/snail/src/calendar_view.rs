@@ -30,7 +30,7 @@ use snail_ui::commands::{CommandId, ShortcutPlatform, command, display_binding};
 use snail_ui::text::{Family, TextRole};
 
 use crate::calendar_model::{
-    CalendarLoad, CalendarModel, CalendarOccurrence, EventDetails, EventDraft,
+    CalendarLoad, CalendarModel, CalendarOccurrence, EventDetails, EventDraft, GuestMail,
 };
 use crate::icons::{Icon, icon};
 use crate::style;
@@ -63,8 +63,9 @@ pub struct ShowMailFor {
 impl EventEmitter<ShowMailFor> for CalendarWorkspace {}
 
 /// Things the calendar asks the shell for: quick add over the whole window (C3.3), or a message
-/// a reminder links to (C3.9).
+/// a reminder links to (C3.9), or a sync because something changed that others wait for.
 pub enum CalendarRequest {
+    Sync,
     QuickAdd(crate::quick_add::QuickAddContext),
     OpenMessage(i64),
 }
@@ -160,6 +161,8 @@ struct EventEditor {
     all_day_span: u64,
     frequency: RepeatFrequency,
     repeat_days: [bool; 7],
+    /// The rule as it was. The form shows only part of what a rule can say.
+    kept_rule: Option<KeptRule>,
     reminders: Vec<ReminderKind>,
     attendees: Vec<AttendeeRow>,
     /// People on the event this one was copied from (C2.7), invited only when asked.
@@ -175,6 +178,14 @@ struct EventEditor {
     conflict_probe: Option<(RangePlanForConflicts, Vec<CalendarOccurrence>)>,
     error: Option<String>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// A repetition, and what the form showed of it.
+struct KeptRule {
+    rule: Option<String>,
+    frequency: RepeatFrequency,
+    days: [bool; 7],
+    end: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -662,6 +673,12 @@ impl CalendarWorkspace {
         }));
         let (frequency, repeat_days) =
             parse_repeat(details.draft.rrule.as_deref(), start.weekday());
+        let kept_rule = details.draft.event_id.map(|_| KeptRule {
+            rule: details.draft.rrule.clone(),
+            frequency,
+            days: repeat_days,
+            end: repeat_end.read(cx).value().to_string(),
+        });
         title.update(cx, |input, cx| input.focus(window, cx));
         self.editor = Some(EventEditor {
             event_id: details.draft.event_id,
@@ -689,13 +706,14 @@ impl CalendarWorkspace {
             },
             frequency,
             repeat_days,
+            kept_rule,
             reminders: details.draft.reminders,
             attendees: details.draft.attendees,
             held_attendees: Vec::new(),
             color: details.color,
             color_changed: details.draft.event_id.is_none() && details.color.is_some(),
             meeting: details.conference,
-            scope: EventEditScope::All,
+            scope: details.draft.scope,
             recurring: details.is_recurring,
             saving: false,
             conflict_probe: None,
@@ -1003,6 +1021,7 @@ impl CalendarWorkspace {
                     this.editor = None;
                     window.focus(&this.focus, cx);
                     this.request_load(cx);
+                    cx.emit(CalendarRequest::Sync);
                 }
                 Err(error) => {
                     if let Some(editor) = &mut this.editor {
@@ -2839,7 +2858,7 @@ impl CalendarWorkspace {
         let calendar_name = calendar
             .map(|calendar| calendar.name.clone())
             .unwrap_or_else(|| tr("Calendar").into());
-        let supports_scheduling = calendar.is_some_and(|calendar| calendar.supports_scheduling);
+        let guest_mail = calendar.map_or(GuestMail::Nobody, |calendar| calendar.guest_mail.clone());
         let count = self
             .editor_preview_draft(cx)
             .ok()
@@ -3370,9 +3389,13 @@ impl CalendarWorkspace {
                                 prose,
                                 cx,
                             ))
-                            .child(style::text(item.status.clone(), TextRole::EventTime, cx))
+                            .child(style::text(
+                                answer_label(&item.status),
+                                TextRole::EventTime,
+                                cx,
+                            ))
                             .child(div().flex_1());
-                        if item.is_self && supports_scheduling {
+                        if item.is_self && guest_mail != GuestMail::Nobody {
                             for (choice, (status, text)) in [
                                 ("accepted", "Accept"),
                                 ("tentative", "Maybe"),
@@ -3488,6 +3511,19 @@ impl CalendarWorkspace {
                                 .child(style::text("Add", TextRole::ButtonLabel, cx)),
                         ),
                 )
+                .when(attendees.iter().any(|guest| !guest.is_self), |this| {
+                    let note = match &guest_mail {
+                        GuestMail::Server => return this,
+                        GuestMail::From(address) => tr!(
+                            "Guests hear about this event by mail from {address}.",
+                            address = address
+                        ),
+                        GuestMail::Nobody => {
+                            tr("Guests hear nothing until you add a mail account.").into()
+                        }
+                    };
+                    this.child(style::text(note, TextRole::EventTime, cx))
+                })
                 .into_any_element(),
         );
 
@@ -3917,6 +3953,13 @@ fn build_rrule(
     start_date: NaiveDate,
     cx: &App,
 ) -> Result<Option<String>, String> {
+    if let Some(kept) = &editor.kept_rule
+        && kept.frequency == editor.frequency
+        && kept.days == editor.repeat_days
+        && kept.end == editor.repeat_end.read(cx).value()
+    {
+        return Ok(kept.rule.clone());
+    }
     if editor.frequency == RepeatFrequency::Never {
         return Ok(None);
     }
@@ -3981,6 +4024,16 @@ fn parse_repeat(rule: Option<&str>, start_day: chrono::Weekday) -> (RepeatFreque
         }
     }
     (frequency, days)
+}
+
+/// A guest's answer in words.
+fn answer_label(status: &str) -> &'static str {
+    match status {
+        "accepted" => "Accepted",
+        "tentative" => "Maybe",
+        "declined" => "Declined",
+        _ => "No answer yet",
+    }
 }
 
 fn rrule_until(rule: Option<&str>) -> Option<String> {

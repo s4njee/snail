@@ -13,10 +13,11 @@ use serde::Serialize;
 
 use snail_core::calendar::{
     CalendarAttendee, CalendarEvent, CalendarReminder, CalendarWrite, EventEditScope,
-    nearest_swatch, scoped_event_delete,
+    ScopedEventMutation, nearest_swatch, scoped_event_delete,
 };
 use snail_core::ical::{
-    ParsedCalendar, expand_event_between, parse_calendar_file, serialize_calendar, serialize_event,
+    ParsedCalendar, caldav_series_with, expand_event_between, parse_calendar_file,
+    serialize_calendar, serialize_event_after,
 };
 use snail_core::store::{
     AttendeeRow, CalendarRow, EventRow, LOCAL_PROVIDER, ReminderKind, SUBSCRIPTION_PROVIDER,
@@ -25,6 +26,7 @@ use snail_services::calendar_management;
 use snail_services::calendar_subscriptions::{self, SubscriptionReport};
 use snail_ui::calendar::CivilDate;
 
+use super::invitations::GuestChange;
 use super::{CalendarListItem, CalendarModel};
 
 /// The calendar a new user starts with when nothing is connected (C1.2).
@@ -184,7 +186,6 @@ fn fresh_identities(events: &mut [CalendarEvent], new_uid: bool, now: i64) {
         }
         event.href = None;
         event.etag = None;
-        event.raw_ical = None;
         event.status = None;
     }
 }
@@ -197,7 +198,7 @@ pub(super) fn calendar_reminder(kind: &ReminderKind) -> CalendarReminder {
     }
 }
 
-fn reminder_kind(reminder: &CalendarReminder) -> ReminderKind {
+pub(super) fn reminder_kind(reminder: &CalendarReminder) -> ReminderKind {
     match *reminder {
         CalendarReminder::MinutesBefore(value) => ReminderKind::MinutesBefore(value),
         CalendarReminder::SameDayMinute(value) => ReminderKind::SameDayMinute(value),
@@ -213,6 +214,28 @@ pub(super) fn calendar_attendee(attendee: &AttendeeRow) -> CalendarAttendee {
         status: attendee.status.clone(),
         is_self: attendee.is_self,
     }
+}
+
+/// Guests read from an event's text, in the shape of the stored ones.
+pub(super) fn attendee_rows(
+    guests: &[CalendarAttendee],
+    known: &[AttendeeRow],
+) -> Vec<AttendeeRow> {
+    guests
+        .iter()
+        .map(|guest| AttendeeRow {
+            id: 0,
+            event_id: 0,
+            email: guest.email.clone(),
+            display_name: guest.display_name.clone(),
+            role: guest.role.clone(),
+            status: guest.status.clone(),
+            is_self: guest.is_self
+                || known
+                    .iter()
+                    .any(|row| row.is_self && row.email.eq_ignore_ascii_case(&guest.email)),
+        })
+        .collect()
 }
 
 fn rfc3339(epoch: i64) -> Option<String> {
@@ -273,6 +296,7 @@ impl CalendarModel {
                     && snail_core::providers::google_calendar::is_birthday_calendar(
                         &calendar.info.remote_id,
                     );
+                let guest_mail = self.guest_mail(&calendar);
                 items.push(CalendarListItem {
                     id: calendar.id,
                     name: if birthdays {
@@ -288,6 +312,7 @@ impl CalendarModel {
                     visible: calendar.visible,
                     event_count: calendar.event_count,
                     supports_scheduling: calendar.info.supports_scheduling,
+                    guest_mail,
                     google_colors: calendar.provider == "google" && !birthdays,
                     swatch: calendar.swatch.unwrap_or(if birthdays {
                         3
@@ -418,16 +443,30 @@ impl CalendarModel {
 
     /// Put new events into a calendar: straight in for a local one, queued for the provider
     /// otherwise. The events must already have identities of their own in that calendar, and a
-    /// series' master must come before its occurrences. Returns the stored ids in order.
+    /// series' master must come before its occurrences. Of an earlier text only the organizer
+    /// is kept. Returns the stored ids in order.
     pub(super) fn add_events(
         &self,
         calendar: &CalendarRow,
         events: Vec<CalendarEvent>,
         now: i64,
     ) -> Result<Vec<i64>> {
-        let mut ids = Vec::new();
+        let mut ready: Vec<CalendarEvent> = Vec::new();
         for mut event in events {
-            event.raw_ical = Some(serialize_event(&event)?);
+            event.raw_ical = Some(serialize_event_after(&event, event.raw_ical.as_deref())?);
+            self.name_organizer(calendar, &mut event)?;
+            if calendar.provider == "caldav"
+                && let Some(series) = &event.recurring_event_id
+                && let Some(master) = ready.iter_mut().find(|other| other.remote_id == *series)
+            {
+                // On such a server a series and its changed occurrences are one resource.
+                *master = caldav_series_with(master, event.raw_ical.as_deref().unwrap_or(""))?;
+                continue;
+            }
+            ready.push(event);
+        }
+        let mut ids = Vec::new();
+        for event in ready {
             let id = if calendar.provider == LOCAL_PROVIDER {
                 self.store.put_local_event(calendar.id, &event)?
             } else {
@@ -493,37 +532,61 @@ impl CalendarModel {
             .event_exceptions(row.calendar_id, &row.event.remote_id)?;
         // Master first, so the occurrences have a series to point at.
         let mut series = Vec::with_capacity(exceptions.len() + 1);
-        let mut reminders = Vec::with_capacity(exceptions.len() + 1);
-        let mut attendees = Vec::with_capacity(exceptions.len() + 1);
         for stored in std::iter::once(&row).chain(exceptions.iter()) {
-            let kinds: Vec<ReminderKind> = self
-                .store
-                .reminders_for_event(stored.id)?
-                .into_iter()
-                .map(|reminder| reminder.kind)
-                .collect();
-            let people = if copy {
-                Vec::new()
-            } else {
-                self.store.attendees_for_event(stored.id)?
-            };
-            let mut event = stored.event.clone();
-            event.reminders = kinds.iter().map(calendar_reminder).collect();
-            event.attendees = people.iter().map(calendar_attendee).collect();
-            series.push(event);
-            reminders.push(kinds);
-            attendees.push(people);
+            series.push(self.whole_event(stored)?);
+        }
+        if source.provider == "caldav"
+            && let Some(text) = row.event.raw_ical.as_deref()
+            && text.contains("RECURRENCE-ID")
+        {
+            for mut changed in parse_calendar_file(text)?.events {
+                if changed.recurring_event_id.is_some() {
+                    changed.recurring_event_id = Some(row.event.remote_id.clone());
+                    series.push(changed);
+                }
+            }
+        }
+        for event in &mut series {
+            if copy {
+                event.attendees.clear();
+            } else if source.provider == "google" && target.provider != "google" {
+                // Google has the organizer among the guests; the others name them on their own.
+                let host = event.attendees.iter().find(|guest| guest.role == "chair");
+                match host.map(|guest| guest.email.clone()) {
+                    Some(host) => event.raw_ical = Some(format!("ORGANIZER:mailto:{host}\r\n")),
+                    // Unknown until the next sync. Guests nobody invited must not get mail.
+                    None => event.attendees.clear(),
+                }
+            }
         }
         fresh_identities(&mut series, copy, now);
         let ids = self.add_events(&target, series, now)?;
-        for ((id, reminders), attendees) in ids.iter().zip(&reminders).zip(&attendees) {
-            self.store.replace_event_reminders(*id, reminders)?;
-            self.store.replace_event_attendees(*id, attendees)?;
-        }
         if !copy {
             self.remove_series(&source, &row, now)?;
         }
-        ids.first().copied().context("nothing was moved")
+        let id = ids.first().copied().context("nothing was moved")?;
+        if !copy
+            && source.info.supports_scheduling
+            && !target.info.supports_scheduling
+            && let Some(moved) = self.store.event_by_id(id)?
+        {
+            // The server they were invited by calls the event off, so they are invited anew.
+            let moved = self.whole_event(&moved)?;
+            self.tell_guests(
+                GuestChange {
+                    calendar: &target,
+                    before: None,
+                    after: &moved,
+                    scope: EventEditScope::All,
+                    mutation: &mut ScopedEventMutation {
+                        master: Some(moved.clone()),
+                        ..Default::default()
+                    },
+                },
+                now,
+            );
+        }
+        Ok(id)
     }
 
     /// Take a whole series out of a calendar: gone at once from a local one, queued for the
@@ -586,8 +649,9 @@ impl CalendarModel {
         if !recurring || scope == EventEditScope::All {
             return self.store.delete_local_event(master.id);
         }
-        if let Some(mut event) = scoped_event_delete(&master.event, occurrence, scope).master {
-            event.raw_ical = Some(serialize_event(&event)?);
+        let series = self.whole_event(&master)?;
+        if let Some(mut event) = scoped_event_delete(&series, occurrence, scope).master {
+            event.raw_ical = Some(serialize_event_after(&event, series.raw_ical.as_deref())?);
             self.store.put_local_event(master.calendar_id, &event)?;
         }
         for exception in self
@@ -683,14 +747,7 @@ impl CalendarModel {
                 event.attendees.clear();
             }
         }
-        let reminders: Vec<Vec<ReminderKind>> = events
-            .iter()
-            .map(|event| event.reminders.iter().map(reminder_kind).collect())
-            .collect();
-        let ids = self.add_events(&calendar, events, now)?;
-        for (id, reminders) in ids.iter().zip(&reminders) {
-            self.store.replace_event_reminders(*id, reminders)?;
-        }
+        self.add_events(&calendar, events, now)?;
         Ok(ImportReport {
             calendar_id,
             added,
@@ -1326,7 +1383,7 @@ mod tests {
             end_utc: Some(MONDAY_9AM + 3600),
             ..Default::default()
         };
-        event.raw_ical = Some(serialize_event(&event).unwrap());
+        event.raw_ical = Some(serialize_event_after(&event, None).unwrap());
         model
             .store
             .apply_subscription_events(holidays, &[event], None, None, None, None, 0)

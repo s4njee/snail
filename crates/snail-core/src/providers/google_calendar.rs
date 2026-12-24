@@ -664,27 +664,28 @@ pub fn parse_google_event(value: &Value) -> CalendarEvent {
                 Some(CalendarAttendee {
                     email: text(attendee, "email")?,
                     display_name: text(attendee, "displayName"),
-                    role: if attendee
-                        .get("optional")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                    {
+                    role: if flag(attendee, "organizer") {
+                        "chair".into()
+                    } else if flag(attendee, "optional") {
                         "optional".into()
                     } else {
                         "required".into()
                     },
-                    status: text(attendee, "responseStatus")
-                        .unwrap_or_else(|| "needsAction".into()),
-                    is_self: attendee
-                        .get("self")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
+                    status: match text(attendee, "responseStatus") {
+                        Some(status) if status != "needsAction" => status,
+                        _ => "needs-action".into(),
+                    },
+                    is_self: flag(attendee, "self"),
                 })
             })
             .collect(),
         reminders: google_reminders(value),
         ..Default::default()
     }
+}
+
+fn flag(value: &Value, name: &str) -> bool {
+    value.get(name).and_then(Value::as_bool).unwrap_or(false)
 }
 
 fn google_reminders(value: &Value) -> Vec<CalendarReminder> {
@@ -818,7 +819,8 @@ fn event_patch(event: &CalendarEvent) -> Value {
     if !recurrence.is_empty() {
         object.insert("recurrence".into(), json!(recurrence));
     }
-    if !event.attendees.is_empty() {
+    // A PATCH without the field would keep guests that were all removed.
+    if event.raw_ical.is_some() || !event.attendees.is_empty() {
         object.insert(
             "attendees".into(),
             json!(

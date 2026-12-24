@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 mod motion;
-pub use motion::scoped_event_motion;
+pub use motion::{edited_part, scoped_event_motion, scoped_event_revision};
 
 /// One subscribed calendar. Removing a subscription does not imply deleting its events (E11.1).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

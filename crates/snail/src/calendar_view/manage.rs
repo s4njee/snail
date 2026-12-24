@@ -493,6 +493,14 @@ impl CalendarWorkspace {
         );
     }
 
+    /// Preview the calendar part of a message.
+    pub fn open_import_bytes(&mut self, name: String, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        self.preview_import(
+            move |model| model.read_import_bytes(Path::new(&name), &bytes),
+            cx,
+        );
+    }
+
     fn preview_import(
         &mut self,
         read: impl FnOnce(crate::calendar_model::CalendarModel) -> anyhow::Result<ImportPreview>
@@ -638,6 +646,7 @@ impl CalendarWorkspace {
             move |model| model.move_event(event_id, calendar_id, copy, Utc::now().timestamp()),
             move |this, _, cx| {
                 this.notice = Some(tr(if copy { "Copied." } else { "Moved." }).into());
+                cx.emit(super::CalendarRequest::Sync);
                 cx.notify();
             },
             cx,

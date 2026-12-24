@@ -3276,7 +3276,7 @@ impl Store {
                     ],
                 )?;
             }
-            Ok(())
+            calendars::find_own_answer(tx, event_id)
         })
     }
 
@@ -3594,6 +3594,7 @@ fn replace_event_children_tx(
             ],
         )?;
     }
+    calendars::find_own_answer(tx, event_id)?;
     use crate::calendar::CalendarReminder;
     let alarms = event.reminders.iter().map(|alarm| match alarm {
         CalendarReminder::MinutesBefore(minutes) => (Some(*minutes), None, None),

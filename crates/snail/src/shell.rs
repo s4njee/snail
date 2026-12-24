@@ -12,6 +12,7 @@ use snail_ui::{tr, trn, words};
 mod attachment_preview;
 mod everyday;
 mod hygiene;
+mod invitation;
 mod newsletter;
 mod search_panel;
 mod sender_card;
@@ -34,7 +35,7 @@ use snail_ui::palette::{NamedTarget, PaletteCandidate, PaletteTarget};
 use snail_ui::selection::Selection;
 use snail_ui::text::{Family, TextRole};
 
-use crate::calendar_model::{CalendarModel, RsvpDelivery};
+use crate::calendar_model::CalendarModel;
 use crate::calendar_view::{CalendarRequest, CalendarWorkspace, ShowMailFor};
 use crate::commands::RunCommand;
 use crate::dev_overlay::DevOverlay;
@@ -72,7 +73,7 @@ struct Reading {
     meta: String,
     crypto: VerificationState,
     smime: snail_services::smime::Status,
-    invite: Option<snail_core::calendar::CalendarEvent>,
+    invite: Option<invitation::OpenInvitation>,
     receipt: Option<String>,
     unread: bool,
     raw: Arc<Vec<u8>>,
@@ -674,6 +675,7 @@ impl Shell {
             &calendar,
             window,
             |this, _calendar, request: &CalendarRequest, window, cx| match request {
+                CalendarRequest::Sync => this.sync.update(cx, |hub, cx| hub.sync_now(cx)),
                 CalendarRequest::QuickAdd(context) => {
                     this.open_quick_add(context.clone(), window, cx)
                 }
@@ -1915,6 +1917,7 @@ impl Shell {
         self.schedule_mark_read(cx);
         self.schedule_pgp_analysis(cx);
         self.schedule_remote_images(cx);
+        self.schedule_invitation(cx);
     }
 
     fn schedule_remote_images(&mut self, cx: &mut Context<Self>) {
@@ -2399,7 +2402,7 @@ impl Shell {
             smime,
             receipt,
         } = source;
-        let invite = snail_core::mime::calendar_invite(&raw);
+        let invite = invitation::OpenInvitation::read(&raw);
         let attachments = parsed.attachments.clone();
         let fallback_plain = parsed.plain.clone();
         let body = match parsed.body {
@@ -5913,69 +5916,6 @@ impl Shell {
         strip.into_any_element()
     }
 
-    fn rsvp_from_mail(&mut self, status: &'static str, cx: &mut Context<Self>) {
-        let Some(invite) = self
-            .reading
-            .as_ref()
-            .and_then(|reading| reading.invite.clone())
-        else {
-            return;
-        };
-        let model = self.calendar_model.clone();
-        let mail = self.mail.clone();
-        let subject = invite
-            .summary
-            .clone()
-            .unwrap_or_else(|| tr("Calendar invitation").into());
-        let task = cx.background_executor().spawn_guarded(async move {
-            let delivery = model.rsvp_invite(&invite, status, chrono::Utc::now().timestamp())?;
-            if let RsvpDelivery::Imip {
-                recipient,
-                calendar_reply,
-            } = delivery
-            {
-                let from = mail
-                    .first_account_address()
-                    .ok_or_else(|| anyhow::anyhow!("no sending account for RSVP"))?;
-                let answer = match status {
-                    "accepted" => "Accepted",
-                    "tentative" => "Tentatively accepted",
-                    "declined" => "Declined",
-                    _ => "Responded",
-                };
-                let draft = snail_core::compose::Draft {
-                    from_addr: Some(from),
-                    to: vec![snail_core::mime::Recipient {
-                        name: None,
-                        address: recipient,
-                    }],
-                    subject: format!("Re: {subject}"),
-                    body_text: format!("{answer}: {subject}"),
-                    attachments: vec![snail_core::compose::Attachment {
-                        filename: "invite.ics".into(),
-                        content_type: "text/calendar; method=REPLY; charset=utf-8".into(),
-                        bytes: calendar_reply.into_bytes(),
-                    }],
-                    ..Default::default()
-                };
-                let raw = snail_core::compose::build_raw(&draft)?;
-                mail.enqueue_send(&raw)
-                    .ok_or_else(|| anyhow::anyhow!("could not queue iMIP response"))?;
-            }
-            anyhow::Ok(())
-        });
-        cx.spawn(async move |this, cx| match task.await {
-            Ok(()) => {
-                this.update(cx, |this, cx| {
-                    this.sync.update(cx, |hub, cx| hub.sync_now(cx));
-                })
-                .ok();
-            }
-            Err(error) => log::warn!("could not respond to calendar invitation: {error:#}"),
-        })
-        .detach();
-    }
-
     fn attachment_chip(
         &self,
         palette: &snail_ui::theme::Theme,
@@ -6329,66 +6269,7 @@ impl Shell {
                 this.child(banner)
             })
             .children(self.receipt_banner(palette, cx))
-            .when_some(reading.invite.clone(), |this, invite| {
-                let starts = invite
-                    .start_utc
-                    .and_then(|value| chrono::DateTime::from_timestamp(value, 0))
-                    .map(|value| words::date(&value, "%a, %b %-d · %H:%M UTC"))
-                    .unwrap_or_else(|| tr("Time not supplied").into());
-                this.child(
-                    div()
-                        .mx_6()
-                        .mt_4()
-                        .p_4()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .rounded(px(palette.radii.card))
-                        .border_1()
-                        .border_color(style::color(palette.colors.border_soft))
-                        .bg(style::color(palette.colors.accent_tint))
-                        .child(
-                            div()
-                                .flex_1()
-                                .flex()
-                                .flex_col()
-                                .child(style::text(
-                                    invite
-                                        .summary
-                                        .unwrap_or_else(|| tr("Calendar invitation").into()),
-                                    TextRole::EventTitle,
-                                    cx,
-                                ))
-                                .child(style::text(starts, TextRole::EventTime, cx)),
-                        )
-                        .children(
-                            [
-                                ("accepted", "Accept"),
-                                ("tentative", "Maybe"),
-                                ("declined", "Decline"),
-                            ]
-                            .into_iter()
-                            .enumerate()
-                            .map(|(index, (status, label))| {
-                                div()
-                                    .id(("mail-rsvp", index))
-                                    .h(px(30.0))
-                                    .px_3()
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(palette.radii.button))
-                                    .border_1()
-                                    .border_color(style::color(palette.colors.border_soft))
-                                    .bg(style::color(palette.colors.card))
-                                    .cursor_pointer()
-                                    .on_press(cx.listener(move |this, _, _, cx| {
-                                        this.rsvp_from_mail(status, cx)
-                                    }))
-                                    .child(style::text(label, TextRole::ButtonLabel, cx))
-                            }),
-                        ),
-                )
-            })
+            .children(self.invitation_card(palette, cx))
             .child(
                 div()
                     .id("reading-body")

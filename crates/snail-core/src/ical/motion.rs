@@ -18,11 +18,14 @@ pub(super) fn recurrence_id(
     )
 }
 
-fn property(component: &ICalendarComponent, name: ICalendarProperty) -> Option<&ICalendarEntry> {
+pub(super) fn property(
+    component: &ICalendarComponent,
+    name: ICalendarProperty,
+) -> Option<&ICalendarEntry> {
     component.entries.iter().find(|entry| entry.name == name)
 }
 
-fn instant(
+pub(super) fn instant(
     entry: &ICalendarEntry,
     resolver: &TzResolver<&str>,
     fallback: Option<&str>,
@@ -35,7 +38,7 @@ fn instant(
     }
 }
 
-fn date_at(
+pub(super) fn date_at(
     template: &ICalendarEntry,
     timestamp: i64,
     resolver: &TzResolver<&str>,
@@ -65,7 +68,7 @@ fn date_at(
     Ok(new)
 }
 
-fn set(component: &mut ICalendarComponent, entry: ICalendarEntry) {
+pub(super) fn set(component: &mut ICalendarComponent, entry: ICalendarEntry) {
     component.entries.retain(|old| old.name != entry.name);
     component.entries.push(entry);
 }
@@ -94,7 +97,11 @@ fn timing(
     Ok(())
 }
 
-fn write_resource(mut raw: ICalendar, removals: &[u32], event: &mut CalendarEvent) -> Result<()> {
+pub(super) fn write_resource(
+    mut raw: ICalendar,
+    removals: &[u32],
+    event: &mut CalendarEvent,
+) -> Result<()> {
     raw.components[0]
         .component_ids
         .retain(|id| !removals.contains(id));

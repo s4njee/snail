@@ -444,6 +444,7 @@ impl CalendarWorkspace {
                         error = words::error_text(&error)
                     ));
                 }
+                cx.emit(super::CalendarRequest::Sync);
                 this.request_load(cx);
             })
             .ok();

@@ -29,6 +29,16 @@ pub struct Draft {
     pub references: Option<String>,
     /// Ask to be told when it is read (S7.8).
     pub request_receipt: bool,
+    /// An invitation or an answer to one, beside the text (backlogv2 S8.4).
+    pub calendar: Option<CalendarPart>,
+}
+
+/// The iMIP part of a message (RFC 6047).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CalendarPart {
+    /// `REQUEST`, `REPLY` or `CANCEL`, as in `ics`.
+    pub method: &'static str,
+    pub ics: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -177,6 +187,18 @@ fn build(draft: &Draft, editable: bool) -> Result<Vec<u8>> {
         MimePart::new("multipart/alternative", vec![plain, rich])
     } else {
         plain
+    };
+    let first = match &draft.calendar {
+        Some(calendar) => {
+            let kind = mail_builder::headers::content_type::ContentType::new("text/calendar")
+                .attribute("charset", "utf-8")
+                .attribute("method", calendar.method);
+            MimePart::new(
+                "multipart/alternative",
+                vec![first, MimePart::new(kind, calendar.ics.clone())],
+            )
+        }
+        None => first,
     };
     if !draft.attachments.is_empty() {
         let mut parts = vec![first];

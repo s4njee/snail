@@ -270,7 +270,7 @@ fn main() {
         reach::install(cx);
         startup::mark("component_theme");
         let mail = mail_model::MailModel::new(store.clone());
-        let calendar = calendar_model::CalendarModel::new(store.clone());
+        let calendar = calendar_model::CalendarModel::new(store.clone()).with_mail(mail.clone());
         let feeds = feeds_model::FeedsModel::new(store.clone(), paths.cache.join("episodes"));
         let settings_model =
             settings_model::SettingsModel::new(store.clone(), paths.clone(), mail.clone());

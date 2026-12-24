@@ -118,6 +118,49 @@ pub fn scoped_event_motion(
     Ok(split)
 }
 
+/// Save an event as the form has it: `replacement` holds the opened occurrence. What the form does
+/// not show stays, and earlier occurrences keep their days.
+pub fn scoped_event_revision(
+    event: &CalendarEvent,
+    occurrence: i64,
+    replacement: &CalendarEvent,
+    scope: EventEditScope,
+) -> Result<ScopedEventMutation> {
+    let start = replacement.start_utc.context("The event has no start.")?;
+    let end = replacement.end_utc.context("The event has no end.")?;
+    let mut mutation = scoped_event_motion(event, occurrence, start, end, scope)?;
+    let exception = mutation.exception.is_some();
+    if let Some(edited) = edited_part(&mut mutation) {
+        edited.summary.clone_from(&replacement.summary);
+        edited.location.clone_from(&replacement.location);
+        edited.description.clone_from(&replacement.description);
+        edited.all_day = replacement.all_day;
+        edited.tz.clone_from(&replacement.tz);
+        edited.attendees.clone_from(&replacement.attendees);
+        edited.reminders.clone_from(&replacement.reminders);
+        edited
+            .provider_color
+            .clone_from(&replacement.provider_color);
+        if !exception && replacement.rrule != event.rrule {
+            edited.rrule.clone_from(&replacement.rrule);
+            // Dates left out of the old rule mean nothing to the new one.
+            edited.rdate = None;
+            edited.exdate = None;
+        }
+        edited.raw_ical = None;
+    }
+    Ok(mutation)
+}
+
+/// The part of a mutation that carries what was typed; a split series also has an earlier half.
+pub fn edited_part(mutation: &mut ScopedEventMutation) -> Option<&mut CalendarEvent> {
+    mutation
+        .successor
+        .as_mut()
+        .or(mutation.exception.as_mut())
+        .or(mutation.master.as_mut())
+}
+
 fn count_rule(rule: &str, count: usize) -> Option<String> {
     (count > 0).then(|| {
         rule.split(';')
