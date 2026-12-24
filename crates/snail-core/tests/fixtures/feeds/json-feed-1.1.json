@@ -1,0 +1,39 @@
+{
+ "version": "https://jsonfeed.org/version/1.1",
+ "title": "JSON One One",
+ "description": "Microposts",
+ "home_page_url": "https://j2.example/",
+ "feed_url": "https://j2.example/feed.json",
+ "icon": "https://j2.example/icon.png",
+ "language": "en",
+ "authors": [
+  {
+   "name": "Kay"
+  }
+ ],
+ "items": [
+  {
+   "id": "2",
+   "url": "https://j2.example/2",
+   "content_text": "Plain text, 1 < 2 & no title",
+   "date_published": "2025-12-02T00:00:00Z",
+   "image": "https://j2.example/2.jpg",
+   "authors": [
+    {
+     "name": "Kay"
+    }
+   ]
+  },
+  {
+   "id": "1",
+   "external_url": "https://elsewhere.example/",
+   "url": "https://j2.example/1",
+   "title": "A link",
+   "summary": "Read this",
+   "date_published": "2025-12-01T00:00:00Z",
+   "tags": [
+    "link"
+   ]
+  }
+ ]
+}

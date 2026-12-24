@@ -1,0 +1,616 @@
+=== atom-03.xml
+
+=== atom-blogger.xml
+title: "Blogspot"
+site: https://b.example/
+- key: "tag:blogger.example,1999:blog-1.post-9"
+  author: "B"
+  link: https://b.example/2025/12/post.html
+  published: 2025-12-01 16:00:00
+  updated: 2025-12-01 17:30:15
+  content: "<div>An untitled post</div>"
+
+=== atom-github-releases.xml
+title: "Release notes from r"
+site: https://github.example/o/r/releases
+- key: "tag:github.example,2008:Repository/1/v2.0.0"
+  title: "v2.0.0"
+  author: "octo"
+  link: https://github.example/o/r/releases/tag/v2.0.0
+  published: 2025-12-01 15:01:00
+  updated: 2025-12-01 15:01:00
+  content: "<h2>Changes</h2><ul><li>Fix <code>a &amp;&amp; b</code></li></ul>"
+  thumbnail: https://avatars.github.example/u/1?s=60&v=4
+- key: "tag:github.example,2008:Repository/1/v1.9.9"
+  title: "v1.9.9"
+  author: "octo"
+  link: https://github.example/o/r/releases/tag/v1.9.9
+  published: 2025-11-01 15:01:00
+  updated: 2025-11-01 15:01:00
+  content: "No content."
+
+=== atom-reddit.xml
+title: "All about snails"
+site: https://www.reddit.example/r/snails/
+icon: https://www.reddit.example/static/icon.png/
+- key: "t3_abc123"
+  title: "Look at him go"
+  author: "/u/shell"
+  link: https://www.reddit.example/r/snails/comments/abc123/go/
+  published: 2025-12-02 11:00:00
+  updated: 2025-12-02 11:00:00
+  content: "<!-- SC_OFF --><div class=\"md\"><p>Look at him go</p> </div><!-- SC_ON --> &#32; submitted by &#32; <a href=\"https://www.reddit.example/user/shell\"> /u/shell </a>"
+  thumbnail: https://b.thumbs.reddit.example/x.jpg
+
+=== atom-xhtml-content.xml
+title: "A blog"
+site: https://xhtml.example/
+- key: "urn:uuid:1225c695-cfb8-4ebb-aaaa-80da344efa6a"
+  title: "XHTML body"
+  link: https://xhtml.example/1
+  published: 2025-12-01 00:00:00
+  updated: 2025-12-01 00:00:00
+  content: "<p>Some <strong>bold</strong> text & an <img src=\"/a.png\" alt=\"a\"></img></p>"
+
+=== atom-xml-base.xml
+title: "Based"
+site: https://based.example/
+- key: "urn:based:1"
+  title: "Nested base"
+  link: https://based.example/blog/2025/12/post.html
+  published: 2025-12-01 00:00:00
+  updated: 2025-12-01 00:00:00
+  summary: "Relative to the entry's base."
+- key: "urn:based:2"
+  title: "Feed base"
+  link: https://based.example/blog/other.html
+  published: 2025-11-30 00:00:00
+  updated: 2025-11-30 00:00:00
+  summary: "Relative to the feed's base."
+
+=== atom-youtube.xml
+title: "A Channel"
+site: https://www.youtube.example/channel/UC1
+- key: "yt:video:abcdefghijk"
+  title: "How snails move"
+  author: "A Channel"
+  link: https://www.youtube.example/watch?v=abcdefghijk
+  published: 2025-12-01 16:00:06
+  updated: 2025-12-02 02:03:04
+  thumbnail: https://i1.ytimg.example/vi/abcdefghijk/hqdefault.jpg
+  enclosure: Enclosure { url: "https://www.youtube.example/v/abcdefghijk?version=3", mime: Some("application/x-shockwave-flash"), length: None, duration_secs: None }
+
+=== dates-missing.xml
+title: "Undated"
+site: https://nd.example/
+description: "x"
+- key: "1"
+  title: "No date"
+  link: https://nd.example/1
+- key: "2"
+  title: "Empty date"
+  link: https://nd.example/2
+
+=== dates-odd.xml
+title: "Odd dates"
+site: https://od.example/
+description: "x"
+- key: "0"
+  title: "Named zone"
+  published: 2025-12-01 15:00:00
+  updated: 2025-12-01 15:00:00
+- key: "1"
+  title: "Two-digit year"
+  published: 2025-12-01 10:00:00
+  updated: 2025-12-01 10:00:00
+- key: "2"
+  title: "Wrong weekday"
+  published: 2025-12-01 10:00:00
+  updated: 2025-12-01 10:00:00
+- key: "3"
+  title: "No weekday or seconds"
+  published: 2025-12-01 10:00:00
+  updated: 2025-12-01 10:00:00
+- key: "4"
+  title: "ISO in RSS"
+  published: 2025-12-01 10:00:00
+  updated: 2025-12-01 10:00:00
+- key: "5"
+  title: "SQL style"
+- key: "6"
+  title: "Long month"
+  published: 2025-12-01 10:00:00
+  updated: 2025-12-01 10:00:00
+- key: "7"
+  title: "Single-digit hour"
+  published: 2025-12-01 09:05:00
+  updated: 2025-12-01 09:05:00
+- key: "8"
+  title: "UTC offset with colon"
+- key: "9"
+  title: "Not a date"
+- key: "10"
+  title: "Zero"
+- key: "11"
+  title: "Epoch"
+- key: "12"
+  title: "Far future"
+
+=== encoding-control-characters.xml
+title: "Controls"
+site: https://ctl.example/
+description: "x"
+- key: "1"
+  title: "A vertical tab"
+  link: https://ctl.example/1
+  summary: "Pasted from \u{1f} Word"
+
+=== encoding-double-escaped.xml
+title: "Q&A"
+site: https://dbl.example/
+description: "Escaped twice"
+- key: "1"
+  title: "Tom & Jerry ’s"
+  link: https://dbl.example/1
+  summary: "&lt;b&gt;not bold&lt;/b&gt;"
+
+=== encoding-html-entities.xml
+title: "Café News"
+site: https://ent.example/
+description: "HTML entities XML does not define"
+- key: "1"
+  title: "Fish & chips — £5"
+  link: https://ent.example/1
+  summary: "Fish &hellip; and chips"
+
+=== encoding-invalid-utf8.xml
+title: "Liar"
+site: https://liar.example/
+description: "Says UTF-8"
+- key: "1"
+  title: "Café is Latin-1"
+  link: https://liar.example/1
+  summary: "Oops"
+
+=== encoding-koi8-r.xml
+title: "Новости"
+site: https://ru.example/
+description: "Лента"
+- key: "1"
+  title: "Улитка"
+  link: https://ru.example/1
+  summary: "Почта"
+
+=== encoding-utf16.xml
+title: "Wide ✉"
+site: https://wide.example/
+description: "UTF-16"
+- key: "1"
+  title: "Sixteen bits"
+  link: https://wide.example/1
+  summary: "Ünïcode"
+
+=== encoding-utf8-bom.xml
+title: "BOM"
+site: https://bom.example/
+description: "A byte order mark"
+- key: "1"
+  title: "Naïve"
+  link: https://bom.example/1
+  summary: "Marked"
+
+=== encoding-windows-1252.xml
+title: "Smart “quotes”"
+site: https://enc.example/
+description: "Windows"
+- key: "1"
+  title: "It’s — fine…"
+  link: https://enc.example/1
+  summary: "€5"
+
+=== guids-duplicate.xml
+title: "Duplicates"
+site: https://dup.example/
+description: "x"
+- key: "same"
+  title: "First copy"
+  link: https://dup.example/1
+- key: "other"
+  title: "Other"
+  link: https://dup.example/3
+
+=== guids-empty.xml
+title: "Empty guids"
+site: https://eg.example/
+description: "x"
+- key: (made up)
+  title: "One"
+  link: https://eg.example/1
+- key: (made up)
+  title: "Two"
+  link: https://eg.example/2
+- key: (made up)
+  title: "Three"
+  link: https://eg.example/3
+
+=== json-feed-1.1.json
+title: "JSON One One"
+site: https://j2.example/
+description: "Microposts"
+icon: https://j2.example/icon.png
+- key: "2"
+  author: "Kay"
+  link: https://j2.example/2
+  published: 2025-12-02 00:00:00
+  content: "Plain text, 1 &lt; 2 &amp; no title"
+  thumbnail: https://j2.example/2.jpg
+- key: "1"
+  title: "A link"
+  author: "Kay"
+  link: https://j2.example/1
+  published: 2025-12-01 00:00:00
+  summary: "Read this"
+
+=== json-feed-1.json
+title: "JSON One"
+site: https://j1.example/
+- key: "https://j1.example/1"
+  title: "First"
+  author: "Jay"
+  link: https://j1.example/1
+  published: 2025-12-01 15:00:00
+  updated: 2025-12-01 16:00:00
+  content: "<p>Hello <b>there</b></p>"
+
+=== json-feed-podcast.json
+title: "JSON Pod"
+site: https://jp.example/
+- key: "ep1"
+  title: "Episode 1"
+  link: https://jp.example/ep1
+  published: 2025-12-01 00:00:00
+  content: "Notes"
+  enclosure: Enclosure { url: "https://jp.example/ep1.m4a", mime: Some("audio/x-m4a"), length: Some(89970236), duration_secs: None }
+
+=== podcast-itunes.xml
+title: "A Podcast"
+site: https://pod.example/
+description: "Talk."
+icon: https://pod.example/cover.jpg
+- key: "pod-1"
+  title: "1: Shells"
+  published: 2025-12-01 06:00:00
+  updated: 2025-12-01 06:00:00
+  summary: "<p>All about <i>shells</i>.</p>"
+  enclosure: Enclosure { url: "https://media.pod.example/1.mp3?source=feed", mime: Some("audio/mpeg"), length: Some(34216300), duration_secs: Some(2112) }
+- key: "pod-0"
+  title: "0: Trailer"
+  published: 2025-11-24 06:00:00
+  updated: 2025-11-24 06:00:00
+  summary: "Soon."
+  enclosure: Enclosure { url: "https://media.pod.example/0.mp3", mime: Some("audio/mpeg"), length: None, duration_secs: Some(95) }
+
+=== podcast-no-type.xml
+title: "Sloppy Pod"
+site: https://sloppy.example/
+description: "Missing types."
+- key: "s1"
+  title: "Untyped"
+  published: 2025-12-01 06:00:00
+  updated: 2025-12-01 06:00:00
+  summary: "No type or length."
+  enclosure: Enclosure { url: "https://sloppy.example/1.mp3", mime: None, length: None, duration_secs: None }
+- key: "s2"
+  title: "Artwork as enclosure"
+  published: 2025-11-30 06:00:00
+  updated: 2025-11-30 06:00:00
+  summary: "Only a picture."
+  thumbnail: https://sloppy.example/2.JPG
+
+=== podcast-video.xml
+title: "A Vidcast"
+site: https://vid.example/
+description: "Moving pictures."
+- key: "v1"
+  title: "Pilot"
+  published: 2025-12-01 06:00:00
+  updated: 2025-12-01 06:00:00
+  summary: "Video."
+  thumbnail: https://vid.example/1.jpg
+  enclosure: Enclosure { url: "https://vid.example/1.mp4", mime: Some("video/mp4"), length: Some(1000), duration_secs: Some(61) }
+
+=== rdf-japanese.rdf
+title: "日本語のブログ"
+site: https://jp.example/
+description: "毎日の記事"
+- key: (made up)
+  title: "新しい記事"
+  link: https://jp.example/1
+  published: 2025-12-02 00:00:00
+  summary: "かたつむり"
+
+=== rdf-journal.rdf
+title: "Journal of Things"
+site: https://journal.example/
+description: "Current issue"
+- key: (made up)
+  title: "[ASAP] On the H2O content of snails"
+  author: "A. Author, B. Author"
+  link: https://journal.example/doi/10.1/xyz
+  published: 2025-12-01 00:00:00
+  summary: "Abstract."
+
+=== rdf-slashdot.rdf
+title: "Dot"
+site: https://dot.example/
+description: "News for nérds"
+hints: ScheduleHints { ttl_minutes: None, skip_hours: [], skip_days: [], update_period_secs: Some(3600) }
+- key: (made up)
+  title: "Café Server Survives Its Own Coffee"
+  author: "editor"
+  link: https://dot.example/story/1?utm_source=rss
+  published: 2025-12-02 11:40:00
+  summary: "An anonymous reader writes..."
+
+=== rss-091.xml
+title: "Old site"
+site: http://old.example/
+description: "RSS 0.91"
+- key: (made up)
+  title: "A plain item"
+  link: http://old.example/1
+  summary: "From the last century."
+
+=== rss-092.xml
+title: "Weblog"
+site: http://weblog.example/
+description: "RSS 0.92 items need no title"
+- key: (made up)
+  summary: "Only a description, no title or link."
+- key: (made up)
+  summary: "A second one, which must not share its key."
+
+=== rss-bbc-news.xml
+title: "Example World News"
+site: https://www.bbc.example/news
+description: "Example World News"
+icon: https://news.bbcimg.example/nol/shared/img/bbc_news_120x60.gif
+hints: ScheduleHints { ttl_minutes: Some(15), skip_hours: [], skip_days: [], update_period_secs: None }
+- key: "https://www.bbc.example/news/articles/c0001#0"
+  title: "Harbour bridge reopens after two years of repairs"
+  link: https://www.bbc.example/news/articles/c0001?at_medium=RSS&at_campaign=rss
+  published: 2025-12-02 11:30:15
+  updated: 2025-12-02 11:30:15
+  summary: "Traffic is expected to be heavy on the first morning."
+  thumbnail: https://ichef.bbci.example/ace/standard/240/a.jpg
+- key: "https://www.bbc.example/news/videos/c0002#1"
+  title: "'It was here all along': lost painting found in library"
+  link: https://www.bbc.example/news/videos/c0002
+  published: 2025-12-02 09:00:00
+  updated: 2025-12-02 09:00:00
+  summary: "Staff moved a bookcase & found it."
+  thumbnail: https://ichef.bbci.example/ace/standard/240/b.jpg
+
+=== rss-comic.xml
+title: "A Comic"
+site: https://comic.example/
+description: "Three panels."
+- key: "https://comic.example/3000/"
+  title: "Snails"
+  link: https://comic.example/3000/
+  published: 2025-12-01 05:00:00
+  updated: 2025-12-01 05:00:00
+  summary: "<img src=\"https://imgs.comic.example/snails.png\" title=\"They &quot;mail&quot; it in.\" alt=\"They mail it in.\" />"
+
+=== rss-discourse.xml
+title: "Forum - Latest topics"
+site: https://forum.example/latest
+description: "Latest topics"
+- key: "forum.example-topic-42"
+  title: "How do I export?"
+  author: "newbie"
+  link: https://forum.example/t/export/42
+  published: 2025-12-01 22:59:00
+  updated: 2025-12-01 22:59:00
+  summary: "<p>I can’t find the button.</p>\n            <p><small>3 posts - 2 participants</small></p>\n            <p><a href=\"https://forum.example/t/export/42\">Read full topic</a></p>"
+
+=== rss-hacker-news.xml
+title: "Link aggregator"
+site: https://news.agg.example/
+description: "Links for the curious."
+- key: (made up)
+  title: "Show: A parser in 200 lines"
+  link: https://code.example/parser
+  published: 2025-12-02 10:10:10
+  updated: 2025-12-02 10:10:10
+  summary: "<a href=\"https://news.agg.example/item?id=1\">Comments</a>"
+- key: (made up)
+  title: "Ask: What do you read?"
+  link: https://news.agg.example/item?id=2
+  published: 2025-12-02 10:00:00
+  updated: 2025-12-02 10:00:00
+  summary: "<a href=\"https://news.agg.example/item?id=2\">Comments</a>"
+
+=== rss-mastodon.xml
+title: "Someone"
+site: https://social.example/@someone
+description: "Public posts from @someone@social.example"
+icon: https://files.social.example/avatar.png
+- key: "https://social.example/@someone/1150001"
+  link: https://social.example/@someone/1150001
+  published: 2025-12-02 07:00:00
+  updated: 2025-12-02 07:00:00
+  summary: "<p>No title here, only a <a href=\"https://social.example/tags/toot\">#toot</a></p>"
+  thumbnail: https://files.social.example/1.png
+
+=== rss-nyt-homepage.xml
+title: "NYT-shaped > Top Stories"
+site: https://www.nytimes.example/
+icon: https://static01.nyt.example/images/misc/NYT_logo_rss_250x40.png
+- key: "https://www.nytimes.example/2025/12/02/us/budget.html"
+  title: "Senate’s Late Vote Leaves Budget Unsettled"
+  author: "Ada Writer and Ben Reporter"
+  link: https://www.nytimes.example/2025/12/02/us/budget.html
+  published: 2025-12-02 11:45:10
+  updated: 2025-12-02 11:45:10
+  summary: "Negotiators left without a deal — and without a plan."
+  thumbnail: https://static01.nyt.example/images/budget-mediumSquareAt3X.jpg
+
+=== rss-pypi.xml
+title: "Package index recent updates"
+site: https://index.example/
+description: "Recent updates"
+- key: (made up)
+  title: "snail 1.0.0"
+  link: https://index.example/project/snail/1.0.0/
+  published: 2025-12-02 01:02:03
+  updated: 2025-12-02 01:02:03
+  summary: "A mail client"
+- key: (made up)
+  title: "slug 0.0.1"
+  link: https://index.example/project/slug/0.0.1/
+  published: 2025-12-02 01:02:00
+  updated: 2025-12-02 01:02:00
+
+=== rss-status-page.xml
+title: "Status page"
+site: https://status.example/
+description: "Incidents"
+- key: "https://status.example/incidents/abc"
+  title: "Elevated error rates"
+  link: https://status.example/incidents/abc
+  published: 2025-12-02 03:00:00
+  updated: 2025-12-02 03:00:00
+  summary: "<p><small>Dec <var data-var='date'> 2</var></small><br><strong>Resolved</strong> - Fixed.</p>"
+
+=== rss-substack.xml
+title: "A Newsletter"
+site: https://letters.example/
+description: "Weekly letters"
+icon: https://cdn.letters.example/logo.png
+- key: "178000012"
+  title: "Issue 12: On patience"
+  author: "Letter Writer"
+  link: https://letters.example/p/issue-12
+  published: 2025-11-30 08:00:41
+  updated: 2025-11-30 08:00:41
+  summary: "Slow is smooth"
+  content: "<p>Dear reader,</p><p>Wait.</p>"
+  thumbnail: https://cdn.letters.example/12.jpg
+
+=== rss-wordpress.xml
+title: "A WordPress Blog"
+site: https://wp.example/
+description: "Just another site"
+hints: ScheduleHints { ttl_minutes: None, skip_hours: [], skip_days: [], update_period_secs: Some(3600) }
+- key: "https://wp.example/?p=1"
+  title: "Hello “world” – again"
+  author: "admin"
+  link: https://wp.example/2025/12/hello/
+  published: 2025-12-01 09:59:59
+  updated: 2025-12-01 09:59:59
+  summary: "<p>The short form [&#8230;]</p>"
+  content: "<p>The long form, with an <img src=\"https://wp.example/wp-content/a.png\" alt=\"\"/>.</p>"
+
+=== structure-empty-channel.xml
+title: "Nothing yet"
+site: https://empty.example/
+description: "No items"
+
+=== structure-items-outside-channel.xml
+title: "Misplaced"
+site: https://mis.example/
+description: "x"
+
+=== structure-leading-space.xml
+title: "Late declaration"
+site: https://late.example/
+description: "PHP printed blank lines first"
+- key: "1"
+  title: "Still readable"
+  link: https://late.example/1
+
+=== structure-skip-hints.xml
+title: "Night owl"
+site: https://owl.example/
+description: "x"
+hints: ScheduleHints { ttl_minutes: Some(240), skip_hours: [0, 1], skip_days: [5, 6], update_period_secs: None }
+- key: "1"
+  title: "Weekday"
+  link: https://owl.example/1
+
+=== structure-truncated.xml
+error: not a feed: unable to parse XML: Parser error: syntax error: tag not closed: `>` not found before end of input
+
+=== titles-html.xml
+title: "HTML in titles"
+site: https://ht.example/
+description: "x"
+- key: "1"
+  title: "Escaped markup"
+- key: "2"
+  title: "CDATA & markup"
+- key: "3"
+  title: "Is 3 < 5 and 7 > 2?"
+- key: "4"
+  title: "alert(1)"
+- key: "5"
+  summary: "An empty title"
+
+=== urls-not-web.xml
+title: "Not web"
+site: https://nw.example/
+description: "x"
+- key: "1"
+  title: "Script"
+  summary: "x"
+- key: "2"
+  title: "File"
+  summary: "x"
+- key: "3"
+  title: "Data"
+  summary: "x"
+
+=== urls-permalink-guid-only.xml
+title: "Guid is the link"
+site: https://perma.example/
+description: "x"
+- key: "https://perma.example/1"
+  title: "No link element"
+  link: https://perma.example/1
+  summary: "x"
+- key: "https://perma.example/2"
+  title: "Default is a permalink"
+  link: https://perma.example/2
+  summary: "x"
+
+=== urls-relative.xml
+title: "Relative"
+site: https://feeds.example/blog/
+description: "x"
+- key: "1"
+  title: "Rooted"
+  link: https://feeds.example/blog/1
+  summary: "<a href=\"/x\">x</a>"
+- key: "2"
+  title: "Bare"
+  link: https://feeds.example/dir/2.html
+  summary: "x"
+- key: "3"
+  title: "Scheme-relative"
+  link: https://cdn.example/3
+  summary: "x"
+- key: "4"
+  title: "Query only"
+  link: https://feeds.example/dir/feed.xml?p=4
+  summary: "x"
+
+=== urls-whitespace.xml
+title: "Whitespace"
+site: https://ws.example/
+description: "x"
+- key: "1"
+  title: "Padded title"
+  link: https://ws.example/1
+  summary: "x"
+

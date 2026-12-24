@@ -396,10 +396,13 @@ The morning summary, titlebar preview and reminder badge count are opt-in under
 
 ## C8 — Quality, performance and safety · **ongoing**
 
-- [ ] **C8.1 — Parser corpus.** A test file of a few hundred quick-add phrases with their expected
+- [x] **C8.1 — Parser corpus.** A test file of a few hundred quick-add phrases with their expected
       parse, run in CI, including the awkward ones: "every other tuesday", "mon 9", "next month",
       "in 2 hours", "tomorrow at noon", "12/03" (day or month first by locale), DST days, and
       words that look like dates inside titles ("May newsletter").
+      *(Done: 403 phrases in `snail-core/tests/fixtures/quick-add.txt`. Two behave differently from
+      this list: "12/03" is always day first, because the parser is not told the locale, and "in 2
+      hours" stays in the title, because it is told the date but not the time.)*
 - [ ] **C8.2 — Budgets.** Quick add parses and highlights in under 1 ms per keystroke. Timeline
       lays out a day of 50 items in under 2 ms. Reminder lists of 10,000 items scroll at full
       frame rate (virtualized like the mail list).

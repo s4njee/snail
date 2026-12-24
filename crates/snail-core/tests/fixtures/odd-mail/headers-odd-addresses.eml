@@ -1,0 +1,12 @@
+From: "Okonkwo, Maya (Ops)" <maya@example.com>
+To: undisclosed-recipients:;
+Cc: Team: a@example.com, "B, C" <bc@example.com>;, <>, not-an-address, "x@y.example" <real@example.net>
+Reply-To: <maya+reply@example.com>
+Date: 2 Dec 25 10:00 GMT
+Subject:
+Message-ID: no-brackets@example.com
+In-Reply-To: Your message of "Mon" <parent@example.com>
+References: <a@example.com><b@example.com>
+	<c@example.com>
+
+Odd addresses.

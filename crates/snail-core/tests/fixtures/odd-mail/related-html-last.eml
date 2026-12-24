@@ -1,0 +1,21 @@
+From: Maya Okonkwo <maya@example.com>
+To: Sam <sam@example.net>
+Date: Tue, 02 Dec 2025 10:00:00 +0000
+Message-ID: <rel-last@example.com>
+Subject: Images first
+MIME-Version: 1.0
+Content-Type: multipart/related; boundary="r"; start="<body@x>"
+
+--r
+Content-Type: image/png
+Content-ID: <first@x>
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9
+awAAAABJRU5ErkJggg==
+--r
+Content-Type: text/html; charset=utf-8
+Content-ID: <body@x>
+
+<p>The root is the second part.</p><img src="cid:first@x">
+--r--

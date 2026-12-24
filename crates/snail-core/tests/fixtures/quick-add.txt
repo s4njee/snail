@@ -1,0 +1,459 @@
+# Quick-add phrases and their expected parse (backlog-calendar C8.1).
+#
+#   <what is typed> => <title left over> | <field=value ...>
+#
+# Fields: date, time, dur (minutes), deadline, repeat (an RRULE), start=completion for "every!",
+# project, label (repeated), p, at (an event's place, spaces as _). A field not listed must be
+# empty. "@today" and "@mode" apply to the lines after them. 2026-12-04 is a Friday.
+@mode reminder
+@today 2026-12-04
+
+# Relative dates
+Pay rent today => Pay rent | date=2026-12-04
+Pay rent tod => Pay rent | date=2026-12-04
+Pay rent tomorrow => Pay rent | date=2026-12-05
+Pay rent tmr => Pay rent | date=2026-12-05
+Pay rent tmrw => Pay rent | date=2026-12-05
+Pay rent Tomorrow => Pay rent | date=2026-12-05
+Pay rent TOMORROW => Pay rent | date=2026-12-05
+Pay rent tomorrow, => Pay rent | date=2026-12-05
+Pay rent tomorrow. => Pay rent | date=2026-12-05
+Pay rent in 1 day => Pay rent | date=2026-12-05
+Pay rent in a day => Pay rent | date=2026-12-05
+Pay rent in 3 days => Pay rent | date=2026-12-07
+Pay rent in three days => Pay rent | date=2026-12-07
+Pay rent in ten days => Pay rent | date=2026-12-14
+Pay rent in 30 days => Pay rent | date=2027-01-03
+Pay rent in a week => Pay rent | date=2026-12-11
+Pay rent in one week => Pay rent | date=2026-12-11
+Pay rent in 2 weeks => Pay rent | date=2026-12-18
+Pay rent in two weeks => Pay rent | date=2026-12-18
+Pay rent in a month => Pay rent | date=2027-01-04
+Pay rent in 2 months => Pay rent | date=2027-02-04
+Pay rent in 3 months => Pay rent | date=2027-03-04
+Pay rent in a year => Pay rent | date=2027-12-04
+Pay rent in 2 years => Pay rent | date=2028-12-04
+Pay rent next week => Pay rent | date=2026-12-07
+Pay rent next month => Pay rent | date=2027-01-01
+Pay rent this weekend => Pay rent | date=2026-12-05
+Pay rent next weekend => Pay rent | date=2026-12-12
+
+# Weekdays: the next one after today, so "fri" typed on a Friday is a week away
+Bins mon => Bins | date=2026-12-07
+Bins monday => Bins | date=2026-12-07
+Bins Monday => Bins | date=2026-12-07
+Bins tue => Bins | date=2026-12-08
+Bins tues => Bins | date=2026-12-08
+Bins tuesday => Bins | date=2026-12-08
+Bins wed => Bins | date=2026-12-09
+Bins weds => Bins | date=2026-12-09
+Bins wednesday => Bins | date=2026-12-09
+Bins thu => Bins | date=2026-12-10
+Bins thur => Bins | date=2026-12-10
+Bins thurs => Bins | date=2026-12-10
+Bins thursday => Bins | date=2026-12-10
+Bins fri => Bins | date=2026-12-11
+Bins friday => Bins | date=2026-12-11
+Bins saturday => Bins | date=2026-12-05
+Bins sunday => Bins | date=2026-12-06
+Bins on mon => Bins | date=2026-12-07
+Bins on sat => Bins | date=2026-12-05
+Bins on sun => Bins | date=2026-12-06
+Bins on friday => Bins | date=2026-12-11
+Bins starting monday => Bins | date=2026-12-07
+Bins this mon => Bins | date=2026-12-07
+Bins this sat => Bins | date=2026-12-05
+Bins this sunday => Bins | date=2026-12-06
+Bins next mon => Bins | date=2026-12-07
+Bins next tuesday => Bins | date=2026-12-08
+Bins next fri => Bins | date=2026-12-11
+Bins next sat => Bins | date=2026-12-12
+Bins next sunday => Bins | date=2026-12-13
+
+# Calendar dates, in either order
+Renew dec 25 => Renew | date=2026-12-25
+Renew Dec 25 => Renew | date=2026-12-25
+Renew dec 25th => Renew | date=2026-12-25
+Renew december 25 => Renew | date=2026-12-25
+Renew december 25th => Renew | date=2026-12-25
+Renew 25 dec => Renew | date=2026-12-25
+Renew 25th dec => Renew | date=2026-12-25
+Renew 25 december => Renew | date=2026-12-25
+Renew 25th of december => Renew | date=2026-12-25
+Renew the 25th of december => Renew | date=2026-12-25
+Renew on dec 25 => Renew | date=2026-12-25
+Renew on the 25th of december => Renew | date=2026-12-25
+Renew dec 4 => Renew | date=2026-12-04
+Renew dec 3 => Renew | date=2027-12-03
+Renew jan 1 => Renew | date=2027-01-01
+Renew 1 january => Renew | date=2027-01-01
+Renew 1st jan => Renew | date=2027-01-01
+Renew feb 14 => Renew | date=2027-02-14
+Renew march 3rd => Renew | date=2027-03-03
+Renew apr 22 => Renew | date=2027-04-22
+Renew may 5 => Renew | date=2027-05-05
+Renew 5 may => Renew | date=2027-05-05
+Renew june 21 => Renew | date=2027-06-21
+Renew jul 4 => Renew | date=2027-07-04
+Renew aug 31 => Renew | date=2027-08-31
+Renew sept 2 => Renew | date=2027-09-02
+Renew sep 2 => Renew | date=2027-09-02
+Renew oct 31 => Renew | date=2027-10-31
+Renew nov 11 => Renew | date=2027-11-11
+Renew feb 29 => Renew | date=2028-02-29
+Renew 29 feb => Renew | date=2028-02-29
+Renew dec 25 2027 => Renew | date=2027-12-25
+Renew 25 dec 2027 => Renew | date=2027-12-25
+Renew december 25, 2027 => Renew | date=2027-12-25
+Renew feb 29 2028 => Renew | date=2028-02-29
+Renew the 1st => Renew | date=2027-01-01
+Renew the 4th => Renew | date=2026-12-04
+Renew the 31st => Renew | date=2026-12-31
+Renew on the 15th => Renew | date=2026-12-15
+Renew on the 2nd => Renew | date=2027-01-02
+
+# Numeric dates: day first, or month first when only that can be a date
+Invoice 25/12 => Invoice | date=2026-12-25
+Invoice 12/25 => Invoice | date=2026-12-25
+Invoice 12/03 => Invoice | date=2027-03-12
+Invoice 03/12 => Invoice | date=2027-12-03
+Invoice 4/12 => Invoice | date=2026-12-04
+Invoice 1/2 => Invoice | date=2027-02-01
+Invoice 31/1 => Invoice | date=2027-01-31
+Invoice 1/31 => Invoice | date=2027-01-31
+Invoice 29/2 => Invoice | date=2028-02-29
+Invoice 25/12/26 => Invoice | date=2026-12-25
+Invoice 25/12/2027 => Invoice | date=2027-12-25
+Invoice 12/25/2027 => Invoice | date=2027-12-25
+Invoice 01/02/2027 => Invoice | date=2027-02-01
+Invoice 2026-12-31 => Invoice | date=2026-12-31
+Invoice 2027-01-05 => Invoice | date=2027-01-05
+Invoice on 25/12 => Invoice | date=2026-12-25
+Invoice on 24/7 => Invoice | date=2027-07-24
+
+# Times. Alone they mean today
+Call mum 9am => Call mum | date=2026-12-04 time=09:00
+Call mum 9AM => Call mum | date=2026-12-04 time=09:00
+Call mum 9 am => Call mum | date=2026-12-04 time=09:00
+Call mum 9pm => Call mum | date=2026-12-04 time=21:00
+Call mum 9 pm => Call mum | date=2026-12-04 time=21:00
+Call mum 9:30am => Call mum | date=2026-12-04 time=09:30
+Call mum 9:30 pm => Call mum | date=2026-12-04 time=21:30
+Call mum 9.30am => Call mum | date=2026-12-04 time=09:30
+Call mum 9.30 pm => Call mum | date=2026-12-04 time=21:30
+Call mum 9a.m. => Call mum | date=2026-12-04 time=09:00
+Call mum 9p.m. => Call mum | date=2026-12-04 time=21:00
+Call mum 12am => Call mum | date=2026-12-04 time=00:00
+Call mum 12pm => Call mum | date=2026-12-04 time=12:00
+Call mum 12:30am => Call mum | date=2026-12-04 time=00:30
+Call mum 12:30pm => Call mum | date=2026-12-04 time=12:30
+Call mum 11:59pm => Call mum | date=2026-12-04 time=23:59
+Call mum 15:00 => Call mum | date=2026-12-04 time=15:00
+Call mum 07:05 => Call mum | date=2026-12-04 time=07:05
+Call mum 0:00 => Call mum | date=2026-12-04 time=00:00
+Call mum 23:59 => Call mum | date=2026-12-04 time=23:59
+Call mum noon => Call mum | date=2026-12-04 time=12:00
+Call mum midday => Call mum | date=2026-12-04 time=12:00
+Call mum midnight => Call mum | date=2026-12-04 time=00:00
+Call mum at noon => Call mum | date=2026-12-04 time=12:00
+Call mum at midnight => Call mum | date=2026-12-04 time=00:00
+Call mum at 9 => Call mum | date=2026-12-04 time=09:00
+Call mum at 1 => Call mum | date=2026-12-04 time=13:00
+Call mum at 3 => Call mum | date=2026-12-04 time=15:00
+Call mum at 6 => Call mum | date=2026-12-04 time=18:00
+Call mum at 7 => Call mum | date=2026-12-04 time=07:00
+Call mum at 12 => Call mum | date=2026-12-04 time=12:00
+Call mum at 18 => Call mum | date=2026-12-04 time=18:00
+Call mum at 0 => Call mum | date=2026-12-04 time=00:00
+Call mum at 9am => Call mum | date=2026-12-04 time=09:00
+Call mum at 3:15 => Call mum | date=2026-12-04 time=03:15
+Call mum at 18:45 => Call mum | date=2026-12-04 time=18:45
+
+# Dates and times together, in either order
+Dentist tomorrow 4pm => Dentist | date=2026-12-05 time=16:00
+Dentist tomorrow at 4 => Dentist | date=2026-12-05 time=16:00
+Dentist tomorrow at noon => Dentist | date=2026-12-05 time=12:00
+Dentist at noon tomorrow => Dentist | date=2026-12-05 time=12:00
+Dentist 4pm tomorrow => Dentist | date=2026-12-05 time=16:00
+Dentist mon 9am => Dentist | date=2026-12-07 time=09:00
+Dentist mon at 9 => Dentist | date=2026-12-07 time=09:00
+Dentist monday 14:30 => Dentist | date=2026-12-07 time=14:30
+Dentist next tue 8:15am => Dentist | date=2026-12-08 time=08:15
+Dentist dec 25 at 7am => Dentist | date=2026-12-25 time=07:00
+Dentist 25/12 18:00 => Dentist | date=2026-12-25 time=18:00
+Dentist 2026-12-31 23:59 => Dentist | date=2026-12-31 time=23:59
+Dentist in 3 days at 5 => Dentist | date=2026-12-07 time=17:00
+Dentist on the 15th at 10:30 => Dentist | date=2026-12-15 time=10:30
+Dentist today midnight => Dentist | date=2026-12-04 time=00:00
+
+# Durations
+Deep work for 30m => Deep work | dur=30
+Deep work for 45min => Deep work | dur=45
+Deep work for 45 mins => Deep work | dur=45
+Deep work for 90 minutes => Deep work | dur=90
+Deep work for 1h => Deep work | dur=60
+Deep work for 2hrs => Deep work | dur=120
+Deep work for 2 hours => Deep work | dur=120
+Deep work for 1h30m => Deep work | dur=90
+Deep work for 1h30 => Deep work | dur=90
+Deep work for 1.5h => Deep work | dur=90
+Deep work for 1.5 hours => Deep work | dur=90
+Deep work for 0.5 hours => Deep work | dur=30
+Deep work for an hour => Deep work | dur=60
+Deep work for a hour => Deep work | dur=60
+Deep work for one hour => Deep work | dur=60
+Deep work for half an hour => Deep work | dur=30
+Deep work tomorrow 9am for 2h => Deep work | date=2026-12-05 time=09:00 dur=120
+Deep work for 2h tomorrow 9am => Deep work | date=2026-12-05 time=09:00 dur=120
+
+# Deadlines
+Tax return {friday} => Tax return | deadline=2026-12-11
+Tax return {dec 31} => Tax return | deadline=2026-12-31
+Tax return {tomorrow} => Tax return | deadline=2026-12-05
+Tax return {sat} => Tax return | deadline=2026-12-05
+Tax return {25/12} => Tax return | deadline=2026-12-25
+Tax return {2027-01-31} => Tax return | deadline=2027-01-31
+Tax return {next month} => Tax return | deadline=2027-01-01
+Tax return mon {fri} => Tax return | date=2026-12-07 deadline=2026-12-11
+Tax return {in 2 weeks} mon => Tax return | date=2026-12-07 deadline=2026-12-18
+
+# Repeats
+Standup daily => Standup | date=2026-12-04 repeat=FREQ=DAILY
+Standup weekly => Standup | date=2026-12-04 repeat=FREQ=WEEKLY
+Standup monthly => Standup | date=2026-12-04 repeat=FREQ=MONTHLY
+Standup yearly => Standup | date=2026-12-04 repeat=FREQ=YEARLY
+Standup annually => Standup | date=2026-12-04 repeat=FREQ=YEARLY
+Standup every day => Standup | date=2026-12-04 repeat=FREQ=DAILY
+Standup Every Day => Standup | date=2026-12-04 repeat=FREQ=DAILY
+Standup every week => Standup | date=2026-12-04 repeat=FREQ=WEEKLY
+Standup every month => Standup | date=2026-12-04 repeat=FREQ=MONTHLY
+Standup every year => Standup | date=2026-12-04 repeat=FREQ=YEARLY
+Standup every 2 days => Standup | date=2026-12-04 repeat=FREQ=DAILY;INTERVAL=2
+Standup every 1 day => Standup | date=2026-12-04 repeat=FREQ=DAILY
+Standup every other day => Standup | date=2026-12-04 repeat=FREQ=DAILY;INTERVAL=2
+Standup every other week => Standup | date=2026-12-04 repeat=FREQ=WEEKLY;INTERVAL=2
+Standup every other month => Standup | date=2026-12-04 repeat=FREQ=MONTHLY;INTERVAL=2
+Standup every 10 weeks => Standup | date=2026-12-04 repeat=FREQ=WEEKLY;INTERVAL=10
+Standup every weekday => Standup | date=2026-12-04 repeat=FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR
+Standup every workday => Standup | date=2026-12-04 repeat=FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR
+Standup every weekend => Standup | date=2026-12-05 repeat=FREQ=WEEKLY;BYDAY=SA,SU
+Standup every tuesday => Standup | date=2026-12-08 repeat=FREQ=WEEKLY;BYDAY=TU
+Standup every tue => Standup | date=2026-12-08 repeat=FREQ=WEEKLY;BYDAY=TU
+Standup every sat => Standup | date=2026-12-05 repeat=FREQ=WEEKLY;BYDAY=SA
+Standup every fri => Standup | date=2026-12-04 repeat=FREQ=WEEKLY;BYDAY=FR
+Standup every mon and thu => Standup | date=2026-12-07 repeat=FREQ=WEEKLY;BYDAY=MO,TH
+Standup every thu, mon => Standup | date=2026-12-07 repeat=FREQ=WEEKLY;BYDAY=MO,TH
+Standup every mon wed fri => Standup | date=2026-12-04 repeat=FREQ=WEEKLY;BYDAY=MO,WE,FR
+Standup every mon, wed & fri => Standup | date=2026-12-04 repeat=FREQ=WEEKLY;BYDAY=MO,WE,FR
+Standup every mon and mon => Standup | date=2026-12-07 repeat=FREQ=WEEKLY;BYDAY=MO
+Standup every 2 weeks on mon => Standup | date=2026-12-07 repeat=FREQ=WEEKLY;INTERVAL=2;BYDAY=MO
+Standup every week on tue and thu => Standup | date=2026-12-08 repeat=FREQ=WEEKLY;BYDAY=TU,TH
+Standup every other tuesday => Standup | date=2026-12-08 repeat=FREQ=WEEKLY;INTERVAL=2;BYDAY=TU
+Standup every other fri => Standup | date=2026-12-04 repeat=FREQ=WEEKLY;INTERVAL=2;BYDAY=FR
+Standup every other mon and thu => Standup | date=2026-12-07 repeat=FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,TH
+Standup every 1st => Standup | date=2027-01-01 repeat=FREQ=MONTHLY;BYMONTHDAY=1
+Standup every the 1st => Standup | date=2027-01-01 repeat=FREQ=MONTHLY;BYMONTHDAY=1
+Standup every 15th => Standup | date=2026-12-15 repeat=FREQ=MONTHLY;BYMONTHDAY=15
+Standup every 31st => Standup | date=2026-12-31 repeat=FREQ=MONTHLY;BYMONTHDAY=31
+Standup every last day => Standup | date=2026-12-31 repeat=FREQ=MONTHLY;BYMONTHDAY=-1
+Standup every last fri => Standup | date=2026-12-25 repeat=FREQ=MONTHLY;BYDAY=-1FR
+Standup every first monday => Standup | date=2026-12-07 repeat=FREQ=MONTHLY;BYDAY=1MO
+Standup every second tuesday => Standup | date=2026-12-08 repeat=FREQ=MONTHLY;BYDAY=2TU
+Standup every third thu => Standup | date=2026-12-17 repeat=FREQ=MONTHLY;BYDAY=3TH
+Standup every fourth sunday => Standup | date=2026-12-27 repeat=FREQ=MONTHLY;BYDAY=4SU
+Standup every month on the 15th => Standup | date=2026-12-15 repeat=FREQ=MONTHLY;BYMONTHDAY=15
+Standup every 3 months on the last day => Standup | date=2026-12-31 repeat=FREQ=MONTHLY;INTERVAL=3;BYMONTHDAY=-1
+Standup every dec 25 => Standup | date=2026-12-25 repeat=FREQ=YEARLY;BYMONTH=12;BYMONTHDAY=25
+Standup every 25 dec => Standup | date=2026-12-25 repeat=FREQ=YEARLY;BYMONTH=12;BYMONTHDAY=25
+Standup every 25th dec => Standup | date=2026-12-25 repeat=FREQ=YEARLY;BYMONTH=12;BYMONTHDAY=25
+Standup every march 3rd => Standup | date=2027-03-03 repeat=FREQ=YEARLY;BYMONTH=3;BYMONTHDAY=3
+Standup every feb 29 => Standup | date=2028-02-29 repeat=FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=29
+Standup every day until dec 31 => Standup | date=2026-12-04 repeat=FREQ=DAILY;UNTIL=20261231
+Standup every mon until sat => Standup | repeat=FREQ=WEEKLY;BYDAY=MO;UNTIL=20261205
+Standup daily 5 times => Standup | date=2026-12-04 repeat=FREQ=DAILY;COUNT=5
+Standup every week 10 times => Standup | date=2026-12-04 repeat=FREQ=WEEKLY;COUNT=10
+Standup every! day => Standup | date=2026-12-04 repeat=FREQ=DAILY start=completion
+Standup every! 3 days => Standup | date=2026-12-04 repeat=FREQ=DAILY;INTERVAL=3 start=completion
+Standup every! other week => Standup | date=2026-12-04 repeat=FREQ=WEEKLY;INTERVAL=2 start=completion
+Standup every day at 9am => Standup | date=2026-12-04 repeat=FREQ=DAILY time=09:00
+Standup every tuesday 18:30 for 1h => Standup | date=2026-12-08 repeat=FREQ=WEEKLY;BYDAY=TU time=18:30 dur=60
+Standup every day starting monday => Standup | date=2026-12-07 repeat=FREQ=DAILY
+
+# Projects, labels and priorities
+Email Sam #Work => Email Sam | project=Work
+#Work email Sam => email Sam | project=Work
+Email Sam #home_reno => Email Sam | project=home_reno
+Buy milk @shop => Buy milk | label=shop
+Buy milk @shop @errand => Buy milk | label=shop label=errand
+Buy milk @shop @SHOP => Buy milk | label=shop
+File taxes p1 => File taxes | p=1
+File taxes P2 => File taxes | p=2
+p3 file taxes => file taxes | p=3
+File taxes p4 => File taxes | p=4
+File taxes p5 => File taxes p5
+File taxes p0 => File taxes p0
+Café #Größe => Café | project=Größe
+Two #One #Two => Two #Two | project=One
+Expense report tomorrow 4pm #Work p2 @admin for 30m => Expense report | date=2026-12-05 time=16:00 dur=30 project=Work label=admin p=2
+p1 #Work @deep every mon 9am for 2h Plan the week {dec 31} => Plan the week | p=1 project=Work label=deep date=2026-12-07 repeat=FREQ=WEEKLY;BYDAY=MO time=09:00 dur=120 deadline=2026-12-31
+
+# Words that only look like dates, times or tags
+May newsletter => May newsletter
+Call May => Call May
+Ask April about lunch => Ask April about lunch
+March for climate => March for climate
+Buy sun cream => Buy sun cream
+Fix the sat nav => Fix the sat nav
+Read every book => Read every book
+Every little helps => Every little helps
+Buy 3 apples => Buy 3 apples
+Watch 24 => Watch 24
+Room 101 => Room 101
+Call 555 1234 => Call 555 1234
+Version 2.0 => Version 2.0
+Beat 9.58 => Beat 9.58
+Version 1.2.3 => Version 1.2.3
+Ship #1 => Ship #1
+Email sam@example.com => Email sam@example.com
+Meet @ the cafe => Meet @ the cafe
+Fix {braces} => Fix {braces}
+Set { => Set {
+Close } => Close }
+Write {next} template => Write {next} template
+24/7 support => 24/7 support
+Score 3/4 => Score | date=2027-04-03
+50/50 split => 50/50 split
+Ratio 16:9 => Ratio 16:9
+Set alarm 25:00 => Set alarm 25:00
+Item 13pm => Item 13pm
+Look for shoes => Look for shoes
+Wait for 5 => Wait for 5
+The 5th element => element | date=2026-12-05
+Next steps => Next steps
+This one => This one
+In progress => In progress
+In 5 minutes of fame => In 5 minutes of fame
+Second draft => Second draft
+Weekend plans => Weekend plans
+The month ahead => The month ahead
+On call => On call
+At last => At last
+Until then => Until then
+1984 => 1984
+Chapter 12 => Chapter 12
+A/B test => A/B test
+Now and then => Now and then
+Half an hour of peace => Half an hour of peace
+Feb 30 => Feb 30
+Party 31/2 => Party 31/2
+Party 32/1 => Party 32/1
+Pick 2026-02-30 => Pick 2026-02-30
+Pick 2026-13-01 => Pick 2026-13-01
+Every 0 days => Every 0 days
+Water plants every now and then => Water plants every now and then
+P11 form => P11 form
+Do it for a while => Do it for a while
+
+# Ambiguous on purpose: a bare number after a day stays text, and hours from now are not read
+Call Ann mon 9 => Call Ann 9 | date=2026-12-07
+Stretch in 2 hours => Stretch in 2 hours
+Stretch in 20 minutes => Stretch in 20 minutes
+Review May 9 newsletter => Review newsletter | date=2027-05-09
+Summer time talk tomorrow => Summer time talk | date=2026-12-05
+Tell May about may 5 => Tell May about | date=2027-05-05
+
+# The first of a kind wins; the rest is text
+Move mon to tue => Move to tue | date=2026-12-07
+Between 9am and 5pm => Between and 5pm | date=2026-12-04 time=09:00
+Plan p1 p2 => Plan p2 | p=1
+Run for 10m for 20m => Run for 20m | dur=10
+
+# Spacing, punctuation and other scripts
+   Pay   rent   tomorrow   => Pay rent | date=2026-12-05
+Pay rent, tomorrow => Pay rent | date=2026-12-05
+Pay rent\ttomorrow => Pay rent | date=2026-12-05
+牛乳を買う tomorrow => 牛乳を買う | date=2026-12-05
+Zahnarzt für Äpfel 9am 🍎 => Zahnarzt für Äpfel 🍎 | date=2026-12-04 time=09:00
+Pay rent\u00a0tomorrow => Pay rent | date=2026-12-05
+tomorrow =>  | date=2026-12-05
+ => 
+
+# Numbers too large to be a date stay text
+Sleep in 4294967295 days => Sleep in 4294967295 days
+Sleep in 999999999 weeks => Sleep in 999999999 weeks
+Sleep in 4294967295 months => Sleep in 4294967295 months
+Sleep in 400000000 years => Sleep in 400000000 years
+Sleep in 99999999999 days => Sleep in 99999999999 days
+Sleep for 99999999h => Sleep for 99999999h
+Sleep for 1e9 hours => Sleep for 1e9 hours
+Meet dec 99 => Meet dec 99
+Meet 99/99/9999 => Meet 99/99/9999
+
+# Around the days the clocks change (UK: 28 March and 31 October 2027; US: 14 March and 7 November 2027)
+@today 2027-03-27
+Wake tomorrow 1:30am => Wake | date=2027-03-28 time=01:30
+Wake on sun at 2 => Wake | date=2027-03-28 time=14:00
+Wake tomorrow for 3h => Wake | date=2027-03-28 dur=180
+Wake in 1 day => Wake | date=2027-03-28
+Wake every day 1:30am => Wake | date=2027-03-27 repeat=FREQ=DAILY time=01:30
+@today 2027-10-30
+Wake tomorrow 1:30am => Wake | date=2027-10-31 time=01:30
+Wake in a week => Wake | date=2027-11-06
+Wake mon => Wake | date=2027-11-01
+@today 2027-03-13
+Wake tomorrow 2:30am => Wake | date=2027-03-14 time=02:30
+Wake next week => Wake | date=2027-03-15
+
+# Ends of months and years
+@today 2026-12-31
+File tomorrow => File | date=2027-01-01
+File next month => File | date=2027-01-01
+File in a month => File | date=2027-01-31
+File in 2 months => File | date=2027-02-28
+File dec 31 => File | date=2026-12-31
+File dec 30 => File | date=2027-12-30
+File the 31st => File | date=2026-12-31
+File the 30th => File | date=2027-01-30
+File next week => File | date=2027-01-04
+File every last day => File | date=2026-12-31 repeat=FREQ=MONTHLY;BYMONTHDAY=-1
+@today 2028-01-31
+File in a month => File | date=2028-02-29
+File next month => File | date=2028-02-01
+File the 30th => File | date=2028-03-30
+File feb 29 => File | date=2028-02-29
+File every 31st => File | date=2028-01-31 repeat=FREQ=MONTHLY;BYMONTHDAY=31
+@today 2028-02-29
+File in a year => File | date=2029-02-28
+File feb 29 => File | date=2028-02-29
+File 29/2 => File | date=2028-02-29
+
+# Other days of the week
+@today 2026-12-06
+Rest sunday => Rest | date=2026-12-13
+Rest mon => Rest | date=2026-12-07
+Rest next mon => Rest | date=2026-12-07
+Rest next week => Rest | date=2026-12-07
+Rest this weekend => Rest | date=2026-12-06
+Rest next weekend => Rest | date=2026-12-12
+@today 2026-12-07
+Rest mon => Rest | date=2026-12-14
+Rest next mon => Rest | date=2026-12-14
+Rest next fri => Rest | date=2026-12-18
+Rest fri => Rest | date=2026-12-11
+Rest this fri => Rest | date=2026-12-11
+Rest next week => Rest | date=2026-12-14
+Rest next weekend => Rest | date=2026-12-19
+
+# Events read "at <place>"
+@mode event
+@today 2026-12-04
+Lunch with Sam wed 12:30 for 1h at Dishoom Shoreditch => Lunch with Sam | date=2026-12-09 time=12:30 dur=60 at=Dishoom_Shoreditch
+Drinks at The Crown fri 6pm => Drinks | date=2026-12-11 time=18:00 at=The_Crown
+Drinks fri 6pm at The Crown => Drinks | date=2026-12-11 time=18:00 at=The_Crown
+Drinks at 6 at The Crown => Drinks | date=2026-12-04 time=18:00 at=The_Crown
+Lunch at noon => Lunch | date=2026-12-04 time=12:00
+Review at => Review at
+Gym every tuesday 7am at Fitness First => Gym | date=2026-12-08 repeat=FREQ=WEEKLY;BYDAY=TU time=07:00 at=Fitness_First
+Party at Café Zoë, sat => Party | at=Café_Zoë,_sat
+Party at Café Zoë on sat => Party | date=2026-12-05 at=Café_Zoë
+Flight dec 20 14:05 at Terminal 5 => Flight | date=2026-12-20 time=14:05 at=Terminal_5

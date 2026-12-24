@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+<title>Not web</title><link>https://nw.example/</link><description>x</description>
+<item><title>Script</title><guid isPermaLink="false">1</guid><link>javascript:alert(1)</link><description>x</description></item>
+<item><title>File</title><guid isPermaLink="false">2</guid><link>file:///etc/passwd</link><description>x</description></item>
+<item><title>Data</title><guid isPermaLink="false">3</guid><link>data:text/html,x</link><description>x</description><enclosure url="file:///etc/passwd" type="audio/mpeg"/></item>
+</channel></rss>

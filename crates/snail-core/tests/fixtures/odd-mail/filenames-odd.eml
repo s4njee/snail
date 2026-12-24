@@ -1,0 +1,41 @@
+From: Maya Okonkwo <maya@example.com>
+To: Sam <sam@example.net>
+Date: Tue, 02 Dec 2025 10:00:00 +0000
+Message-ID: <names@example.com>
+Subject: Awkward file names
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=x
+
+--x
+Content-Type: text/plain
+
+Names.
+--x
+Content-Type: application/octet-stream
+Content-Disposition: attachment;
+ filename*0*=UTF-8''r%C3%A9sum;
+ filename*1*=%C3%A9%20final;
+ filename*2=.pdf
+
+1
+--x
+Content-Type: application/octet-stream; name="=?UTF-8?B?5bGl5q205pu4LmRvYw==?="
+Content-Disposition: attachment
+
+2
+--x
+Content-Type: application/octet-stream
+Content-Disposition: attachment; filename="../../.ssh/authorized_keys"
+
+3
+--x
+Content-Type: application/octet-stream
+Content-Disposition: attachment
+
+4
+--x
+Content-Type: application/octet-stream
+Content-Disposition: attachment; filename="invoice.pdf‮gnp.exe"
+
+5
+--x--

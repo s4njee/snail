@@ -308,7 +308,8 @@ fn props<'a, 'i>(node: Node<'a, 'i>) -> impl Iterator<Item = Node<'a, 'i>> {
         .flat_map(response_props)
 }
 
-fn parse_card(id: String, source: &str) -> Result<Contact> {
+/// One vCard as a contact. `id` is its address on the server. The text is untrusted (S3.3).
+pub fn parse_card(id: String, source: &str) -> Result<Contact> {
     ensure!(
         source.len() <= 4 * 1024 * 1024,
         "That iCloud contact is too large."

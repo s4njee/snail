@@ -111,7 +111,9 @@ pub fn feed_links(html: &str, page_url: &str) -> Vec<FeedLink> {
     let base = Url::parse(page_url).ok();
     let lower = html.to_ascii_lowercase();
     // Only the head matters, and pages can be large.
-    let head_end = lower.find("</head").unwrap_or(lower.len().min(512 * 1024));
+    let head_end = lower
+        .find("</head")
+        .unwrap_or_else(|| lower.floor_char_boundary(512 * 1024));
     let mut links = Vec::new();
     let mut from = 0;
     while let Some(found) = lower[from..head_end].find("<link") {

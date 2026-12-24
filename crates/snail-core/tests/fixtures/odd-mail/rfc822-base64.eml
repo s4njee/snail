@@ -1,0 +1,26 @@
+From: Maya Okonkwo <maya@example.com>
+To: Sam <sam@example.net>
+Date: Tue, 02 Dec 2025 10:00:00 +0000
+Message-ID: <fwd64@example.com>
+Subject: Fwd: encoded
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="out"
+
+--out
+Content-Type: text/plain; charset=utf-8
+
+The attached message is base64, which RFC 2046 forbids and gateways send.
+--out
+Content-Type: message/rfc822; name="original.eml"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="original.eml"
+
+RnJvbTogT3JpZ2luYWwgU2VuZGVyIDxvcmlnQGV4YW1wbGUub3JnPgpUbzogbWF5YUBleGFtcGxl
+LmNvbQpEYXRlOiBNb24sIDAxIERlYyAyMDI1IDA5OjAwOjAwICswMDAwCk1lc3NhZ2UtSUQ6IDxp
+bm5lckBleGFtcGxlLm9yZz4KU3ViamVjdDogVGhlIG9yaWdpbmFsCk1JTUUtVmVyc2lvbjogMS4w
+CkNvbnRlbnQtVHlwZTogbXVsdGlwYXJ0L21peGVkOyBib3VuZGFyeT0iaW4iCgotLWluCkNvbnRl
+bnQtVHlwZTogdGV4dC9odG1sOyBjaGFyc2V0PXV0Zi04Cgo8cD5Jbm5lciBib2R5LCB3aGljaCBt
+dXN0IG5vdCBiZWNvbWUgdGhlIG91dGVyIG9uZS48L3A+Ci0taW4KQ29udGVudC1UeXBlOiB0ZXh0
+L2NzdjsgbmFtZT0iaW5uZXIuY3N2IgpDb250ZW50LURpc3Bvc2l0aW9uOiBhdHRhY2htZW50OyBm
+aWxlbmFtZT0iaW5uZXIuY3N2IgoKYSxiCi0taW4tLQo=
+--out--

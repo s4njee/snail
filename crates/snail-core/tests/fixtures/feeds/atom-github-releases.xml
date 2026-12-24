@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:media="http://search.yahoo.com/mrss/" xml:lang="en-US">
+<id>tag:github.example,2008:https://github.example/o/r/releases</id><link type="text/html" rel="alternate" href="https://github.example/o/r/releases"/><link type="application/atom+xml" rel="self" href="https://github.example/o/r/releases.atom"/><title>Release notes from r</title><updated>2025-12-01T15:00:00Z</updated>
+<entry><id>tag:github.example,2008:Repository/1/v2.0.0</id><updated>2025-12-01T15:01:00Z</updated><link rel="alternate" type="text/html" href="https://github.example/o/r/releases/tag/v2.0.0"/><title>v2.0.0</title><content type="html">&lt;h2&gt;Changes&lt;/h2&gt;&lt;ul&gt;&lt;li&gt;Fix &lt;code&gt;a &amp;amp;&amp;amp; b&lt;/code&gt;&lt;/li&gt;&lt;/ul&gt;</content><author><name>octo</name></author><media:thumbnail height="30" width="30" url="https://avatars.github.example/u/1?s=60&amp;v=4"/></entry>
+<entry><id>tag:github.example,2008:Repository/1/v1.9.9</id><updated>2025-11-01T15:01:00Z</updated><link rel="alternate" type="text/html" href="https://github.example/o/r/releases/tag/v1.9.9"/><title>v1.9.9</title><content>No content.</content><author><name>octo</name></author></entry>
+</feed>

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+<title>Sloppy Pod</title><link>https://sloppy.example/</link><description>Missing types.</description>
+<item><title>Untyped</title><guid>s1</guid><pubDate>Mon, 01 Dec 2025 06:00:00 GMT</pubDate><enclosure url="https://sloppy.example/1.mp3"/><description>No type or length.</description></item>
+<item><title>Artwork as enclosure</title><guid>s2</guid><pubDate>Sun, 30 Nov 2025 06:00:00 GMT</pubDate><enclosure url="https://sloppy.example/2.JPG"/><description>Only a picture.</description></item>
+</channel></rss>

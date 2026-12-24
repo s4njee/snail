@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="windows-1252"?>
+<rss version="2.0"><channel>
+<title>Smart “quotes”</title><link>https://enc.example/</link><description>Windows</description>
+<item><title>It’s — fine…</title><guid>1</guid><link>https://enc.example/1</link><description>€5</description></item>
+</channel></rss>

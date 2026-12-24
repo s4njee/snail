@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+<title>Package index recent updates</title><link>https://index.example/</link><description>Recent updates</description><language>en</language>
+<item><title>snail 1.0.0</title><link>https://index.example/project/snail/1.0.0/</link><description>A mail client</description><author>dev@index.example</author><pubDate>Tue, 02 Dec 2025 01:02:03 GMT</pubDate></item>
+<item><title>slug 0.0.1</title><link>https://index.example/project/slug/0.0.1/</link><description></description><pubDate>Tue, 02 Dec 2025 01:02:00 GMT</pubDate></item>
+</channel></rss>
