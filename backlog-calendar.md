@@ -403,6 +403,10 @@ The morning summary, titlebar preview and reminder badge count are opt-in under
 - [ ] **C8.2 — Budgets.** Quick add parses and highlights in under 1 ms per keystroke. Timeline
       lays out a day of 50 items in under 2 ms. Reminder lists of 10,000 items scroll at full
       frame rate (virtualized like the mail list).
+      *(Partly: `c8_bench.rs` and `c8_timeline_bench.rs` measure it, with results in `BENCH.md`.
+      The Timeline is within budget, and so is quick add except while it reads some repeating
+      dates, "every 1st" at 60 ms. The reminder list is not virtualized yet: 10,000 rows take
+      2 s for each scroll step.)*
 - [ ] **C8.3 — Time-zone and DST tests** for floating and zoned reminders, recurring reminders
       across DST in both directions, "every! N days" across a DST change, and alerts while the
       laptop was asleep (E13.7's rules).

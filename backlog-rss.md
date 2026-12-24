@@ -382,13 +382,19 @@ The integration only Snail can offer: mail and feeds in one store.
 
 So read state matches the phone. Local feeds keep working; one service account at a time.
 
-- [ ] **R10.1 — Google Reader API.** One client covers FreshRSS, Inoreader, The Old Reader and
-      BazQux: subscriptions, folders as labels, items, read and starred state.
-- [ ] **R10.2 — Miniflux API and Feedbin API.** Both are small, documented REST APIs.
-- [ ] **R10.3 — Model.** The service becomes the source of subscriptions and state; Snail fetches
-      items from the service instead of from each site. Local changes queue in `pending_op` and
-      push when online, with the same undo and dead-letter rules as mail triage.
-- [ ] **R10.4 — Move between local and sync.** Push local subscriptions to a new service account;
+- [x] **R10.1 — Google Reader API.** One client covers FreshRSS, The Old Reader, BazQux and other
+      servers with this API: subscriptions, folders as labels, items, read and starred state.
+      *(Done 2026-12-23, tried against the Google Reader API of real Miniflux 2.3.6 and 2.0.51
+      servers. Not tried against FreshRSS, The Old Reader or BazQux themselves.)*
+- [ ] **R10.1a — Inoreader.** Its API needs an app registered with Inoreader (client id and secret,
+      OAuth), so it waits for that registration. The rest of the client is R10.1's.
+- [x] **R10.2 — Miniflux API and Feedbin API.** Both are small, documented REST APIs. *(Done;
+      Miniflux tried against real 2.3.6 and 2.0.51 servers, Feedbin only against a stand-in.)*
+- [x] **R10.3 — Model.** The service becomes the source of subscriptions and state; Snail fetches
+      items from the service instead of from each site. *(Done. Changes queue in
+      `feed_service_op`, not `pending_op`, which belongs to mail accounts. Feeds the service does
+      not have stay local and are still fetched from their sites.)*
+- [x] **R10.4 — Move between local and sync.** Push local subscriptions to a new service account;
       on leaving a service, keep its subscriptions as local feeds.
 - **Not planned: Feedly and NewsBlur.** Feedly's API needs a per-developer agreement for
   third-party clients; NewsBlur is a smaller audience. Revisit if asked.
@@ -405,6 +411,10 @@ So read state matches the phone. Local feeds keep working; one service account a
       mail list's frame budget, switching feeds shows the list within 50 ms, and a full refresh
       of 1,000 feeds finishes within 5 minutes on a normal connection without UI stalls.
       Benchmarks run like `tests/e21_bench.rs`, against a generated store.
+      *(Partly: `r11_bench.rs` and `r11_refresh.rs` measure it, with results in `BENCH.md`. The
+      refresh takes 89 s and most lists are well within 50 ms. Still over: one feed's unread
+      articles, a folder of 50 feeds, the source list's unread counts, and scrolling, because the
+      sidebar draws every feed on every frame.)*
 - [ ] **R11.4 — Hostile input.** Fuzz the parser (alongside the existing MIME, HTML and PGP fuzz
       targets). Prove that entity expansion ("billion laughs") and external entities are not
       processed, and that a 10 MB cap holds while streaming, not after.
@@ -426,7 +436,7 @@ Feeds* and *Unsubscribe* clicked through, and a newsletter whose site has a feed
 | **M1 — A local reader** | Opens with BBC and NYT already subscribed; subscribe by URL, directory or OPML, refresh politely, read in three panes, folders, Today / All Unread / Starred. Behind `experimental.feeds`. | R1–R4 |
 | **M2 — Full-featured** | Full article, search, mute words, keyboard, notifications, podcast episodes. The flag comes off. | R5–R8.1 |
 | **M3 — Snail's own** | Newsletters in Feeds; built-in player if wanted. | R8.2–R9 |
-| **M4 — Sync** | FreshRSS, Inoreader, Miniflux, Feedbin. | R10 |
+| **M4 — Sync** | FreshRSS, Miniflux, Feedbin and others. Inoreader waits for an app registration. | R10 |
 
 **M1 status (2026-12-04):** usable behind the flag. 18 of 26 stories are done. What is left:
 Fixture copies of the defaults (R2.9), the offline pause and battery slow-down (R3.3), favicons (R4.1),

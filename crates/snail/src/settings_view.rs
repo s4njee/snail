@@ -2,6 +2,7 @@
 
 mod addresses_pane;
 mod calendar_pane;
+mod feed_service_pane;
 pub mod filters_pane;
 mod reminders_exchange;
 mod storage;
@@ -136,6 +137,7 @@ pub struct SettingsWorkspace {
     fallback_passphrase: Entity<InputState>,
     fallback_unlocked: bool,
     feeds_model: FeedsModel,
+    feed_service: Entity<feed_service_pane::FeedServicePane>,
     /// Muted phrases for every feed (R6.2), with the titles of the feeds that have their own.
     mutes: Vec<FeedMute>,
     feed_titles: Vec<(i64, String)>,
@@ -279,6 +281,14 @@ impl SettingsWorkspace {
             ),
         ];
         let mut subscriptions = subscriptions;
+        let feed_service =
+            cx.new(|cx| feed_service_pane::FeedServicePane::new(feeds_model.clone(), window, cx));
+        subscriptions.push(cx.subscribe(
+            &feed_service,
+            |_, _, _: &feed_service_pane::FeedServiceChanged, cx| {
+                cx.emit(SettingsEvent::FeedsChanged);
+            },
+        ));
         if let Some(updates) = crate::updates::UpdateHub::global(cx) {
             subscriptions.push(cx.observe(&updates, |_, _, cx| cx.notify()));
         }
@@ -305,6 +315,7 @@ impl SettingsWorkspace {
             fallback_passphrase,
             fallback_unlocked,
             feeds_model,
+            feed_service,
             mutes: Vec::new(),
             feed_titles: Vec::new(),
             mute_input,
@@ -2492,8 +2503,9 @@ impl SettingsWorkspace {
         self.load_objects(cx);
     }
 
-    /// Load what the Feeds pane lists: muted phrases and the feeds they belong to.
+    /// Load what the Feeds pane lists: the feed service, muted phrases and the feeds they belong to.
     fn load_feed_mutes(&mut self, cx: &mut Context<Self>) {
+        self.feed_service.update(cx, |pane, cx| pane.reload(cx));
         let model = self.feeds_model.clone();
         let task = cx.background_executor().spawn(async move {
             let titles = model
@@ -2772,6 +2784,7 @@ impl SettingsWorkspace {
                     this.set_feeds(|feeds| feeds.load_images = !feeds.load_images, cx)
                 })),
             )
+            .child(self.feed_service.clone())
             .child(mutes)
             .into_any_element()
     }

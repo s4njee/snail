@@ -58,7 +58,7 @@ update client, RSVP from mail, CalDAV tasks.
 | Linux needs a Vulkan driver, with no fallback | `BUILDING.md`; no software path in the code | S1 |
 | No screen-reader support, no localisation, no text-size setting | no accessibility or i18n code in `crates/`; D10 is entirely open | S4 |
 | No panic capture, no store backup before migration | no `panic::set_hook`, no backup code; D11 is entirely open | S3 |
-| HTML mail is laid out by a deliberate CSS subset, with no escape hatch | `docs/html-css-subset.md`: no `float`, `position`, flexbox or media queries; mail has no "open in browser" | S5 |
+| HTML mail is laid out by a deliberate CSS subset | `docs/html-css-subset.md`: no `position`, flexbox or grid | S5 |
 | Nothing imports from Thunderbird | declined in `plan.md`; mbox *export* exists (`archive/export.rs`), import does not | S6 |
 | No tags on IMAP accounts | no IMAP keyword handling in the code | S7 |
 | Contacts are read-only and limited to Google and iCloud | `snail-services/src/contacts.rs:140` | S8 |
@@ -215,7 +215,10 @@ this is the section most dependent on code Snail does not own.
       to prove the pipeline. German and French are a sensible first pair given where
       Thunderbird's users are (my assumption; check download statistics).
 - [ ] **S4.7 — Right-to-left mail (P1).** Bidi text and `dir="rtl"` in the reader and Compose.
-      Interface mirroring can wait for an RTL translation.
+      Interface mirroring can wait for an RTL translation. *(Done in the reader, for HTML and
+      plain-text mail. In Compose the subject aligns right and sent HTML carries `dir="auto"`; the
+      message body still aligns left and its caret is misplaced in right-to-left text, because the
+      pinned GPUI's multi-line editor supports neither.)*
 
 ## S5 — Every message is readable · **P0 / P1**
 
@@ -229,10 +232,13 @@ and a way out.
 - [ ] **S5.2 — Measure fidelity (P0).** Run the renderer over a corpus of real mail (whatever the
       owner's store has downloaded of an account `BENCH.md` puts at about 670,000 messages) and
       report how many messages use each unsupported feature and how many of those degrade
-      visibly. Publish the number and pick a target.
-- [ ] **S5.3 — Close the largest gaps the corpus shows (P1).** Likely candidates: `float` for
+      visibly. Publish the number and pick a target. *(The tool is built: `snail render-report`,
+      see `docs/html-css-subset.md`. It still has to be run on the owner's store.)*
+- [x] **S5.3 — Close the largest gaps the corpus shows (P1).** Likely candidates: `float` for
       image-beside-text layouts, `max-width` media queries so responsive newsletters take their
       narrow layout, and `@media (prefers-color-scheme)` or a dark-mode adaptation for HTML mail.
+      *(All three candidates are done, confirmed by the owner 2026-12-24. The width queries already worked. Mail without dark colours
+      of its own stays on white. S5.2's numbers may add more.)*
 - [ ] **S5.4 — Attachments (P1).** Save all, open with the default app, and inline preview for
       images and PDFs. *(Save all and opening are done; inline preview is not.)*
 - [ ] **S5.5 — Odd mail (P1).** A fixture set for `multipart/related` nesting, TNEF
@@ -312,10 +318,19 @@ budgets in `plan.md` §4 have not been measured end to end.
 
 - [ ] **S9.1 — Budgets (E17.1–E17.4).** Startup, list scroll, message open and search against
       the 200,000-message fixture on all three platforms, recorded in `BENCH.md`.
-- [ ] **S9.2 — Half a million messages (E20.11).** The synthetic benchmark, plus memory.
-- [ ] **S9.3 — First sync of a large IMAP account.** A 100,000-message folder on Dovecot: time
+      *(Partly: `scripts/bench-app.py` and `open_bench.rs` measure all four, and a Linux cloud
+      container is within the Linux budgets. macOS, Windows and Linux on real hardware are not
+      measured.)*
+- [x] **S9.2 — Half a million messages (E20.11).** The synthetic benchmark, plus memory.
+      *(Measured in a cloud container, with results in `BENCH.md`. The download holds up: 18
+      minutes in 18 MB of memory. The window does not yet: up to 10 s to the first frame, and
+      404 MB with the list open.)*
+- [x] **S9.3 — First sync of a large IMAP account.** A 100,000-message folder on Dovecot: time
       to first usable inbox, time to complete, memory, and the same numbers for Thunderbird on
       the same machine. Publish the comparison if it is favourable.
+      *(Measured with `s9_first_sync.rs` in a cloud container: 0.4 s to a screenful of new mail,
+      16 minutes for all 100,000. Each pass lists the whole folder again, which is the next thing
+      to fix. Thunderbird was timed too; publishing that is for Sanjee to decide.)*
 - [ ] **S9.4 — Idle cost.** CPU and battery with three accounts idle for an hour.
 
 ## S10 — Being a project people can rely on · **P1**
@@ -361,7 +376,8 @@ Work in the other backlogs that is worth doing and should not delay anything abo
 
 - **E21** mail-by-month experiments, **E24–E27** (xz codec, archive benchmark, compression
   activity, Xcalibur theme), and **E23.7** dictionaries.
-- **R10** feed-service sync and the rest of the open R-items. Feeds is already beyond what
+- **R10.1a** Inoreader (the other feed services sync since 2026-12-23) and the rest of the open
+  R-items. Feeds is already beyond what
   Thunderbird's feed reader does.
 - **C8** quick-add corpus and budgets, beyond what S4.4 and S8 name.
 - AI summaries, categories and anything else in `backlog-prod.md`'s declined table.
