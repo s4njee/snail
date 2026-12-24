@@ -86,9 +86,7 @@ pub async fn push_triage(
                 if location.local_folder.is_empty() || location.local_folder == folder {
                     Ok(Moved::Nothing)
                 } else {
-                    move_message(conn, folder, &location.local_folder, uidvalidity, uid)
-                        .await
-                        .map(|moved| moved.unwrap_or(Moved::Unknown))
+                    move_row(conn, &location, uidvalidity, uid).await
                 }
             }
         };
@@ -133,6 +131,31 @@ pub async fn push_triage(
     Ok(report)
 }
 
+/// Move a message to where its row is filed.
+async fn move_row(
+    conn: &mut Connection,
+    location: &snail_core::store::ImapLocation,
+    uidvalidity: u32,
+    uid: u32,
+) -> ImapResult<Moved> {
+    let (source, target) = (&location.server_folder, &location.local_folder);
+    let label = location.local_kind == "label";
+    if conn.caps.gmail && location.server_kind == "sent" && location.local_kind == "archive" {
+        return Err(ImapError::new(
+            ImapErrorKind::Rejected,
+            "Gmail keeps sent mail in Sent Mail.",
+        ));
+    }
+    let wire = if label {
+        crate::mailboxes::imap_wire_name(target)
+    } else {
+        target.clone()
+    };
+    let moved = move_message(conn, source, &wire, uidvalidity, uid).await?;
+    // A label's folder is not synced: the message comes back through All Mail, with its label.
+    Ok(moved.filter(|_| !label).unwrap_or(Moved::Unknown))
+}
+
 enum Moved {
     Nothing,
     To { uid: u32, uidvalidity: u32 },
@@ -170,13 +193,24 @@ async fn store_tag(
             _ => String::new(),
         })
         .collect();
-    if set && !keeps_keyword(permanent.iter().map(String::as_str), keyword) {
+    if set
+        && snail_core::tags::label_name(keyword).is_none()
+        && !keeps_keyword(permanent.iter().map(String::as_str), keyword)
+    {
         return Err(ImapError::new(
             ImapErrorKind::Rejected,
             "This mail server does not keep tags.",
         ));
     }
     let sign = if set { "+" } else { "-" };
+    if let Some(label) = snail_core::tags::label_name(keyword) {
+        conn.command_codes(&format!(
+            "UID STORE {uid} {sign}X-GM-LABELS.SILENT ({})",
+            quote(label)
+        ))
+        .await?;
+        return Ok(Moved::Nothing);
+    }
     conn.command_codes(&format!("UID STORE {uid} {sign}FLAGS.SILENT ({keyword})"))
         .await?;
     Ok(Moved::Nothing)

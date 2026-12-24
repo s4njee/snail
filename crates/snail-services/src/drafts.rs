@@ -338,6 +338,17 @@ async fn remove_imap_draft(
         mailbox.uid_validity == Some(validity),
         "IMAP Drafts changed identity during sync"
     );
+    if conn.caps.gmail {
+        // Gmail archives what is expunged from its folders; only Trash gets rid of a draft.
+        let folders = crate::imap::folder::list_folders(conn).await?;
+        let trash = folders.into_iter().find(|(_, kind)| kind == "trash");
+        let (trash, _) = trash.context("Gmail’s Trash folder is hidden from IMAP.")?;
+        conn.select(folder).await?;
+        let target = crate::imap::session::quote(&trash);
+        conn.command_codes(&format!("UID MOVE {uid} {target}"))
+            .await?;
+        return Ok(());
+    }
     conn.command_codes(&format!("UID STORE {uid} +FLAGS.SILENT (\\Deleted)"))
         .await?;
     if conn.caps.uidplus {

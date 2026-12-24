@@ -156,9 +156,13 @@ benchmarks were left opt-in. See [test commands](BUILDING.md#tests) for prerequi
       screen must say Gmail sign-in is limited.
 - [ ] **S2.2 — Microsoft publisher verification** *(decision 3)*, then ship the client ID in
       release builds so users never see the client-ID field.
-- [ ] **S2.3 — Gmail over IMAP as a fallback.** Offer "Use an app password instead" on the Gmail
+- [x] **S2.3 — Gmail over IMAP as a fallback.** Offer "Use an app password instead" on the Gmail
       sign-in screen, mapping Gmail's IMAP folders to labels without duplicating messages that
       carry several labels. This removes verification as a single point of failure.
+      *(Built with a "Use an app password instead" button on the Google sign-in screens and a
+      Gmail choice in the mail form. All Mail serves as the Archive and holds only mail that is in
+      no other folder; labels are read from the message and shown as tags, so a message is stored
+      once. Tested against a stand-in for Gmail's IMAP server, not against Gmail itself.)*
 - [ ] **S2.4 — Live account matrix (D2, D11.3).** Sign in, sync, send, receive, move, delete and
       reconnect against: Gmail personal and Workspace, iCloud, Outlook.com, Microsoft 365,
       Fastmail, Yahoo, Proton Bridge, and three self-hosted stacks (Dovecot is covered; add

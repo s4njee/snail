@@ -2,6 +2,7 @@
 //! [`crate::icloud_mail`] puts them together into an account that syncs like a Gmail one.
 
 pub mod folder;
+pub mod gmail;
 pub mod idle;
 pub mod ops;
 pub mod session;

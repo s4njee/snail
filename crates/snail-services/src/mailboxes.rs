@@ -86,6 +86,12 @@ pub fn apply(
     Ok(())
 }
 
+/// Whether a mailbox is pulled on its own and so can be switched off. A tag, or a Gmail label
+/// read over IMAP, comes with the messages that carry it.
+pub fn synced(account_kind: &str, mailbox_kind: &str) -> bool {
+    mailbox_kind != "tag" && (mailbox_kind != "label" || account_kind == "gmail")
+}
+
 fn imap_base64() -> GeneralPurpose {
     GeneralPurpose::new(
         &alphabet::Alphabet::new(

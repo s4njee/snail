@@ -150,6 +150,8 @@ pub struct Capabilities {
     pub uidplus: bool,
     pub r#move: bool,
     pub special_use: bool,
+    /// Gmail's extensions: labels on messages and its own search (`X-GM-EXT-1`).
+    pub gmail: bool,
     pub all: HashSet<String>,
 }
 
@@ -166,6 +168,7 @@ impl Capabilities {
             uidplus: all.contains("UIDPLUS"),
             r#move: all.contains("MOVE"),
             special_use: all.contains("SPECIAL-USE"),
+            gmail: all.contains("X-GM-EXT-1"),
             all,
         }
     }
@@ -650,8 +653,14 @@ impl Connection {
                                     message.keywords.push(snail_core::tags::normalize(flag));
                                 }
                             }
-                            message.keywords.sort();
-                            message.keywords.dedup();
+                        }
+                        AttributeValue::GmailLabels(labels) => {
+                            message.keywords.extend(
+                                labels
+                                    .iter()
+                                    .filter_map(|label| super::gmail::label(label))
+                                    .map(|wire| snail_core::tags::label_key(&wire)),
+                            );
                         }
                         AttributeValue::BodySection {
                             data: Some(data), ..
@@ -665,6 +674,8 @@ impl Connection {
                         _ => {}
                     }
                 }
+                message.keywords.sort();
+                message.keywords.dedup();
                 if message.uid != 0 {
                     fetched.push(message);
                 }

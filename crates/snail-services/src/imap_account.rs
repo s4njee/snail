@@ -31,15 +31,18 @@ pub enum Preset {
     Yahoo,
     Bridge,
     Microsoft,
+    /// Gmail with an app password, for people who can't use Snail's Google sign-in.
+    Gmail,
 }
 
 impl Preset {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Other,
         Self::Fastmail,
         Self::Yahoo,
         Self::Bridge,
         Self::Microsoft,
+        Self::Gmail,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -48,6 +51,7 @@ impl Preset {
             Self::Yahoo => "Yahoo",
             Self::Bridge => "Proton Bridge",
             Self::Microsoft => "Microsoft",
+            Self::Gmail => "Gmail",
         }
     }
     pub fn kind(self) -> &'static str {
@@ -70,6 +74,9 @@ impl Preset {
             Self::Microsoft => {
                 "Use your Microsoft 365 work or school account or your personal Outlook.com account. Sign-in opens in your browser."
             }
+            Self::Gmail => {
+                "Turn on 2-Step Verification for your Google Account, create an app password, and enter it here. Calendars and contacts need Google sign-in instead."
+            }
         }
     }
     pub fn suggested(self, address: &str) -> Option<MailServers> {
@@ -83,6 +90,10 @@ impl Preset {
             Self::Yahoo => (
                 ("imap.mail.yahoo.com", 993, Implicit),
                 ("smtp.mail.yahoo.com", 465, Implicit),
+            ),
+            Self::Gmail => (
+                ("imap.gmail.com", 993, Implicit),
+                ("smtp.gmail.com", 465, Implicit),
             ),
             Self::Bridge => (
                 (pinned_tls::HOST, 1143, StartTls),
@@ -112,6 +123,7 @@ impl Preset {
         match domain.as_str() {
             "fastmail.com" | "fastmail.fm" | "fastmail.net" | "fastmail.org" => Self::Fastmail,
             "yahoo.com" | "ymail.com" | "rocketmail.com" => Self::Yahoo,
+            "gmail.com" | "googlemail.com" => Self::Gmail,
             _ if consumer(address) => Self::Microsoft,
             _ => Self::Other,
         }
@@ -362,6 +374,12 @@ pub fn connect(
             "That mail account already exists. Use Reconnect to update its settings."
         );
     }
+    if settings.preset == Preset::Gmail {
+        ensure!(
+            store.account_by_address("gmail", &address)?.is_none(),
+            "This address is already connected through Google sign-in."
+        );
+    }
     let (secret, source) = if settings.preset == Preset::Microsoft {
         // Never send a Microsoft bearer token to a configured/discovered server.
         settings.servers = settings.preset.suggested(&address).unwrap();
@@ -390,7 +408,13 @@ pub fn connect(
             !password.is_empty(),
             "Enter the password from your mail provider."
         );
-        (password.to_string(), None)
+        let password = if settings.preset == Preset::Gmail {
+            // Google shows an app password in groups of four letters.
+            password.split_whitespace().collect()
+        } else {
+            password.to_string()
+        };
+        (password, None)
     };
     let password = if settings.preset == Preset::Microsoft {
         ""
@@ -456,9 +480,7 @@ pub fn connect(
     accounts.set_imap_secret(kind, &address, &secret)?;
     let persist = (|| {
         let id = accounts.add_account(kind, &address, None, now)?;
-        for (name, kind) in mailboxes {
-            store.register_imap_folder(id, &name, &kind)?;
-        }
+        folder::register(store, id, &mailboxes)?;
         store.set_mail_account_settings(id, &serde_json::to_string(&settings)?)?;
         store.record_account_connection(id, None, None, false)?;
         Ok(Connected {

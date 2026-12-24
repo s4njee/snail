@@ -173,6 +173,9 @@ impl SettingsModel {
                 for mailbox in mailboxes
                     .iter()
                     .filter(|mailbox| mailbox.account_id == account.id)
+                    .filter(|mailbox| {
+                        snail_services::mailboxes::synced(&account.kind, &mailbox.kind)
+                    })
                 {
                     collections.push(SettingsCollection {
                         id: mailbox.id,

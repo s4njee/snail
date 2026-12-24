@@ -44,6 +44,7 @@ pub struct Folder {
     pub id: i64,
     pub account_id: i64,
     pub name: String,
+    pub kind: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -74,6 +75,8 @@ pub async fn sync_folder(
     progress: &mut dyn FnMut(usize, usize),
 ) -> anyhow::Result<FolderReport> {
     let mut report = FolderReport::default();
+    let only = super::gmail::only(conn, &folder.kind);
+    let labels = super::gmail::fetch_item(conn);
     let state = store.get_sync_state(folder.account_id, STATE_KIND, &folder.name)?;
     let selected = conn.select(&folder.name).await?;
     let uidvalidity = selected.uid_validity.unwrap_or_default();
@@ -119,8 +122,9 @@ pub async fn sync_folder(
 
     // Deletions: whatever we hold that the server no longer lists. `n:*` always returns at least
     // the highest UID in the folder, so the range is asked from our lowest one.
+    let mut on_server = HashSet::new();
     if let Some(lowest) = local.keys().min().copied() {
-        let on_server = conn.uid_search(&format!("UID {lowest}:*")).await?;
+        on_server = conn.uid_search(&format!("UID {lowest}:*{only}")).await?;
         let gone: Vec<i64> = local
             .values()
             .filter(|row| !row.outstanding && !on_server.contains(&row.uid))
@@ -131,19 +135,25 @@ pub async fn sync_folder(
         }
     }
 
+    let mut arrived = HashSet::new();
     // Flags: only what changed since the last pass when CONDSTORE allows, otherwise everything we
     // hold (cheap inside the 30-day window).
     if let Some(lowest) = local.keys().min().copied() {
         let query = match (conn.caps.condstore, known_modseq) {
-            (true, Some(modseq)) => format!("(UID FLAGS) (CHANGEDSINCE {modseq})"),
-            _ => "(UID FLAGS)".to_string(),
+            (true, Some(modseq)) => format!("(UID FLAGS{labels}) (CHANGEDSINCE {modseq})"),
+            _ => format!("(UID FLAGS{labels})"),
         };
         for change in conn.uid_fetch(&format!("{lowest}:*"), &query).await? {
             let Some(row) = local.get(&change.uid) else {
+                // On Gmail a label change can bring an old message into this folder's share.
+                if !only.is_empty() && on_server.contains(&change.uid) {
+                    arrived.insert(change.uid);
+                }
                 continue;
             };
-            // A local change still on its way up wins over the server's stale view (E8.4).
-            if row.outstanding {
+            // A local change still on its way up wins over the server's stale view (E8.4). A
+            // Gmail message that now belongs to another folder was removed above.
+            if row.outstanding || !on_server.contains(&change.uid) {
                 continue;
             }
             let (unread, starred) = (!change.seen, change.flagged);
@@ -162,18 +172,21 @@ pub async fn sync_folder(
     }
 
     // New mail: everything past the last UIDNEXT, or the backfill window on a first pull.
-    let candidates: HashSet<u32> = match (fresh, cursor.uidnext) {
+    let window = format!("SINCE {}{only}", imap_date(since));
+    let mut candidates: HashSet<u32> = match (fresh, cursor.uidnext) {
         (false, Some(uidnext)) => conn
-            .uid_search(&format!("UID {uidnext}:*"))
+            .uid_search(&format!("UID {uidnext}:*{only}"))
             .await?
             .into_iter()
             .filter(|uid| *uid >= uidnext)
+            .chain(arrived)
             .collect(),
-        _ => {
-            conn.uid_search(&format!("SINCE {}", imap_date(since)))
-                .await?
-        }
+        _ => conn.uid_search(&window).await?,
     };
+    if !fresh && !only.is_empty() {
+        // Mail archived elsewhere keeps its old UID, below UIDNEXT.
+        candidates.extend(conn.uid_search(&window).await?);
+    }
     let mut wanted: Vec<u32> = candidates
         .into_iter()
         .filter(|uid| !local.contains_key(uid))
@@ -190,7 +203,10 @@ pub async fn sync_folder(
     let mut done = 0;
     for chunk in wanted.chunks(FETCH_BATCH) {
         let fetched = conn
-            .uid_fetch(&uid_set(chunk), "(UID FLAGS INTERNALDATE BODY.PEEK[])")
+            .uid_fetch(
+                &uid_set(chunk),
+                &format!("(UID FLAGS{labels} INTERNALDATE BODY.PEEK[])"),
+            )
             .await?;
         for message in fetched {
             if import(store, folder, uidvalidity, &message)? {
@@ -247,6 +263,8 @@ pub async fn history_slice(
         report.history_more = true;
         return Ok(report);
     }
+    let only = super::gmail::only(conn, &folder.kind);
+    let labels = super::gmail::fetch_item(conn);
     let selected = conn.select(&folder.name).await?;
     let uidvalidity = i64::from(selected.uid_validity.unwrap_or_default());
     let live_ready = store
@@ -268,7 +286,7 @@ pub async fn history_slice(
         .map(|row| row.uid)
         .collect();
     let mut older: Vec<u32> = conn
-        .uid_search("ALL")
+        .uid_search(&format!("ALL{only}"))
         .await?
         .into_iter()
         .filter(|uid| !held.contains(uid))
@@ -283,7 +301,10 @@ pub async fn history_slice(
     let mut done = 0;
     for chunk in older.chunks(FETCH_BATCH) {
         let fetched = conn
-            .uid_fetch(&uid_set(chunk), "(UID FLAGS INTERNALDATE BODY.PEEK[])")
+            .uid_fetch(
+                &uid_set(chunk),
+                &format!("(UID FLAGS{labels} INTERNALDATE BODY.PEEK[])"),
+            )
             .await?;
         for message in fetched {
             if import(store, folder, uidvalidity as u32, &message)? {
@@ -395,7 +416,7 @@ pub async fn list_folders(conn: &mut Connection) -> ImapResult<Vec<(String, Stri
         let extended =
             with_timeout(timeout, list_with_special_use(conn), "LIST SPECIAL-USE").await?;
         match extended {
-            Ok(folders) => return Ok(resolve_roles(folders)),
+            Ok(folders) => return Ok(resolve_roles(folders, conn.caps.gmail)),
             Err(error) if error.kind == super::session::ImapErrorKind::Rejected => {}
             Err(error) => return Err(error),
         }
@@ -421,7 +442,28 @@ pub async fn list_folders(conn: &mut Connection) -> ImapResult<Vec<(String, Stri
             .iter()
             .filter_map(|name| map_listed(name.name(), name.attributes()))
             .collect(),
+        conn.caps.gmail,
     ))
+}
+
+/// Record listed folders. Gmail's own labels become tags on the mail that carries them.
+pub fn register(
+    store: &Store,
+    account_id: i64,
+    folders: &[(String, String)],
+) -> anyhow::Result<()> {
+    for (name, kind) in folders {
+        if kind == "label" {
+            store.register_gmail_label(
+                account_id,
+                &snail_core::tags::label_key(name),
+                &crate::mailboxes::display_imap_name(name),
+            )?;
+        } else {
+            store.register_imap_folder(account_id, name, kind)?;
+        }
+    }
+    Ok(())
 }
 
 async fn list_with_special_use(conn: &mut Connection) -> ImapResult<Vec<ListedFolder>> {
@@ -471,9 +513,19 @@ struct ListedFolder {
     name: String,
     kind: snail_core::labels::MailboxKind,
     explicit_role: bool,
+    attributes: Vec<String>,
 }
 
-fn resolve_roles(folders: Vec<ListedFolder>) -> Vec<(String, String)> {
+fn resolve_roles(folders: Vec<ListedFolder>, gmail: bool) -> Vec<(String, String)> {
+    if gmail {
+        return folders
+            .into_iter()
+            .filter_map(|folder| {
+                let kind = super::gmail::kind(&folder.name, &folder.attributes)?;
+                Some((folder.name, kind.to_string()))
+            })
+            .collect();
+    }
     let explicit = folders
         .iter()
         .filter(|folder| folder.explicit_role)
@@ -509,6 +561,7 @@ fn map_listed(name: &str, attributes: &[NameAttribute<'_>]) -> Option<ListedFold
             NameAttribute::Archive => "\\Archive".into(),
             NameAttribute::Junk => "\\Junk".into(),
             NameAttribute::All => "\\All".into(),
+            NameAttribute::Extension(name) => name.to_string(),
             other => format!("{other:?}"),
         })
         .collect();
@@ -518,6 +571,7 @@ fn map_listed(name: &str, attributes: &[NameAttribute<'_>]) -> Option<ListedFold
         kind,
         explicit_role: name.eq_ignore_ascii_case("INBOX")
             || snail_core::labels::special_use(&attributes).is_some(),
+        attributes,
     })
 }
 
@@ -537,6 +591,7 @@ mod tests {
             .into_iter()
             .flatten()
             .collect(),
+            false,
         );
         assert_eq!(
             folders,

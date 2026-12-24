@@ -150,9 +150,12 @@ impl ICloudMail {
             .collect::<Vec<_>>();
         let scope = rs::scope_folder(criteria, &folders);
         // Tagged mail is anywhere: search every folder for the keyword.
-        let tag = scope.filter(|folder| folder.kind == "tag");
+        let tag = scope.filter(|folder| matches!(folder.kind.as_str(), "tag" | "label"));
         let query = match tag.map(|tag| self.store.tag_keyword(tag.id)).transpose()? {
-            Some(Some(keyword)) => format!("{query} KEYWORD {keyword}"),
+            Some(Some(key)) => match snail_core::tags::label_name(&key) {
+                Some(label) => format!("{query} X-GM-LABELS {}", quote(label)),
+                None => format!("{query} KEYWORD {key}"),
+            },
             _ => query,
         };
         let requested = if tag.is_some() {
@@ -171,6 +174,7 @@ impl ICloudMail {
             let folders = folder::list_folders(conn).await?;
             let mut folders = folders.into_iter().filter(|(name, kind)| {
                 if criteria.smart == Some(SmartMailbox::Inboxes) && kind != "inbox" { return false; }
+                if kind == "label" { return false; }
                 if let Some(wanted) = requested { return wanted.eq_ignore_ascii_case(name); }
                 !matches!(kind.as_str(), "trash" | "junk" | "spam" | "drafts")
             }).collect::<Vec<_>>();
@@ -180,7 +184,7 @@ impl ICloudMail {
             let mut completed = 0;
             let mut first_error = None;
             let mut message_ids = std::collections::HashSet::new();
-            for (name, _) in folders {
+            for (name, kind) in folders {
                 let validity = match conn.examine(&name).await {
                     Ok(validity) => validity,
                     Err(error) if error.kind == ImapErrorKind::Rejected => {
@@ -190,7 +194,8 @@ impl ICloudMail {
                     }
                     Err(error) => return Err(error.into()),
                 };
-                let found = conn.uid_search(&query).await?;
+                let only = crate::imap::gmail::only(conn, &kind);
+                let found = conn.uid_search(&format!("{query}{only}")).await?;
                 completed += 1;
                 let local = self.store.cached_imap_search_uids(self.account_id, &name, validity)?;
                 let mut remaining = found.into_iter().filter(|uid| !local.contains(uid)).collect::<Vec<_>>();
@@ -295,21 +300,30 @@ impl ICloudMail {
                 Edit::Create { name } => {
                     let wire = crate::mailboxes::imap_wire_name(&name);
                     with_timeout(timeout, conn.session.create(&wire), "create folder").await??;
-                    self.store.register_imap_folder(self.account_id, &wire,
-                        snail_core::labels::map_folder(&name).as_str())?;
+                    let kind = if conn.caps.gmail { "label" } else { snail_core::labels::map_folder(&name).as_str() };
+                    folder::register(&self.store, self.account_id, &[(wire, kind.to_string())])?;
                 }
                 Edit::Rename { folder, name } => {
                     let wire = crate::mailboxes::imap_wire_name(&name);
                     anyhow::ensure!(!self.store.server_folder_has_pending_mail(self.account_id, &folder, delimiter.as_deref())?,
                         "This folder has pending mail changes. Sync it before renaming or moving it.");
-                    with_timeout(timeout, conn.session.rename(&folder.name, &wire), "rename folder").await??;
+                    let label = folder.kind == "label";
+                    let old = if label { crate::mailboxes::imap_wire_name(&folder.name) } else { folder.name.clone() };
+                    with_timeout(timeout, conn.session.rename(&old, &wire), "rename folder").await??;
+                    if label {
+                        self.store.rename_imap_label(self.account_id, (&old, &folder.name), (&wire, &name))?;
+                        return Ok(());
+                    }
                     self.store.rename_imap_folder(self.account_id, &folder.name, &wire, delimiter.as_deref())?;
                 }
                 Edit::Delete { folder } => {
                     anyhow::ensure!(!self.store.server_folder_has_pending_mail(self.account_id, &folder, delimiter.as_deref())?,
                         "This folder has pending mail changes. Sync it before deleting it.");
-                    with_timeout(timeout, conn.session.delete(&folder.name), "delete folder").await??;
-                    self.store.remove_server_folder(self.account_id, &folder, true)?;
+                    let label = folder.kind == "label";
+                    let wire = if label { crate::mailboxes::imap_wire_name(&folder.name) } else { folder.name.clone() };
+                    with_timeout(timeout, conn.session.delete(&wire), "delete folder").await??;
+                    // Mail keeps its place when a Gmail label goes.
+                    self.store.remove_server_folder(self.account_id, &folder, !label)?;
                 }
             }
             Ok(())
@@ -377,7 +391,7 @@ impl ICloudMail {
             .iter()
             .find(|mailbox| mailbox.kind == "drafts")
             .map(|folder| folder.name.clone());
-        folders.retain(|mailbox| mailbox.kind != "drafts");
+        folders.retain(|mailbox| !matches!(mailbox.kind.as_str(), "drafts" | "tag" | "label"));
         folders.sort_by_key(|mailbox| match mailbox.kind.as_str() {
             "inbox" => 0,
             "sent" => 1,
@@ -392,6 +406,7 @@ impl ICloudMail {
                 id: mailbox.id,
                 account_id: self.account_id,
                 name: mailbox.name.clone(),
+                kind: mailbox.kind.clone(),
             };
             let mut attempt = || {
                 let mut slot = self.conn.lock().unwrap();
@@ -457,6 +472,7 @@ impl ICloudMail {
                     id: mailbox.id,
                     account_id: self.account_id,
                     name: mailbox.name.clone(),
+                    kind: mailbox.kind.clone(),
                 };
                 let result = {
                     let mut slot = self.conn.lock().unwrap();
@@ -588,6 +604,10 @@ impl ICloudMail {
         let mut slot = self.conn.lock().unwrap();
         self.runtime.block_on(async {
             let conn = self.open(&mut slot).await?;
+            if conn.caps.gmail {
+                // Gmail files everything sent through its server by itself.
+                return Ok(());
+            }
             let timeout = conn.config.timeout;
             if let Some(message_id) = message_id {
                 for attempt in 0..SENT_COPY_CHECKS {
@@ -653,14 +673,12 @@ async fn refresh_folders(
     store: &Store,
     account_id: i64,
 ) -> Result<Option<String>> {
-    let mut drafts = None;
-    for (name, kind) in folder::list_folders(conn).await? {
-        store.register_imap_folder(account_id, &name, &kind)?;
-        if kind == "drafts" {
-            drafts = Some(name);
-        }
-    }
-    Ok(drafts)
+    let folders = folder::list_folders(conn).await?;
+    folder::register(store, account_id, &folders)?;
+    Ok(folders
+        .into_iter()
+        .rfind(|(_, kind)| kind == "drafts")
+        .map(|(name, _)| name))
 }
 
 fn to_sync_error(error: anyhow::Error, auth_error: &AuthError) -> SyncError {

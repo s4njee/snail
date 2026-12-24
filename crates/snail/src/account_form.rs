@@ -201,7 +201,7 @@ impl AccountForm {
         cx.notify();
     }
 
-    fn choose(&mut self, preset: Preset, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn choose(&mut self, preset: Preset, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.reconnect.is_some() {
             return;
         }

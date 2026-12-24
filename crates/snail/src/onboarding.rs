@@ -155,6 +155,24 @@ impl Onboarding {
         cx.notify();
     }
 
+    /// Gmail over IMAP, without a Google Cloud client.
+    fn choose_gmail_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.choose_mail(window, cx);
+        if let Some(form) = &self.mail_form {
+            form.update(cx, |form, cx| {
+                form.choose(snail_services::imap_account::Preset::Gmail, window, cx)
+            });
+        }
+    }
+
+    fn app_password_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div().flex().child(
+            secondary_button("Use an app password instead", cx).on_click(
+                cx.listener(|this, _, window, cx| this.choose_gmail_password(window, cx)),
+            ),
+        )
+    }
+
     fn show_provider(&mut self, cx: &mut Context<Self>) {
         if let Some(cancel) = self.cancel.take() {
             cancel.store(true, Ordering::Relaxed);
@@ -508,7 +526,8 @@ impl Render for Onboarding {
                             .child(primary_button("Continue with Google", cx).on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| this.choose_google(cx)),
-                            )),
+                            ))
+                            .child(self.app_password_button(cx)),
                     )
                     .child(
                         div()
@@ -658,6 +677,7 @@ impl Render for Onboarding {
                             )),
                     );
                 }
+                content = content.child(self.app_password_button(cx));
             }
             Step::SignIn => {
                 let client_id = self
@@ -679,6 +699,7 @@ impl Render for Onboarding {
                                     .on_click(cx.listener(|this, _, _, cx| this.change_client(cx))),
                             ),
                     )
+                    .child(self.app_password_button(cx))
                     .child(
                         div().min_w_0().child(
                             style::text(format!("Client {client_id}"), TextRole::SidebarCount, cx)

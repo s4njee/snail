@@ -220,12 +220,56 @@ impl Store {
         })
     }
 
-    /// The IMAP keyword behind a tag.
+    /// Rename a Gmail label read over IMAP, and the labels nested in it, after the server has.
+    /// Each side is the IMAP name and the name shown.
+    pub fn rename_imap_label(
+        &self,
+        account: i64,
+        old: (&str, &str),
+        new: (&str, &str),
+    ) -> Result<()> {
+        let swap = |value: &str, old: &str, new: &str| {
+            let rest = value.strip_prefix(old)?;
+            (rest.is_empty() || rest.starts_with('/')).then(|| format!("{new}{rest}"))
+        };
+        self.transaction(|tx| {
+            let rows: Vec<(i64, String, String)> = tx
+                .prepare(
+                    "SELECT id, name, provider_key FROM mailbox
+                     WHERE account_id=?1 AND kind='label' AND provider_key IS NOT NULL",
+                )?
+                .query_map([account], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            for (id, name, key) in rows {
+                let Some(wire) = tags::label_name(&key).and_then(|w| swap(w, old.0, new.0)) else {
+                    continue;
+                };
+                let new_key = tags::label_key(&wire);
+                let new_name = swap(&name, old.1, new.1).unwrap_or(name);
+                yield_name(tx, account, &new_name)?;
+                tx.execute(
+                    "UPDATE mailbox SET name=?2, provider_key=?3 WHERE id=?1",
+                    params![id, new_name, new_key],
+                )?;
+                tx.execute(
+                    "UPDATE message SET labels_json=(
+                         SELECT json_group_array(CASE value WHEN ?2 THEN ?3 ELSE value END)
+                         FROM json_each(message.labels_json))
+                     WHERE account_id=?1 AND json_valid(labels_json)
+                       AND EXISTS(SELECT 1 FROM json_each(message.labels_json) WHERE value=?2)",
+                    params![account, key, new_key],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The IMAP keyword behind a tag, or the key of a Gmail label.
     pub fn tag_keyword(&self, tag: i64) -> Result<Option<String>> {
         self.with_db(|conn| {
             Ok(conn
                 .query_row(
-                    "SELECT provider_key FROM mailbox WHERE id=?1 AND kind='tag'",
+                    "SELECT provider_key FROM mailbox WHERE id=?1 AND kind IN ('tag','label')",
                     [tag],
                     |row| row.get(0),
                 )

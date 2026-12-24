@@ -102,6 +102,9 @@ pub struct ImapLocation {
     pub uid: u32,
     pub uidvalidity: u32,
     pub local_folder: String,
+    /// The kinds of the two folders.
+    pub server_kind: String,
+    pub local_kind: String,
 }
 
 /// One stored IMAP message, as the folder sync compares it with the server (E4.13).
@@ -651,6 +654,7 @@ impl Store {
                 tx.execute("UPDATE mailbox SET name = ?2 WHERE id = ?1 AND name != ?2", params![id, name])?;
                 return Ok(id);
             }
+            tags::yield_name(tx, account, name)?;
             tx.execute(
                 "INSERT INTO mailbox(account_id,name,kind,provider_key) VALUES(?1,?2,'label',?3)
                  ON CONFLICT(account_id,name) DO UPDATE SET provider_key = excluded.provider_key, kind = 'label'
@@ -1826,8 +1830,9 @@ impl Store {
             Ok(conn
                 .query_row(
                     "SELECT COALESCE(m.imap_mailbox, b.name), m.imap_uid, m.imap_uidvalidity,
-                            b.name
+                            b.name, COALESCE(s.kind, b.kind), b.kind
                      FROM message m LEFT JOIN mailbox b ON b.id = m.mailbox_id
+                     LEFT JOIN mailbox s ON s.account_id = m.account_id AND s.name = m.imap_mailbox
                      WHERE m.id = ?1 AND m.provider = 'imap' AND m.imap_uid IS NOT NULL",
                     [message_id],
                     |row| {
@@ -1836,6 +1841,8 @@ impl Store {
                             uid: row.get::<_, i64>(1)? as u32,
                             uidvalidity: row.get::<_, Option<i64>>(2)?.unwrap_or(0) as u32,
                             local_folder: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                            server_kind: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                            local_kind: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
                         })
                     },
                 )

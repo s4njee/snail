@@ -742,10 +742,18 @@ impl SyncHub {
             return Vec::new();
         };
         let mut result = Vec::new();
+        let account_kind = self
+            .store
+            .accounts()
+            .ok()
+            .and_then(|rows| rows.into_iter().find(|row| row.id == account_id))
+            .map(|row| row.kind)
+            .unwrap_or_default();
         if let Ok(mailboxes) = self.store.mailboxes() {
             for mailbox in mailboxes
                 .into_iter()
                 .filter(|mailbox| mailbox.account_id == account_id)
+                .filter(|mailbox| snail_services::mailboxes::synced(&account_kind, &mailbox.kind))
             {
                 result.push(SetupCollection {
                     id: mailbox.id,

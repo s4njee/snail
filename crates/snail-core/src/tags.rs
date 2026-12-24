@@ -38,8 +38,24 @@ pub fn is_tag(flag: &str) -> bool {
             || NOT_TAGS.iter().any(|name| name.eq_ignore_ascii_case(flag)))
 }
 
-/// Keywords have no case (RFC 9051 2.3.2), so Snail keeps one spelling.
+/// Marks a Gmail label read over IMAP among a message's keywords. A keyword has no spaces.
+const LABEL: &str = "label ";
+
+/// The key of a Gmail label, from its IMAP folder name.
+pub fn label_key(wire: &str) -> String {
+    format!("{LABEL}{wire}")
+}
+
+/// The IMAP folder name of a Gmail label, when the key is one.
+pub fn label_name(key: &str) -> Option<&str> {
+    key.strip_prefix(LABEL)
+}
+
+/// Keywords have no case (RFC 9051 2.3.2), so Snail keeps one spelling. Labels do.
 pub fn normalize(keyword: &str) -> String {
+    if label_name(keyword).is_some() {
+        return keyword.to_owned();
+    }
     keyword.to_ascii_lowercase()
 }
 
