@@ -1224,8 +1224,8 @@ ALTER TABLE mail_filter ADD COLUMN tag_id INTEGER REFERENCES mailbox(id) ON DELE
 UPDATE sync_state SET highest_modseq = NULL WHERE kind = 'imap';
 "#;
 
-/// v42 (backlogv2 S7.7, S7.8): searches kept in the sidebar, message templates, and which read
-/// receipt requests have been answered. The answer is kept by Message-ID, because IMAP can bring
+/// v42 (backlogv2 S7.7, S7.8, S7.10): searches kept in the sidebar, message templates, what
+/// Snail put on a server as its filters, and which read receipt requests have been answered. The answer is kept by Message-ID, because IMAP can bring
 /// the same message back as a new row.
 const V42: &str = r#"
 CREATE TABLE saved_search (
@@ -1245,6 +1245,7 @@ CREATE TABLE read_receipt (
   sent INTEGER NOT NULL,
   answered_at INTEGER NOT NULL
 );
+ALTER TABLE account ADD COLUMN sieve_state TEXT;
 "#;
 
 /// v41 (backlogv2 S8.2): a note on a contact, for the address book kept on this computer. iCloud

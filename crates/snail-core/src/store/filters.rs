@@ -116,6 +116,30 @@ impl Candidate {
 }
 
 impl Store {
+    /// What was last put on the account's server as its filters (S7.10), as the service wrote it.
+    pub fn sieve_state(&self, account: i64) -> Result<Option<String>> {
+        self.with_db(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT sieve_state FROM account WHERE id=?1",
+                    [account],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten())
+        })
+    }
+
+    pub fn set_sieve_state(&self, account: i64, state: Option<&str>) -> Result<()> {
+        self.with_db(|conn| {
+            conn.execute(
+                "UPDATE account SET sieve_state=?2 WHERE id=?1",
+                params![account, state],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Every filter, in the order they are tried within each account.
     pub fn mail_filters(&self) -> Result<Vec<MailFilter>> {
         self.with_db(|conn| {

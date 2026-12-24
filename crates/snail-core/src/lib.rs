@@ -36,6 +36,7 @@ pub mod reminder_filter;
 pub mod reminder_sync;
 pub mod reminders;
 pub mod settings;
+pub mod sieve;
 pub mod smime_mime;
 pub mod store;
 pub mod tags;

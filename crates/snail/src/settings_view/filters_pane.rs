@@ -3,6 +3,7 @@
 
 use crate::crash::SpawnGuarded as _;
 use crate::style::px;
+use std::collections::HashMap;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -17,14 +18,18 @@ use snail_ui::text::TextRole;
 
 use super::{clickable_toggle, confirm_block, labelled_button, primary_button};
 use crate::mail_model::{AccountRow, MailboxRow, Tag};
-use crate::settings_model::SettingsModel;
+use crate::settings_model::{FiltersSent, ServerFilters, SettingsModel};
 use crate::style;
 use crate::sync_model::SyncHub;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Confirm {
     Delete(i64),
     Gmail(i64),
+    /// Put an account's filters on its server.
+    Send(i64),
+    /// The same, switching off the script with this name that runs there now.
+    Replace(i64, String),
 }
 
 pub struct FiltersPane {
@@ -45,6 +50,10 @@ pub struct FiltersPane {
     undo: Vec<i64>,
     confirm: Option<Confirm>,
     google: Option<Arc<AtomicBool>>,
+    on_server: HashMap<i64, ServerFilters>,
+    /// The account whose server is being changed.
+    sending: Option<i64>,
+    server_note: HashMap<i64, String>,
     note: Option<String>,
 }
 
@@ -92,6 +101,9 @@ impl FiltersPane {
             undo: Vec::new(),
             confirm: None,
             google: None,
+            on_server: HashMap::new(),
+            sending: None,
+            server_note: HashMap::new(),
             note: None,
         }
     }
@@ -105,7 +117,232 @@ impl FiltersPane {
             Err(error) => self.note = Some(format!("Could not load filters. {error:#}")),
         }
         self.confirm = None;
+        self.load_server_state();
+        // Filters already on a server follow every change made here.
+        if let Some(account) = self
+            .accounts
+            .iter()
+            .map(|account| account.id)
+            .find(|id| self.on_server.get(id) == Some(&ServerFilters::Changed))
+        {
+            self.send(account, false, cx);
+        }
         cx.notify();
+    }
+
+    fn load_server_state(&mut self) {
+        self.on_server = self
+            .accounts
+            .iter()
+            .map(|account| (account.id, self.model.server_filters(account.id)))
+            .collect();
+    }
+
+    fn send(&mut self, account: i64, replace: bool, cx: &mut Context<Self>) {
+        if self.sending.is_some() {
+            return;
+        }
+        self.sending = Some(account);
+        self.server_note.remove(&account);
+        let model = self.model.clone();
+        let task = cx
+            .background_executor()
+            .spawn_guarded(async move { model.send_filters(account, replace) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.sending = None;
+                this.load_server_state();
+                match result {
+                    Ok(FiltersSent::Done { .. }) => {
+                        // A change made while this one was on its way.
+                        if this.on_server.get(&account) == Some(&ServerFilters::Changed) {
+                            this.send(account, false, cx);
+                        }
+                    }
+                    Ok(FiltersSent::InTheWay(name)) => {
+                        this.confirm = Some(Confirm::Replace(account, name));
+                    }
+                    Err(error) => {
+                        this.server_note.insert(
+                            account,
+                            format!("The filters on the server were not changed. {error:#}"),
+                        );
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn take_off_server(&mut self, account: i64, cx: &mut Context<Self>) {
+        if self.sending.is_some() {
+            return;
+        }
+        self.sending = Some(account);
+        self.server_note.remove(&account);
+        let model = self.model.clone();
+        let task = cx
+            .background_executor()
+            .spawn_guarded(async move { model.take_filters_off_server(account) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.sending = None;
+                this.load_server_state();
+                this.server_note.insert(
+                    account,
+                    match result {
+                        Ok(()) => "The filters are off the server and run only here.".into(),
+                        Err(error) => format!("The filters are still on the server. {error:#}"),
+                    },
+                );
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The line under an account that offers its mail server (S7.10).
+    fn server_row(&self, account: i64, any: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let palette = style::palette(cx);
+        let state = *self.on_server.get(&account)?;
+        if state == ServerFilters::Unavailable || (state == ServerFilters::Off && !any) {
+            return None;
+        }
+        let on = state != ServerFilters::Off;
+        let text = if self.sending == Some(account) {
+            "Talking to the mail server…".to_string()
+        } else {
+            match state {
+                ServerFilters::Off => {
+                    "These filters run while Snail is open. Your mail server may be able to run them all the time.".into()
+                }
+                ServerFilters::Changed => "The mail server still has an older version of these filters.".into(),
+                ServerFilters::Current { included: 0, left_out } if left_out > 0 => {
+                    "The mail server can’t do the first filter, so all of them run only while Snail is open.".into()
+                }
+                ServerFilters::Current { included, left_out } if left_out > 0 => format!(
+                    "The first {included} also run on the mail server. It can’t do the next one, so the rest run only while Snail is open."
+                ),
+                _ => "These filters also run on the mail server, when Snail is closed too.".into(),
+            }
+        };
+        let question = match &self.confirm {
+            Some(Confirm::Send(asked)) if *asked == account => Some(
+                "Put these filters on the mail server? It works on servers with ManageSieve. Later changes to the filters are sent by themselves."
+                    .to_string(),
+            ),
+            Some(Confirm::Replace(asked, name)) if *asked == account => {
+                Some(if name == snail_core::sieve::SCRIPT_NAME {
+                    "The server already has filters from Snail that this computer did not send, perhaps from another computer. Replace them with the ones here?".to_string()
+                } else {
+                    format!("The server is running another set of rules, “{name}”, and it can only run one. Switch that off and run Snail’s filters instead? It stays on the server, and comes back on if you take Snail’s off.")
+                })
+            }
+            _ => None,
+        };
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(div().flex_1().min_w_0().child(style::text(
+                            text,
+                            TextRole::ReadingMeta,
+                            cx,
+                        )))
+                        .when(self.sending.is_none() && !on, |this| {
+                            this.child(
+                                labelled_button(
+                                    format!("filter-server-{account}"),
+                                    "Also run on the server…",
+                                    palette,
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.confirm = Some(Confirm::Send(account));
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                        })
+                        .when(
+                            self.sending.is_none() && state == ServerFilters::Changed,
+                            |this| {
+                                this.child(
+                                    labelled_button(
+                                        format!("filter-server-again-{account}"),
+                                        "Try again",
+                                        palette,
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| this.send(account, false, cx),
+                                    )),
+                                )
+                            },
+                        )
+                        .when(self.sending.is_none() && on, |this| {
+                            this.child(
+                                labelled_button(
+                                    format!("filter-server-off-{account}"),
+                                    "Take off the server",
+                                    palette,
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| this.take_off_server(account, cx),
+                                )),
+                            )
+                        }),
+                )
+                .children(
+                    self.server_note
+                        .get(&account)
+                        .map(|note| style::text(note.clone(), TextRole::ReadingMeta, cx)),
+                )
+                .when_some(question, |this, question| {
+                    let replace = matches!(self.confirm, Some(Confirm::Replace(..)));
+                    this.child(confirm_block(
+                        question,
+                        labelled_button(
+                            format!("filter-server-yes-{account}"),
+                            "Go ahead",
+                            palette,
+                            cx,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.confirm = None;
+                            this.send(account, replace, cx);
+                        })),
+                        labelled_button(
+                            format!("filter-server-no-{account}"),
+                            "Cancel",
+                            palette,
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.confirm = None;
+                            cx.notify();
+                        })),
+                        palette,
+                        cx,
+                    ))
+                })
+                .into_any_element(),
+        )
     }
 
     fn load_tags(&mut self) {
@@ -632,11 +869,11 @@ impl FiltersPane {
                 ),
             );
         }
-        let question = match self.confirm {
-            Some(Confirm::Delete(asked)) if asked == id => {
+        let question = match &self.confirm {
+            Some(Confirm::Delete(asked)) if *asked == id => {
                 Some("Delete this filter? Mail it already handled stays as it is.")
             }
-            Some(Confirm::Gmail(asked)) if asked == id => Some(if in_gmail {
+            Some(Confirm::Gmail(asked)) if *asked == id => Some(if in_gmail {
                 "Remove this filter from Gmail? It keeps working in Snail."
             } else {
                 "Create this filter in Gmail too, so it works on every device and when Snail is closed? Gmail matches whole words, where Snail matches any part of the text. Google will ask for permission to manage filters."
@@ -694,7 +931,7 @@ impl FiltersPane {
                                 this.apply(result, cx);
                             }
                             Some(Confirm::Gmail(id)) => this.change_gmail(id, cx),
-                            None => {}
+                            _ => {}
                         }),
                     ),
                     labelled_button(format!("filter-no-{id}"), "Cancel", palette, cx).on_click(
@@ -836,6 +1073,7 @@ impl Render for FiltersPane {
                     ))
                     .child(chips);
             }
+            section = section.children(self.server_row(id, !filters.is_empty(), cx));
             if filters.is_empty() {
                 section = section.child(style::text("No filters yet.", TextRole::ReadingMeta, cx));
             }

@@ -246,7 +246,7 @@ impl fmt::Debug for Connection {
     }
 }
 
-async fn secure(config: &ImapConfig, tcp: TcpStream) -> ImapResult<ImapStream> {
+pub(crate) async fn secure(config: &ImapConfig, tcp: TcpStream) -> ImapResult<ImapStream> {
     let pinned = !matches!(config.trust, Trust::System);
     let result = if pinned {
         let unusable =

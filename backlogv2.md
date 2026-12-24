@@ -330,8 +330,12 @@ and a way out.
       SOCKS5 proxy carries everything: web requests, IMAP and SMTP. Of the system's settings, only
       a SOCKS proxy applies to mail servers. A SOCKS proxy set only in the macOS network settings
       is not read, so it has to be entered here.)*
-- [ ] **S7.10 — Server-side rules through ManageSieve (P2).** For Fastmail, Dovecot and similar,
+- [x] **S7.10 — Server-side rules through ManageSieve (P2).** For Fastmail, Dovecot and similar,
       once S7.1 exists.
+      *(Settings, Filters, Also run on the server, for accounts set up with their own mail
+      servers. Tested against Dovecot. Snail asks before switching off a script it did not write
+      and switches it back on afterwards. Fastmail takes Sieve only through its website, so it is
+      not offered there.)*
 
 ## S8 — Calendar and contacts · **P1**
 

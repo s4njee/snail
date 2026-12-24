@@ -1714,3 +1714,113 @@ fn a_message_from_this_computer_moves_to_a_server_folder_once() {
     assert_eq!(tags[&copy.id][0].name, "Work");
     assert_eq!(account.store.raw_bytes(copy.id).unwrap().unwrap(), raw);
 }
+
+// --- Filters on the server (backlogv2 S7.10) ---------------------------------------------------
+
+#[test]
+#[ignore = "needs the Dovecot test server: scripts/imap-test/run.sh"]
+fn filters_go_to_the_server_and_come_off_again() {
+    use snail_core::filters::{FilterPlace, MailFilter};
+    use snail_services::managesieve::{Sent, remove_with, send_with};
+
+    let user = unique_user("sieve");
+    let port =
+        std::env::var("SNAIL_SIEVE_TEST_PORT").map_or(14190, |port| port.parse().expect("a port"));
+    let config = ImapConfig {
+        port,
+        security: Security::TlsAcceptInvalid,
+        ..imap_config(&user)
+    };
+    let filters = |store: &Store, account: i64, flag: bool| {
+        store
+            .register_imap_folder(account, "Caf&AOk-", "other")
+            .unwrap();
+        let folder = store
+            .mailboxes()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.name == "Caf&AOk-")
+            .unwrap();
+        for filter in [
+            MailFilter {
+                from: "shop \"one\"".into(),
+                place: FilterPlace::Folder(folder.id),
+                mark_read: true,
+                ..Default::default()
+            },
+            MailFilter {
+                has_attachment: true,
+                flag,
+                quiet: true,
+                ..Default::default()
+            },
+        ] {
+            let filter = MailFilter {
+                account,
+                enabled: true,
+                ..filter
+            };
+            store.save_mail_filter(&filter, now()).unwrap();
+        }
+    };
+    let mine = account(&user, None);
+    filters(&mine.store, mine.id, true);
+    let done = Sent::Done {
+        included: 2,
+        left_out: 0,
+    };
+    assert_eq!(
+        send_with(&mine.store, &config, mine.id, false).unwrap(),
+        done
+    );
+    // Sending again after a change needs no question.
+    mine.store
+        .save_mail_filter(
+            &MailFilter {
+                account: mine.id,
+                enabled: true,
+                subject: "invoice".into(),
+                flag: true,
+                ..Default::default()
+            },
+            now(),
+        )
+        .unwrap();
+    assert!(matches!(
+        send_with(&mine.store, &config, mine.id, false).unwrap(),
+        Sent::Done { included: 3, .. }
+    ));
+
+    // A second computer does not write over the first one's filters unasked.
+    let other = account(&user, None);
+    filters(&other.store, other.id, false);
+    assert_eq!(
+        send_with(&other.store, &config, other.id, false).unwrap(),
+        Sent::InTheWay("Snail".into())
+    );
+    assert_eq!(other.store.sieve_state(other.id).unwrap(), None);
+    assert_eq!(
+        send_with(&other.store, &config, other.id, true).unwrap(),
+        done
+    );
+    assert_eq!(
+        send_with(&mine.store, &config, mine.id, false).unwrap(),
+        Sent::InTheWay("Snail".into())
+    );
+
+    remove_with(&other.store, &config, other.id).unwrap();
+    assert_eq!(other.store.sieve_state(other.id).unwrap(), None);
+    remove_with(&other.store, &config, other.id).unwrap();
+
+    let refused = send_with(
+        &mine.store,
+        &ImapConfig {
+            password: "wrong".into(),
+            ..config
+        },
+        mine.id,
+        true,
+    )
+    .unwrap_err();
+    assert!(format!("{refused:#}").contains("password"), "{refused:#}");
+}

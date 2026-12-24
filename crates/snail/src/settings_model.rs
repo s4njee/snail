@@ -15,6 +15,7 @@ use snail_core::store::{
     OfflineHistory, RemovedHistory, StorageTotals, Store, VerifyReport, YearStorage,
 };
 use snail_services::auth::AccountStore;
+pub use snail_services::managesieve::{Sent as FiltersSent, State as ServerFilters};
 use snail_services::secrets::KeyringStore;
 use snail_services::sync::RepairReport;
 use snail_services::thunderbird::{self, Profile};
@@ -504,6 +505,19 @@ impl SettingsModel {
 
     pub fn undo_filters(&self, operations: &[i64]) -> Result<()> {
         self.mail.undo_ops(operations)
+    }
+
+    /// Whether an account's filters are on its mail server too (S7.10).
+    pub fn server_filters(&self, account: i64) -> ServerFilters {
+        snail_services::managesieve::state(&self.store, account)
+    }
+
+    pub fn send_filters(&self, account: i64, replace: bool) -> Result<FiltersSent> {
+        snail_services::managesieve::send(&self.store, &self.accounts, account, replace)
+    }
+
+    pub fn take_filters_off_server(&self, account: i64) -> Result<()> {
+        snail_services::managesieve::remove(&self.store, &self.accounts, account)
     }
 
     pub fn edit_gmail_rule(

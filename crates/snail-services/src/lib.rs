@@ -22,6 +22,7 @@ pub mod imap_account;
 mod mail_discovery;
 pub mod mail_import;
 pub mod mailboxes;
+pub mod managesieve;
 pub mod microsoft;
 pub mod network;
 pub mod outbox;

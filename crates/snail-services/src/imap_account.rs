@@ -203,7 +203,7 @@ impl Settings {
         Ok(certificate)
     }
 
-    fn protocol_configs(
+    pub(crate) fn protocol_configs(
         &self,
         secret: &str,
         oauth: Option<Arc<dyn AccessToken>>,
