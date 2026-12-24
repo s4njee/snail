@@ -37,8 +37,8 @@ Unstyled text matches Apple Mail rather than Snail's own UI:
 
 ## Intentionally unsupported
 
-`float`, `position`, flexbox, grid, transforms, media queries, pseudo-elements, animation, and web
-fonts are dropped. Selectors support the final tag/id/class compound used by common email templates;
+`float`, `position`, flexbox, grid, transforms, pseudo-elements and animation are dropped. Width
+`@media` rules apply at the reading pane's width. `@font-face` fonts load only with remote content. Selectors support the final tag/id/class compound used by common email templates;
 Snail does not implement a general browser CSSOM.
 
 The executable fixture is
