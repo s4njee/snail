@@ -312,10 +312,19 @@ budgets in `plan.md` §4 have not been measured end to end.
 
 - [ ] **S9.1 — Budgets (E17.1–E17.4).** Startup, list scroll, message open and search against
       the 200,000-message fixture on all three platforms, recorded in `BENCH.md`.
-- [ ] **S9.2 — Half a million messages (E20.11).** The synthetic benchmark, plus memory.
-- [ ] **S9.3 — First sync of a large IMAP account.** A 100,000-message folder on Dovecot: time
+      *(Partly: `scripts/bench-app.py` and `open_bench.rs` measure all four, and a Linux cloud
+      container is within the Linux budgets. macOS, Windows and Linux on real hardware are not
+      measured.)*
+- [x] **S9.2 — Half a million messages (E20.11).** The synthetic benchmark, plus memory.
+      *(Measured in a cloud container, with results in `BENCH.md`. The download holds up: 18
+      minutes in 18 MB of memory. The window does not yet: up to 10 s to the first frame, and
+      404 MB with the list open.)*
+- [x] **S9.3 — First sync of a large IMAP account.** A 100,000-message folder on Dovecot: time
       to first usable inbox, time to complete, memory, and the same numbers for Thunderbird on
       the same machine. Publish the comparison if it is favourable.
+      *(Measured with `s9_first_sync.rs` in a cloud container: 0.4 s to a screenful of new mail,
+      16 minutes for all 100,000. Each pass lists the whole folder again, which is the next thing
+      to fix. Thunderbird was timed too; publishing that is for Sanjee to decide.)*
 - [ ] **S9.4 — Idle cost.** CPU and battery with three accounts idle for an hour.
 
 ## S10 — Being a project people can rely on · **P1**
