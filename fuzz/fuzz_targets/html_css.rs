@@ -33,10 +33,14 @@ fn check(nodes: &[HtmlNode], parent: &Style) {
         for (name, value) in &element.attrs {
             assert!(!name.starts_with("on"), "{name} survived");
             if name == "src" || name == "background" {
+                // As a browser reads an address.
+                let value: String = value.chars().filter(|c| !c.is_control()).collect();
                 let value = value.trim().to_ascii_lowercase();
                 assert!(
                     value.starts_with(REMOTE_TOKEN_PREFIX)
-                        || !(value.starts_with("http") && value.contains("://")),
+                        || !(value.starts_with("http:")
+                            || value.starts_with("https:")
+                            || value.starts_with("//")),
                     "{name}={value} would be fetched"
                 );
             }

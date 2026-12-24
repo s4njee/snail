@@ -441,6 +441,8 @@ budgets in `plan.md` §4 have not been measured end to end.
       16 minutes for all 100,000. Each pass lists the whole folder again, which is the next thing
       to fix. Thunderbird was timed too; publishing that is for Sanjee to decide.)*
 - [ ] **S9.4 — Idle cost.** CPU and battery with three accounts idle for an hour.
+      *(Partly: an hour with three accounts takes 0.76% of one core, with results in BENCH.md.
+      Inside the 1% floor, over the 0.5% target. Battery use still needs a laptop.)*
 
 ## S10 — Being a project people can rely on · **P1**
 
