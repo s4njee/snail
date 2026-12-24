@@ -488,6 +488,31 @@ impl Store {
         Ok(totals)
     }
 
+    /// How many feed articles are kept, and what their text takes (backlog-rss R11.5). Pictures
+    /// are shared with mail in the cache and are not counted.
+    pub fn feed_storage(&self) -> Result<(u64, StorageTotals)> {
+        let (articles, hashes) = self.with_db(|conn| {
+            let articles: i64 =
+                conn.query_row("SELECT count(*) FROM feed_item", [], |row| row.get(0))?;
+            let mut statement = conn.prepare(
+                "SELECT content_hash FROM feed_item WHERE content_hash IS NOT NULL
+                 UNION SELECT full_hash FROM feed_item WHERE full_hash IS NOT NULL",
+            )?;
+            let hashes = statement
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((articles as u64, hashes))
+        })?;
+        let mut totals = StorageTotals::default();
+        for hash in hashes {
+            match object_stat(&self.cache().path(&hash)) {
+                Ok(stat) => totals.add(stat),
+                Err(_) => totals.missing += 1,
+            }
+        }
+        Ok((articles, totals))
+    }
+
     /// Every stored object, mail or not (Settings → Advanced, and the benchmark).
     pub fn object_storage(&self) -> Result<StorageTotals> {
         let mut totals = StorageTotals::default();

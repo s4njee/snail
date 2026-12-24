@@ -517,6 +517,25 @@ impl SettingsWorkspace {
                 );
             }
         }
+        let (articles, logical, physical) = archive.feeds;
+        if articles > 0 {
+            card = card
+                .child(
+                    div()
+                        .pt_2()
+                        .child(style::text("Feeds", TextRole::SectionLabel, cx)),
+                )
+                .child(style::text(
+                    trn!(
+                        articles,
+                        "{count} article · {size}",
+                        "{count} articles · {size}",
+                        size = sizes_text(logical, physical)
+                    ),
+                    TextRole::ReadingMeta,
+                    cx,
+                ));
+        }
         card = card.child(div().pt_2().child(style::text(
             database_text(archive),
             TextRole::ReadingMeta,

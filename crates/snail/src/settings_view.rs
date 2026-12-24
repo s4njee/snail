@@ -2999,6 +2999,45 @@ impl SettingsWorkspace {
                 )
                 .child(toggle(on, palette))
         };
+        let widths = div()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .rounded(px(palette.radii.card))
+            .border_1()
+            .border_color(style::color(palette.colors.border_soft))
+            .child(style::text("Article width", TextRole::EventTitle, cx))
+            .child(style::text(
+                "Shorter lines are easier to follow in a wide window. The size of the text is under Appearance.",
+                TextRole::ReadingMeta,
+                cx,
+            ))
+            .child(div().flex().flex_wrap().gap_2().children(
+                settings::ArticleWidth::ALL.map(|(width, label)| {
+                    let selected = feeds.article_width == width;
+                    div()
+                        .id(("article-width", width as usize))
+                        .chosen(selected)
+                        .px_3()
+                        .py(px(6.0))
+                        .rounded(px(palette.radii.button))
+                        .border_1()
+                        .border_color(style::color(if selected {
+                            palette.colors.accent
+                        } else {
+                            palette.colors.border_soft
+                        }))
+                        .when(selected, |this| {
+                            this.bg(style::color(palette.colors.accent_tint))
+                        })
+                        .cursor_pointer()
+                        .on_press(cx.listener(move |this, _, _, cx| {
+                            this.set_feeds(|feeds| feeds.article_width = width, cx)
+                        }))
+                        .child(style::text(label, TextRole::ButtonLabel, cx))
+                }),
+            ));
         let mutes = div()
             .p_4()
             .flex()
@@ -3105,6 +3144,18 @@ impl SettingsWorkspace {
                     this.set_feeds(|feeds| feeds.load_images = !feeds.load_images, cx)
                 })),
             )
+            .child(
+                row(
+                    "feeds-read-on-scroll",
+                    "Mark articles read as they scroll by",
+                    "An article counts as read once it has left the top of the list. One you set back to unread stays unread.",
+                    feeds.read_on_scroll,
+                )
+                .on_toggle(cx.listener(|this, _, _, cx| {
+                    this.set_feeds(|feeds| feeds.read_on_scroll = !feeds.read_on_scroll, cx)
+                })),
+            )
+            .child(widths)
             .child(self.feed_service.clone())
             .child(mutes)
             .into_any_element()

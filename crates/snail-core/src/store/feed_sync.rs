@@ -857,7 +857,7 @@ mod tests {
         let of = |id: i64| feeds.iter().find(|feed| feed.id == id).unwrap();
         assert!(of(shared).from_service && !of(mine).from_service);
         // Only the local feed is fetched from its site.
-        let due = store.due_feeds(NOW, 10).unwrap();
+        let due = store.due_feeds(NOW, false, 10).unwrap();
         assert_eq!(due.iter().map(|feed| feed.id).collect::<Vec<_>>(), [mine]);
 
         // Unsubscribed and refiled elsewhere: the emptied folder goes, the local feed stays.
@@ -985,7 +985,7 @@ mod tests {
         // Leaving: the feed is fetched from its site again, and nothing comes back as new.
         store.disconnect_feed_service().unwrap();
         assert!(ops(&store).is_empty() && store.feed_service().unwrap().is_none());
-        assert_eq!(store.due_feeds(NOW, 10).unwrap().len(), 1);
+        assert_eq!(store.due_feeds(NOW, false, 10).unwrap().len(), 1);
         let again = store
             .apply_feed_items(id, &[own("1"), own("2"), own("3")], NOW + 60)
             .unwrap();

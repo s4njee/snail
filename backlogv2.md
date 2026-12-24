@@ -433,9 +433,12 @@ budgets in `plan.md` §4 have not been measured end to end.
 - [ ] **S10.4 — Release rhythm.** A changelog, a stated cadence, and a stable and preview
       channel (the update feed already supports a separate endpoint).
 - [ ] **S10.5 — Issue intake.** Templates that ask for *Copy diagnostics* output (S3.2).
-- [ ] **S10.6 — GPUI dependency watch.** Snail pins pre-release GPUI. Record the upgrade
+- [x] **S10.6 — GPUI dependency watch.** Snail pins pre-release GPUI. Record the upgrade
       procedure and which upstream issues Snail is waiting on: accessibility, the OpenGL path,
       fractional scaling.
+      *(Done: docs/GPUI.md lists what is pinned, each workaround with the place it lives, a
+      monthly check and how to upgrade. GPUI Kit 1.0 came out on 14 December 2026; that upgrade is
+      a pull request of its own.)*
 
 ---
 

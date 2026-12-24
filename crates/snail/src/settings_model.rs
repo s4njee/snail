@@ -129,6 +129,8 @@ pub struct ArchiveSnapshot {
     /// say (`dbstat`).
     pub database_bytes: u64,
     pub database_parts: Option<(u64, u64)>,
+    /// Feed articles kept, and the original and on-disk bytes of their text (R11.5).
+    pub feeds: (u64, u64, u64),
 }
 
 impl SettingsModel {
@@ -703,7 +705,9 @@ impl SettingsModel {
                 std::fs::metadata(path).map_or(0, |metadata| metadata.len())
             })
             .sum();
+        let (articles, text) = self.store.feed_storage()?;
         Ok(ArchiveSnapshot {
+            feeds: (articles, text.logical, text.physical),
             status: self.store.archive_status(now)?,
             accounts,
             other_level: self.store.packs_not_at(codec)?,

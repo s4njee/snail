@@ -176,6 +176,39 @@ pub struct FeedsSettings {
     /// The episode player's speed in percent (R8.2), kept between episodes.
     #[serde(default = "default_speed_percent")]
     pub playback_speed_percent: u32,
+    /// An article is read once it has scrolled off the top of the list (R4.4).
+    #[serde(default)]
+    pub read_on_scroll: bool,
+    /// How wide an article may get (R4.3).
+    #[serde(default)]
+    pub article_width: ArticleWidth,
+}
+
+/// The widest an article's lines get. Its text size is the message text size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArticleWidth {
+    Narrow,
+    Medium,
+    #[default]
+    Full,
+}
+
+impl ArticleWidth {
+    pub const ALL: [(Self, &'static str); 3] = [
+        (Self::Narrow, "Narrow"),
+        (Self::Medium, "Medium"),
+        (Self::Full, "Full width"),
+    ];
+
+    /// In the units of a message's layout, so the line holds as many words at any text size.
+    pub fn units(self) -> Option<f32> {
+        match self {
+            Self::Narrow => Some(560.0),
+            Self::Medium => Some(720.0),
+            Self::Full => None,
+        }
+    }
 }
 
 fn default_speed_percent() -> u32 {
@@ -207,6 +240,8 @@ impl Default for FeedsSettings {
             episode_limit_gb: default_episode_limit_gb(),
             remove_played: false,
             playback_speed_percent: default_speed_percent(),
+            read_on_scroll: false,
+            article_width: ArticleWidth::default(),
         }
     }
 }

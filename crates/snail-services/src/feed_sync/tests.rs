@@ -509,11 +509,11 @@ fn round_trip(kind: ServiceKind, answer: fn(&mut Service, &Request) -> (u16, Str
         state.items.insert(4, 11);
     }
     assert!(
-        sync_due(&store, &secrets, NOW + 60).is_none(),
+        sync_due(&store, &secrets, &Connection::new(&|| true), NOW + 60).is_none(),
         "not due yet"
     );
     let later = NOW + SYNC_EVERY;
-    let report = sync_due(&store, &secrets, later).unwrap();
+    let report = sync_due(&store, &secrets, &Connection::new(&|| true), later).unwrap();
     assert_eq!(report.error, None);
     assert_eq!(report.feeds.len(), 1);
     assert_eq!(
@@ -532,7 +532,13 @@ fn round_trip(kind: ServiceKind, answer: fn(&mut Service, &Request) -> (u16, Str
         .set_feed_items_read(&[item(&store, &title(4))], true, later)
         .unwrap();
     push(&store, &secrets);
-    let report = sync_due(&store, &secrets, later + SYNC_EVERY).unwrap();
+    let report = sync_due(
+        &store,
+        &secrets,
+        &Connection::new(&|| true),
+        later + SYNC_EVERY,
+    )
+    .unwrap();
     assert!(report.error.is_some());
     let shown = status(&store).unwrap().unwrap();
     assert_eq!((shown.waiting, shown.error), (1, report.error));
@@ -554,7 +560,13 @@ fn round_trip(kind: ServiceKind, answer: fn(&mut Service, &Request) -> (u16, Str
         .id;
     store.rename_feed_folder(own, "Moved").unwrap();
     store.make_feed_service_due().unwrap();
-    let report = sync_due(&store, &secrets, later + SYNC_EVERY + 1).unwrap();
+    let report = sync_due(
+        &store,
+        &secrets,
+        &Connection::new(&|| true),
+        later + SYNC_EVERY + 1,
+    )
+    .unwrap();
     assert_eq!(report.error, None);
     {
         let state = state.lock().unwrap();
@@ -642,7 +654,13 @@ fn a_real_service_round_trip() {
     let (keys, phone_keys) = (MemoryStore::default(), MemoryStore::default());
     let sync = |store: &Store, keys: &MemoryStore| {
         store.make_feed_service_due().unwrap();
-        let report = sync_due(store, keys, chrono::Utc::now().timestamp()).unwrap();
+        let report = sync_due(
+            store,
+            keys,
+            &Connection::new(&|| true),
+            chrono::Utc::now().timestamp(),
+        )
+        .unwrap();
         assert_eq!(report.error, None);
         report
     };

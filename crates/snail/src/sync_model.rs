@@ -34,6 +34,10 @@ use crate::notify::NotificationBackend as _;
 
 /// How often the running pass's progress is copied to the UI, and so how often mail streaming in
 /// during a first sync appears in the list.
+/// How often a changed sync interval or a new calendar is looked for.
+const SCHEDULE_REFRESH: Duration = Duration::from_secs(10);
+/// The longest wait between looks for snoozed mail that is due.
+const SNOOZE_CHECK: Duration = Duration::from_secs(5);
 const PROGRESS_TICK: Duration = Duration::from_millis(750);
 
 /// What the sidebar footer says about sync.
@@ -120,6 +124,8 @@ pub struct SyncHub {
     refreshing_tokens: bool,
     token_refresh_due: Instant,
     power_probe_due: Instant,
+    schedule_due: Instant,
+    scheduled_accounts: Vec<i64>,
     /// Per-account receive watermarks. A first sync or an unrelated account failure cannot
     /// swallow fresh mail from another account in the same pass.
     notification_start: i64,
@@ -275,22 +281,29 @@ impl SyncHub {
                     .background_executor()
                     .spawn_guarded(async move {
                         let now = current_epoch();
-                        if store.next_mail_snooze()?.is_some_and(|due| due <= now) {
-                            store.wake_mail_snoozes(now)
+                        let next = store.next_mail_snooze()?;
+                        let woken = if next.is_some_and(|due| due <= now) {
+                            store.wake_mail_snoozes(now)?
                         } else {
-                            Ok(0)
-                        }
+                            0
+                        };
+                        let wait = next.map_or(SNOOZE_CHECK, |due| {
+                            Duration::from_secs(due.saturating_sub(now).max(1) as u64)
+                                .min(SNOOZE_CHECK)
+                        });
+                        anyhow::Ok((woken, wait))
                     })
                     .await;
+                let wait = result.as_ref().map_or(SNOOZE_CHECK, |(_, wait)| *wait);
                 let alive = this.update(cx, |hub, cx| match result {
-                    Ok(count) if count > 0 => hub.local_mail_changed(cx),
+                    Ok((count, _)) if count > 0 => hub.local_mail_changed(cx),
                     Err(error) => log::warn!("could not bring snoozed mail back: {error:#}"),
                     _ => {}
                 });
                 if alive.is_err() {
                     break;
                 }
-                cx.background_executor().timer(Duration::from_secs(1)).await;
+                cx.background_executor().timer(wait).await;
             }
         })
         .detach();
@@ -404,6 +417,8 @@ impl SyncHub {
             refreshing_tokens: false,
             token_refresh_due: Instant::now() + Duration::from_secs(5 * 60),
             power_probe_due: Instant::now(),
+            schedule_due: Instant::now(),
+            scheduled_accounts: Vec::new(),
             notification_start,
             notified_through: HashMap::new(),
             history_due: HashSet::new(),
@@ -1251,6 +1266,14 @@ impl SyncHub {
     fn refresh_schedule(&mut self, cx: &App) {
         let now = Instant::now();
         let accounts = self.remote_accounts();
+        // This runs every second, so the settings files and calendar lists are read again only
+        // now and then, or when an account came or went (backlogv2 S9.4).
+        let ids: Vec<i64> = accounts.iter().map(|account| account.id).collect();
+        if self.scheduled_accounts == ids && now < self.schedule_due {
+            return;
+        }
+        self.scheduled_accounts = ids;
+        self.schedule_due = now + SCHEDULE_REFRESH;
         let mut keys = HashSet::new();
         for account in &accounts {
             let minutes = crate::settings::account_sync_minutes(&account.address, cx);

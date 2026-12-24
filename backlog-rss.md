@@ -189,14 +189,14 @@ inherits the titlebar and theme work (E22) and the Linux menu fixes for free.
       as a successful fetch with nothing new. 410 Gone marks the feed dead and stops fetching.
       429 and 503 honour `Retry-After`. Other errors back off exponentially, up to a day.
       *(Done; error backoff starts at 5 minutes.)*
-- [ ] **R3.3 — Adaptive schedule.** Default every 30 minutes. Feeds that rarely change are checked
+- [x] **R3.3 — Adaptive schedule.** Default every 30 minutes. Feeds that rarely change are checked
       less often (up to every 24 hours), and the feed's own hints are respected: RSS `ttl`,
       `skipHours` and `skipDays`, and `sy:updatePeriod`. Never more often than every 15 minutes.
       Feeds pause when offline and slow down on battery, like mail.
-      *(Partly: the schedule, hints and bounds are done, but it does not use `SyncScheduler`, which
-      is keyed by account and in-memory: each feed's next fetch time is stored with the feed so it
-      survives restarts. Not done: pausing while offline (an unreachable site counts as an error and
-      backs off) and slowing down on battery.)*
+      *(Done: each feed's next fetch time is stored with the feed, so it survives restarts. A feed
+      that can't be reached while the computer is offline stays due with no error counted; one
+      probe answers for the whole pass, and feeds on the user's own network are still tried. On
+      battery every interval doubles.)*
 - [x] **R3.4 — Refresh now.** A refresh button and `R`, for one feed, a folder or everything, with
       progress in the sidebar footer, like mail sync.
       *(Done.)*
@@ -213,13 +213,13 @@ inherits the titlebar and theme work (E22) and the Linux menu fixes for free.
 
 ## R4 — Article list and reader · **M1**
 
-- [ ] **R4.1 — Article list.** Feed name and icon, title, time, first line of the summary and a
+- [x] **R4.1 — Article list.** Feed name and icon, title, time, first line of the summary and a
       thumbnail when there is one. Unread dot, star. Sort newest first, with an oldest-first
       option per feed. The same `uniform_list` virtualization as mail, so 100,000 items scroll
       smoothly.
-      *(Partly: all but feed icons. Favicons are not fetched yet, so a generic icon stands in.
-      Thumbnails come from `media:thumbnail`, image media (typed or sized) and image enclosures.
-      Scrolling at 100,000 items is not yet measured (R11.3).)*
+      *(Done: the icon comes from the site's page, then /favicon.ico, then the feed's own picture.
+      It is kept in the cache by site, never asked for with pictures turned off, and never for
+      newsletters. SVG icons are skipped. Scrolling at 100,000 items is measured under R11.3.)*
 - [x] **R4.2 — Reader.** Title, feed, author, date and a link to the original, then the content
       through the E6 renderer: the same sanitizer, layout, web fonts and theme-aware text.
       Relative links and image URLs are resolved against the item link.
@@ -228,14 +228,14 @@ inherits the titlebar and theme work (E22) and the Linux menu fixes for free.
 - [ ] **R4.3 — Reading controls.** Text size and width (shared with mail's reading settings),
       *Open in browser*, *Copy link*, *Share* (the system share sheet on macOS), and *Email this
       article* (opens Compose with the title, link and excerpt).
-      *(Partly: Open in browser, Copy link and Email this article are done. Text size and width, and
-      Share, are not.)*
-- [ ] **R4.4 — Read state.** Mark read when opened (default), or on scroll past (option); keep
+      *(Partly: text size follows the message text size, Settings → Feeds has the article width,
+      and Open in browser, Copy link and Email this article are there. Left: Share, the macOS
+      sheet, which needs a Mac to try.)*
+- [x] **R4.4 — Read state.** Mark read when opened (default), or on scroll past (option); keep
       unread; *Mark all as read* for a feed, folder or view, with *older than a day / a week*
       choices and one undo; *Mark above / below as read*.
-      *(Partly: mark read on open, toggle with `U`, and Mark all as read with the older-than choices
-      one undo, and Mark above / below (`Shift+K`, `Shift+J`) are done. Mark on scroll past is
-      not.)*
+      *(Done: mark on scroll past is off by default in Settings → Feeds. An article set back to
+      unread by hand stays unread when scrolled past.)*
 - [x] **R4.5 — Stars.** Star and unstar; starred items are never pruned.
       *(Done.)*
 - [x] **R4.6 — Images and media inside articles.** Images load per decision 2 and are cached on
@@ -414,8 +414,11 @@ So read state matches the phone. Local feeds keep working; one service account a
 - [ ] **R11.4 — Hostile input.** Fuzz the parser (alongside the existing MIME, HTML and PGP fuzz
       targets). Prove that entity expansion ("billion laughs") and external entities are not
       processed, and that a 10 MB cap holds while streaming, not after.
-- [ ] **R11.5 — Retention.** Prune read, unstarred items past their feed's retention; cap any one
+- [x] **R11.5 — Retention.** Prune read, unstarred items past their feed's retention; cap any one
       feed at 5,000 items; show Feeds' share of the store in Settings → Advanced.
+      *(Done: old articles are removed once a day by the refresh, with or without a window.
+      Settings → Storage counts the articles and what their text takes. Pictures share the cache
+      with mail and are not counted.)*
 - [x] **R11.6 — Accessibility and themes.** Every Feeds view through the theme tokens (all four
       themes) and text roles; keyboard reachable; the same contrast tests as mail.
       *(Done with backlogv2 S4.4. The view already took its colours and text from the theme.)*
@@ -435,9 +438,8 @@ Feeds* and *Unsubscribe* clicked through, and a newsletter whose site has a feed
 | **M3 — Snail's own** | Newsletters in Feeds; built-in player if wanted. | R8.2–R9 |
 | **M4 — Sync** | FreshRSS, Miniflux, Feedbin and others. Inoreader waits for an app registration. | R10 |
 
-**M1 status (2026-12-04):** usable behind the flag. 18 of 26 stories are done. What is left:
-Fixture copies of the defaults (R2.9), the offline pause and battery slow-down (R3.3), favicons (R4.1),
-text size and width and Share (R4.3), and mark on scroll (R4.4).
+**M1 status (2026-12-04):** usable behind the flag. 18 of 26 stories are done. Since
+then all of it but two: fixture copies of the defaults (R2.9), and Share (R4.3).
 
 **M2 status (2026-12-04):** done, and the flag is off. Feeds shows by default; Settings → Feeds
 can hide it, add feed articles to the badge, stop pictures and hold the muted phrases for every

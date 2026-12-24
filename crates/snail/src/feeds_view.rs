@@ -43,6 +43,8 @@ const MIN_SLEEP: u64 = 30;
 const NOTIFY_MAX_AGE_SECS: i64 = 2 * 24 * 60 * 60;
 /// Thumbnails are decoded at this size (twice the drawn size, for HiDPI).
 const THUMB_PX: u32 = 112;
+/// A site icon beside a feed or an article.
+const ICON_SIZE: f32 = 14.0;
 /// Remote images fetched at once for an open article.
 const IMAGE_WORKERS: usize = 4;
 
@@ -128,6 +130,9 @@ struct Reader {
     /// Podcast artwork: the episode's own, else the feed's (R8.1).
     artwork: Option<String>,
     view: Option<crate::html_view::HtmlView>,
+    /// The document and width that could not be laid out in time: its text is shown instead, and
+    /// the same is not tried again at every frame.
+    too_slow: Option<(bool, f32)>,
     images: crate::html_view::Images,
     enclosures: Vec<Enclosure>,
     paywalled: bool,
@@ -202,6 +207,23 @@ enum Side {
     Below,
 }
 
+/// The unread rows between two positions of the list's top edge, going down.
+fn scrolled_past(
+    items: &[FeedItemRow],
+    before: usize,
+    top: usize,
+    kept: &HashSet<i64>,
+) -> Vec<FeedItemRow> {
+    let end = top.min(items.len());
+    items
+        .get(before..end)
+        .unwrap_or_default()
+        .iter()
+        .filter(|row| !row.read && !kept.contains(&row.id))
+        .cloned()
+        .collect()
+}
+
 /// The unread articles on one side of `items[cursor]`. `all` is the whole source in the same
 /// order, when the list shows only its start: what comes after the list's last article is below.
 fn unread_beside(
@@ -249,6 +271,18 @@ enum Thumb {
     Failed,
 }
 
+/// What stands before a source's name: one of Snail's glyphs, or the site's own icon.
+enum Mark {
+    Glyph(Icon),
+    Picture(Arc<RenderImage>),
+}
+
+impl From<Icon> for Mark {
+    fn from(glyph: Icon) -> Self {
+        Self::Glyph(glyph)
+    }
+}
+
 /// A feed being dragged onto a folder (R2.4).
 #[derive(Clone)]
 struct DraggedFeed {
@@ -294,6 +328,14 @@ pub struct FeedsWorkspace {
     relayout: Option<Task<()>>,
     refreshing: bool,
     last_refresh: Option<i64>,
+    /// Each feed's site icon (R4.1).
+    site_icons: Arc<Mutex<HashMap<i64, Thumb>>>,
+    /// The first article in view when the list was last drawn, to see what scrolls past (R4.4).
+    list_top: Option<usize>,
+    /// Articles set back to unread by hand: scrolling past them leaves them so.
+    kept_unread: HashSet<i64>,
+    /// The last refresh found no network, so the feeds are waiting for it (R3.3).
+    offline: bool,
     status: Option<String>,
     defaults_banner: bool,
     add: Option<AddSheet>,
@@ -358,6 +400,10 @@ impl FeedsWorkspace {
             relayout: None,
             refreshing: false,
             last_refresh: None,
+            site_icons: Arc::default(),
+            list_top: None,
+            kept_unread: HashSet::new(),
+            offline: false,
             status: None,
             defaults_banner: false,
             add: None,
@@ -383,8 +429,8 @@ impl FeedsWorkspace {
         }
     }
 
-    /// The workspace was shown. The first time, subscribe to the defaults (R2.7), prune old items
-    /// and start the refresh loop; every time, take focus so its shortcuts work.
+    /// The workspace was shown. The first time, subscribe to the defaults (R2.7) and start
+    /// the refresh loop; every time, take focus so its shortcuts work.
     pub fn activate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.add.is_none() && self.settings.is_none() && self.folder_sheet.is_none() {
             window.focus(&self.focus, cx);
@@ -395,7 +441,6 @@ impl FeedsWorkspace {
         self.activated = true;
         let model = self.model.clone();
         let setup = cx.background_executor().spawn_guarded(async move {
-            model.prune();
             let added = model.apply_defaults();
             let banner = model.defaults_banner_pending();
             (added, banner)
@@ -510,6 +555,7 @@ impl FeedsWorkspace {
             this.update(cx, |this, cx| {
                 if this.sources.feeds.is_empty() {
                     this.sources = sources;
+                    this.fetch_site_icons(cx);
                     this.announce_unread(cx);
                     cx.notify();
                 }
@@ -576,8 +622,10 @@ impl FeedsWorkspace {
                     _ => true,
                 };
                 this.sources = sources;
+                this.fetch_site_icons(cx);
                 this.announce_unread(cx);
                 this.items = Arc::new(items);
+                this.list_top = None;
                 this.list_loading = false;
                 if this.dev_open_article
                     && let Some(first) = this.items.first().map(|item| item.id)
@@ -677,7 +725,10 @@ impl FeedsWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.refreshing = false;
-        self.last_refresh = Some(now_epoch());
+        self.offline = reports.iter().any(|report| report.offline);
+        if !self.offline {
+            self.last_refresh = Some(now_epoch());
+        }
         if !reports.is_empty() {
             let new: usize = reports.iter().map(|report| report.new_items).sum();
             let failed = reports
@@ -909,6 +960,7 @@ impl FeedsWorkspace {
             mail_message_id: detail.mail_message_id,
             artwork,
             view: None,
+            too_slow: None,
             images: crate::html_view::Images::default(),
             enclosures: detail.enclosures,
             paywalled,
@@ -1092,6 +1144,11 @@ impl FeedsWorkspace {
             return;
         };
         let read = !row.read;
+        if read {
+            self.kept_unread.remove(&id);
+        } else {
+            self.kept_unread.insert(id);
+        }
         self.set_row(id, |item| item.read = read);
         if let Some(reader) = self.reader.as_mut().filter(|reader| reader.id == id) {
             reader.row.read = read;
@@ -1174,6 +1231,45 @@ impl FeedsWorkspace {
     }
 
     /// Mark every unread item in the selected source read, optionally only older ones (R4.4).
+    /// Mark the articles that have just scrolled off the top as read, when Settings → Feeds says
+    /// so (R4.4). Runs in render, which a scroll of the list causes.
+    fn note_scrolled_past(&mut self, cx: &mut Context<Self>) {
+        let row_height = {
+            let state = self.list_scroll.0.borrow();
+            match state.last_item_size {
+                Some(size) if !self.items.is_empty() => {
+                    f32::from(size.contents.height) / self.items.len() as f32
+                }
+                _ => return,
+            }
+        };
+        if row_height <= 0.0 {
+            return;
+        }
+        let offset = -f32::from(self.list_scroll.0.borrow().base_handle.offset().y);
+        let top = ((offset.max(0.0) / row_height) as usize).min(self.items.len());
+        let before = self.list_top.replace(top);
+        if !crate::settings::feeds(cx).read_on_scroll {
+            return;
+        }
+        let Some(before) = before else { return };
+        let passed: Vec<FeedItemRow> = scrolled_past(&self.items, before, top, &self.kept_unread);
+        if passed.is_empty() {
+            return;
+        }
+        let ids: Vec<i64> = passed.iter().map(|row| row.id).collect();
+        for row in Arc::make_mut(&mut self.items)[before..top].iter_mut() {
+            row.read |= ids.contains(&row.id);
+        }
+        for row in passed {
+            self.adjust_unread(row.feed_id, -1, row.published, cx);
+        }
+        let model = self.model.clone();
+        cx.background_executor()
+            .spawn_guarded(async move { model.set_read(&ids, true) })
+            .detach();
+    }
+
     fn mark_all_read(&mut self, older_than: Option<i64>, cx: &mut Context<Self>) {
         self.mark_menu = false;
         let scope = self.selected.scope();
@@ -2008,10 +2104,13 @@ impl FeedsWorkspace {
             applied = true;
         }
         let needs = applied
-            || reader
-                .view
-                .as_ref()
-                .is_none_or(|view| snail_ui::layout::width_changed(view.width(), width));
+            || match (&reader.view, reader.too_slow) {
+                (Some(view), _) => snail_ui::layout::width_changed(view.width(), width),
+                (None, Some((full, tried))) => {
+                    full != reader.showing_full || snail_ui::layout::width_changed(tried, width)
+                }
+                (None, None) => true,
+            };
         if needs {
             let selection = reader.view.as_ref().map(|view| view.selection());
             match crate::html_view::layout_document(
@@ -2023,8 +2122,14 @@ impl FeedsWorkspace {
                 true,
                 cx,
             ) {
-                Ok(view) => reader.view = Some(view),
-                Err(error) => log::warn!("feeds: could not lay out article: {error:?}"),
+                Ok(view) => {
+                    reader.view = Some(view);
+                    reader.too_slow = None;
+                }
+                Err(error) => {
+                    reader.too_slow = Some((reader.showing_full, width));
+                    log::warn!("feeds: could not lay out article: {error:?}");
+                }
             }
         }
         if let Some(view) = reader.view.as_mut() {
@@ -2112,6 +2217,72 @@ impl FeedsWorkspace {
     }
 
     /// Fetch thumbnails the list asked for while it was drawn.
+    /// Look for the icons of feeds that have none yet, a few at a time. With pictures off,
+    /// nothing is asked of any site.
+    fn fetch_site_icons(&mut self, cx: &mut Context<Self>) {
+        if !crate::settings::feeds(cx).load_images {
+            return;
+        }
+        let wanted: std::collections::VecDeque<FeedRow> = {
+            let mut icons = self.site_icons.lock().unwrap_or_else(|p| p.into_inner());
+            self.sources
+                .feeds
+                .iter()
+                // A feed says where its site is once it has been fetched.
+                .filter(|feed| feed.last_success_at.is_some())
+                .filter(|feed| feed.mail_list.is_none() && !icons.contains_key(&feed.id))
+                .cloned()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .inspect(|feed| {
+                    icons.insert(feed.id, Thumb::Loading);
+                })
+                .collect()
+        };
+        let workers = IMAGE_WORKERS.min(wanted.len());
+        let queue = Arc::new(Mutex::new(wanted));
+        for _ in 0..workers {
+            let queue = queue.clone();
+            let icons = self.site_icons.clone();
+            let model = self.model.clone();
+            cx.spawn(async move |this, cx| {
+                loop {
+                    let job = queue.lock().unwrap_or_else(|p| p.into_inner()).pop_front();
+                    let Some(feed) = job else { return };
+                    let model = model.clone();
+                    let id = feed.id;
+                    let icon = cx
+                        .background_executor()
+                        .spawn_guarded(async move {
+                            model.site_icon(&feed).and_then(|bytes| site_icon(&bytes))
+                        })
+                        .await;
+                    let found = icon.is_some();
+                    icons
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(id, icon.map_or(Thumb::Failed, Thumb::Ready));
+                    if found && this.update(cx, |_, cx| cx.notify()).is_err() {
+                        return;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn site_icon(&self, feed_id: i64) -> Option<Arc<RenderImage>> {
+        match self
+            .site_icons
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&feed_id)
+        {
+            Some(Thumb::Ready(image)) => Some(image.clone()),
+            _ => None,
+        }
+    }
+
     fn fetch_wanted_thumbs(&mut self, cx: &mut Context<Self>) {
         let wanted: Vec<String> =
             std::mem::take(&mut *self.wanted_thumbs.lock().unwrap_or_else(|p| p.into_inner()));
@@ -2193,12 +2364,28 @@ fn enclosure_file_name(url: &str) -> String {
 
 fn thumbnail(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     let decoded = image::load_from_memory(bytes).ok()?;
-    let small = decoded.thumbnail(THUMB_PX, THUMB_PX);
-    let mut rgba = small.to_rgba8();
+    Some(render_rgba(
+        decoded.thumbnail(THUMB_PX, THUMB_PX).to_rgba8(),
+    ))
+}
+
+/// A site's icon, small enough to stay sharp at [`ICON_SIZE`] on any screen.
+fn site_icon(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    let decoded = image::load_from_memory(bytes).ok()?;
+    let largest = (ICON_SIZE * 3.0) as u32;
+    let small = if decoded.width().max(decoded.height()) > largest {
+        decoded.resize(largest, largest, image::imageops::FilterType::Triangle)
+    } else {
+        decoded
+    };
+    Some(render_rgba(small.to_rgba8()))
+}
+
+fn render_rgba(mut rgba: image::RgbaImage) -> Arc<RenderImage> {
     for pixel in rgba.pixels_mut() {
         pixel.0.swap(0, 2);
     }
-    Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
+    Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]))
 }
 
 /// "3 min ago", "2 h ago", "Mar 4".
@@ -2392,7 +2579,7 @@ impl FeedsWorkspace {
         &self,
         id: impl Into<ElementId>,
         source: Source,
-        glyph: Icon,
+        mark: impl Into<Mark>,
         label: String,
         count: i64,
         indent: bool,
@@ -2423,11 +2610,23 @@ impl FeedsWorkspace {
                 this.hover(|this| this.bg(style::color(palette.colors.sunken)))
             })
             .on_press(cx.listener(move |this, _, _, cx| this.select_source(source, cx)))
-            .child(icon(glyph).text_color(style::color(if selected {
-                palette.colors.accent
-            } else {
-                palette.colors.muted
-            })))
+            .child(match mark.into() {
+                Mark::Glyph(glyph) => icon(glyph)
+                    .text_color(style::color(if selected {
+                        palette.colors.accent
+                    } else {
+                        palette.colors.muted
+                    }))
+                    .into_any_element(),
+                // As wide as a glyph, so the names line up.
+                Mark::Picture(picture) => div()
+                    .flex_none()
+                    .w(px(16.0))
+                    .flex()
+                    .justify_center()
+                    .child(site_picture(picture))
+                    .into_any_element(),
+            })
             .child(
                 div()
                     .flex_1()
@@ -2461,7 +2660,11 @@ impl FeedsWorkspace {
         self.source_row(
             ("feed-source", feed_id as u64),
             Source::Feed(feed_id),
-            if troubled { Icon::Bell } else { Icon::List },
+            match self.site_icon(feed_id) {
+                _ if troubled => Icon::Bell.into(),
+                Some(picture) => Mark::Picture(picture),
+                None => Icon::List.into(),
+            },
             feed.title.clone(),
             feed.unread,
             indent,
@@ -2655,6 +2858,8 @@ impl FeedsWorkspace {
             tr("Refreshing…").to_string()
         } else if let Some(status) = &self.status {
             status.clone()
+        } else if self.offline {
+            tr("You're offline").to_string()
         } else if let Some(error) = &self.sources.service_error {
             tr!("Couldn’t sync. {error}", error = error)
         } else if let Some(at) = self.last_refresh {
@@ -2913,6 +3118,7 @@ impl FeedsWorkspace {
             let weak = cx.entity().downgrade();
             let thumbs = self.thumbs.clone();
             let wanted = self.wanted_thumbs.clone();
+            let site_icons = self.site_icons.clone();
             div()
                 .flex_1()
                 .min_h_0()
@@ -2944,6 +3150,14 @@ impl FeedsWorkspace {
                                     item,
                                     cursor == Some(item.id),
                                     thumb,
+                                    match site_icons
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .get(&item.feed_id)
+                                    {
+                                        Some(Thumb::Ready(image)) => Some(image.clone()),
+                                        _ => None,
+                                    },
                                     weak.clone(),
                                     cx,
                                 )
@@ -3298,6 +3512,13 @@ impl FeedsWorkspace {
             _ => None,
         };
 
+        // A newsletter keeps the layout it came with; an article may be held to a readable line.
+        let widest = crate::settings::feeds(cx)
+            .article_width
+            .units()
+            .filter(|_| reader.mail_message_id.is_none())
+            .map(style::message_px);
+
         div()
             .flex_1()
             .min_w_0()
@@ -3349,6 +3570,7 @@ impl FeedsWorkspace {
                             |_, _, _, _| {},
                         )
                         .w_full()
+                        .when_some(widest, |this, widest| this.max_w(widest))
                         .h(px(0.0)),
                     )
                     .child(
@@ -3356,6 +3578,7 @@ impl FeedsWorkspace {
                             .flex()
                             .flex_col()
                             .gap_4()
+                            .when_some(widest, |this, widest| this.max_w(widest))
                             .when_some(enclosures, |this, enclosures| this.child(enclosures))
                             .when_some(paywall_note, |this, note| this.child(note))
                             .when_some(full_note, |this, note| {
@@ -3377,6 +3600,9 @@ impl FeedsWorkspace {
                                         view_height,
                                     )
                                     .into_any_element(),
+                                    None if reader.too_slow.is_some() => {
+                                        article_text(&reader.document().plain_text, cx)
+                                    }
                                     None => div().into_any_element(),
                                 })
                             }),
@@ -4229,11 +4455,36 @@ impl FeedsWorkspace {
     }
 }
 
+/// An article's words alone, as Mail shows a plain message.
+fn article_text(text: &str, cx: &App) -> AnyElement {
+    crate::reach::article(crate::reach::paragraphs(text))
+        .child(
+            gpui_kit::component::text::TextView::html(
+                "plain-article-body",
+                snail_core::html::literal_plain_html(text),
+            )
+            .selectable(true)
+            .scrollable(false)
+            .font_family(style::family_name(snail_ui::text::Family::Serif, cx))
+            .text_size(style::message_px(15.0))
+            .line_height(style::message_px(25.5)),
+        )
+        .into_any_element()
+}
+
+fn site_picture(picture: Arc<RenderImage>) -> Img {
+    img(ImageSource::Render(picture))
+        .flex_none()
+        .size(px(ICON_SIZE))
+        .object_fit(ObjectFit::Contain)
+}
+
 fn article_row(
     palette: &snail_ui::theme::Theme,
     item: &FeedItemRow,
     selected: bool,
     thumb: Option<Arc<RenderImage>>,
+    site_icon: Option<Arc<RenderImage>>,
     weak: WeakEntity<FeedsWorkspace>,
     cx: &App,
 ) -> AnyElement {
@@ -4307,10 +4558,18 @@ fn article_row(
                         .items_baseline()
                         .gap_2()
                         .child(
-                            div().flex_1().min_w_0().child(
-                                style::text(single_line(&source), TextRole::RowTimestamp, cx)
-                                    .truncate(),
-                            ),
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .children(site_icon.map(site_picture))
+                                .child(
+                                    style::text(single_line(&source), TextRole::RowTimestamp, cx)
+                                        .min_w_0()
+                                        .truncate(),
+                                ),
                         )
                         .when(item.starred, |this| {
                             this.child(
@@ -4379,6 +4638,7 @@ fn article_row(
 impl Render for FeedsWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.layout_reader(window, cx);
+        self.note_scrolled_past(cx);
         self.fetch_wanted_thumbs(cx);
         if let Some(undo) = &self.undo {
             let left = Duration::from_secs(6).saturating_sub(undo.at.elapsed());
@@ -4435,7 +4695,8 @@ impl Render for FeedsWorkspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{FeedItemRow, Side, unread_beside};
+    use super::{FeedItemRow, Side, scrolled_past, unread_beside};
+    use std::collections::HashSet;
 
     fn item(id: i64, read: bool) -> FeedItemRow {
         FeedItemRow {
@@ -4453,6 +4714,28 @@ mod tests {
             updated_after_read: false,
             has_enclosures: false,
         }
+    }
+
+    #[test]
+    fn scrolling_marks_what_passed_the_top_and_nothing_kept_unread() {
+        let items = [
+            item(1, false),
+            item(2, true),
+            item(3, false),
+            item(4, false),
+            item(5, false),
+        ];
+        let kept = HashSet::from([3]);
+        let ids = |before, top| -> Vec<i64> {
+            scrolled_past(&items, before, top, &kept)
+                .iter()
+                .map(|row| row.id)
+                .collect()
+        };
+        assert_eq!(ids(0, 4), [1, 4]);
+        assert_eq!(ids(3, 4), [4]);
+        assert!(ids(4, 1).is_empty(), "scrolling back marks nothing");
+        assert_eq!(ids(4, 90), [5]);
     }
 
     #[test]

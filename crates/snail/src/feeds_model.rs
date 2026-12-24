@@ -12,8 +12,10 @@ use std::time::Duration;
 use anyhow::{Result, anyhow, ensure};
 
 use snail_core::store::Store;
+use snail_services::calendar_sync::system_on_battery;
 use snail_services::feed_sync;
-use snail_services::feeds::{self as service, Fetcher};
+use snail_services::feeds::{self as service, Connection, Fetcher};
+use snail_services::network::is_online;
 use snail_services::secrets::{KeyringStore, SecretStore};
 
 pub use snail_core::feeds::Enclosure;
@@ -78,6 +80,9 @@ const SEND_AFTER: Duration = Duration::from_secs(3);
 
 /// Set while the "we added some feeds" banner should show (R2.7).
 const DEFAULTS_BANNER: &str = "feeds.defaults_banner";
+/// When old articles were last removed, and how often that is done (R11.5).
+const PRUNED_AT: &str = "feeds.pruned_at";
+const PRUNE_EVERY: i64 = 86_400;
 /// Messages classified per newsletter pass, and passes per call (R9.1).
 const MAIL_INDEX_BATCH: u32 = 500;
 const MAIL_INDEX_PASSES: usize = 20;
@@ -243,20 +248,30 @@ impl FeedsModel {
             .refresh_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut reports = feed_sync::sync_due(&self.store, &*self.secrets, now_epoch())
-            .map(|sync| {
-                // Read and starred state may have changed without a new article: the service is
-                // reported whatever happened, so the view shows it.
-                let mut reports = sync.feeds;
-                reports.push(RefreshReport {
-                    feed_id: 0,
-                    new_items: 0,
-                    error: sync.error,
-                });
-                reports
-            })
-            .unwrap_or_default();
-        reports.extend(service::refresh_due(&self.store, fetcher, now_epoch()));
+        self.prune_daily();
+        let connection = Connection::new(&is_online);
+        let mut reports =
+            feed_sync::sync_due(&self.store, &*self.secrets, &connection, now_epoch())
+                .map(|sync| {
+                    // Read and starred state may have changed without a new article: the service is
+                    // reported whatever happened, so the view shows it.
+                    let mut reports = sync.feeds;
+                    reports.push(RefreshReport {
+                        feed_id: 0,
+                        new_items: 0,
+                        error: sync.error,
+                        offline: sync.offline,
+                    });
+                    reports
+                })
+                .unwrap_or_default();
+        reports.extend(service::refresh_due(
+            &self.store,
+            fetcher,
+            &connection,
+            system_on_battery(),
+            now_epoch(),
+        ));
         reports
     }
 
@@ -300,7 +315,12 @@ impl FeedsModel {
         if let Err(error) = self.store.make_feed_service_due() {
             log::warn!("feeds: could not schedule a sync: {error}");
         }
-        feed_sync::sync_due(&self.store, &*self.secrets, now_epoch());
+        feed_sync::sync_due(
+            &self.store,
+            &*self.secrets,
+            &Connection::new(&is_online),
+            now_epoch(),
+        );
     }
 
     /// Tell the feed service about a change in a few seconds, with any others made by then.
@@ -375,7 +395,7 @@ impl FeedsModel {
     pub fn seconds_until_due(&self) -> Option<i64> {
         let service = self.store.feed_service().ok().flatten();
         [
-            self.store.next_feed_due().ok().flatten(),
+            self.store.next_feed_due(system_on_battery()).ok().flatten(),
             service.map(|service| service.next_sync_at),
         ]
         .into_iter()
@@ -755,13 +775,27 @@ impl FeedsModel {
         self.fetcher()?.unsubscribe_one_click(url)
     }
 
+    /// The icon of a feed's site (R4.1), kept or fetched. Blocks.
+    pub fn site_icon(&self, feed: &FeedRow) -> Option<Vec<u8>> {
+        service::site_icon(&self.store, self.fetcher().ok()?, feed, now_epoch())
+    }
+
     pub fn fetch_image(&self, url: &str) -> Option<Vec<u8>> {
         service::fetch_image(&self.store, self.fetcher().ok()?, url)
     }
 
-    /// Drop old read items (R11.5). Cheap; runs when Feeds opens.
-    pub fn prune(&self) {
-        match self.store.prune_feed_items(now_epoch()) {
+    /// Drop old read items (R11.5), once a day whether or not the workspace is open.
+    fn prune_daily(&self) {
+        let now = now_epoch();
+        let last = self.store.meta(PRUNED_AT).ok().flatten();
+        let last = last.and_then(|at| at.parse::<i64>().ok()).unwrap_or(0);
+        if (last..last + PRUNE_EVERY).contains(&now) {
+            return;
+        }
+        if let Err(error) = self.store.set_meta(PRUNED_AT, &now.to_string()) {
+            log::warn!("feeds: could not note the clean-up: {error}");
+        }
+        match self.store.prune_feed_items(now) {
             Ok(0) => {}
             Ok(count) => log::info!("feeds: pruned {count} old item(s)"),
             Err(error) => log::warn!("feeds: could not prune: {error}"),

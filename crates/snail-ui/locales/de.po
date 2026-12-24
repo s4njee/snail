@@ -4719,6 +4719,18 @@ msgstr "Kleiner"
 msgid "Smallest"
 msgstr "Am kleinsten"
 
+#: settings.rs
+msgid "Narrow"
+msgstr "Schmal"
+
+#: settings.rs
+msgid "Medium"
+msgstr "Mittel"
+
+#: settings.rs
+msgid "Full width"
+msgstr "Volle Breite"
+
 #: settings_view.rs
 msgid "General"
 msgstr "Allgemein"
@@ -5766,6 +5778,22 @@ msgstr "verbunden"
 #: settings_view.rs
 msgid "ready"
 msgstr "bereit"
+
+#: settings_view.rs
+msgid "Mark articles read as they scroll by"
+msgstr "Artikel beim Vorbeiscrollen als gelesen markieren"
+
+#: settings_view.rs
+msgid "An article counts as read once it has left the top of the list. One you set back to unread stays unread."
+msgstr "Ein Artikel gilt als gelesen, sobald er oben aus der Liste verschwunden ist. Einer, den Sie wieder auf ungelesen gesetzt haben, bleibt ungelesen."
+
+#: settings_view.rs
+msgid "Article width"
+msgstr "Artikelbreite"
+
+#: settings_view.rs
+msgid "Shorter lines are easier to follow in a wide window. The size of the text is under Appearance."
+msgstr "Kürzere Zeilen lesen sich in einem breiten Fenster leichter. Die Textgröße finden Sie unter „Darstellung“."
 
 #: settings_view/addresses_pane.rs
 msgid "{address} saved"
@@ -9622,3 +9650,9 @@ msgstr "Eingeladen wurde {address}, und kein Mailkonto hier sendet von dieser Ad
 #: invitations.rs
 msgid "The invitation does not say who sent it, so it cannot be answered."
 msgstr "Die Einladung nennt keinen Absender und kann deshalb nicht beantwortet werden."
+
+#: storage.rs
+msgid "{count} article · {size}"
+msgid_plural "{count} articles · {size}"
+msgstr[0] "{count} Artikel · {size}"
+msgstr[1] "{count} Artikel · {size}"

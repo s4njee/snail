@@ -98,8 +98,9 @@ fn override_for(key: &str, get: &mut impl FnMut(&str) -> Option<OsString>) -> Op
 pub fn init_logging(paths: &Paths) -> io::Result<()> {
     paths.ensure()?;
     let writer = RotatingWriter::new(paths.log_file(), LOG_MAX_BYTES)?;
-    let mut builder =
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+    let mut builder = env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("info,zbus=warn"),
+    );
     builder.target(env_logger::Target::Pipe(Box::new(writer)));
     builder
         .try_init()
