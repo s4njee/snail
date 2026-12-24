@@ -480,6 +480,8 @@ END:VCARD
                         Err(error) => panic!("Missing fixture request: {error}"),
                     }
                 };
+                // macOS hands the listener's non-blocking mode on to what it accepts.
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(3)))
                     .unwrap();
