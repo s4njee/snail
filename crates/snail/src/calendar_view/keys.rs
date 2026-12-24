@@ -9,6 +9,8 @@ use crate::crash::SpawnGuarded as _;
 use crate::reach;
 use crate::reach::{Press as _, spoken};
 use crate::style::px;
+use snail_ui::words::tr;
+use snail_ui::{tr, words};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -305,7 +307,7 @@ impl CalendarWorkspace {
                 .map(|calendar| (calendar.id, calendar.name))
         });
         let Some((calendar_id, calendar_name)) = target else {
-            self.notice = Some("Could not find a writable calendar.".into());
+            self.notice = Some(tr("Could not find a writable calendar.").into());
             return;
         };
         cx.emit(CalendarRequest::QuickAdd(QuickAddContext {
@@ -345,7 +347,10 @@ impl CalendarWorkspace {
             .find(|calendar| calendar.id == event.calendar_id)
             .is_some_and(|calendar| calendar.read_only)
         {
-            self.notice = Some(format!("“{}” is on a read-only calendar.", event.title));
+            self.notice = Some(tr!(
+                "“{title}” is on a read-only calendar.",
+                title = event.title
+            ));
             cx.notify();
             return true;
         }
@@ -433,7 +438,11 @@ impl CalendarWorkspace {
             let result = task.await;
             this.update(cx, |this, cx| {
                 if let Err(error) = result {
-                    this.notice = Some(format!("Could not delete “{title}”: {error:#}"));
+                    this.notice = Some(tr!(
+                        "Could not delete “{title}”: {error}",
+                        title = title,
+                        error = words::error_text(&error)
+                    ));
                 }
                 this.request_load(cx);
             })
@@ -464,7 +473,7 @@ impl CalendarWorkspace {
         match self.model.event_details(event_id, occurrence) {
             Ok(details) => details,
             Err(error) => {
-                self.notice = Some(format!("{error:#}"));
+                self.notice = Some(words::error_text(&error));
                 cx.notify();
                 None
             }
@@ -483,10 +492,10 @@ impl CalendarWorkspace {
         let Some(details) = self.selected_details(cx) else {
             return false;
         };
-        self.notice = Some(format!(
-            "Copied “{}”. Pick a day and press {} to paste.",
-            details.draft.title,
-            bindings_label(
+        self.notice = Some(tr!(
+            "Copied “{title}”. Pick a day and press {keys} to paste.",
+            title = details.draft.title,
+            keys = bindings_label(
                 snail_ui::commands::command(CommandId::CalendarPasteEvent),
                 crate::settings::shortcut_preset(cx),
                 shortcut_platform()
@@ -523,7 +532,7 @@ impl CalendarWorkspace {
         });
         if !writable {
             let Some((calendar_id, _)) = self.default_calendar() else {
-                self.notice = Some("Make a calendar first: + next to Calendars.".into());
+                self.notice = Some(tr("Make a calendar first: + next to Calendars.").into());
                 return;
             };
             draft.calendar_id = calendar_id;
@@ -796,10 +805,13 @@ impl CalendarWorkspace {
             PromptKind::GoTo => style::text(
                 match prompt.date {
                     Some(date) => {
-                        format!("{} · Enter to go", date.to_naive().format("%A %-d %B %Y"))
+                        tr!(
+                            "{day} · Enter to go",
+                            day = words::date(&date.to_naive(), "%A %-d %B %Y")
+                        )
                     }
-                    None if text.trim().is_empty() => "Type a day.".into(),
-                    None => "That is not a day Snail can find.".into(),
+                    None if text.trim().is_empty() => tr("Type a day.").into(),
+                    None => tr("That is not a day Snail can find.").into(),
                 },
                 TextRole::ReadingMeta,
                 cx,
@@ -830,7 +842,7 @@ impl CalendarWorkspace {
                                 Some(when),
                                 (!hit.location.is_empty()).then(|| hit.location.clone()),
                                 Some(hit.calendar.clone()),
-                                hit.recurring.then(|| "repeats".to_string()),
+                                hit.recurring.then(|| tr("repeats").to_string()),
                             ]
                             .into_iter()
                             .flatten()
@@ -1067,9 +1079,9 @@ impl CalendarWorkspace {
         let pending = self.keys.pending_delete.as_ref()?;
         let palette = style::palette(cx);
         let label = if pending.scope == EventEditScope::This {
-            format!("Deleted this “{}”", pending.title)
+            tr!("Deleted this “{title}”", title = pending.title)
         } else {
-            format!("Deleted “{}”", pending.title)
+            tr!("Deleted “{title}”", title = pending.title)
         };
         Some(
             div()

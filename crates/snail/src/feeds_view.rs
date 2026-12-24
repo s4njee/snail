@@ -8,6 +8,8 @@ use crate::crash::SpawnGuarded as _;
 use crate::reach;
 use crate::reach::{Press as _, spoken};
 use crate::style::px;
+use snail_ui::words::tr;
+use snail_ui::{tr, trn, words};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -327,7 +329,7 @@ impl FeedsWorkspace {
     pub fn new(model: FeedsModel, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Search articles")
+                .placeholder(tr("Search articles"))
                 .clean_on_escape()
         });
         let search_sub = cx.subscribe(&search_input, |this: &mut Self, state, event, cx| {
@@ -831,8 +833,7 @@ impl FeedsWorkspace {
                 crate::html_view::prepare_document(&html.unwrap_or_default())
             } else {
                 article_document(&html.unwrap_or_else(|| {
-                    "<p>This feed sends only a headline. Open it in your browser to read it.</p>"
-                        .into()
+                    tr("<p>This feed sends only a headline. Open it in your browser to read it.</p>").into()
                 }))
             };
             let full = article.detail.full_html.as_deref().map(article_document);
@@ -1041,7 +1042,7 @@ impl FeedsWorkspace {
         match found {
             Some(id) => self.select_item(id, cx),
             None => {
-                self.status = Some("No more unread articles here".into());
+                self.status = Some(tr("No more unread articles here").into());
                 cx.notify();
             }
         }
@@ -1059,7 +1060,7 @@ impl FeedsWorkspace {
         match found {
             Some(id) => self.select_item(id, cx),
             None => {
-                self.status = Some("No more unread articles here".into());
+                self.status = Some(tr("No more unread articles here").into());
                 cx.notify();
             }
         }
@@ -1145,7 +1146,7 @@ impl FeedsWorkspace {
             .and_then(|reader| reader.row.link.clone())
         {
             cx.write_to_clipboard(ClipboardItem::new_string(link));
-            self.status = Some("Link copied".into());
+            self.status = Some(tr("Link copied").into());
             cx.notify();
         }
     }
@@ -1156,7 +1157,7 @@ impl FeedsWorkspace {
             .row
             .title
             .clone()
-            .unwrap_or_else(|| "An article".into());
+            .unwrap_or_else(|| tr("An article").into());
         let excerpt = reader
             .row
             .summary
@@ -1177,36 +1178,36 @@ impl FeedsWorkspace {
         self.mark_menu = false;
         let scope = self.selected.scope();
         let before = older_than.map(|seconds| now_epoch() - seconds);
-        let label = match older_than {
-            Some(seconds) if seconds >= 7 * 86_400 => "older than a week",
-            Some(_) => "older than a day",
-            None => "",
-        };
         let model = self.model.clone();
         let task = cx.background_executor().spawn_guarded(async move {
             let ids = model.unread_ids(scope, before);
             model.set_read(&ids, true);
             ids
         });
-        let label = label.to_string();
         cx.spawn(async move |this, cx| {
             let ids = task.await;
             this.update(cx, |this, cx| {
                 if ids.is_empty() {
-                    this.status = Some("Nothing unread here".into());
+                    this.status = Some(tr("Nothing unread here").into());
                 } else {
-                    let noun = if ids.len() == 1 {
-                        "article"
-                    } else {
-                        "articles"
-                    };
-                    let qualifier = if label.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" {label}")
-                    };
                     this.undo = Some(UndoBar {
-                        label: format!("Marked {} {noun}{qualifier} as read", ids.len()),
+                        label: match older_than {
+                            None => trn!(
+                                ids.len(),
+                                "Marked {count} article as read",
+                                "Marked {count} articles as read"
+                            ),
+                            Some(seconds) if seconds >= 7 * 86_400 => trn!(
+                                ids.len(),
+                                "Marked {count} article older than a week as read",
+                                "Marked {count} articles older than a week as read"
+                            ),
+                            Some(_) => trn!(
+                                ids.len(),
+                                "Marked {count} article older than a day as read",
+                                "Marked {count} articles older than a day as read"
+                            ),
+                        },
                         ids,
                         at: Instant::now(),
                     });
@@ -1225,7 +1226,7 @@ impl FeedsWorkspace {
     fn mark_beside_read(&mut self, side: Side, cx: &mut Context<Self>) {
         self.mark_menu = false;
         let Some(cursor) = self.cursor_index() else {
-            self.status = Some("Pick an article first".into());
+            self.status = Some(tr("Pick an article first").into());
             cx.notify();
             return;
         };
@@ -1243,20 +1244,28 @@ impl FeedsWorkspace {
         cx.spawn(async move |this, cx| {
             let ids = task.await;
             this.update(cx, |this, cx| {
-                let place = match side {
-                    Side::Above => "above",
-                    Side::Below => "below",
-                };
                 if ids.is_empty() {
-                    this.status = Some(format!("Nothing unread {place}"));
+                    this.status = Some(
+                        match side {
+                            Side::Above => tr("Nothing unread above"),
+                            Side::Below => tr("Nothing unread below"),
+                        }
+                        .into(),
+                    );
                 } else {
-                    let noun = if ids.len() == 1 {
-                        "article"
-                    } else {
-                        "articles"
-                    };
                     this.undo = Some(UndoBar {
-                        label: format!("Marked {} {noun} {place} as read", ids.len()),
+                        label: match side {
+                            Side::Above => trn!(
+                                ids.len(),
+                                "Marked {count} article above as read",
+                                "Marked {count} articles above as read"
+                            ),
+                            Side::Below => trn!(
+                                ids.len(),
+                                "Marked {count} article below as read",
+                                "Marked {count} articles below as read"
+                            ),
+                        },
                         ids,
                         at: Instant::now(),
                     });
@@ -1355,7 +1364,7 @@ impl FeedsWorkspace {
     pub fn open_add_address(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Website or feed address, e.g. bbc.co.uk")
+                .placeholder(tr("Website or feed address, e.g. bbc.co.uk"))
                 .default_value(url)
         });
         let sub = cx.subscribe_in(
@@ -1410,7 +1419,7 @@ impl FeedsWorkspace {
                         this.subscribe(candidate.url, None, cx);
                     }
                     Ok(candidates) => add.state = AddState::Choices(candidates),
-                    Err(error) => add.state = AddState::Error(error.to_string()),
+                    Err(error) => add.state = AddState::Error(words::error_text(&error)),
                 }
                 cx.notify();
             })
@@ -1436,14 +1445,14 @@ impl FeedsWorkspace {
                 match result {
                     Ok(id) => {
                         this.add = None;
-                        this.status = Some(format!("Subscribed to {label}"));
+                        this.status = Some(tr!("Subscribed to {label}", label = label));
                         this.selected = Source::Feed(id);
                         this.list_loading = true;
                         this.reload(cx);
                     }
                     Err(error) => {
                         if let Some(add) = this.add.as_mut() {
-                            add.state = AddState::Error(error.to_string());
+                            add.state = AddState::Error(words::error_text(&error));
                         }
                     }
                 }
@@ -1468,17 +1477,18 @@ impl FeedsWorkspace {
             return;
         };
         let title = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).placeholder("Name");
+            let mut state = InputState::new(window, cx).placeholder(tr("Name"));
             state.set_value(feed.title.clone(), window, cx);
             state
         });
         let address = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Feed address")
+                .placeholder(tr("Feed address"))
                 .default_value(feed.url.clone())
         });
-        let new_folder = cx.new(|cx| InputState::new(window, cx).placeholder("New folder"));
-        let mute_input = cx.new(|cx| InputState::new(window, cx).placeholder("A word or phrase"));
+        let new_folder = cx.new(|cx| InputState::new(window, cx).placeholder(tr("New folder")));
+        let mute_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("A word or phrase")));
         self.settings = Some(SettingsSheet {
             folder_id: feed.folder_id,
             refresh_minutes: feed.refresh_minutes,
@@ -1578,7 +1588,7 @@ impl FeedsWorkspace {
             (sheet.feed.mail_list.is_none() && !address.is_empty() && address != sheet.feed.url)
                 .then_some(address);
         if new_address.is_some() {
-            self.status = Some("Checking the new address…".into());
+            self.status = Some(tr("Checking the new address…").into());
         }
         // An empty name, or the feed's own name left as it was, means "use the feed's name".
         let custom_title = if title.is_empty()
@@ -1618,22 +1628,33 @@ impl FeedsWorkspace {
             this.update(cx, |this, cx| {
                 match address {
                     None => {}
-                    Some(Ok(())) => this.status = Some("Changed the feed's address".into()),
+                    Some(Ok(())) => this.status = Some(tr("Changed the feed's address").into()),
                     Some(Err(error)) => {
-                        this.status = Some(format!("Couldn't change the address: {error}"))
+                        this.status =
+                            Some(tr!("Couldn't change the address: {error}", error = error))
                     }
                 }
                 match moved {
                     Some(Ok(0)) | None => {}
                     Some(Ok(count)) => {
                         this.status = Some(if archive == Some(true) {
-                            format!("Archived {count} message(s) from the Inbox")
+                            trn!(
+                                count,
+                                "Archived {count} message from the Inbox",
+                                "Archived {count} messages from the Inbox"
+                            )
                         } else {
-                            format!("Put {count} message(s) back in the Inbox")
+                            trn!(
+                                count,
+                                "Put {count} message back in the Inbox",
+                                "Put {count} messages back in the Inbox"
+                            )
                         });
                         cx.emit(FeedsEvent::MailMoved);
                     }
-                    Some(Err(error)) => this.status = Some(format!("Couldn't move mail: {error}")),
+                    Some(Err(error)) => {
+                        this.status = Some(tr!("Couldn't move mail: {error}", error = error))
+                    }
                 }
                 this.reload(cx);
             })
@@ -1663,9 +1684,9 @@ impl FeedsWorkspace {
             .spawn_guarded(async move { model.unsubscribe(id) });
         let mail = sheet.feed.mail_list.is_some();
         self.status = Some(if mail {
-            format!("Removed {} from Feeds", sheet.feed.title)
+            tr!("Removed {title} from Feeds", title = sheet.feed.title)
         } else {
-            format!("Unsubscribed from {}", sheet.feed.title)
+            tr!("Unsubscribed from {title}", title = sheet.feed.title)
         });
         cx.spawn(async move |this, cx| {
             task.await;
@@ -1693,7 +1714,7 @@ impl FeedsWorkspace {
             return;
         };
         let name = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).placeholder("Folder name");
+            let mut state = InputState::new(window, cx).placeholder(tr("Folder name"));
             state.set_value(folder.name.clone(), window, cx);
             state
         });
@@ -1786,9 +1807,10 @@ impl FeedsWorkspace {
         cx.spawn(async move |this, cx| {
             let removed = task.await;
             this.update(cx, |this, cx| {
-                this.status = Some(format!(
-                    "Removed {removed} default feed{}",
-                    if removed == 1 { "" } else { "s" }
+                this.status = Some(trn!(
+                    removed,
+                    "Removed {count} default feed",
+                    "Removed {count} default feeds"
                 ));
                 this.selected = Source::Today;
                 this.reload(cx);
@@ -1806,14 +1828,14 @@ impl FeedsWorkspace {
         }
         let name = enclosure_file_name(url);
         let Some(path) = rfd::FileDialog::new()
-            .set_title("Download episode")
+            .set_title(tr("Download episode"))
             .set_file_name(&name)
             .save_file()
         else {
             return;
         };
         self.downloading.push(url.to_string());
-        self.status = Some(format!("Downloading {name}…"));
+        self.status = Some(tr!("Downloading {name}…", name = name));
         let model = self.model.clone();
         let (feed_url, url) = (feed_url.to_string(), url.to_string());
         let task = cx.background_executor().spawn_guarded({
@@ -1829,14 +1851,15 @@ impl FeedsWorkspace {
             this.update(cx, |this, cx| {
                 this.downloading.retain(|busy| *busy != url);
                 this.status = Some(match result {
-                    Ok((path, bytes)) => format!(
-                        "Saved {} ({})",
-                        path.file_name()
+                    Ok((path, bytes)) => tr!(
+                        "Saved {name} ({size})",
+                        name = path
+                            .file_name()
                             .map(|name| name.to_string_lossy().into_owned())
                             .unwrap_or(name),
-                        size_label(bytes)
+                        size = size_label(bytes)
                     ),
-                    Err(error) => format!("Couldn't download: {error}"),
+                    Err(error) => tr!("Couldn't download: {error}", error = error),
                 });
                 cx.notify();
             })
@@ -1849,7 +1872,7 @@ impl FeedsWorkspace {
     fn import_opml(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.more_menu = false;
         let Some(path) = rfd::FileDialog::new()
-            .set_title("Import subscriptions")
+            .set_title(tr("Import subscriptions"))
             .add_filter("OPML", &["opml", "xml"])
             .pick_file()
         else {
@@ -1876,16 +1899,26 @@ impl FeedsWorkspace {
                 this.activate(window, cx);
                 this.status = Some(match result {
                     Ok(report) => {
-                        let mut text = format!("Imported {} feed(s)", report.added);
+                        let mut text = trn!(
+                            report.added,
+                            "Imported {count} feed",
+                            "Imported {count} feeds"
+                        );
                         if report.already_subscribed > 0 {
-                            text.push_str(&format!(", {} already here", report.already_subscribed));
+                            text.push_str(&tr!(
+                                ", {count} already here",
+                                count = report.already_subscribed
+                            ));
                         }
                         if !report.skipped.is_empty() {
-                            text.push_str(&format!(", skipped {}", report.skipped.join(", ")));
+                            text.push_str(&tr!(
+                                ", skipped {names}",
+                                names = report.skipped.join(", ")
+                            ));
                         }
                         text
                     }
-                    Err(error) => format!("Couldn't import: {error}"),
+                    Err(error) => tr!("Couldn't import: {error}", error = error),
                 });
                 this.reload(cx);
                 // The new feeds are due now; the loop is asleep, so fetch them here.
@@ -1901,7 +1934,7 @@ impl FeedsWorkspace {
         self.more_menu = false;
         self.folder_sheet = None;
         let Some(path) = rfd::FileDialog::new()
-            .set_title("Export subscriptions")
+            .set_title(tr("Export subscriptions"))
             .set_file_name("Snail feeds.opml")
             .save_file()
         else {
@@ -1915,8 +1948,8 @@ impl FeedsWorkspace {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.status = Some(match result {
-                    Ok(()) => "Subscriptions exported".into(),
-                    Err(error) => format!("Couldn't export: {error}"),
+                    Ok(()) => tr("Subscriptions exported").into(),
+                    Err(error) => tr!("Couldn't export: {error}", error = error),
                 });
                 cx.notify();
             })
@@ -2155,7 +2188,7 @@ fn enclosure_file_name(url: &str) -> String {
     path.rsplit('/')
         .find(|segment| !segment.is_empty())
         .map(|segment| segment.replace("%20", " ").replace('\\', "_"))
-        .unwrap_or_else(|| "episode".into())
+        .unwrap_or_else(|| tr("episode").into())
 }
 
 fn thumbnail(bytes: &[u8]) -> Option<Arc<RenderImage>> {
@@ -2172,15 +2205,15 @@ fn thumbnail(bytes: &[u8]) -> Option<Arc<RenderImage>> {
 pub fn ago(epoch: i64) -> String {
     let seconds = (now_epoch() - epoch).max(0);
     match seconds {
-        0..60 => "just now".into(),
-        60..3600 => format!("{} min ago", seconds / 60),
-        3600..86_400 => format!("{} h ago", seconds / 3600),
+        0..60 => tr("just now").into(),
+        60..3600 => tr!("{count} min ago", count = seconds / 60),
+        3600..86_400 => tr!("{count} h ago", count = seconds / 3600),
         _ => {
             use chrono::TimeZone;
             chrono::Local
                 .timestamp_opt(epoch, 0)
                 .single()
-                .map(|at| at.format("%b %-d").to_string())
+                .map(|at| words::date(&at, "%b %-d"))
                 .unwrap_or_default()
         }
     }
@@ -2193,11 +2226,11 @@ fn row_time(epoch: i64) -> String {
     };
     let now = Local::now();
     if at.date_naive() == now.date_naive() {
-        at.format("%-I:%M %p").to_string()
+        words::date(&at, "%-I:%M %p")
     } else if (now - at).num_days() < 7 {
-        at.format("%a").to_string()
+        words::date(&at, "%a")
     } else {
-        at.format("%b %-d").to_string()
+        words::date(&at, "%b %-d")
     }
 }
 
@@ -2206,32 +2239,32 @@ fn reading_time(epoch: i64) -> String {
     Local
         .timestamp_opt(epoch, 0)
         .single()
-        .map(|value| value.format("%a, %b %-d · %-I:%M %p").to_string())
+        .map(|value| words::date(&value, "%a, %b %-d · %-I:%M %p"))
         .unwrap_or_default()
 }
 
 fn duration_label(seconds: u64) -> String {
     let (hours, minutes) = (seconds / 3600, (seconds % 3600) / 60);
     if hours > 0 {
-        format!("{hours} h {minutes} min")
+        tr!("{hours} h {minutes} min", hours = hours, minutes = minutes)
     } else {
-        format!("{} min", minutes.max(1))
+        tr!("{minutes} min", minutes = minutes.max(1))
     }
 }
 
 fn size_label(bytes: u64) -> String {
     const MB: f64 = 1024.0 * 1024.0;
     if bytes as f64 >= MB {
-        format!("{:.1} MB", bytes as f64 / MB)
+        tr!("{number} MB", number = words::decimal(bytes as f64 / MB, 1))
     } else {
-        format!("{} KB", (bytes / 1024).max(1))
+        tr!("{number} KB", number = (bytes / 1024).max(1))
     }
 }
 
 /// The feed's health in plain words (R3.5).
 fn health(feed: &FeedRow) -> Option<String> {
     if feed.dead {
-        return Some("The site says this feed is gone.".into());
+        return Some(tr("The site says this feed is gone.").into());
     }
     if let Some(error) = &feed.last_error {
         return Some(error.clone());
@@ -2243,9 +2276,9 @@ fn health(feed: &FeedRow) -> Option<String> {
         let when = chrono::Local
             .timestamp_opt(last, 0)
             .single()
-            .map(|at| at.format("%B %Y").to_string())
+            .map(|at| words::date(&at, "%B %Y"))
             .unwrap_or_default();
-        return Some(format!("Not updated since {when}."));
+        return Some(tr!("Not updated since {when}.", when = when));
     }
     None
 }
@@ -2272,7 +2305,7 @@ impl FeedsWorkspace {
     fn chip(
         &self,
         id: impl Into<ElementId>,
-        label: impl Into<SharedString>,
+        label: impl crate::style::Words,
         selected: bool,
         cx: &App,
     ) -> Stateful<Div> {
@@ -2295,18 +2328,18 @@ impl FeedsWorkspace {
                 this.border_color(style::color(palette.colors.border_soft))
                     .hover(|this| this.bg(style::color(palette.colors.sunken)))
             })
-            .child(style::text(label.into(), TextRole::ButtonLabel, cx))
+            .child(style::text(label, TextRole::ButtonLabel, cx))
     }
 
     fn button(
         &self,
         id: impl Into<ElementId>,
-        label: impl Into<SharedString>,
+        label: impl crate::style::Words,
         filled: bool,
         cx: &App,
     ) -> Stateful<Div> {
         let palette = style::palette(cx);
-        let label: SharedString = label.into();
+        let label = label.words();
         let outline = label.clone();
         div()
             .id(id)
@@ -2336,7 +2369,7 @@ impl FeedsWorkspace {
         &self,
         id: impl Into<ElementId>,
         glyph: Icon,
-        name: impl Into<SharedString>,
+        name: impl crate::style::Words,
         cx: &App,
     ) -> Stateful<Div> {
         let palette = style::palette(cx);
@@ -2478,7 +2511,7 @@ impl FeedsWorkspace {
                 "feeds-today",
                 Source::Today,
                 Icon::Clock,
-                "Today".into(),
+                tr("Today").into(),
                 counts.today,
                 false,
                 cx,
@@ -2487,7 +2520,7 @@ impl FeedsWorkspace {
                 "feeds-unread",
                 Source::AllUnread,
                 Icon::Inbox,
-                "All Unread".into(),
+                tr("All Unread").into(),
                 counts.unread,
                 false,
                 cx,
@@ -2496,7 +2529,7 @@ impl FeedsWorkspace {
                 "feeds-starred",
                 Source::Starred,
                 Icon::Bell,
-                "Starred".into(),
+                tr("Starred").into(),
                 counts.starred,
                 false,
                 cx,
@@ -2602,9 +2635,9 @@ impl FeedsWorkspace {
         // folders, and while a feed is dragged with nowhere loose yet, say what dropping does.
         let label = if loose.is_empty() {
             cx.has_active_drag()
-                .then_some("Drop here to take it out of its folder")
+                .then_some(tr("Drop here to take it out of its folder"))
         } else {
-            (!self.sources.folders.is_empty()).then_some("Other feeds")
+            (!self.sources.folders.is_empty()).then_some(tr("Other feeds"))
         };
         if let Some(label) = label {
             loose_area = loose_area.child(div().px_2().pt_2().child(style::text(
@@ -2619,13 +2652,13 @@ impl FeedsWorkspace {
         column = column.child(loose_area);
 
         let status = if self.refreshing {
-            "Refreshing…".to_string()
+            tr("Refreshing…").to_string()
         } else if let Some(status) = &self.status {
             status.clone()
         } else if let Some(error) = &self.sources.service_error {
-            format!("Couldn’t sync. {error}")
+            tr!("Couldn’t sync. {error}", error = error)
         } else if let Some(at) = self.last_refresh {
-            format!("Updated {}", ago(at))
+            tr!("Updated {when}", when = ago(at))
         } else {
             String::new()
         };
@@ -2697,9 +2730,10 @@ impl FeedsWorkspace {
                     .child(style::text(status, TextRole::ListHeaderMeta, cx))
                     .when(failing > 0, |this| {
                         this.child(style::text(
-                            format!(
-                                "{failing} feed{} not updating",
-                                if failing == 1 { "" } else { "s" }
+                            trn!(
+                                failing,
+                                "{count} feed not updating",
+                                "{count} feeds not updating"
                             ),
                             TextRole::ListHeaderMeta,
                             cx,
@@ -2711,12 +2745,12 @@ impl FeedsWorkspace {
 
     fn list_title(&self) -> String {
         if !self.search.is_empty() {
-            return "Search".into();
+            return tr("Search").into();
         }
         match self.selected {
-            Source::Today => "Today".into(),
-            Source::AllUnread => "All Unread".into(),
-            Source::Starred => "Starred".into(),
+            Source::Today => tr("Today").into(),
+            Source::AllUnread => tr("All Unread").into(),
+            Source::Starred => tr("Starred").into(),
             Source::Folder(id) => self
                 .sources
                 .folders
@@ -2738,11 +2772,11 @@ impl FeedsWorkspace {
         let palette = style::palette(cx);
         let unread = self.items.iter().filter(|item| !item.read).count();
         let meta = if self.list_loading {
-            "loading…".to_string()
+            tr("loading…").to_string()
         } else if !self.search.is_empty() {
-            format!("{} results", self.items.len())
+            trn!(self.items.len(), "{count} result", "{count} results")
         } else {
-            format!("{unread} unread")
+            tr!("{count} unread", count = unread)
         };
         let feed_health = match self.selected {
             Source::Feed(id) => self
@@ -3234,7 +3268,7 @@ impl FeedsWorkspace {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
                                                 copy.clone(),
                                             ));
-                                            this.status = Some("Link copied".into());
+                                            this.status = Some(tr("Link copied").into());
                                             cx.notify();
                                         })),
                                 )
@@ -3281,7 +3315,7 @@ impl FeedsWorkspace {
                     .border_b_1()
                     .border_color(style::color(palette.colors.border_hairline))
                     .child(style::wrapping_text(
-                        row.title.clone().unwrap_or_else(|| "(untitled)".into()),
+                        row.title.clone().unwrap_or_else(|| tr("(untitled)").into()),
                         TextRole::ReadingSubject,
                         cx,
                     ))
@@ -3351,7 +3385,7 @@ impl FeedsWorkspace {
             .into_any_element()
     }
 
-    fn sheet_frame(&self, title: &str, width: f32, cx: &mut Context<Self>) -> Div {
+    fn sheet_frame(&self, title: &'static str, width: f32, cx: &mut Context<Self>) -> Div {
         let palette = style::palette(cx);
         div()
             .w(px(width))
@@ -3366,7 +3400,7 @@ impl FeedsWorkspace {
             .bg(style::color(palette.colors.card))
             .shadow_lg()
             .child(style::text(
-                title.to_string(),
+                tr(title).to_string(),
                 TextRole::ListHeaderTitle,
                 cx,
             ))
@@ -3598,16 +3632,16 @@ impl FeedsWorkspace {
         let is_mail = feed.mail_list.is_some();
         let mut facts = Vec::new();
         if is_mail {
-            facts.push("A newsletter from your mail".to_string());
+            facts.push(tr("A newsletter from your mail").to_string());
         }
         if feed.from_service {
-            facts.push("Synced with your feed service".to_string());
+            facts.push(tr("Synced with your feed service").to_string());
         }
         if let Some(at) = feed.last_success_at {
-            facts.push(format!("Last updated {}", ago(at)));
+            facts.push(tr!("Last updated {when}", when = ago(at)));
         }
         if let Some(at) = feed.last_new_item_at {
-            facts.push(format!("Last new article {}", ago(at)));
+            facts.push(tr!("Last new article {when}", when = ago(at)));
         }
         let problem = health(feed);
         let folder_choice = sheet.folder_id;
@@ -3865,7 +3899,7 @@ impl FeedsWorkspace {
                                         let text = match mute.action {
                                             MuteAction::Hide => format!("{}  ×", mute.phrase),
                                             MuteAction::MarkRead => {
-                                                format!("{} (mark read)  ×", mute.phrase)
+                                                tr!("{words} (mark read)  ×", words = mute.phrase)
                                             }
                                         };
                                         self.chip(("settings-mute", id as u64), text, false, cx)
@@ -4084,13 +4118,13 @@ impl FeedsWorkspace {
                         let name = (1..)
                             .map(|n| {
                                 if n == 1 {
-                                    "New folder".to_string()
+                                    tr("New folder").to_string()
                                 } else {
-                                    format!("New folder {n}")
+                                    tr!("New folder {n}", n = n)
                                 }
                             })
                             .find(|name| !existing.contains(&name.to_lowercase()))
-                            .unwrap_or_else(|| "New folder".into());
+                            .unwrap_or_else(|| tr("New folder").into());
                         let task = cx.background_executor().spawn_guarded(async move {
                             let created = model.create_folder(&name);
                             (created, name)
@@ -4206,8 +4240,8 @@ fn article_row(
         .in_list(
             format!(
                 "{}{}, {}",
-                if unread { "Unread, " } else { "" },
-                single_line(item.title.as_deref().unwrap_or("Untitled")),
+                if unread { tr("Unread, ") } else { "" },
+                single_line(item.title.as_deref().unwrap_or(tr("Untitled"))),
                 single_line(&source)
             ),
             selected,
@@ -4294,7 +4328,7 @@ fn article_row(
                 )
                 .child(
                     style::text(
-                        single_line(item.title.as_deref().unwrap_or("(untitled)")),
+                        single_line(item.title.as_deref().unwrap_or(tr("(untitled)"))),
                         if unread {
                             TextRole::RowSubjectUnread
                         } else {
@@ -4365,7 +4399,7 @@ impl Render for FeedsWorkspace {
             .flex_col()
             .id("feeds")
             .role(Role::Group)
-            .aria_label("Feeds")
+            .aria_label(tr("Feeds"))
             .track_focus(&self.focus)
             .child(
                 div()

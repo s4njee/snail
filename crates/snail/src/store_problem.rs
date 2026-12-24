@@ -10,6 +10,8 @@ use snail_core::diagnostics;
 use snail_core::paths::Paths;
 use snail_core::store::OpenError;
 use snail_ui::text::TextRole;
+use snail_ui::words::tr;
+use snail_ui::{tr, words};
 
 use crate::message_actions::button;
 use crate::style;
@@ -30,28 +32,24 @@ fn describe(error: &OpenError) -> (&'static str, String, bool) {
     match error {
         OpenError::NoRoomForBackup { needed, available } => (
             "Not enough space to upgrade safely",
-            format!(
-                "Before this version changes your mail database, it makes a copy of it. That needs {} and {} is free. Nothing has been changed. Free some space and try again.",
-                size_label(*needed),
-                size_label(*available)
-            ),
+            tr!("Before this version changes your mail database, it makes a copy of it. That needs {needed} and {free} is free. Nothing has been changed. Free some space and try again.", needed = size_label(*needed), free = size_label(*available)),
             true,
         ),
         OpenError::UpgradeFailed { restored: true, .. } => (
             "The upgrade didn’t work",
-            "This version could not convert your mail database. The database is back as it was, so the version of Snail you used before still opens it.".into(),
+            tr("This version could not convert your mail database. The database is back as it was, so the version of Snail you used before still opens it.").into(),
             false,
         ),
         OpenError::UpgradeFailed {
             restored: false, ..
         } => (
             "The upgrade didn’t work",
-            "This version could not convert your mail database, and the copy could not be put back. Copies are in the backups folder beside the database. Nothing has been deleted.".into(),
+            tr("This version could not convert your mail database, and the copy could not be put back. Copies are in the backups folder beside the database. Nothing has been deleted.").into(),
             false,
         ),
         OpenError::Other(_) => (
             "Your mail database can’t be opened",
-            "Nothing has been changed or deleted. The reason is below. If a disk is full or missing, fix that and try again.".into(),
+            tr("Nothing has been changed or deleted. The reason is below. If a disk is full or missing, fix that and try again.").into(),
             false,
         ),
     }
@@ -60,9 +58,12 @@ fn describe(error: &OpenError) -> (&'static str, String, bool) {
 fn size_label(bytes: u64) -> String {
     const MB: u64 = 1024 * 1024;
     if bytes >= 1024 * MB {
-        format!("{:.1} GB", bytes as f64 / (1024 * MB) as f64)
+        tr!(
+            "{number} GB",
+            number = words::decimal(bytes as f64 / (1024 * MB) as f64, 1)
+        )
     } else {
-        format!("{} MB", bytes.div_ceil(MB))
+        tr!("{number} MB", number = bytes.div_ceil(MB))
     }
 }
 

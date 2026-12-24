@@ -131,6 +131,7 @@ fn main() {
     };
     let theme_pref = settings::load(&paths);
     let settings_store = snail_core::settings::SettingsStore::new(&paths);
+    settings::load_language(&settings_store);
     snail_core::proxy::apply(&settings_store.load("network"));
 
     // One store, opened before the window. Only the running app repairs a damaged one: a

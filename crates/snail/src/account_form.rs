@@ -3,6 +3,8 @@ use crate::crash::SpawnGuarded as _;
 use crate::reach;
 use crate::reach::Press as _;
 use crate::style::px;
+use snail_ui::words;
+use snail_ui::words::tr;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -152,7 +154,7 @@ impl AccountForm {
                         fill(&this.client_id, client, window, cx);
                     }
                 }
-                Err(error) => this.error = Some(format!("{error:#}")),
+                Err(error) => this.error = Some(words::error_text(&error)),
             }
         } else if onboarding {
             this.find_thunderbird(cx);
@@ -198,7 +200,7 @@ impl AccountForm {
             self.apply(servers, window, cx);
             self.expanded = true;
         }
-        self.notice = Some("Filled in from Thunderbird. Enter the password to connect.".into());
+        self.notice = Some(tr("Filled in from Thunderbird. Enter the password to connect.").into());
         self.from_thunderbird = Some(account.clone());
         cx.notify();
     }
@@ -239,7 +241,7 @@ impl AccountForm {
         }
         let address = read(&self.address, cx).trim().to_string();
         self.error = None;
-        self.notice = Some("Looking up your mail provider…".into());
+        self.notice = Some(tr("Looking up your mail provider…").into());
         self.busy = true;
         let lookup = cx
             .background_executor()
@@ -255,13 +257,13 @@ impl AccountForm {
                         if this.preset != preset { fill(&this.password, String::new(), window, cx); }
                         this.preset = preset;
                         this.expanded = true;
-                        this.notice = Some("Settings found. Review the server names before connecting.".into());
+                        this.notice = Some(tr("Settings found. Review the server names before connecting.").into());
                     }
                     Ok((_, None)) => {
                         this.expanded = true;
-                        this.notice = Some("No complete settings were found. Enter the servers listed by your provider.".into());
+                        this.notice = Some(tr("No complete settings were found. Enter the servers listed by your provider.").into());
                     }
-                    Err(error) => this.error = Some(format!("{error:#}")),
+                    Err(error) => this.error = Some(words::error_text(&error)),
                 }
                 cx.notify();
             }).ok();
@@ -274,7 +276,7 @@ impl AccountForm {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Choose Bridge certificate".into()),
+            prompt: Some(tr("Choose Bridge certificate").into()),
         });
         cx.spawn(async move |this, cx| {
             let result = match pick.await {
@@ -302,7 +304,7 @@ impl AccountForm {
                         this.error = None;
                     }
                     Ok(None) => {}
-                    Err(error) => this.error = Some(format!("{error:#}")),
+                    Err(error) => this.error = Some(words::error_text(&error)),
                 }
                 cx.notify();
             })
@@ -334,7 +336,7 @@ impl AccountForm {
         let servers = match servers {
             Ok(servers) => servers,
             Err(error) => {
-                self.error = Some(error.to_string());
+                self.error = Some(words::error_text(&error));
                 cx.notify();
                 return;
             }
@@ -395,8 +397,8 @@ impl AccountForm {
                     Err(error) => match error.downcast_ref::<UntrustedCertificate>() {
                         Some(untrusted) => this.untrusted = Some(untrusted.clone()),
                         None => {
-                            let message = format!("{error:#}");
-                            if message != "Sign-in was cancelled." {
+                            let message = words::error_text(&error);
+                            if message != tr("Sign-in was cancelled.") {
                                 this.error = Some(message);
                             }
                         }

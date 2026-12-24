@@ -5,6 +5,7 @@
 //! The shell runs list and reading snapshots on the background executor with a generation guard;
 //! no SQLite or MIME parsing is performed while GPUI is drawing the mailbox (E5.12).
 
+use snail_ui::words::tr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -293,7 +294,7 @@ impl MailModel {
             return CryptoReading {
                 state: VerificationState::Encrypted {
                     decrypted: false,
-                    detail: "Encrypted · import the matching secret key".into(),
+                    detail: tr("Encrypted · import the matching secret key").into(),
                 },
                 plaintext: None,
             };
@@ -305,7 +306,7 @@ impl MailModel {
             return CryptoReading {
                 state: VerificationState::Encrypted {
                     decrypted: true,
-                    detail: "Encrypted · decrypted in memory".into(),
+                    detail: tr("Encrypted · decrypted in memory").into(),
                 },
                 plaintext: Some(plaintext.as_bytes().to_vec()),
             };
@@ -319,7 +320,7 @@ impl MailModel {
                         return CryptoReading {
                             state: VerificationState::Encrypted {
                                 decrypted: true,
-                                detail: "Encrypted · decrypted in memory".into(),
+                                detail: tr("Encrypted · decrypted in memory").into(),
                             },
                             plaintext: Some(plaintext.as_bytes().to_vec()),
                         };
@@ -333,11 +334,11 @@ impl MailModel {
             state: if needs_prompt {
                 VerificationState::Encrypted {
                     decrypted: false,
-                    detail: "Encrypted · passphrase required".into(),
+                    detail: tr("Encrypted · passphrase required").into(),
                 }
             } else {
                 VerificationState::DecryptionFailed {
-                    detail: "Could not decrypt this message".into(),
+                    detail: tr("Could not decrypt this message").into(),
                 }
             },
             plaintext: None,

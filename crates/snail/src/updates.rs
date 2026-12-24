@@ -8,6 +8,7 @@ use snail_core::{
     paths::Paths,
     release::{Feed, Release, Staged},
 };
+use snail_ui::{tr, words};
 use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -138,7 +139,7 @@ impl UpdateHub {
             this.update(cx, |this, cx| {
                 this.state = match result {
                     Ok(state) => state,
-                    Err(error) => State::Failed(format!("{error:#}")),
+                    Err(error) => State::Failed(words::error_text(&error)),
                 };
                 cx.notify();
             })
@@ -166,7 +167,7 @@ impl UpdateHub {
             this.update(cx, |this, cx| {
                 this.state = match result {
                     Ok(staged) => State::Ready(staged),
-                    Err(error) => State::Failed(format!("{error:#}")),
+                    Err(error) => State::Failed(words::error_text(&error)),
                 };
                 cx.notify();
             })
@@ -183,7 +184,7 @@ impl UpdateHub {
         if let Err(error) = std::fs::remove_file(self.directory.join("pending.json"))
             && error.kind() != std::io::ErrorKind::NotFound
         {
-            self.state = State::Failed(format!("Could not discard the update: {error}"));
+            self.state = State::Failed(tr!("Could not discard the update: {error}", error = error));
             cx.notify();
             return;
         }

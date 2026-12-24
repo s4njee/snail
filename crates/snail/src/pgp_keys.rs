@@ -12,6 +12,8 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use snail_core::pgp::KeySummary;
 use snail_ui::text::TextRole;
+use snail_ui::words::tr;
+use snail_ui::{tr, words};
 
 use crate::mail_model::MailModel;
 use crate::settings::{self, PassphrasePolicy};
@@ -29,7 +31,7 @@ pub fn open(mail: MailModel, cx: &mut App) {
             ..TitleBar::window_options()
         },
         move |window, cx| {
-            window.set_window_title("PGP keys");
+            window.set_window_title(tr("PGP keys"));
             let view = cx.new(|cx| KeyManager::new(mail, window, cx));
             cx.new(|cx| Root::new(view, window, cx))
         },
@@ -52,11 +54,11 @@ impl KeyManager {
     fn new(mail: MailModel, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let passphrase = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Passphrase")
+                .placeholder(tr("Passphrase"))
                 .masked(true)
         });
         let wkd_address =
-            cx.new(|cx| InputState::new(window, cx).placeholder("person@example.com"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("person@example.com")));
         let keys = mail.pgp_keys();
         let pgp = settings::pgp(cx);
         Self {
@@ -74,8 +76,8 @@ impl KeyManager {
 
     fn choose_key(&mut self, cx: &mut Context<Self>) {
         let Some(path) = rfd::FileDialog::new()
-            .set_title("Import an existing OpenPGP key")
-            .add_filter("OpenPGP key", &["asc", "pgp", "gpg", "key"])
+            .set_title(tr("Import an existing OpenPGP key"))
+            .add_filter(tr("OpenPGP key"), &["asc", "pgp", "gpg", "key"])
             .pick_file()
         else {
             return;
@@ -89,8 +91,8 @@ impl KeyManager {
             this.update(cx, |this, cx| {
                 this.keys = this.mail.pgp_keys();
                 this.status = Some(match result {
-                    Ok(key) => format!("Imported {}", key.fingerprint),
-                    Err(error) => format!("Import failed: {error:#}"),
+                    Ok(key) => tr!("Imported {key}", key = key.fingerprint),
+                    Err(error) => tr!("Import failed: {error}", error = words::error_text(&error)),
                 });
                 cx.notify();
             })
@@ -113,10 +115,13 @@ impl KeyManager {
                 .unlock_pgp_key(&key.fingerprint, passphrase, self.remember)
             {
                 Ok(()) if self.remember => {
-                    "Unlocked for this session and saved in the OS keychain".into()
+                    tr("Unlocked for this session and saved in the OS keychain").into()
                 }
-                Ok(()) => "Unlocked for this session".into(),
-                Err(error) => format!("Could not store passphrase: {error:#}"),
+                Ok(()) => tr("Unlocked for this session").into(),
+                Err(error) => tr!(
+                    "Could not store passphrase: {error}",
+                    error = words::error_text(&error)
+                ),
             },
         );
         self.passphrase
@@ -129,7 +134,7 @@ impl KeyManager {
         if address.is_empty() {
             return;
         }
-        self.status = Some("Looking up WKD…".into());
+        self.status = Some(tr("Looking up WKD…").into());
         let mail = self.mail.clone();
         let task = cx
             .background_executor()
@@ -139,9 +144,12 @@ impl KeyManager {
             this.update(cx, |this, cx| {
                 this.keys = this.mail.pgp_keys();
                 this.status = Some(match result {
-                    Ok(Some(key)) => format!("Discovered {} with WKD", key.fingerprint),
-                    Ok(None) => "WKD has no key for that address".into(),
-                    Err(error) => format!("WKD lookup failed: {error:#}"),
+                    Ok(Some(key)) => tr!("Discovered {key} with WKD", key = key.fingerprint),
+                    Ok(None) => tr("WKD has no key for that address").into(),
+                    Err(error) => tr!(
+                        "WKD lookup failed: {error}",
+                        error = words::error_text(&error)
+                    ),
                 });
                 cx.notify();
             })
@@ -154,7 +162,7 @@ impl KeyManager {
 impl Render for KeyManager {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = style::palette(cx);
-        let button = |label: &str| {
+        let button = |label: &'static str| {
             div()
                 .id(SharedString::from(label.to_string()))
                 .px_3()
@@ -165,7 +173,7 @@ impl Render for KeyManager {
                 .text_size(px(12.0))
                 .text_color(style::color(palette.colors.secondary))
                 .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                .child(spoken(label.to_string()))
+                .child(spoken(tr(label).to_string()))
         };
         let selected = self.selected_secret;
         div()
@@ -238,10 +246,10 @@ impl Render for KeyManager {
                         ))
                     })
                     .children(self.keys.clone().into_iter().enumerate().map(|(index, key)| {
-                        let title = key.user_ids.first().cloned().unwrap_or_else(|| "Unnamed key".into());
+                        let title = key.user_ids.first().cloned().unwrap_or_else(|| tr("Unnamed key").into());
                         let expiry = key.expires_at.map_or_else(
-                            || "does not expire".into(),
-                            |epoch| format!("expires {epoch}"),
+                            || tr("does not expire").into(),
+                            |epoch| tr!("expires {when}", when = epoch),
                         );
                         div()
                             .p_3()
@@ -270,8 +278,8 @@ impl Render for KeyManager {
                                     .child(style::text(
                                         format!(
                                             "{} · {expiry}{}",
-                                            if key.secret { "secret + public" } else { "public" },
-                                            if key.revoked { " · revoked" } else { "" }
+                                            if key.secret { tr("secret + public") } else { tr("public") },
+                                            if key.revoked { tr(" · revoked") } else { "" }
                                         ),
                                         TextRole::ReadingMeta,
                                         cx,

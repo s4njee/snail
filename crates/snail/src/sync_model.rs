@@ -9,6 +9,8 @@
 //! [`SyncChanged`].
 
 use crate::crash::{SpawnGuarded as _, guard, is_panic};
+use snail_ui::words::tr;
+use snail_ui::{tr, words};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -545,7 +547,7 @@ impl SyncHub {
             .or_else(|| self.store.account_last_sync(account_id).ok().flatten());
         let last_error = match &status {
             SyncStatus::NoClient => {
-                Some("No Google app client is configured. Reconnect to configure it.".into())
+                Some(tr("No Google app client is configured. Reconnect to configure it.").into())
             }
             SyncStatus::NeedsSignIn { message, .. }
             | SyncStatus::Offline(message)
@@ -770,7 +772,7 @@ impl SyncHub {
                 result.push(SetupCollection {
                     id: calendar.id,
                     kind: SetupCollectionKind::Calendar,
-                    name: calendar.info.name.unwrap_or_else(|| "Calendar".into()),
+                    name: calendar.info.name.unwrap_or_else(|| tr("Calendar").into()),
                     color: calendar.info.color,
                     enabled: calendar.visible,
                 });
@@ -829,9 +831,12 @@ impl SyncHub {
     ) -> Task<Result<(), String>> {
         let accounts = self.accounts.clone();
         cx.background_executor().spawn_guarded(async move {
-            accounts
-                .set_google_client(&client)
-                .map_err(|error| format!("Could not save to the keychain: {error:#}"))
+            accounts.set_google_client(&client).map_err(|error| {
+                tr!(
+                    "Could not save to the keychain: {error}",
+                    error = words::error_text(&error)
+                )
+            })
         })
     }
 
@@ -877,7 +882,7 @@ impl SyncHub {
                     None => format!("{error:#}"),
                 }),
             })
-            .unwrap_or_else(|_| Err("Snail is shutting down".into()))
+            .unwrap_or_else(|_| Err(tr("Snail is shutting down").into()))
         })
     }
 
@@ -990,7 +995,7 @@ impl SyncHub {
                     None => format!("{error:#}"),
                 }),
             })
-            .unwrap_or_else(|_| Err("Snail is shutting down".into()))
+            .unwrap_or_else(|_| Err(tr("Snail is shutting down").into()))
         })
     }
 
@@ -1056,7 +1061,7 @@ impl SyncHub {
                 hub.replace_connection(account_id, cx);
                 Ok(())
             })
-            .unwrap_or_else(|_| Err("Snail is shutting down".into()))
+            .unwrap_or_else(|_| Err(tr("Snail is shutting down").into()))
         })
     }
 
@@ -2017,7 +2022,7 @@ fn show_connection_status(
                 message: saved
                     .last_error
                     .clone()
-                    .unwrap_or_else(|| "Reconnect this account.".into()),
+                    .unwrap_or_else(|| tr("Reconnect this account.").into()),
             };
         }
         if let Some(message) = &saved.last_error {

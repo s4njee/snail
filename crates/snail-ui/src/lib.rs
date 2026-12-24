@@ -18,3 +18,4 @@ pub mod selection;
 pub mod text;
 pub mod theme;
 pub mod threads;
+pub mod words;

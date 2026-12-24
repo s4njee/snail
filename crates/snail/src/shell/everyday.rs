@@ -2,6 +2,8 @@ use super::*;
 use crate::mail_model::{MailSort, SearchQuery, SmartMailbox};
 use crate::style::px;
 use gpui_kit::prelude::*;
+use snail_ui::words::tr;
+use snail_ui::{tr, words};
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Quick {
@@ -112,14 +114,20 @@ impl Shell {
         let name = snail_ui::search::parse(&query, current_epoch()).describe();
         match self.mail.save_search(&name, &query) {
             Ok(()) => self.saved_searches = self.mail.saved_searches(),
-            Err(error) => self.mail_action_notice(format!("{error:#}"), cx),
+            Err(error) => self.mail_action_notice(words::error_text(&error), cx),
         }
         cx.notify();
     }
 
     fn remove_saved_search(&mut self, id: i64, cx: &mut Context<Self>) {
         if let Err(error) = self.mail.delete_saved_search(id) {
-            self.mail_action_notice(format!("The search was not removed. {error:#}"), cx);
+            self.mail_action_notice(
+                tr!(
+                    "The search was not removed. {error}",
+                    error = words::error_text(&error)
+                ),
+                cx,
+            );
         }
         self.saved_searches = self.mail.saved_searches();
         cx.notify();
@@ -218,16 +226,16 @@ impl Shell {
 
     pub(super) fn current_mail_label(&self) -> String {
         match self.smart_mailbox {
-            Some(SmartMailbox::Inboxes) => "All Inboxes".into(),
-            Some(SmartMailbox::Flagged) => "Flagged".into(),
-            Some(SmartMailbox::Blocked) => "Blocked Mail".into(),
-            Some(SmartMailbox::Snoozed) => "Snoozed".into(),
-            Some(SmartMailbox::FollowUp) => "Follow Up".into(),
+            Some(SmartMailbox::Inboxes) => tr("All Inboxes").into(),
+            Some(SmartMailbox::Flagged) => tr("Flagged").into(),
+            Some(SmartMailbox::Blocked) => tr("Blocked Mail").into(),
+            Some(SmartMailbox::Snoozed) => tr("Snoozed").into(),
+            Some(SmartMailbox::FollowUp) => tr("Follow Up").into(),
             None => self
                 .mailboxes
                 .get(self.selected_mailbox)
                 .map(|row| row.name.clone())
-                .unwrap_or_else(|| "Mail".into()),
+                .unwrap_or_else(|| tr("Mail").into()),
         }
     }
 
@@ -445,7 +453,10 @@ impl Shell {
                 .rounded(px(palette.radii.card))
                 .bg(style::color(palette.colors.sunken))
                 .child(div().flex_1().min_w(px(220.)).child(style::text(
-                    format!("The sender asked for a read receipt. It would go to {to}."),
+                    tr!(
+                        "The sender asked for a read receipt. It would go to {to}.",
+                        to = to
+                    ),
                     TextRole::ReadingMeta,
                     cx,
                 )))
@@ -474,13 +485,17 @@ impl Shell {
                     reading.receipt = None;
                 }
                 if send {
-                    self.mail_action_notice("Sending a read receipt".into(), cx);
+                    self.mail_action_notice(tr("Sending a read receipt").into(), cx);
                     self.sync.update(cx, |hub, cx| hub.sync_now(cx));
                 }
             }
-            Err(error) => {
-                self.mail_action_notice(format!("The receipt was not sent. {error:#}"), cx)
-            }
+            Err(error) => self.mail_action_notice(
+                tr!(
+                    "The receipt was not sent. {error}",
+                    error = words::error_text(&error)
+                ),
+                cx,
+            ),
         }
         cx.notify();
     }
@@ -569,16 +584,13 @@ impl Shell {
         let rows = self.stuck_sends.iter().map(|send| {
             let id = send.id;
             let subject = match send.subject.trim() {
-                "" => "(No subject)".to_owned(),
+                "" => tr("(No subject)").to_owned(),
                 subject => subject.to_owned(),
             };
             let (heading, reason) = if send.maybe_sent {
                 (
                     "May have been sent",
-                    format!(
-                        "The connection was lost before the server answered. Ask the recipient, or look in Sent, before sending it again. ({})",
-                        send.reason
-                    ),
+                    tr!("The connection was lost before the server answered. Ask the recipient, or look in Sent, before sending it again. ({reason})", reason = send.reason),
                 )
             } else {
                 ("Not sent", send.reason.clone())
@@ -718,7 +730,7 @@ impl Shell {
             this.update(cx, |this, cx| {
                 match result {
                     Ok(ops) if !ops.is_empty() => {
-                        let label = format!("Marked {} as read", ops.len());
+                        let label = tr!("Marked {ops} as read", ops = ops.len());
                         this.undo = Some(UndoBar {
                             ops,
                             label,
@@ -728,8 +740,10 @@ impl Shell {
                         this.reload(cx);
                     }
                     Ok(_) => {}
-                    Err(error) => this
-                        .mail_action_notice(format!("Couldn’t mark messages as read: {error}"), cx),
+                    Err(error) => this.mail_action_notice(
+                        tr!("Couldn’t mark messages as read: {error}", error = error),
+                        cx,
+                    ),
                 }
                 cx.notify();
             })
@@ -787,7 +801,7 @@ impl Shell {
         let folder = if target == super::SAVED_MAIL {
             match self.mail.saved_mail_folder() {
                 Ok(folder) => Some(folder),
-                Err(error) => return self.mail_action_notice(format!("{error:#}"), cx),
+                Err(error) => return self.mail_action_notice(words::error_text(&error), cx),
             }
         } else {
             self.mailboxes.iter().find(|row| row.id == target).cloned()
@@ -830,10 +844,10 @@ impl Shell {
                     this.undo = Some(UndoBar {
                         ops,
                         label: match (copy, uploads) {
-                            (false, false) => format!("Moved to {move_name}"),
-                            (true, false) => format!("Copied to {move_name}"),
-                            (false, true) => format!("Moving to {move_name}…"),
-                            (true, true) => format!("Copying to {move_name}…"),
+                            (false, false) => tr!("Moved to {folder}", folder = move_name),
+                            (true, false) => tr!("Copied to {folder}", folder = move_name),
+                            (false, true) => tr!("Moving to {folder}…", folder = move_name),
+                            (true, true) => tr!("Copying to {folder}…", folder = move_name),
                         },
                         at: Instant::now(),
                     });
@@ -842,10 +856,12 @@ impl Shell {
                     }
                     this.reload(cx);
                 }
-                Ok(_) => this.mail_action_notice("Those messages are there already.".into(), cx),
+                Ok(_) => {
+                    this.mail_action_notice(tr("Those messages are there already.").into(), cx)
+                }
                 Err(error) => {
                     this.reload(cx);
-                    this.mail_action_notice(error.to_string(), cx)
+                    this.mail_action_notice(words::error_text(&error), cx)
                 }
             })
             .ok();

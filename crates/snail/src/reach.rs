@@ -21,6 +21,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::commands::RunCommand;
+use crate::style::Words;
 
 /// The keyboard is moving through the controls with Tab, and Enter and Space belong to the one
 /// it is on. After a click they go back to what they do in the list or the calendar.
@@ -97,13 +98,13 @@ fn stay_inside(dialog: Option<FocusHandle>, back: bool, window: &mut Window, cx:
 
 /// The ground a dialog stands on: it covers the whole window, a screen reader announces it, and
 /// Tab stays inside it until it closes. The card with the controls is its child.
-pub fn dialog(id: &'static str, name: impl Into<SharedString>) -> Dialog {
+pub fn dialog(id: &'static str, name: impl Words) -> Dialog {
     Dialog {
         id,
         base: div()
             .id(id)
             .role(Role::Dialog)
-            .aria_label(name)
+            .aria_label(name.words())
             .absolute()
             .inset_0(),
     }
@@ -159,16 +160,16 @@ impl RenderOnce for Dialog {
 
 pub trait Press: StatefulInteractiveElement + Sized {
     /// What a screen reader calls a control whose own text does not say it.
-    fn named(self, name: impl Into<SharedString>) -> Self {
-        self.aria_label(name)
+    fn named(self, name: impl Words) -> Self {
+        self.aria_label(name.words())
     }
 
     /// A row of a list that has the keyboard itself and moves through its rows with the arrows.
     /// The selected row is announced as the list moves to it.
-    fn in_list(self, name: impl Into<SharedString>, selected: bool) -> Self {
+    fn in_list(self, name: impl Words, selected: bool) -> Self {
         let row = self
             .role(Role::ListBoxOption)
-            .aria_label(name)
+            .aria_label(name.words())
             .aria_selected(selected);
         if selected {
             row.aria_active_descendant()
@@ -264,8 +265,8 @@ impl<I: IntoElement + Styled + 'static> Field<I> {
     }
 
     /// What the field is for, where its placeholder is only an example of what to type.
-    pub fn named(mut self, name: impl Into<SharedString>) -> Self {
-        self.name = Some(name.into());
+    pub fn named(mut self, name: impl Words) -> Self {
+        self.name = Some(name.words());
         self
     }
 
@@ -381,8 +382,8 @@ pub fn article(paragraphs: Rc<[String]>) -> Stateful<Div> {
 }
 
 /// A run of text a screen reader can read, laid out exactly as the bare string would be.
-pub fn spoken(text: impl Into<SharedString>) -> Spoken {
-    Spoken { text: text.into() }
+pub fn spoken(text: impl Words) -> Spoken {
+    Spoken { text: text.words() }
 }
 
 #[derive(IntoElement)]

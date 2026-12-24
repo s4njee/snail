@@ -3,6 +3,8 @@
 use crate::crash::SpawnGuarded as _;
 use crate::reach::Press as _;
 use crate::style::px;
+use snail_ui::words::tr;
+use snail_ui::{tr, trn, words};
 use std::path::PathBuf;
 
 use gpui_kit::prelude::*;
@@ -67,7 +69,7 @@ impl ThunderbirdPane {
                         this.profile = profile;
                         this.refresh(cx);
                     }
-                    Err(error) => this.report = vec![format!("{error:#}")],
+                    Err(error) => this.report = vec![words::error_text(&error)],
                 }
                 cx.notify();
             })
@@ -93,7 +95,7 @@ impl ThunderbirdPane {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Choose a Thunderbird profile".into()),
+            prompt: Some(tr("Choose a Thunderbird profile").into()),
         });
         cx.spawn(async move |this, cx| {
             let picked = pick.await;
@@ -101,7 +103,7 @@ impl ThunderbirdPane {
                 Ok(Ok(Some(paths))) => this.look(paths.into_iter().next(), cx),
                 Ok(Ok(None)) => {}
                 _ => {
-                    this.report = vec!["Could not open a folder picker.".into()];
+                    this.report = vec![tr("Could not open a folder picker.").into()];
                     cx.notify();
                 }
             })
@@ -119,7 +121,7 @@ impl ThunderbirdPane {
             return;
         }
         self.busy = true;
-        self.report = vec!["Importing…".into()];
+        self.report = vec![tr("Importing…").into()];
         let model = self.model.clone();
         let task = cx
             .background_executor()
@@ -128,7 +130,7 @@ impl ThunderbirdPane {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.busy = false;
-                this.report = result.unwrap_or_else(|error| vec![format!("{error:#}")]);
+                this.report = result.unwrap_or_else(|error| vec![words::error_text(&error)]);
                 cx.notify();
             })
             .ok();
@@ -172,10 +174,14 @@ impl ThunderbirdPane {
                         this.run(
                             move |model| {
                                 Ok(vec![match model.import_identities(id, &identities)? {
-                                    0 => "Every address already has its name and signature.".into(),
-                                    1 => "1 address updated. See From addresses.".into(),
+                                    0 => tr("Every address already has its name and signature.")
+                                        .into(),
                                     count => {
-                                        format!("{count} addresses updated. See From addresses.")
+                                        trn!(
+                                            count,
+                                            "{count} address updated. See From addresses.",
+                                            "{count} addresses updated. See From addresses."
+                                        )
                                     }
                                 }])
                             },
@@ -242,21 +248,23 @@ impl ThunderbirdPane {
 }
 
 fn filter_report(done: ThunderbirdFilters) -> Vec<String> {
-    let mut lines = vec![format!(
-        "{}{}. See Filters.",
-        match done.added {
-            1 => "1 filter added".into(),
-            count => format!("{count} filters added"),
-        },
-        match done.known {
-            0 => String::new(),
-            known => format!(", {known} already here"),
-        }
-    )];
+    let mut lines = vec![match done.known {
+        0 => trn!(
+            done.added,
+            "{count} filter added. See Filters.",
+            "{count} filters added. See Filters."
+        ),
+        known => trn!(
+            done.added,
+            "{count} filter added, {known} already here. See Filters.",
+            "{count} filters added, {known} already here. See Filters.",
+            known = known
+        ),
+    }];
     lines.extend(
         done.skipped
             .into_iter()
-            .map(|(name, why)| format!("“{name}” was left out: {why}.")),
+            .map(|(name, why)| tr!("“{name}” was left out: {why}.", name = name, why = why)),
     );
     lines
 }
@@ -292,10 +300,7 @@ impl Render for ThunderbirdPane {
                 let local = profile.local_folders.clone();
                 content
                     .child(style::text(
-                        format!(
-                            "Read from {}. Nothing there is changed, and passwords are not read.",
-                            folder.display()
-                        ),
+                        tr!("Read from {folder}. Nothing there is changed, and passwords are not read.", folder = folder.display()),
                         TextRole::ReadingMeta,
                         cx,
                     ))
@@ -336,10 +341,7 @@ impl Render for ThunderbirdPane {
                             this.run(
                                 move |model| {
                                     let done = model.import_thunderbird_contacts(&folder)?;
-                                    Ok(vec![format!(
-                                        "Address books: {} added, {} updated, {} already here. See Contacts.",
-                                        done.added, done.updated, done.unchanged
-                                    )])
+                                    Ok(vec![tr!("Address books: {added} added, {updated} updated, {unchanged} already here. See Contacts.", added = done.added, updated = done.updated, unchanged = done.unchanged)])
                                 },
                                 cx,
                             );

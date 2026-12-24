@@ -1,6 +1,8 @@
 //! Calendar without an account (backlog-calendar C1): local calendars, subscriptions, moving and
 //! copying events between calendars, ICS import and export, and exporting everything.
 
+use snail_ui::tr;
+use snail_ui::words::tr;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -74,7 +76,7 @@ impl ImportPreview {
             self.path
                 .file_stem()
                 .map(|stem| stem.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "Imported".into())
+                .unwrap_or_else(|| tr("Imported").into())
         })
     }
 }
@@ -229,7 +231,7 @@ fn file_name(name: &str) -> String {
         .collect();
     let cleaned = cleaned.trim().trim_matches('.').to_string();
     if cleaned.is_empty() {
-        "Calendar".into()
+        tr("Calendar").into()
     } else {
         cleaned
     }
@@ -274,9 +276,9 @@ impl CalendarModel {
                 items.push(CalendarListItem {
                     id: calendar.id,
                     name: if birthdays {
-                        "Birthdays".into()
+                        tr("Birthdays").into()
                     } else {
-                        calendar.info.name.unwrap_or_else(|| "Calendar".into())
+                        calendar.info.name.unwrap_or_else(|| tr("Calendar").into())
                     },
                     color: calendar
                         .info
@@ -611,12 +613,12 @@ impl CalendarModel {
     /// Read a calendar file to show what it holds before anything is imported (C1.4).
     pub fn read_import(&self, path: &Path) -> Result<ImportPreview> {
         let metadata = std::fs::metadata(path)
-            .with_context(|| format!("Snail couldn't open {}", path.display()))?;
+            .with_context(|| tr!("Snail couldn't open {path}", path = path.display()))?;
         if metadata.len() > snail_core::ical::MAX_CALENDAR_FILE_BYTES as u64 {
             bail!("That file is too large to be a calendar.");
         }
         let bytes = std::fs::read(path)
-            .with_context(|| format!("Snail couldn't read {}", path.display()))?;
+            .with_context(|| tr!("Snail couldn't read {path}", path = path.display()))?;
         self.read_import_bytes(path, &bytes)
     }
 
@@ -707,7 +709,7 @@ impl CalendarModel {
     ) -> Result<usize> {
         let (text, count) = self.calendar_ics(calendar_id, range)?;
         std::fs::write(path, text)
-            .with_context(|| format!("Snail couldn't write {}", path.display()))?;
+            .with_context(|| tr!("Snail couldn't write {path}", path = path.display()))?;
         Ok(count)
     }
 
@@ -779,21 +781,25 @@ impl CalendarModel {
         let stamp = DateTime::<Utc>::from_timestamp(now, 0)
             .map(|date| date.format("%Y-%m-%d").to_string())
             .unwrap_or_default();
-        let mut folder = parent.join(format!("Snail calendar export {stamp}"));
+        let mut folder = parent.join(tr!("Snail calendar export {stamp}", stamp = stamp));
         let mut counter = 2;
         while folder.exists() {
-            folder = parent.join(format!("Snail calendar export {stamp} ({counter})"));
+            folder = parent.join(tr!(
+                "Snail calendar export {stamp} ({counter})",
+                stamp = stamp,
+                counter = counter
+            ));
             counter += 1;
         }
         std::fs::create_dir_all(&folder)
-            .with_context(|| format!("Snail couldn't make {}", folder.display()))?;
+            .with_context(|| tr!("Snail couldn't make {folder}", folder = folder.display()))?;
 
         let mut used = HashMap::<String, usize>::new();
         let mut events = 0;
         let calendars = self.store.all_calendars()?;
         for calendar in &calendars {
             let (text, count) = self.calendar_ics(calendar.id, None)?;
-            let base = file_name(calendar.info.name.as_deref().unwrap_or("Calendar"));
+            let base = file_name(calendar.info.name.as_deref().unwrap_or(tr("Calendar")));
             let seen = used.entry(base.to_lowercase()).or_insert(0);
             *seen += 1;
             let name = if *seen == 1 {

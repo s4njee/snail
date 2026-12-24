@@ -5,6 +5,7 @@
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use snail_ui::words::tr;
 
 use snail_ui::text::{self, Family, TextColor, TextRole};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -252,12 +253,36 @@ pub fn color_u32(color: Color) -> u32 {
     (color[0] as u32) << 24 | (color[1] as u32) << 16 | (color[2] as u32) << 8 | color[3] as u32
 }
 
+/// What can be shown as text. A literal is one of the app's own texts and appears in the chosen
+/// language. Everything built at run time is shown as it is, because it may be a person's words.
+pub trait Words {
+    fn words(self) -> SharedString;
+}
+
+impl Words for &'static str {
+    fn words(self) -> SharedString {
+        tr(self).into()
+    }
+}
+
+impl Words for String {
+    fn words(self) -> SharedString {
+        self.into()
+    }
+}
+
+impl Words for SharedString {
+    fn words(self) -> SharedString {
+        self
+    }
+}
+
 /// The only way a view produces text (plan.md E1.4). Roles with letter-spacing render through the
 /// tracked element (E1.5); everything else is one text run.
-pub fn text(content: impl Into<SharedString>, role: TextRole, cx: &App) -> Div {
+pub fn text(content: impl Words, role: TextRole, cx: &App) -> Div {
     let palette = palette(cx);
     let spec = text::spec(role);
-    let raw: SharedString = content.into();
+    let raw = content.words();
     let content = if spec.uppercase {
         raw.to_uppercase().into()
     } else {
@@ -284,7 +309,7 @@ pub fn text(content: impl Into<SharedString>, role: TextRole, cx: &App) -> Div {
 
 /// `text` for a heading that may run to several lines, such as an article title: the role's face,
 /// size and colour, without its tracking, which is single-line by construction (`tracked`).
-pub fn wrapping_text(content: impl Into<SharedString>, role: TextRole, cx: &App) -> Div {
+pub fn wrapping_text(content: impl Words, role: TextRole, cx: &App) -> Div {
     let palette = palette(cx);
     let spec = text::spec(role);
     div()

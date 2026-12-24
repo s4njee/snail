@@ -5,6 +5,8 @@ use crate::crash::SpawnGuarded as _;
 use crate::reach;
 use crate::reach::Press as _;
 use crate::style::px;
+use snail_ui::words::tr;
+use snail_ui::{tr, trn, words};
 
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::prelude::*;
@@ -56,7 +58,7 @@ impl ContactsPane {
         let name = input("Name");
         let emails = input("One or more, separated by commas");
         let phones = input("One or more, separated by commas");
-        let note_field = cx.new(|cx| TextareaState::new(window, cx).placeholder("Note"));
+        let note_field = cx.new(|cx| TextareaState::new(window, cx).placeholder(tr("Note")));
         let search_changed = cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.reload(cx);
@@ -100,7 +102,12 @@ impl ContactsPane {
                         this.people = people;
                         this.total = total;
                     }
-                    Err(error) => this.note = Some(format!("Could not load contacts. {error:#}")),
+                    Err(error) => {
+                        this.note = Some(tr!(
+                            "Could not load contacts. {error}",
+                            error = words::error_text(&error)
+                        ))
+                    }
                 }
                 cx.notify();
             })
@@ -134,7 +141,7 @@ impl ContactsPane {
         let text = |input: &Entity<InputState>| input.read(cx).value().to_string();
         let emails = values(&text(&self.emails));
         if let Some(bad) = emails.iter().find(|email| email_key(email).is_none()) {
-            self.note = Some(format!("“{bad}” is not an email address."));
+            self.note = Some(tr!("“{bad}” is not an email address.", bad = bad));
             cx.notify();
             return;
         }
@@ -149,10 +156,10 @@ impl ContactsPane {
         match self.model.save_contact(contact) {
             Ok(()) => {
                 self.editing = None;
-                self.note = Some("Contact saved".into());
+                self.note = Some(tr("Contact saved").into());
                 self.reload(cx);
             }
-            Err(error) => self.note = Some(format!("{error:#}")),
+            Err(error) => self.note = Some(words::error_text(&error)),
         }
         cx.notify();
     }
@@ -160,8 +167,11 @@ impl ContactsPane {
     fn delete(&mut self, id: &str, cx: &mut Context<Self>) {
         self.deleting = None;
         self.note = Some(match self.model.delete_contact(id) {
-            Ok(()) => "Contact deleted".into(),
-            Err(error) => format!("Could not delete the contact. {error:#}"),
+            Ok(()) => tr("Contact deleted").into(),
+            Err(error) => tr!(
+                "Could not delete the contact. {error}",
+                error = words::error_text(&error)
+            ),
         });
         self.reload(cx);
         cx.notify();
@@ -175,7 +185,7 @@ impl ContactsPane {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("Import contacts".into()),
+            prompt: Some(tr("Import contacts").into()),
         });
         self.importing = true;
         self.note = None;
@@ -193,12 +203,14 @@ impl ContactsPane {
             this.update(cx, |this, cx| {
                 this.importing = false;
                 this.note = match result {
-                    Ok(Some(done)) => Some(format!(
-                        "{} added, {} updated, {} already here",
-                        done.added, done.updated, done.unchanged
+                    Ok(Some(done)) => Some(tr!(
+                        "{added} added, {updated} updated, {unchanged} already here",
+                        added = done.added,
+                        updated = done.updated,
+                        unchanged = done.unchanged
                     )),
                     Ok(None) => None,
-                    Err(error) => Some(format!("{error:#}")),
+                    Err(error) => Some(words::error_text(&error)),
                 };
                 this.reload(cx);
                 cx.notify();
@@ -365,7 +377,10 @@ impl ContactsPane {
             )
             .when(deleting, |this| {
                 this.child(confirm_block(
-                    format!("Delete {title} from the address book on this computer?"),
+                    tr!(
+                        "Delete {title} from the address book on this computer?",
+                        title = title
+                    ),
                     labelled_button(format!("contact-yes-{id}"), "Delete contact", palette, cx)
                         .on_press(cx.listener(move |this, _, _, cx| this.delete(&id, cx))),
                     labelled_button("contact-no".into(), "Cancel", palette, cx).on_press(
@@ -387,11 +402,10 @@ impl Render for ContactsPane {
         let palette = style::palette(cx);
         let searching = !self.search.read(cx).value().trim().is_empty();
         let summary = match (self.total, self.people.len()) {
-            (0, _) if searching => "Nobody matches.".to_string(),
-            (0, _) => "No contacts yet. Add one, import a file from another program, or connect an account that has contacts.".to_string(),
-            (total, shown) if shown < total => format!("The first {shown} of {total} contacts"),
-            (1, _) => "1 contact".to_string(),
-            (total, _) => format!("{total} contacts"),
+            (0, _) if searching => tr("Nobody matches.").to_string(),
+            (0, _) => tr("No contacts yet. Add one, import a file from another program, or connect an account that has contacts.").to_string(),
+            (total, shown) if shown < total => tr!("The first {shown} of {total} contacts", shown = shown, total = total),
+            (total, _) => trn!(total, "{count} contact", "{count} contacts"),
         };
         div()
             .flex()

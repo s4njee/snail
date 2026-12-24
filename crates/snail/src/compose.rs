@@ -5,6 +5,8 @@ use crate::crash::SpawnGuarded as _;
 use crate::reach;
 use crate::reach::{Press as _, spoken};
 use crate::style::px;
+use snail_ui::words::tr;
+use snail_ui::{tr, words};
 use std::{
     cell::RefCell,
     ops::Range,
@@ -101,7 +103,7 @@ fn open_window(
 fn window_title(subject: &str) -> String {
     let subject = subject.trim();
     if subject.is_empty() {
-        "New message".into()
+        tr("New message").into()
     } else {
         subject.replace(['\r', '\n'], " ")
     }
@@ -179,7 +181,7 @@ impl Compose {
         let cc_input = cx.new(|cx| InputState::new(window, cx).placeholder("Cc"));
         let bcc_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Bcc")
+                .placeholder(tr("Bcc"))
                 .default_value(
                     draft
                         .bcc
@@ -191,12 +193,12 @@ impl Compose {
         });
         let subject = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Subject")
+                .placeholder(tr("Subject"))
                 .default_value(draft.subject.clone())
         });
         let body = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Write your message…")
+                .placeholder(tr("Write your message…"))
                 .default_value(
                     draft
                         .body_html
@@ -514,8 +516,7 @@ impl Compose {
                 self.save_failed = false;
                 if became_copy {
                     self.pgp_error = Some(
-                        "This draft changed elsewhere. Your edits were saved as a separate draft."
-                            .into(),
+                        tr("This draft changed elsewhere. Your edits were saved as a separate draft.").into(),
                     );
                 }
                 if let Some(hub) = crate::sync_model::SyncHub::global(cx) {
@@ -527,7 +528,10 @@ impl Compose {
                 self.dirty = false;
                 self.save_failed = true;
                 self.saved_at = None;
-                self.pgp_error = Some(format!("Draft was not saved. {error:#}"));
+                self.pgp_error = Some(tr!(
+                    "Draft was not saved. {error}",
+                    error = words::error_text(&error)
+                ));
                 false
             }
         }
@@ -553,13 +557,14 @@ impl Compose {
             return;
         }
         if self.loading_files > 0 {
-            self.pgp_error = Some("Wait for the files to finish loading before sending.".into());
+            self.pgp_error =
+                Some(tr("Wait for the files to finish loading before sending.").into());
             cx.notify();
             return;
         }
         let draft = self.collect(cx);
         if draft.to.is_empty() && draft.cc.is_empty() && draft.bcc.is_empty() {
-            self.pgp_error = Some("Enter at least one recipient.".into());
+            self.pgp_error = Some(tr("Enter at least one recipient.").into());
             cx.notify();
             return;
         }
@@ -585,7 +590,7 @@ impl Compose {
             return;
         }
         let Ok(raw) = compose::build_raw(&draft) else {
-            self.pgp_error = Some("Could not build this message".into());
+            self.pgp_error = Some(tr("Could not build this message").into());
             return;
         };
         let recipients = draft
@@ -596,14 +601,14 @@ impl Compose {
             .map(|recipient| recipient.address.clone())
             .collect::<Vec<_>>();
         if self.pgp_encrypt && self.pgp_preflight_pending {
-            self.pgp_error = Some("Still checking recipient encryption keys…".into());
+            self.pgp_error = Some(tr("Still checking recipient encryption keys…").into());
             cx.notify();
             return;
         }
         if self.pgp_encrypt && !self.pgp_missing.is_empty() {
-            self.pgp_error = Some(format!(
-                "Can't encrypt — key missing for {}",
-                self.pgp_missing.join(", ")
+            self.pgp_error = Some(tr!(
+                "Can't encrypt — key missing for {people}",
+                people = self.pgp_missing.join(", ")
             ));
             cx.notify();
             return;
@@ -649,7 +654,10 @@ impl Compose {
                         this.send_at = Some(Instant::now() + Duration::from_secs(seconds));
                     }
                     Err(error) => {
-                        this.pgp_error = Some(format!("Could not secure message: {error:#}"))
+                        this.pgp_error = Some(tr!(
+                            "Could not secure message: {error}",
+                            error = words::error_text(&error)
+                        ))
                     }
                 }
                 cx.notify();
@@ -686,7 +694,10 @@ impl Compose {
                 true
             }
             Err(error) => {
-                self.pgp_error = Some(format!("Message was not queued. {error:#}"));
+                self.pgp_error = Some(tr!(
+                    "Message was not queued. {error}",
+                    error = words::error_text(&error)
+                ));
                 false
             }
         }
@@ -764,7 +775,7 @@ impl Compose {
             let options = self.spelling.suggestions(word);
             if options.is_empty() {
                 menu = menu.menu_with_disabled(
-                    "No spelling suggestions",
+                    tr("No spelling suggestions"),
                     true,
                     Box::new(SpellEdit {
                         at: range.clone(),
@@ -785,7 +796,7 @@ impl Compose {
             }
             menu = menu
                 .menu(
-                    "Learn word",
+                    tr("Learn word"),
                     Box::new(SpellEdit {
                         at: range.clone(),
                         word: word.clone(),
@@ -795,11 +806,11 @@ impl Compose {
                 .separator();
         }
         let unselected = !geometry.selected;
-        menu.menu_with_disabled("Cut", unselected, Box::new(Cut))
-            .menu_with_disabled("Copy", unselected, Box::new(Copy))
-            .menu("Paste", Box::new(Paste))
+        menu.menu_with_disabled(tr("Cut"), unselected, Box::new(Cut))
+            .menu_with_disabled(tr("Copy"), unselected, Box::new(Copy))
+            .menu(tr("Paste"), Box::new(Paste))
             .separator()
-            .menu("Select All", Box::new(SelectAll))
+            .menu(tr("Select All"), Box::new(SelectAll))
     }
 
     fn attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -867,8 +878,7 @@ impl Compose {
                 }
                 if failed {
                     this.pgp_error = Some(
-                        "Some files couldn’t be attached. Choose regular files under 64 MB total."
-                            .into(),
+                        tr("Some files couldn’t be attached. Choose regular files under 64 MB total.").into(),
                     );
                 }
                 if inline {
@@ -926,7 +936,8 @@ impl Compose {
         if attachment.bytes.len() > 32 * 1024 * 1024
             || total.saturating_add(attachment.bytes.len()) > 64 * 1024 * 1024
         {
-            self.pgp_error = Some("Inline images must be under 32 MB each and 64 MB total.".into());
+            self.pgp_error =
+                Some(tr("Inline images must be under 32 MB each and 64 MB total.").into());
             cx.notify();
             return None;
         }
@@ -947,10 +958,10 @@ impl Compose {
             _ => None,
         }) {
             if !inline_type(image.format.mime_type()) {
-                self.pgp_error = Some("Paste a PNG, JPEG, GIF or WebP image.".into());
+                self.pgp_error = Some(tr("Paste a PNG, JPEG, GIF or WebP image.").into());
                 cx.notify();
             } else if image.bytes.len() > 32 * 1024 * 1024 {
-                self.pgp_error = Some("Inline images must be under 32 MB each.".into());
+                self.pgp_error = Some(tr("Inline images must be under 32 MB each.").into());
                 cx.notify();
             } else if let Some(marker) = self.add_inline(
                 Attachment {
@@ -1031,9 +1042,9 @@ impl Compose {
                 this.pgp_error = if this.pgp_missing.is_empty() {
                     None
                 } else {
-                    Some(format!(
-                        "Can't encrypt — key missing for {}",
-                        this.pgp_missing.join(", ")
+                    Some(tr!(
+                        "Can't encrypt — key missing for {people}",
+                        people = this.pgp_missing.join(", ")
                     ))
                 };
                 cx.notify();
@@ -1095,14 +1106,16 @@ impl Render for Compose {
                 .sum::<usize>()
                 + size;
             let note = if total.saturating_add(total / 3) > 20 * 1024 * 1024 {
-                " · large message, some providers may reject it"
+                tr(" · large message, some providers may reject it")
             } else {
                 ""
             };
-            format!(
-                "{} inline · {names} · {:.1} MB{note}",
-                active_images.len(),
-                size as f64 / (1024.0 * 1024.0)
+            tr!(
+                "{count} inline · {names} · {size} MB{note}",
+                count = active_images.len(),
+                names = names,
+                size = words::decimal(size as f64 / (1024.0 * 1024.0), 1),
+                note = note
             )
         });
         let spell_body = self.body.clone();
@@ -1128,7 +1141,7 @@ impl Render for Compose {
                 .items_center()
                 .gap_2()
                 .child(style::text(
-                    format!("Sending in {remaining}s"),
+                    tr!("Sending in {remaining}s", remaining = remaining),
                     TextRole::ButtonLabel,
                     cx,
                 ))
@@ -1218,7 +1231,7 @@ impl Render for Compose {
                                     "remove-recipient-{index}-{}",
                                     recipient.address
                                 )))
-                                .named(format!("Remove {}", recipient.address))
+                                .named(tr!("Remove {name}", name = recipient.address))
                                 .on_press(cx.listener(move |this, _, _w, cx| {
                                     this.remove_token(to, index, cx);
                                 }))
@@ -1231,7 +1244,7 @@ impl Render for Compose {
             row.child(div().flex_1().min_w_0().child(reach::field(input)))
         };
 
-        let field = |label: &str, content: AnyElement, cx: &mut Context<Self>| {
+        let field = |label: &'static str, content: AnyElement, cx: &mut Context<Self>| {
             div()
                 .flex()
                 .items_center()
@@ -1241,7 +1254,7 @@ impl Render for Compose {
                 .border_b_1()
                 .border_color(style::color(palette.colors.border_soft))
                 .child(div().w(px(52.0)).flex_none().child(style::text(
-                    label.to_string(),
+                    tr(label).to_string(),
                     TextRole::ComposeLabel,
                     cx,
                 )))
@@ -1454,7 +1467,7 @@ impl Render for Compose {
                     .child(style::text(
                         from_label(
                             self.draft.from_name.as_deref(),
-                            self.draft.from_addr.as_deref().unwrap_or("choose account"),
+                            self.draft.from_addr.as_deref().unwrap_or(tr("choose account")),
                         ),
                         TextRole::ComposeSubject,
                         cx,
@@ -1827,7 +1840,7 @@ impl Render for Compose {
                                     human_size(attachment.bytes.len())
                                 )))
                                 .child(
-                                    div().id(("remove-attachment", index)).named(format!("Remove {}", attachment.filename))
+                                    div().id(("remove-attachment", index)).named(tr!("Remove {name}", name = attachment.filename))
                                         .on_press(cx.listener(move |this, _, _w, cx| {
                                                 if index < this.attachments.len() {
                                                     this.attachments.remove(index);
@@ -1877,16 +1890,18 @@ pub(crate) fn schedule_epoch<T: chrono::TimeZone>(
     let at = match tz.from_local_datetime(&date) {
         chrono::LocalResult::Single(at) => at.timestamp(),
         chrono::LocalResult::Ambiguous(_, _) => {
-            return Err("That time occurs twice when the clocks change. Choose another time.");
+            return Err(tr(
+                "That time occurs twice when the clocks change. Choose another time.",
+            ));
         }
         chrono::LocalResult::None => {
-            return Err(
+            return Err(tr(
                 "That local time does not exist when the clocks change. Choose another time.",
-            );
+            ));
         }
     };
     if at <= now {
-        return Err("Choose a future delivery time.");
+        return Err(tr("Choose a future delivery time."));
     }
     Ok(at)
 }
@@ -1935,9 +1950,9 @@ fn human_size(bytes: usize) -> String {
     const MB: f64 = KB * 1024.0;
     let size = bytes as f64;
     if size >= MB {
-        format!("{:.1} MB", size / MB)
+        tr!("{number} MB", number = words::decimal(size / MB, 1))
     } else if size >= KB {
-        format!("{:.0} KB", size / KB)
+        tr!("{number} KB", number = words::decimal(size / KB, 0))
     } else {
         format!("{bytes} B")
     }

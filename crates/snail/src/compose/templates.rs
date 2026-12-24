@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::mail_model::Template;
+use snail_ui::{tr, words};
 
 impl Compose {
     pub(super) fn toggle_templates(&mut self, cx: &mut Context<Self>) {
@@ -47,9 +48,9 @@ impl Compose {
             compose::template_body(&body, signature.as_deref())
         };
         self.template_note = Some(match self.mail.save_template(&subject, &body, self.rich) {
-            Ok(false) => format!("Saved as “{}”.", subject.trim()),
-            Ok(true) => format!("Replaced “{}”.", subject.trim()),
-            Err(error) => format!("{error:#}"),
+            Ok(false) => tr!("Saved as “{subject}”.", subject = subject.trim()),
+            Ok(true) => tr!("Replaced “{subject}”.", subject = subject.trim()),
+            Err(error) => words::error_text(&error),
         });
         self.templates = Some(self.mail.templates());
         cx.notify();
@@ -112,11 +113,13 @@ impl Compose {
                             )
                             .on_press(cx.listener(
                                 move |this, _, _, cx| {
-                                    this.template_note = this
-                                        .mail
-                                        .delete_template(id)
-                                        .err()
-                                        .map(|error| format!("It was not deleted. {error:#}"));
+                                    this.template_note =
+                                        this.mail.delete_template(id).err().map(|error| {
+                                            tr!(
+                                                "It was not deleted. {error}",
+                                                error = words::error_text(&error)
+                                            )
+                                        });
                                     this.templates = Some(this.mail.templates());
                                     cx.notify();
                                 },

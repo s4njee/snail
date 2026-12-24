@@ -1,6 +1,8 @@
 use crate::crash::SpawnGuarded as _;
 use crate::reach;
 use crate::style::px;
+use snail_ui::words::tr;
+use snail_ui::{tr, words};
 use std::collections::BTreeSet;
 
 use chrono::{Days, Utc};
@@ -140,7 +142,7 @@ impl CalendarWorkspace {
                     self.timeline.scroll.set_offset(scroll);
                 } else {
                     self.notice = Some(
-                        "No remaining gap fits. Drag it to a time, or plan another day.".into(),
+                        tr("No remaining gap fits. Drag it to a time, or plan another day.").into(),
                     );
                     cx.notify();
                 }
@@ -201,8 +203,8 @@ impl CalendarWorkspace {
             let result = task.await;
             this.update(cx, |this, cx| {
                 match result {
-                    Ok(snapshot) => this.offer_undo(title.into(), snapshot, cx),
-                    Err(error) => this.notice = Some(format!("{error:#}")),
+                    Ok(snapshot) => this.offer_undo(tr(title).into(), snapshot, cx),
+                    Err(error) => this.notice = Some(words::error_text(&error)),
                 }
                 this.request_load(cx);
             })
@@ -335,7 +337,7 @@ impl CalendarWorkspace {
                     this.request_load(cx);
                 }
                 Err(error) => {
-                    this.notice = Some(format!("{error:#}"));
+                    this.notice = Some(words::error_text(&error));
                     cx.notify();
                 }
             })
@@ -393,12 +395,12 @@ impl CalendarWorkspace {
                     cx.notify();
                 }
                 Ok(None) => {
-                    this.notice = Some("You’ve already opened today’s plan.".into());
+                    this.notice = Some(tr("You’ve already opened today’s plan.").into());
                     cx.notify();
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    this.notice = Some(format!("{error:#}"));
+                    this.notice = Some(words::error_text(&error));
                     cx.notify();
                 }
             })
@@ -459,8 +461,8 @@ impl CalendarWorkspace {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.notice = Some(match result {
-                    Ok(_) => "Time blocked on your calendar".into(),
-                    Err(error) => format!("{error:#}"),
+                    Ok(_) => tr("Time blocked on your calendar").into(),
+                    Err(error) => words::error_text(&error),
                 });
                 this.request_load(cx);
             })
@@ -555,7 +557,7 @@ impl CalendarWorkspace {
                 .when(calendars.is_empty(),|this|this.child(self.timeline_button("block-personal-calendar","Create busy event on Personal",move|this,_,_,cx|this.save_time_block(id,None,cx),cx)))
                 .children(calendars.into_iter().map(|calendar|{
                     let calendar_id=calendar.id;
-                    self.timeline_button(("block-on-calendar",calendar_id as u64),format!("Create busy event on {} · {}",calendar.name,calendar.group),
+                    self.timeline_button(("block-on-calendar",calendar_id as u64),tr!("Create busy event on {calendar} · {account}", calendar = calendar.name, account = calendar.group),
                         move|this,_,_,cx|this.save_time_block(id,Some(calendar_id),cx),cx)
                 }))
         } else if let Some(planner) = self.timeline.planner.as_ref().filter(|p| !p.placing) {

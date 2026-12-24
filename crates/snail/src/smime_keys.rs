@@ -9,6 +9,8 @@ use gpui_kit::{
     *,
 };
 use snail_ui::text::TextRole;
+use snail_ui::words::tr;
+use snail_ui::{tr, words};
 
 use crate::{mail_model::MailModel, message_actions::button, style};
 
@@ -23,11 +25,11 @@ pub fn open(mail: MailModel, cx: &mut App) {
             ..TitleBar::window_options()
         },
         move |window, cx| {
-            window.set_window_title("S/MIME certificates");
+            window.set_window_title(tr("S/MIME certificates"));
             let view = cx.new(|cx| {
                 let password = cx.new(|cx| {
                     InputState::new(window, cx)
-                        .placeholder("PKCS#12 password, if set")
+                        .placeholder(tr("PKCS#12 password, if set"))
                         .masked(true)
                 });
                 Manager {
@@ -58,9 +60,10 @@ impl Manager {
             return;
         }
         let dialog = if identity {
-            rfd::FileDialog::new().add_filter("PKCS#12 identity", &["p12", "pfx"])
+            rfd::FileDialog::new().add_filter(tr("PKCS#12 identity"), &["p12", "pfx"])
         } else {
-            rfd::FileDialog::new().add_filter("X.509 certificate", &["pem", "cer", "crt", "der"])
+            rfd::FileDialog::new()
+                .add_filter(tr("X.509 certificate"), &["pem", "cer", "crt", "der"])
         };
         let Some(path) = dialog.pick_file() else {
             return;
@@ -73,7 +76,7 @@ impl Manager {
         });
         let mail = self.mail.clone();
         self.busy = true;
-        self.status = Some("Importing certificate…".into());
+        self.status = Some(tr("Importing certificate…").into());
         cx.notify();
         let work = cx
             .background_executor()
@@ -83,8 +86,14 @@ impl Manager {
             this.update(cx, |this, cx| {
                 this.busy = false;
                 this.status = Some(match result {
-                    Ok(cert) => format!("Imported {} for this session.", cert.addresses.join(", ")),
-                    Err(error) => format!("Could not import the certificate. {error:#}"),
+                    Ok(cert) => tr!(
+                        "Imported {addresses} for this session.",
+                        addresses = cert.addresses.join(", ")
+                    ),
+                    Err(error) => tr!(
+                        "Could not import the certificate. {error}",
+                        error = words::error_text(&error)
+                    ),
                 });
                 this.certificates = this.mail.smime_certificates();
                 cx.notify();
@@ -121,7 +130,7 @@ impl Render for Manager {
                     .on_press(cx.listener(|this,_,_,cx| {
                         this.mail.clear_smime();
                         this.certificates.clear();
-                        this.status=Some("Cleared the session certificates.".into());
+                        this.status=Some(tr("Cleared the session certificates.").into());
                         cx.notify();
                     }))))
                 .child(button("smime-close","Done",cx).on_press(|_,window,_|window.remove_window())))

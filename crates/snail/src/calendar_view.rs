@@ -7,6 +7,8 @@ use crate::crash::SpawnGuarded as _;
 use crate::reach;
 use crate::reach::Press as _;
 use crate::style::px;
+use snail_ui::words::tr;
+use snail_ui::{tr, trn, words};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -460,11 +462,12 @@ impl CalendarWorkspace {
                         this.open_new_editor(date, start_minute, window, cx);
                     }
                     Ok(_) => {
-                        this.notice = Some("Make a calendar first: + next to Calendars.".into());
+                        this.notice =
+                            Some(tr("Make a calendar first: + next to Calendars.").into());
                         cx.notify();
                     }
                     Err(error) => {
-                        this.notice = Some(format!("{error:#}"));
+                        this.notice = Some(words::error_text(&error));
                         cx.notify();
                     }
                 })
@@ -579,7 +582,7 @@ impl CalendarWorkspace {
             .with_timezone(&zone);
         let title = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Event title")
+                .placeholder(tr("Event title"))
                 .default_value(details.draft.title.clone())
         });
         let date = cx.new(|cx| {
@@ -604,17 +607,17 @@ impl CalendarWorkspace {
         };
         let zone_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Europe/London")
+                .placeholder(tr("Europe/London"))
                 .default_value(zone_name)
         });
         let location = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Location")
+                .placeholder(tr("Location"))
                 .default_value(details.draft.location.clone())
         });
         let notes = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Notes")
+                .placeholder(tr("Notes"))
                 .default_value(details.draft.notes.clone())
         });
         let repeat_end = cx.new(|cx| {
@@ -631,7 +634,8 @@ impl CalendarWorkspace {
                     }),
                 )
         });
-        let attendee = cx.new(|cx| InputState::new(window, cx).placeholder("person@example.com"));
+        let attendee =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("person@example.com")));
         let mut subscriptions = Vec::new();
         for input in [
             &title,
@@ -888,16 +892,16 @@ impl CalendarWorkspace {
         cx: &App,
         require_title: bool,
     ) -> Result<EventDraft, String> {
-        let editor = self.editor.as_ref().ok_or("The editor is closed")?;
+        let editor = self.editor.as_ref().ok_or(tr("The editor is closed"))?;
         let title = editor.title.read(cx).value().trim().to_string();
         if require_title && title.is_empty() {
-            return Err("Add a title before saving.".into());
+            return Err(tr("Add a title before saving.").into());
         }
         let date = NaiveDate::parse_from_str(editor.date.read(cx).value().trim(), "%Y-%m-%d")
-            .map_err(|_| "Use YYYY-MM-DD for the date.".to_string())?;
+            .map_err(|_| tr("Use YYYY-MM-DD for the date.").to_string())?;
         let parse_time = |value: &str| {
             chrono::NaiveTime::parse_from_str(value.trim(), "%H:%M")
-                .map_err(|_| "Use HH:MM for event times.".to_string())
+                .map_err(|_| tr("Use HH:MM for event times.").to_string())
         };
         let start_time = if editor.all_day {
             chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap()
@@ -916,26 +920,29 @@ impl CalendarWorkspace {
         let zone: Tz = if editor.all_day {
             chrono_tz::UTC
         } else {
-            zone_name
-                .parse()
-                .map_err(|_| format!("“{zone_name}” is not a time zone Snail knows."))?
+            zone_name.parse().map_err(|_| {
+                tr!(
+                    "“{zone_name}” is not a time zone Snail knows.",
+                    zone_name = zone_name
+                )
+            })?
         };
         let start = zone
             .from_local_datetime(&date.and_time(start_time))
             .earliest()
-            .ok_or_else(|| "That start time does not exist in this timezone.".to_string())?;
+            .ok_or_else(|| tr("That start time does not exist in this timezone.").to_string())?;
         let mut end_date = date;
         if editor.all_day {
             end_date = date
                 .checked_add_days(chrono::Days::new(editor.all_day_span))
-                .ok_or("The date is out of range")?;
+                .ok_or(tr("The date is out of range"))?;
         } else if end_time <= start_time {
-            end_date = date.succ_opt().ok_or("The date is out of range")?;
+            end_date = date.succ_opt().ok_or(tr("The date is out of range"))?;
         }
         let end = zone
             .from_local_datetime(&end_date.and_time(end_time))
             .earliest()
-            .ok_or_else(|| "That end time does not exist in this timezone.".to_string())?;
+            .ok_or_else(|| tr("That end time does not exist in this timezone.").to_string())?;
         let rrule = build_rrule(editor, date, cx)?;
         Ok(EventDraft {
             event_id: editor.event_id,
@@ -999,7 +1006,10 @@ impl CalendarWorkspace {
                 Err(error) => {
                     if let Some(editor) = &mut this.editor {
                         editor.saving = false;
-                        editor.error = Some(format!("Could not save: {error:#}"));
+                        editor.error = Some(tr!(
+                            "Could not save: {error}",
+                            error = words::error_text(&error)
+                        ));
                     }
                     cx.notify();
                 }
@@ -1041,13 +1051,13 @@ impl CalendarWorkspace {
                             due,
                             event_id: Some(event_id),
                             event_occurrence_start: Some(occurrence),
-                            link_label: Some("Follow-up · saved to Inbox".into()),
+                            link_label: Some(tr("Follow-up · saved to Inbox").into()),
                             ..Default::default()
                         },
                     ));
                 }
                 Err(error) => {
-                    this.notice = Some(format!("{error:#}"));
+                    this.notice = Some(words::error_text(&error));
                     cx.notify();
                 }
             })
@@ -1147,7 +1157,7 @@ impl CalendarWorkspace {
     fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = style::palette(cx);
         let grid = month_grid(self.focused);
-        let month_name = self.focused.to_naive().format("%B %Y").to_string();
+        let month_name = words::date(&self.focused.to_naive(), "%B %Y");
         let mut mini = div().grid().grid_cols(7).grid_rows(6).w_full();
         for cell in grid {
             let selected = cell.date == self.focused;
@@ -1305,12 +1315,12 @@ impl CalendarWorkspace {
     fn header(&self, height: f32, cx: &mut Context<Self>) -> AnyElement {
         let palette = style::palette(cx);
         let title = match self.view {
-            CalendarView::Month => self.focused.to_naive().format("%B").to_string(),
-            CalendarView::Week => format!("Week {}", self.focused.iso_week()),
-            CalendarView::ThreeDay => self.focused.to_naive().format("%b %-d").to_string(),
-            CalendarView::Day => self.focused.to_naive().format("%A, %B %-d").to_string(),
-            CalendarView::Agenda => "Agenda".into(),
-            CalendarView::Timeline => self.focused.to_naive().format("%A, %B %-d").to_string(),
+            CalendarView::Month => words::date(&self.focused.to_naive(), "%B"),
+            CalendarView::Week => tr!("Week {number}", number = self.focused.iso_week()),
+            CalendarView::ThreeDay => words::date(&self.focused.to_naive(), "%b %-d"),
+            CalendarView::Day => words::date(&self.focused.to_naive(), "%A, %B %-d"),
+            CalendarView::Agenda => tr("Agenda").into(),
+            CalendarView::Timeline => words::date(&self.focused.to_naive(), "%A, %B %-d"),
         };
         div()
             .h(px(height))
@@ -1347,8 +1357,7 @@ impl CalendarWorkspace {
                             cx,
                         ))
                         .child(style::text(
-                            format!(
-                                "{} calendars",
+                            trn!(
                                 self.load
                                     .as_ref()
                                     .map(|load| load
@@ -1356,7 +1365,9 @@ impl CalendarWorkspace {
                                         .iter()
                                         .filter(|calendar| calendar.visible)
                                         .count())
-                                    .unwrap_or(0)
+                                    .unwrap_or(0),
+                                "{count} calendar",
+                                "{count} calendars"
                             ),
                             TextRole::CalendarYear,
                             cx,
@@ -1610,7 +1621,7 @@ impl CalendarWorkspace {
                                     this.go_to_date(date, cx);
                                 }))
                                 .child(style::text(
-                                    format!("+{overflow} more"),
+                                    tr!("+{overflow} more", overflow = overflow),
                                     TextRole::SidebarCount,
                                     cx,
                                 )),
@@ -2126,7 +2137,7 @@ impl CalendarWorkspace {
                         this.text_color(style::color(palette.colors.accent))
                     })
                     .child(style::text(
-                        date.to_naive().format("%a").to_string(),
+                        words::date(&date.to_naive(), "%a"),
                         TextRole::WeekdayLabel,
                         cx,
                     ))
@@ -2589,7 +2600,7 @@ impl CalendarWorkspace {
                     let (time, color, title, location, done) = match item {
                         AgendaRowItem::Event(event) => (
                             if event.rendered.all_day {
-                                "All day".into()
+                                tr("All day").into()
                             } else {
                                 event.rendered.local_label.clone()
                             },
@@ -2601,7 +2612,7 @@ impl CalendarWorkspace {
                         AgendaRowItem::Task(reminder) => (
                             match reminder.due.as_ref().and_then(|due| due.minute) {
                                 Some(minute) => format!("{:02}:{:02}", minute / 60, minute % 60),
-                                None => "Reminder".into(),
+                                None => tr("Reminder").into(),
                             },
                             style::color(palette.colors.personal),
                             reminder.title.clone(),
@@ -2658,12 +2669,12 @@ impl CalendarWorkspace {
                                                 .flex()
                                                 .flex_col()
                                                 .child(style::text(
-                                                    date.to_naive().format("%A").to_string(),
+                                                    words::date(&date.to_naive(), "%A"),
                                                     TextRole::EventTitle,
                                                     cx,
                                                 ))
                                                 .child(style::text(
-                                                    date.to_naive().format("%b").to_string(),
+                                                    words::date(&date.to_naive(), "%b"),
                                                     TextRole::WeekdayLabel,
                                                     cx,
                                                 )),
@@ -2723,7 +2734,7 @@ impl CalendarWorkspace {
                                             cx.open_url(&url);
                                         })
                                         .child(style::text(
-                                            format!("Join {}", meeting.service),
+                                            tr!("Join {service}", service = meeting.service),
                                             TextRole::CalendarButtonLabelFilled,
                                             cx,
                                         )),
@@ -2826,7 +2837,7 @@ impl CalendarWorkspace {
         });
         let calendar_name = calendar
             .map(|calendar| calendar.name.clone())
-            .unwrap_or_else(|| "Calendar".into());
+            .unwrap_or_else(|| tr("Calendar").into());
         let supports_scheduling = calendar.is_some_and(|calendar| calendar.supports_scheduling);
         let count = self
             .editor_preview_draft(cx)
@@ -3083,9 +3094,13 @@ impl CalendarWorkspace {
 
         let overlap_row = (!overlaps.is_empty()).then(|| {
             let note = match overlaps.as_slice() {
-                [one] => format!("Overlaps {one}"),
-                [one, two] => format!("Overlaps {one} and {two}"),
-                [one, rest @ ..] => format!("Overlaps {one} and {} more", rest.len()),
+                [one] => tr!("Overlaps {one}", one = one),
+                [one, two] => tr!("Overlaps {one} and {two}", one = one, two = two),
+                [one, rest @ ..] => tr!(
+                    "Overlaps {one} and {count} more",
+                    one = one,
+                    count = rest.len()
+                ),
                 [] => String::new(),
             };
             row(
@@ -3245,7 +3260,7 @@ impl CalendarWorkspace {
                                     .flex_none(),
                                 )
                                 .child(style::text(
-                                    format!("{count} occurrences"),
+                                    trn!(count, "{count} occurrence", "{count} occurrences"),
                                     TextRole::EventTime,
                                     cx,
                                 )),
@@ -3270,7 +3285,10 @@ impl CalendarWorkspace {
                         .map(|(index, reminder)| {
                             div()
                                 .id(("remove-reminder", index))
-                                .named(format!("Remove alert: {}", reminder_label(&reminder)))
+                                .named(tr!(
+                                    "Remove alert: {when}",
+                                    when = reminder_label(&reminder)
+                                ))
                                 .h(px(30.0))
                                 .px_3()
                                 .flex()
@@ -3409,9 +3427,9 @@ impl CalendarWorkspace {
                             .items_center()
                             .gap_2()
                             .child(style::text(
-                                format!(
-                                    "{} from the original not invited yet",
-                                    people_count(held_attendees.len())
+                                tr!(
+                                    "{people} from the original not invited yet",
+                                    people = people_count(held_attendees.len())
                                 ),
                                 TextRole::EventTime,
                                 cx,
@@ -3671,7 +3689,7 @@ impl CalendarWorkspace {
                                         .cursor_pointer()
                                         .on_press(move |_, _, cx| cx.open_url(&url))
                                         .child(style::text(
-                                            format!("Join {}", meeting.service),
+                                            tr!("Join {service}", service = meeting.service),
                                             TextRole::CalendarButtonLabelFilled,
                                             cx,
                                         )),
@@ -3846,7 +3864,7 @@ impl Render for CalendarWorkspace {
             })
             .id("calendar")
             .role(Role::Group)
-            .aria_label("Calendar")
+            .aria_label(tr("Calendar"))
             .track_focus(&self.focus)
             .child(self.sidebar(cx))
             .child(
@@ -3909,14 +3927,14 @@ fn build_rrule(
             .filter_map(|(name, selected)| selected.then_some(name))
             .collect();
         if selected.is_empty() {
-            return Err("Choose at least one repeat day.".into());
+            return Err(tr("Choose at least one repeat day.").into());
         }
         parts.push(format!("BYDAY={}", selected.join(",")));
     }
     let end = NaiveDate::parse_from_str(editor.repeat_end.read(cx).value().trim(), "%Y-%m-%d")
-        .map_err(|_| "Use YYYY-MM-DD for the repeat end date.".to_string())?;
+        .map_err(|_| tr("Use YYYY-MM-DD for the repeat end date.").to_string())?;
     if end < start_date {
-        return Err("The repeat end must be on or after the event date.".into());
+        return Err(tr("The repeat end must be on or after the event date.").into());
     }
     parts.push(format!("UNTIL={}T235959Z", end.format("%Y%m%d")));
     Ok(Some(parts.join(";")))
@@ -3995,13 +4013,20 @@ fn occurrence_count(draft: &EventDraft) -> anyhow::Result<usize> {
 
 fn reminder_label(reminder: &ReminderKind) -> String {
     match reminder {
-        ReminderKind::MinutesBefore(minutes) => format!("{minutes} min before"),
+        ReminderKind::MinutesBefore(minutes) => tr!("{minutes} min before", minutes = minutes),
         ReminderKind::SameDayMinute(minute) => {
-            format!("at {:02}:{:02} same day", minute / 60, minute % 60)
+            tr!(
+                "at {time} same day",
+                time = format_args!(
+                    "{:02}:{:02}",
+                    format_args!("{:02}", minute / 60),
+                    format_args!("{:02}", minute % 60)
+                )
+            )
         }
         ReminderKind::Absolute(timestamp) => DateTime::<Utc>::from_timestamp(*timestamp, 0)
-            .map(|date| format!("at {}", date.format("%Y-%m-%d %H:%MZ")))
-            .unwrap_or_else(|| "at a fixed time".into()),
+            .map(|date| tr!("at {time}", time = date.format("%Y-%m-%d %H:%MZ")))
+            .unwrap_or_else(|| tr("at a fixed time").into()),
     }
 }
 
@@ -4058,20 +4083,20 @@ fn color_name(choice: Option<u8>) -> SharedString {
         "Tomato",
     ];
     match choice {
-        None => "The calendar’s colour".into(),
+        None => tr("The calendar’s colour").into(),
         Some(choice) => match usize::from(choice)
             .checked_sub(usize::from(crate::calendar_model::GOOGLE_COLOR_BASE) + 1)
             .and_then(|at| GOOGLE.get(at))
         {
             Some(name) => (*name).into(),
-            None => format!("Colour {}", choice + 1).into(),
+            None => tr!("Colour {number}", number = choice + 1).into(),
         },
     }
 }
 
 /// A day in full, for a control that shows only its number.
 fn day_name(date: CivilDate) -> SharedString {
-    date.to_naive().format("%A %-d %B").to_string().into()
+    words::date(&date.to_naive(), "%A %-d %B").into()
 }
 
 fn swatch_color(choice: u8, palette: &snail_ui::theme::Theme) -> Hsla {
@@ -4167,11 +4192,7 @@ fn overlapping(
 }
 
 fn people_count(count: usize) -> String {
-    if count == 1 {
-        "1 person".into()
-    } else {
-        format!("{count} people")
-    }
+    trn!(count, "{count} person", "{count} people")
 }
 
 /// The last part of a zone name, readable: `America/New_York` → `New York`.
@@ -4200,7 +4221,7 @@ fn times_elsewhere(start_utc: i64, end_utc: i64, zones: &[String]) -> Vec<String
             };
             format!(
                 "{} → {} {} · {}",
-                start.format("%a %-d %b %H:%M"),
+                words::date(&start, "%a %-d %b %H:%M"),
                 end.format(end_format),
                 start.format("%Z"),
                 zone_city(zone),

@@ -8,6 +8,8 @@
 use crate::crash::SpawnGuarded as _;
 use crate::reach::Press as _;
 use crate::style::px;
+use snail_ui::tr;
+use snail_ui::words::tr;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -148,7 +150,7 @@ impl FeedsWorkspace {
             .title
             .clone()
             .filter(|title| !title.trim().is_empty())
-            .unwrap_or_else(|| "Episode".into());
+            .unwrap_or_else(|| tr("Episode").into());
         let (feed_title, artwork) = (reader.row.feed_title.clone(), reader.artwork.clone());
         self.close_player(cx);
 
@@ -220,7 +222,7 @@ impl FeedsWorkspace {
         };
         now.waiting = false;
         let Some(path) = path else {
-            now.status.error = Some("The download is missing. Play again to fetch it.".into());
+            now.status.error = Some(tr("The download is missing. Play again to fetch it.").into());
             episodes.known.remove(url);
             return;
         };
@@ -228,7 +230,10 @@ impl FeedsWorkspace {
             match Engine::start() {
                 Ok(engine) => episodes.engine = Some(engine),
                 Err(error) => {
-                    now.status.error = Some(format!("Snail couldn't start its player: {error}"));
+                    now.status.error = Some(tr!(
+                        "Snail couldn't start its player: {error}",
+                        error = error
+                    ));
                     return;
                 }
             }
@@ -296,7 +301,7 @@ impl FeedsWorkspace {
                         }
                     }
                     Err(error) => {
-                        let message = format!("Couldn't download the episode: {error}");
+                        let message = tr!("Couldn't download the episode: {error}", error = error);
                         match this.episodes.now.as_mut().filter(|_| waiting) {
                             Some(now) => {
                                 now.waiting = false;
@@ -338,7 +343,7 @@ impl FeedsWorkspace {
         cx.background_executor()
             .spawn_guarded(async move { model.remove_episode_download(&url) })
             .detach();
-        self.status = Some("Download removed".into());
+        self.status = Some(tr("Download removed").into());
         cx.notify();
     }
 
@@ -525,18 +530,21 @@ impl FeedsWorkspace {
             .duration_secs
             .or(enclosure.duration_secs.map(|secs| secs as f64));
         if episode.finished {
-            detail.push("Played".into());
+            detail.push(tr("Played").into());
         } else if episode.position_secs >= 1.0 {
             match duration {
-                Some(duration) if duration > episode.position_secs => detail.push(format!(
-                    "{} left",
-                    super::duration_label((duration - episode.position_secs) as u64)
+                Some(duration) if duration > episode.position_secs => detail.push(tr!(
+                    "{time} left",
+                    time = super::duration_label((duration - episode.position_secs) as u64)
                 )),
-                _ => detail.push(format!("Stopped at {}", clock(episode.position_secs))),
+                _ => detail.push(tr!(
+                    "Stopped at {time}",
+                    time = clock(episode.position_secs)
+                )),
             }
         }
         if episode.file_name.is_some() {
-            detail.push("Downloaded".into());
+            detail.push(tr("Downloaded").into());
         }
         detail
     }
@@ -665,7 +673,7 @@ impl FeedsWorkspace {
         let (left, right) = match (&now.status.error, download) {
             (Some(_), _) => (String::new(), String::new()),
             (None, Some(progress)) => (download_label(progress), String::new()),
-            (None, None) if now.waiting || !ready => ("Loading…".into(), String::new()),
+            (None, None) if now.waiting || !ready => (tr("Loading…").into(), String::new()),
             (None, None) => (
                 clock(position),
                 duration.map_or_else(String::new, |duration| {
@@ -825,7 +833,7 @@ impl FeedsWorkspace {
 
 /// A plain-text tooltip.
 pub(super) fn tip(text: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView {
-    move |window, cx| gpui_kit::component::tooltip::Tooltip::new(text).build(window, cx)
+    move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tr(text)).build(window, cx)
 }
 
 /// Where an episode picks up: where it stopped, unless it was played or nearly so.
@@ -855,9 +863,12 @@ fn download_label(progress: &DownloadProgress) -> String {
         progress.total.load(Ordering::Relaxed),
     );
     if total > 0 {
-        format!("Downloading {}%", done * 100 / total.max(1))
+        tr!(
+            "Downloading {percent}%",
+            percent = done * 100 / total.max(1)
+        )
     } else {
-        format!("Downloading {}", super::size_label(done))
+        tr!("Downloading {size}", size = super::size_label(done))
     }
 }
 

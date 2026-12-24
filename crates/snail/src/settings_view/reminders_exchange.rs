@@ -4,6 +4,8 @@ use crate::crash::SpawnGuarded as _;
 use crate::reach;
 use crate::reach::Press as _;
 use crate::style::px;
+use snail_ui::words::tr;
+use snail_ui::{tr, trn, words};
 use std::{
     io::Read,
     sync::{
@@ -70,7 +72,7 @@ impl SettingsWorkspace {
         if self.reminder_exchange.is_none() {
             let token = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("Personal Todoist API token")
+                    .placeholder(tr("Personal Todoist API token"))
                     .masked(true)
             });
             self.reminder_exchange = Some(ExchangePane {
@@ -117,7 +119,7 @@ impl SettingsWorkspace {
                     pane.loading = false;
                     match result {
                         Ok(snapshot) => pane.snapshot = snapshot,
-                        Err(error) => pane.status = Some(format!("{error:#}")),
+                        Err(error) => pane.status = Some(words::error_text(&error)),
                     }
                 }
                 cx.notify();
@@ -154,9 +156,9 @@ impl SettingsWorkspace {
                 pane.cancel = None;
                 match result {
                     Ok(ExchangeResult::Lists(account, lists)) => {
-                        pane.status = lists
-                            .is_empty()
-                            .then(|| "No writable task lists were found on this account.".into());
+                        pane.status = lists.is_empty().then(|| {
+                            tr("No writable task lists were found on this account.").into()
+                        });
                         pane.discovered = Some((account, lists));
                         pane.selected = None;
                         pane.project = None;
@@ -172,7 +174,7 @@ impl SettingsWorkspace {
                         }
                         this.sync.update(cx, |hub, cx| hub.reminders_changed(cx));
                     }
-                    Err(error) => pane.status = Some(format!("{error:#}")),
+                    Err(error) => pane.status = Some(words::error_text(&error)),
                 }
                 this.load_reminder_exchange(cx);
                 cx.notify();
@@ -238,7 +240,7 @@ impl SettingsWorkspace {
             ("Todoist project (.csv)", "csv")
         };
         let Some(path) = rfd::FileDialog::new()
-            .set_title("Choose a reminder import")
+            .set_title(tr("Choose a reminder import"))
             .add_filter(filter.0, &[filter.1])
             .pick_file()
         else {
@@ -258,7 +260,7 @@ impl SettingsWorkspace {
                 let name = path
                     .file_stem()
                     .and_then(|name| name.to_str())
-                    .unwrap_or("Imported reminders");
+                    .unwrap_or(tr("Imported reminders"));
                 let plan = if ics {
                     vtodo::import(
                         std::str::from_utf8(&bytes)?.trim_start_matches('\u{feff}'),
@@ -379,7 +381,7 @@ impl SettingsWorkspace {
             };
             let list = list.clone();
             let selected = state.project;
-            panel=panel.child(style::text(format!("Link {}",list.name),TextRole::ListHeaderTitle,cx))
+            panel=panel.child(style::text(tr!("Link {name}", name = list.name),TextRole::ListHeaderTitle,cx))
                 .child(style::text(kind.local_fields(),TextRole::ReadingMeta,cx))
                 .child(style::text("Choose a project. Linking an existing project sends its supported reminder fields to this task list.",TextRole::ReadingMeta,cx))
                 .child(div().flex().flex_wrap().gap_2()
@@ -398,7 +400,7 @@ impl SettingsWorkspace {
                         let list=list.clone();
                         this.start_exchange(move|accounts|{
                             accounts.store().bind_task_list(account,selected,&list,Utc::now().timestamp())?;
-                            Ok(ExchangeResult::Changed{note:"Task list linked. Sync will run in the background.".into(),account_id:Some(account)})
+                            Ok(ExchangeResult::Changed{note:tr("Task list linked. Sync will run in the background.").into(),account_id:Some(account)})
                         },cx);
                     }))));
         }
@@ -426,13 +428,13 @@ impl SettingsWorkspace {
                     ))
                     .child(style::text(
                         if !enabled {
-                            "Paused · reminders are still available here".into()
+                            tr("Paused · reminders are still available here").into()
                         } else if let Some(error) = &link.error {
                             error.clone()
                         } else if link.last_sync.is_some() {
-                            "Linked · synced".into()
+                            tr("Linked · synced").into()
                         } else {
-                            "Linked · first sync pending".into()
+                            tr("Linked · first sync pending").into()
                         },
                         TextRole::ReadingMeta,
                         cx,
@@ -472,9 +474,9 @@ impl SettingsWorkspace {
                                                 accounts.store().enable_task_list(id, !enabled)?;
                                                 Ok(ExchangeResult::Changed {
                                                     note: if enabled {
-                                                        "Reminder sync paused.".into()
+                                                        tr("Reminder sync paused.").into()
                                                     } else {
-                                                        "Reminder sync resumed.".into()
+                                                        tr("Reminder sync resumed.").into()
                                                     },
                                                     account_id: (!enabled).then_some(account),
                                                 })
@@ -502,7 +504,7 @@ impl SettingsWorkspace {
                         .flex_col()
                         .gap_2()
                         .child(style::text(
-                            format!("Review “{}”", conflict.title),
+                            tr!("Review “{title}”", title = conflict.title),
                             TextRole::ListHeaderTitle,
                             cx,
                         ))
@@ -530,7 +532,8 @@ impl SettingsWorkspace {
                                                     .store()
                                                     .resolve_task_sync(list, id, local)?;
                                                 Ok(ExchangeResult::Changed {
-                                                    note: "Choice saved for the next sync.".into(),
+                                                    note: tr("Choice saved for the next sync.")
+                                                        .into(),
                                                     account_id: account,
                                                 })
                                             },
@@ -553,7 +556,7 @@ impl SettingsWorkspace {
         if let Some(plan) = &state.import {
             let projects = plan.projects.iter().filter(|p| !p.inbox).count();
             let tasks: usize = plan.projects.iter().map(|p| p.tasks.len()).sum();
-            panel=panel.child(style::text(format!("{tasks} reminders · {projects} projects · {} unparsed schedules · {} skipped records",plan.unparsed_dates,plan.skipped),TextRole::ReadingMeta,cx))
+            panel=panel.child(style::text(tr!("{reminders} reminders · {projects} projects · {unparsed} unparsed schedules · {skipped} skipped records", reminders = tasks, projects = projects, unparsed = plan.unparsed_dates, skipped = plan.skipped),TextRole::ReadingMeta,cx))
                 .child(div().flex().gap_2()
                     .child(primary_button("Import into Snail",palette,cx).on_press(cx.listener(|this,_,_,cx|{
                         let Some(pane)=this.reminder_exchange.as_mut() else{return;};
@@ -562,7 +565,13 @@ impl SettingsWorkspace {
                         this.start_exchange(move|accounts|{
                             let result=accounts.store().import_reminders(&plan,Utc::now().timestamp())?;
                             Ok(ExchangeResult::Changed{
-                                note:format!("Imported {} reminders. {} were already here. {} date or repeat phrases were kept in notes.",result.added,result.existed,result.unparsed_dates),
+                                note:trn!(
+                                    result.added,
+                                    "Imported {count} reminder. {existed} already here. Dates or repeats kept in notes: {unparsed}.",
+                                    "Imported {count} reminders. {existed} already here. Dates or repeats kept in notes: {unparsed}.",
+                                    existed = result.existed,
+                                    unparsed = result.unparsed_dates
+                                ),
                                 account_id:None})
                         },cx);
                     })))

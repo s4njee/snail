@@ -19,6 +19,7 @@ gpui-kit = { workspace = true }
 gpui = { workspace = true }
 gpui-pre-platform = { workspace = true }
 snail-core = { path = "../snail-core" }
+sys-locale = "0.3.2"
 snail-ui = { path = "../snail-ui" }
 snail-services = { path = "../snail-services" }
 anyhow = { workspace = true }

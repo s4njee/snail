@@ -4,6 +4,8 @@ use crate::crash::SpawnGuarded as _;
 use crate::reach;
 use crate::reach::Press as _;
 use crate::style::px;
+use snail_ui::words::tr;
+use snail_ui::{tr, words};
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Days};
@@ -170,11 +172,11 @@ impl CalendarWorkspace {
             this.update(cx, |this, cx| {
                 match result {
                     Ok(before) if !before.reminders.is_empty() => {
-                        let label = format!("Rescheduled to {}", date_label(day, today));
+                        let label = tr!("Rescheduled to {when}", when = date_label(day, today));
                         this.offer_undo(label, before, cx);
                     }
-                    Ok(_) => this.notice = Some("Nothing overdue to reschedule.".into()),
-                    Err(error) => this.notice = Some(format!("{error:#}")),
+                    Ok(_) => this.notice = Some(tr("Nothing overdue to reschedule.").into()),
+                    Err(error) => this.notice = Some(words::error_text(&error)),
                 }
                 this.request_load(cx);
             })
@@ -190,8 +192,8 @@ impl CalendarWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Tomorrow, Fri, or YYYY-MM-DD"));
+        let input = cx
+            .new(|cx| InputState::new(window, cx).placeholder(tr("Tomorrow, Fri, or YYYY-MM-DD")));
         let sub = cx.subscribe_in(
             &input,
             window,
@@ -204,7 +206,7 @@ impl CalendarWorkspace {
                     window.focus(&this.reminders.focus, cx);
                     this.schedule_on(target, on.to_naive(), cx);
                 } else if let Some(picker) = &mut this.reminders.schedule.date_picker {
-                    picker.error = Some("Enter a date, or select one on the calendar.".into());
+                    picker.error = Some(tr("Enter a date, or select one on the calendar.").into());
                     cx.notify();
                 }
             },
@@ -249,7 +251,11 @@ impl CalendarWorkspace {
                         .border_color(style::color(palette.colors.border_soft))
                         .on_press(cx.listener(|this, _, _, cx| this.toggle_done_today(cx)))
                         .child(style::text(
-                            format!("{} Done today ({count})", if open { "▾" } else { "▸" }),
+                            format!(
+                                "{} {}",
+                                if open { "▾" } else { "▸" },
+                                tr!("Done today ({count})", count = count)
+                            ),
                             TextRole::WeekdayLabel,
                             cx,
                         )),
@@ -351,7 +357,7 @@ impl CalendarWorkspace {
                                 this.jump_upcoming(start, date, cx)
                             }))
                             .child(style::text(
-                                date.format("%a %-d").to_string(),
+                                words::date(&date, "%a %-d"),
                                 TextRole::EventTime,
                                 cx,
                             ))
@@ -439,7 +445,7 @@ impl CalendarWorkspace {
                                 }
                             }))
                             .child(div().px_5().pt_4().pb_1().child(style::text(
-                                date.format("%A, %B %-d").to_string(),
+                                words::date(&date, "%A, %B %-d"),
                                 TextRole::WeekdayLabel,
                                 cx,
                             )))
@@ -495,7 +501,7 @@ impl CalendarWorkspace {
             )
             .child(style::text(
                 if event.rendered.all_day {
-                    "All day".into()
+                    tr("All day").into()
                 } else {
                     event.rendered.local_label.clone()
                 },
@@ -528,7 +534,7 @@ impl CalendarWorkspace {
                 previous = date;
                 if let Some(date) = date {
                     list = list.child(div().px_5().pt_4().pb_1().child(style::text(
-                        date.format("%A, %B %-d, %Y").to_string(),
+                        words::date(&date, "%A, %B %-d, %Y"),
                         TextRole::WeekdayLabel,
                         cx,
                     )));
@@ -592,11 +598,11 @@ impl CalendarWorkspace {
             this.update(cx, |this, cx| {
                 match result {
                     Ok((before, created)) => this.offer_restore(
-                        "Reopened reminder".into(),
+                        tr("Reopened reminder").into(),
                         move |store| store.undo_reopened_completion(&before, created),
                         cx,
                     ),
-                    Err(error) => this.notice = Some(format!("{error:#}")),
+                    Err(error) => this.notice = Some(words::error_text(&error)),
                 }
                 this.request_load(cx);
             })
@@ -675,12 +681,12 @@ impl CalendarWorkspace {
         });
         let name = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("e.g. Focus today")
+                .placeholder(tr("e.g. Focus today"))
                 .default_value(existing.map_or_else(String::new, |filter| filter.name.clone()))
         });
         let query = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("today & p1")
+                .placeholder(tr("today & p1"))
                 .default_value(existing.map_or_else(String::new, |filter| filter.query.clone()))
         });
         let subs = [&name, &query]
@@ -726,7 +732,7 @@ impl CalendarWorkspace {
                 }
                 Err(error) => {
                     if let Some(filter) = &mut this.reminders.schedule.filter {
-                        filter.error = Some(format!("{error:#}"));
+                        filter.error = Some(words::error_text(&error));
                     }
                     cx.notify();
                 }
@@ -749,7 +755,7 @@ impl CalendarWorkspace {
                     this.show_reminders(ReminderList::Inbox, window, cx);
                 }
                 Err(error) => {
-                    this.notice = Some(format!("{error:#}"));
+                    this.notice = Some(words::error_text(&error));
                     cx.notify();
                 }
             })
@@ -848,7 +854,7 @@ impl CalendarWorkspace {
                             cx,
                         ))
                         .child(style::text(
-                            month.to_naive().format("%B %Y").to_string(),
+                            words::date(&month.to_naive(), "%B %Y"),
                             TextRole::EventTitle,
                             cx,
                         ))

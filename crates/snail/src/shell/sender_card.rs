@@ -1,6 +1,8 @@
 use super::*;
 use crate::mail_model::ContactAccess;
 use crate::style::px;
+use snail_ui::tr;
+use snail_ui::words::tr;
 
 pub(super) struct PersonScope {
     pub(super) name: String,
@@ -142,8 +144,12 @@ impl Shell {
                     .gap_1()
                     .children(addresses.into_iter().map(text_row))
                     .children(phones.into_iter().map(|phone| {
-                        style::text(format!("Phone · {phone}"), TextRole::ReadingMeta, cx)
-                            .truncate()
+                        style::text(
+                            tr!("Phone · {number}", number = phone),
+                            TextRole::ReadingMeta,
+                            cx,
+                        )
+                        .truncate()
                     }))
                     .when_some(note, |this, note| {
                         this.child(style::text(note, TextRole::ReadingMeta, cx))
@@ -160,7 +166,7 @@ impl Shell {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                     copy_address.clone(),
                                 ));
-                                this.sender_card_status = Some("Address copied.".into());
+                                this.sender_card_status = Some(tr("Address copied.").into());
                                 cx.notify();
                             })),
                     )
@@ -296,7 +302,7 @@ impl Shell {
         let name = sender.header_name.clone();
         let generation = self.generation;
         self.sender_card_busy = true;
-        self.sender_card_status = Some("Adding contact…".into());
+        self.sender_card_status = Some(tr("Adding contact…").into());
         let mail = self.mail.clone();
         let task = cx.background_executor().spawn_guarded(async move {
             mail.add_sender_contact(&account, &address, name.as_deref())
@@ -317,9 +323,9 @@ impl Shell {
                         {
                             sender.saved = Some(saved);
                         }
-                        "Added to contacts.".into()
+                        tr("Added to contacts.").into()
                     }
-                    Err(error) => format!("Could not add contact. {error}"),
+                    Err(error) => tr!("Could not add contact. {error}", error = error),
                 });
                 cx.notify();
             })

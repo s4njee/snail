@@ -257,7 +257,7 @@ mod platform {
                     }
                 }
                 let icon = CreateIcon(None, 16, 16, 1, 32, mask.as_ptr(), bgra.as_ptr())?;
-                let alt: Vec<u16> = format!("{unread} unread items")
+                let alt: Vec<u16> = snail_ui::tr!("{count} unread items", count = unread)
                     .encode_utf16()
                     .chain(std::iter::once(0))
                     .collect();

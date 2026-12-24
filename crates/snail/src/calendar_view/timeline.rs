@@ -2,6 +2,8 @@
 
 use crate::reach::Press as _;
 use crate::style::px;
+use snail_ui::words::tr;
+use snail_ui::{tr, trn};
 use std::sync::Arc;
 
 use gpui_kit::prelude::*;
@@ -218,7 +220,7 @@ impl CalendarWorkspace {
                     .gap_3()
                     .pl_3()
                     .child(style::text(
-                        format!("{} free", duration_text(gap.end - gap.start)),
+                        tr!("{time} free", time = duration_text(gap.end - gap.start)),
                         TextRole::TimelineBody,
                         cx,
                     ))
@@ -254,7 +256,7 @@ impl CalendarWorkspace {
                             .w(px(GUTTER - 15.0))
                             .bg(style::color(palette.colors.canvas))
                             .child(style::text(
-                                format!("Now {}", clock(now)),
+                                tr!("Now {time}", time = clock(now)),
                                 TextRole::EventTime,
                                 cx,
                             )),
@@ -288,14 +290,12 @@ impl CalendarWorkspace {
                     .px_5()
                     .pb_2()
                     .child(style::text(
-                        format!(
-                            "{event_count} {} · {reminder_count} {} · {free} free",
-                            if event_count == 1 { "event" } else { "events" },
-                            if reminder_count == 1 {
-                                "reminder"
-                            } else {
-                                "reminders"
-                            }
+                        tr!(
+                            "{events} · {reminders} · {time} free",
+                            events = trn!(event_count, "{count} event", "{count} events"),
+                            reminders =
+                                trn!(reminder_count, "{count} reminder", "{count} reminders"),
+                            time = free
                         ),
                         TextRole::ReadingMeta,
                         cx,
@@ -568,9 +568,9 @@ impl CalendarWorkspace {
                                         .min_w_0()
                                         .when(current, |this| {
                                             this.child(style::text(
-                                                format!(
-                                                    "{} left",
-                                                    duration_text(node.minutes.end - now)
+                                                tr!(
+                                                    "{time} left",
+                                                    time = duration_text(node.minutes.end - now)
                                                 ),
                                                 TextRole::EventTime,
                                                 cx,
@@ -655,7 +655,10 @@ impl CalendarWorkspace {
                                                 let url = meeting.url;
                                                 this.child(self.timeline_button(
                                                     SharedString::from(format!("join-{index}")),
-                                                    format!("Join {}", meeting.service),
+                                                    tr!(
+                                                        "Join {service}",
+                                                        service = meeting.service
+                                                    ),
                                                     move |_, _, _, cx| cx.open_url(&url),
                                                     cx,
                                                 ))
@@ -814,8 +817,9 @@ impl CalendarWorkspace {
             .child(self.timeline_button(
                 "timeline-mail-toggle",
                 format!(
-                    "{} Mail to answer  {}",
+                    "{} {}  {}",
                     if collapsed { "▸" } else { "▾" },
+                    tr("Mail to answer"),
                     messages.len()
                 ),
                 |this, _, _, cx| {
@@ -830,9 +834,9 @@ impl CalendarWorkspace {
                 })
                 .children(messages.iter().map(|message| {
                     let id = message.id;
-                    let title = format!(
-                        "Reply to {}",
-                        message.sender.as_deref().unwrap_or(&message.subject)
+                    let title = tr!(
+                        "Reply to {who}",
+                        who = message.sender.as_deref().unwrap_or(&message.subject)
                     );
                     let key = message.message_key.clone();
                     let zone = zone.clone();
@@ -925,7 +929,7 @@ impl CalendarWorkspace {
     fn timeline_button(
         &self,
         id: impl Into<ElementId>,
-        label: impl Into<SharedString>,
+        label: impl crate::style::Words,
         click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -981,7 +985,7 @@ fn clock(minute: i32) -> String {
 
 fn duration_text(minutes: i32) -> String {
     match (minutes.max(0) / 60, minutes.max(0) % 60) {
-        (0, mins) => format!("{mins} min"),
+        (0, mins) => tr!("{mins} min", mins = mins),
         (hours, 0) => format!("{hours} h"),
         (hours, mins) => format!("{hours} h {mins:02}"),
     }

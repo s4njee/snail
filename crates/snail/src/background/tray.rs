@@ -1,8 +1,9 @@
 //! The tray icon. Linux speaks StatusNotifierItem over D-Bus; Windows has its notification area.
 //! macOS has none: a closed Snail stays in the Dock.
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
 use super::TrayCommand;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use snail_ui::tr;
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 const ICON: &[u8] = include_bytes!("../../../../packaging/tray.png");
@@ -11,7 +12,7 @@ const ICON: &[u8] = include_bytes!("../../../../packaging/tray.png");
 fn tooltip(unread: i64) -> String {
     match unread {
         ..=0 => "Snail".into(),
-        count => format!("Snail: {count} unread"),
+        count => tr!("Snail: {count} unread", count = count),
     }
 }
 
@@ -82,7 +83,7 @@ mod linux {
             MENU.into_iter()
                 .map(|(label, command)| {
                     StandardItem {
-                        label: label.into(),
+                        label: snail_ui::words::tr(label).into(),
                         activate: Box::new(move |item: &mut Self| item.send(command)),
                         ..Default::default()
                     }

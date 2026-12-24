@@ -7,6 +7,8 @@ use crate::crash::SpawnGuarded as _;
 use crate::reach;
 use crate::reach::{Press as _, spoken};
 use crate::style::px;
+use snail_ui::words::tr;
+use snail_ui::{tr, trn, words};
 mod attachment_preview;
 mod everyday;
 mod hygiene;
@@ -520,10 +522,10 @@ impl Shell {
             }
         });
         let inline_reply =
-            cx.new(|cx| TextareaState::new(window, cx).placeholder("Write a reply…"));
+            cx.new(|cx| TextareaState::new(window, cx).placeholder(tr("Write a reply…")));
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Search mail")
+                .placeholder(tr("Search mail"))
                 .clean_on_escape()
         });
         let search_sub = cx.subscribe(&search_input, |this, _state, event, cx| match event {
@@ -532,7 +534,7 @@ impl Shell {
             _ => {}
         });
         let palette_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Type a command, reminder, event or date…")
+            InputState::new(window, cx).placeholder(tr("Type a command, reminder, event or date…"))
         });
         let palette_sub = cx.subscribe(&palette_input, |this, state, event, cx| {
             if matches!(event, InputEvent::Change) {
@@ -566,7 +568,7 @@ impl Shell {
                 }
                 this.undo = Some(UndoBar {
                     ops: vec![acted.operation],
-                    label: label.into(),
+                    label: tr(label).into(),
                     at: Instant::now(),
                 });
                 cx.notify();
@@ -1086,9 +1088,10 @@ impl Shell {
                 if snapshot.rolled_back > 0 {
                     this.undo = Some(UndoBar {
                         ops: Vec::new(),
-                        label: format!(
-                            "{} change(s) couldn't be applied and were rolled back",
-                            snapshot.rolled_back
+                        label: trn!(
+                            snapshot.rolled_back,
+                            "{count} change couldn’t be applied and was rolled back",
+                            "{count} changes couldn’t be applied and were rolled back"
                         ),
                         at: Instant::now(),
                     });
@@ -1391,7 +1394,7 @@ impl Shell {
                         let mut title = hit.title;
                         if let Some(due) = hit.due {
                             let due = due.in_zone(&zone);
-                            title.push_str(&format!(" · {}", due.date.format("%b %-d")));
+                            title.push_str(&format!(" · {}", words::date(&due.date, "%b %-d")));
                         }
                         snail_ui::palette::reminder_candidate(title, hit.id)
                     }));
@@ -2428,7 +2431,7 @@ impl Shell {
                 parsed
                     .plain
                     .filter(|text| !text.trim().is_empty())
-                    .unwrap_or_else(|| "(This message has no readable text part.)".to_string()),
+                    .unwrap_or_else(|| tr("(This message has no readable text part.)").to_string()),
                 self.html_layout_width(),
                 window,
                 cx,
@@ -2444,19 +2447,19 @@ impl Shell {
             .get(self.selected_mailbox)
             .map(|mailbox| mailbox.name.clone());
         Some(Reading {
-            subject: row.subject.unwrap_or_else(|| "(no subject)".into()),
+            subject: row.subject.unwrap_or_else(|| tr("(no subject)").into()),
             from: row
                 .from_name
                 .or(row.from_addr)
-                .unwrap_or_else(|| "(unknown sender)".into()),
+                .unwrap_or_else(|| tr("(unknown sender)").into()),
             sender_addr,
             sender_warning,
             sender_contact,
             sender_photo,
             meta: row
                 .date
-                .map(|date| format!("to me · {}", reading_timestamp(date)))
-                .unwrap_or_else(|| "to me".into()),
+                .map(|date| tr!("to me · {date}", date = reading_timestamp(date)))
+                .unwrap_or_else(|| tr("to me").into()),
             crypto: VerificationState::NotSigned,
             smime,
             invite,
@@ -2607,7 +2610,7 @@ impl Shell {
             .enumerate()
             .map(|(index, attachment)| attachment_name(index, attachment))
             .collect();
-        let mut dialog = rfd::FileDialog::new().set_title("Save all attachments");
+        let mut dialog = rfd::FileDialog::new().set_title(tr("Save all attachments"));
         if let Some(downloads) = dirs::download_dir() {
             dialog = dialog.set_directory(downloads);
         }
@@ -2620,10 +2623,10 @@ impl Shell {
         });
         cx.spawn(async move |this, cx| {
             let status = match task.await {
-                Ok(count) => format!("Saved {count} files"),
+                Ok(count) => trn!(count, "Saved {count} file", "Saved {count} files"),
                 Err(error) => {
                     log::warn!("could not save all attachments: {error:#}");
-                    format!("Couldn't save them all: {error}")
+                    tr!("Couldn't save them all: {error}", error = error)
                 }
             };
             this.update(cx, |this, cx| {
@@ -2686,7 +2689,10 @@ impl Shell {
                     PromptLevel::Info,
                     "Import these subscriptions?",
                     Some(&detail),
-                    &[PromptButton::ok("Import"), PromptButton::cancel("Cancel")],
+                    &[
+                        PromptButton::ok(tr("Import")),
+                        PromptButton::cancel(tr("Cancel")),
+                    ],
                     cx,
                 );
                 cx.spawn_in(window, async move |this, cx| {
@@ -2738,7 +2744,7 @@ impl Shell {
                         cx,
                     )
                 ),
-                _ => candidate.detail.to_string(),
+                _ => tr(candidate.detail).to_string(),
             };
             results = results.child(
                 div()
@@ -3017,9 +3023,9 @@ impl Shell {
                                     }
                                 }))
                                 .child(style::text(
-                                    format!(
-                                        "Search…  {}",
-                                        crate::commands::binding_label(
+                                    tr!(
+                                        "Search…  {keys}",
+                                        keys = crate::commands::binding_label(
                                             command(CommandId::OpenPalette),
                                             if cfg!(target_os = "macos") {
                                                 ShortcutPlatform::Mac
@@ -3069,7 +3075,7 @@ impl Shell {
                                 self.reading
                                     .as_ref()
                                     .map(|reading| reading.subject.clone())
-                                    .unwrap_or_else(|| "Mail".into()),
+                                    .unwrap_or_else(|| tr("Mail").into()),
                                 TextRole::ListHeaderTitle,
                                 cx,
                             )
@@ -3330,9 +3336,10 @@ impl Shell {
     fn next_up(&self, next: &crate::calendar_model::NextUp, cx: &mut Context<Self>) -> AnyElement {
         let palette = style::palette(cx);
         let (event, start) = (next.event_id, next.starts_at);
-        let clock = next
-            .countdown
-            .map_or_else(|| next.when.clone(), |minutes| format!("in {minutes}m"));
+        let clock = next.countdown.map_or_else(
+            || next.when.clone(),
+            |minutes| tr!("in {count}m", count = minutes),
+        );
         div()
             .flex()
             .items_center()
@@ -3621,7 +3628,7 @@ impl Shell {
                                         cx.notify();
                                     }))
                                     .child(style::text(
-                                        format!("{} scheduled", scheduled.len()),
+                                        tr!("{count} scheduled", count = scheduled.len()),
                                         TextRole::SidebarCount,
                                         cx,
                                     )),
@@ -3635,16 +3642,17 @@ impl Shell {
                                         .children(scheduled.into_iter().map(|item| {
                                             let at = chrono::DateTime::from_timestamp(item.at, 0)
                                                 .map(|at| {
-                                                    at.with_timezone(&chrono::Local)
-                                                        .format("%b %e · %H:%M")
-                                                        .to_string()
+                                                    words::date(
+                                                        &at.with_timezone(&chrono::Local),
+                                                        "%b %e · %H:%M",
+                                                    )
                                                 })
                                                 .unwrap_or_default();
                                             div()
                                                 .py_1()
                                                 .child(style::text(
                                                     if item.subject.is_empty() {
-                                                        "(No subject)".to_owned()
+                                                        tr("(No subject)").to_owned()
                                                     } else {
                                                         item.subject
                                                     },
@@ -3686,7 +3694,7 @@ impl Shell {
                         })
                         .when(pending > 0, |this| {
                             this.child(style::text(
-                                format!("{pending} pending"),
+                                tr!("{count} pending", count = pending),
                                 TextRole::SidebarCount,
                                 cx,
                             ))
@@ -3700,7 +3708,7 @@ impl Shell {
                                         cx.notify();
                                     }))
                                     .child(style::text(
-                                        format!("{failed} failed · retry"),
+                                        tr!("{count} failed · retry", count = failed),
                                         TextRole::SidebarCount,
                                         cx,
                                     )),
@@ -3819,7 +3827,7 @@ impl Shell {
                             source_title: Some(title),
                             message_id: Some(id),
                             message_key: key,
-                            link_label: Some(format!("✉ {label} · saved to Inbox")),
+                            link_label: Some(tr!("✉ {label} · saved to Inbox", label = label)),
                             ..Default::default()
                         },
                         window,
@@ -3845,36 +3853,46 @@ impl Shell {
         let status = hub.status().clone();
         let overview = hub.overview();
         let (state_line, action) = match &status {
-            SyncStatus::Starting => ("Waiting to sync".into(), false),
+            SyncStatus::Starting => (tr("Waiting to sync").into(), false),
             SyncStatus::Syncing {
                 first: true,
                 done,
                 total,
-            } if *total > 0 => (format!("Bringing in mail · {done} of {total}"), false),
-            SyncStatus::Syncing { first: true, .. } => ("Bringing in mail…".into(), false),
-            SyncStatus::Syncing { .. } => ("Checking for mail…".into(), false),
-            SyncStatus::UpToDate { .. } => ("Up to date".into(), false),
-            SyncStatus::Offline(_) => ("Offline · will retry".into(), false),
-            SyncStatus::Retrying(_) => ("Provider busy · retrying shortly".into(), false),
-            SyncStatus::Attention(_) => ("Sync needs attention".into(), false),
-            SyncStatus::NeedsSignIn { .. } => ("Reconnect account ›".into(), true),
-            SyncStatus::NoClient => ("Set up Gmail ›".into(), true),
+            } if *total > 0 => (
+                tr!(
+                    "Bringing in mail · {done} of {total}",
+                    done = done,
+                    total = total
+                ),
+                false,
+            ),
+            SyncStatus::Syncing { first: true, .. } => (tr("Bringing in mail…").into(), false),
+            SyncStatus::Syncing { .. } => (tr("Checking for mail…").into(), false),
+            SyncStatus::UpToDate { .. } => (tr("Up to date").into(), false),
+            SyncStatus::Offline(_) => (tr("Offline · will retry").into(), false),
+            SyncStatus::Retrying(_) => (tr("Provider busy · retrying shortly").into(), false),
+            SyncStatus::Attention(_) => (tr("Sync needs attention").into(), false),
+            SyncStatus::NeedsSignIn { .. } => (tr("Reconnect account ›").into(), true),
+            SyncStatus::NoClient => (tr("Set up Gmail ›").into(), true),
         };
-        let account_word = if overview.accounts == 1 {
-            "account"
-        } else {
-            "accounts"
-        };
-        let mut meta = format!("{} {account_word} synced", overview.accounts);
+        let mut meta = trn!(
+            overview.accounts,
+            "{count} account synced",
+            "{count} accounts synced"
+        );
         if let Some(last_sync) = overview.last_sync {
             meta.push_str(" · ");
             meta.push_str(&relative_sync_time(last_sync));
         }
         if overview.pending > 0 {
-            meta.push_str(&format!(" · {} changes pending", overview.pending));
+            meta.push_str(&trn!(
+                overview.pending,
+                " · {count} change pending",
+                " · {count} changes pending"
+            ));
         }
         if overview.dead > 0 {
-            meta.push_str(&format!(" · {} failed", overview.dead));
+            meta.push_str(&tr!(" · {count} failed", count = overview.dead));
         }
         let tooltip = match &status {
             SyncStatus::Offline(error) => Some(error.clone()),
@@ -3972,10 +3990,10 @@ impl Shell {
             meta.push_str(&relative_sync_time(last_sync));
         }
         if account.pending > 0 {
-            meta.push_str(&format!(" · {} pending", account.pending));
+            meta.push_str(&tr!(" · {count} pending", count = account.pending));
         }
         if account.dead > 0 {
-            meta.push_str(&format!(" · {} failed permanently", account.dead));
+            meta.push_str(&tr!(" · {count} failed permanently", count = account.dead));
         }
         div()
             .id(("sync-account", account.id as usize))
@@ -4106,18 +4124,18 @@ impl Shell {
         let label = self
             .time_scope
             .map(TimeScope::label)
-            .unwrap_or_else(|| "this month".into());
+            .unwrap_or_else(|| tr("this month").into());
         let (title, body) = match search.coverage {
             Some(Coverage::NotDownloaded) => (
-                format!("Mail from {label} isn't downloaded"),
+                tr!("Mail from {label} isn't downloaded", label = label),
                 "Snail keeps the last 30 days of mail on this computer. Older mail is still on the server.",
             ),
             Some(Coverage::Partial) => (
-                format!("No local mail from {label}"),
+                tr!("No local mail from {label}", label = label),
                 "This month is only partly downloaded: the rest of it is still on the server.",
             ),
             _ => (
-                format!("No mail from {label}"),
+                tr!("No mail from {label}", label = label),
                 "Nothing in this mailbox is dated in this month.",
             ),
         };
@@ -4180,7 +4198,7 @@ impl Shell {
             .child(style::text(
                 self.time_scope
                     .map(TimeScope::label)
-                    .unwrap_or_else(|| "Any time".into()),
+                    .unwrap_or_else(|| tr("Any time").into()),
                 TextRole::ButtonLabel,
                 cx,
             ))
@@ -4211,7 +4229,7 @@ impl Shell {
                         .cursor_pointer()
                         .on_press(cx.listener(|this, _, _, cx| this.set_event_narrow(None, cx)))
                         .child(style::text(
-                            format!("Around: {}", narrow.title),
+                            tr!("Around: {title}", title = narrow.title),
                             TextRole::ButtonLabel,
                             cx,
                         ))
@@ -4298,7 +4316,7 @@ impl Shell {
                 (None, _) => "…".to_string(),
                 (Some(0), Coverage::NotDownloaded) => "remote".to_string(),
                 (Some(count), Coverage::Complete) => count.to_string(),
-                (Some(count), _) => format!("{count} · part"),
+                (Some(count), _) => tr!("{count} · part", count = count),
             };
             grid = grid.child(
                 div()
@@ -4418,12 +4436,12 @@ impl Shell {
         let (title, meta) = match &self.search {
             Some(search) => (
                 if search.describe.is_empty() {
-                    "Search".to_string()
+                    tr("Search").to_string()
                 } else {
                     search.describe.clone()
                 },
                 if search.running {
-                    "searching…".to_string()
+                    tr("searching…").to_string()
                 } else {
                     let more = if search.hits.len() as u32 >= search.limit {
                         "+"
@@ -4438,10 +4456,15 @@ impl Shell {
                     match search.coverage {
                         // An empty month before local mail is not "0 messages" (E21.4).
                         Some(Coverage::NotDownloaded) if search.hits.is_empty() => {
-                            "not downloaded".to_string()
+                            tr("not downloaded").to_string()
                         }
                         Some(Coverage::Partial | Coverage::NotDownloaded) => {
-                            format!("{}{more} {noun} · partly downloaded", search.hits.len())
+                            tr!(
+                                "{hits}{more} {noun} · partly downloaded",
+                                hits = search.hits.len(),
+                                more = more,
+                                noun = noun
+                            )
                         }
                         _ => format!("{}{more} {noun}", search.hits.len()),
                     }
@@ -4452,13 +4475,13 @@ impl Shell {
                     .mailboxes
                     .get(self.selected_mailbox)
                     .map(|mailbox| mailbox.name.clone())
-                    .unwrap_or_else(|| "Mail".into());
+                    .unwrap_or_else(|| tr("Mail").into());
                 let unread = self
                     .mailboxes
                     .get(self.selected_mailbox)
                     .map(|mailbox| mailbox.unread)
                     .unwrap_or(0);
-                (title, format!("{unread} unread"))
+                (title, tr!("{count} unread", count = unread))
             }
         };
 
@@ -4563,7 +4586,7 @@ impl Shell {
             .border_color(style::color(palette.colors.border_soft))
             .id("message-list")
             .role(Role::ListBox)
-            .aria_label("Messages")
+            .aria_label(tr("Messages"))
             .key_context("List")
             .track_focus(&self.list_focus)
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -4614,7 +4637,7 @@ impl Shell {
             let name = search.hits[index]
                 .mailbox_name
                 .clone()
-                .unwrap_or_else(|| "Other".into());
+                .unwrap_or_else(|| tr("Other").into());
             let start = index;
             while index < search.hits.len()
                 && search.hits[index].mailbox_name == search.hits[start].mailbox_name
@@ -4721,9 +4744,9 @@ impl Shell {
             row.from_name
                 .as_deref()
                 .or(row.from_addr.as_deref())
-                .unwrap_or("(unknown)"),
+                .unwrap_or(tr("(unknown)")),
         );
-        let subject = single_line(row.subject.as_deref().unwrap_or("(no subject)"));
+        let subject = single_line(row.subject.as_deref().unwrap_or(tr("(no subject)")));
         let preview = single_line(row.preview.as_deref().unwrap_or_default());
         let unread = row.unread;
         let timestamp = row.date.map(row_timestamp).unwrap_or_default();
@@ -4740,7 +4763,7 @@ impl Shell {
             .in_list(
                 format!(
                     "{}{sender}, {subject}, {timestamp}",
-                    if unread { "Unread, " } else { "" }
+                    if unread { tr("Unread, ") } else { "" }
                 ),
                 selected,
             )
@@ -4792,7 +4815,7 @@ impl Shell {
                     .unwrap_or(1);
                 cx.new(|_| {
                     everyday::DragLabel(if selected > 1 {
-                        format!("{selected} messages")
+                        trn!(selected, "{count} message", "{count} messages")
                     } else {
                         payload.title.clone()
                     })
@@ -4900,7 +4923,7 @@ impl Shell {
     fn triage_selection(
         &mut self,
         action: snail_core::triage::TriageAction,
-        label: &str,
+        label: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4918,7 +4941,7 @@ impl Shell {
         if !ops.is_empty() {
             self.undo = Some(UndoBar {
                 ops,
-                label: label.to_string(),
+                label: tr(label).to_string(),
                 at: Instant::now(),
             });
         }
@@ -4972,7 +4995,7 @@ impl Shell {
         if !ops.is_empty() {
             self.undo = Some(UndoBar {
                 ops,
-                label: "Conversation archived".into(),
+                label: tr("Conversation archived").into(),
                 at: Instant::now(),
             });
         }
@@ -5195,7 +5218,7 @@ impl Shell {
             .mailboxes
             .get(self.selected_mailbox)
             .map(|mailbox| mailbox.name.clone())
-            .unwrap_or_else(|| "Mail".into());
+            .unwrap_or_else(|| tr("Mail").into());
 
         // Mini-month: a Sunday-first grid of the month's days, shaded by mail.
         let first = chrono::NaiveDate::from_ymd_opt(scope.month.year, scope.month.month, 1)
@@ -5285,9 +5308,7 @@ impl Shell {
                         attendees: event.attendees.clone(),
                     };
                     let active = self.event_narrow.as_ref() == Some(&narrow);
-                    let date = snail_core::months::date_of(event.start, tz)
-                        .format("%b %-d")
-                        .to_string();
+                    let date = words::date(&snail_core::months::date_of(event.start, tz), "%b %-d");
                     events = events.child(
                         div()
                             .id(("rail-event", index))
@@ -5529,12 +5550,12 @@ impl Shell {
             }
             if describe.is_empty() {
                 describe = match &self.event_narrow {
-                    Some(narrow) => format!("Around {}", narrow.title),
+                    Some(narrow) => tr!("Around {title}", title = narrow.title),
                     None => self
                         .mailboxes
                         .get(self.selected_mailbox)
                         .map(|mailbox| mailbox.name.clone())
-                        .unwrap_or_else(|| "Mail".into()),
+                        .unwrap_or_else(|| tr("Mail").into()),
                 };
             }
         }
@@ -5544,7 +5565,7 @@ impl Shell {
             criteria.mailbox_id = None;
             criteria.smart = None;
             criteria.sort = crate::mail_model::MailSort::Date;
-            describe = format!("Mail with {}", person.name);
+            describe = tr!("Mail with {name}", name = person.name);
         }
         let is_browsing_all = self.person_narrow.is_none()
             && self.search_query.trim().is_empty()
@@ -5653,7 +5674,7 @@ impl Shell {
             })
             .collect();
         if !self.mail.has_local_mail() {
-            mailboxes.push((SAVED_MAIL, "Saved · On this computer".into()));
+            mailboxes.push((SAVED_MAIL, tr("Saved · On this computer").into()));
         }
         self.move_picker = Some(MovePicker {
             mailboxes,
@@ -5713,7 +5734,10 @@ impl Shell {
             let result = task.await;
             this.update(cx, |this, cx| {
                 if let Err(error) = result {
-                    this.mail_action_notice(format!("Couldn’t undo that change: {error}"), cx);
+                    this.mail_action_notice(
+                        tr!("Couldn’t undo that change: {error}", error = error),
+                        cx,
+                    );
                 }
                 this.reload(cx);
             })
@@ -5791,7 +5815,7 @@ impl Shell {
             .iter()
             .rev()
             .find_map(|message| message.subject.clone())
-            .unwrap_or_else(|| "(no subject)".into());
+            .unwrap_or_else(|| tr("(no subject)").into());
 
         let mut strip = div()
             .flex()
@@ -5820,7 +5844,7 @@ impl Shell {
                         )
                     })
                     .child(style::text(
-                        format!("{} messages", thread.len()),
+                        trn!(thread.len(), "{count} message", "{count} messages"),
                         TextRole::ReadingMeta,
                         cx,
                     ))
@@ -5841,7 +5865,7 @@ impl Shell {
                     .from_name
                     .as_deref()
                     .or(message.from_addr.as_deref())
-                    .unwrap_or("(unknown)"),
+                    .unwrap_or(tr("(unknown)")),
             );
             let snippet =
                 snail_ui::preview::single_line(message.preview.as_deref().unwrap_or_default());
@@ -5893,7 +5917,7 @@ impl Shell {
         let subject = invite
             .summary
             .clone()
-            .unwrap_or_else(|| "Calendar invitation".into());
+            .unwrap_or_else(|| tr("Calendar invitation").into());
         let task = cx.background_executor().spawn_guarded(async move {
             let delivery = model.rsvp_invite(&invite, status, chrono::Utc::now().timestamp())?;
             if let RsvpDelivery::Imip {
@@ -6092,12 +6116,19 @@ impl Shell {
         };
         let crypto_label = match &reading.crypto {
             VerificationState::NotSigned => None,
-            VerificationState::Valid { signer, .. } => Some(format!("✓ Verified · {signer}")),
-            VerificationState::Unverified { detail } => Some(format!("? Unverified · {detail}")),
-            VerificationState::Failed { detail } => Some(format!("! Signature failed · {detail}")),
-            VerificationState::PolicyRejected { reason, .. } => {
-                Some(format!("! Signature rejected · {reason:?}"))
+            VerificationState::Valid { signer, .. } => {
+                Some(tr!("✓ Verified · {signer}", signer = signer))
             }
+            VerificationState::Unverified { detail } => {
+                Some(tr!("? Unverified · {detail}", detail = detail))
+            }
+            VerificationState::Failed { detail } => {
+                Some(tr!("! Signature failed · {detail}", detail = detail))
+            }
+            VerificationState::PolicyRejected { reason, .. } => Some(tr!(
+                "! Signature rejected · {reason}",
+                reason = format_args!("{:?}", reason)
+            )),
             VerificationState::Encrypted { detail, .. } => Some(format!("🔒 {detail}")),
             VerificationState::DecryptionFailed { detail } => Some(format!("! {detail}")),
         };
@@ -6119,7 +6150,7 @@ impl Shell {
                 .text_size(px(11.0))
                 .text_color(style::color(palette.colors.secondary))
                 .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                .child(spoken(label.to_string()))
+                .child(spoken(words::tr_known(label).into_owned()))
         };
         // The conversation, if this message has siblings (E8.2). Computed before the body so the
         // strip is the first child and the open message is the expanded one below it.
@@ -6146,7 +6177,7 @@ impl Shell {
             .bg(style::color(palette.colors.canvas))
             .id("reading-pane")
             .role(Role::Document)
-            .aria_label("Message")
+            .aria_label(tr("Message"))
             .key_context("Reading")
             .track_focus(&self.reading_focus)
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -6293,8 +6324,8 @@ impl Shell {
                 let starts = invite
                     .start_utc
                     .and_then(|value| chrono::DateTime::from_timestamp(value, 0))
-                    .map(|value| value.format("%a, %b %-d · %H:%M UTC").to_string())
-                    .unwrap_or_else(|| "Time not supplied".into());
+                    .map(|value| words::date(&value, "%a, %b %-d · %H:%M UTC"))
+                    .unwrap_or_else(|| tr("Time not supplied").into());
                 this.child(
                     div()
                         .mx_6()
@@ -6315,7 +6346,7 @@ impl Shell {
                                 .child(style::text(
                                     invite
                                         .summary
-                                        .unwrap_or_else(|| "Calendar invitation".into()),
+                                        .unwrap_or_else(|| tr("Calendar invitation").into()),
                                     TextRole::EventTitle,
                                     cx,
                                 ))
@@ -6454,14 +6485,10 @@ impl Shell {
                                                 .items_center()
                                                 .gap_3()
                                                 .child(style::text(
-                                                    format!(
-                                                        "{} attachment{}",
+                                                    trn!(
                                                         reading.attachments.len(),
-                                                        if reading.attachments.len() == 1 {
-                                                            ""
-                                                        } else {
-                                                            "s"
-                                                        }
+                                                        "{count} attachment",
+                                                        "{count} attachments"
                                                     ),
                                                     TextRole::ReadingMeta,
                                                     cx,
@@ -6581,20 +6608,18 @@ impl Shell {
             .remote_progress
             .as_ref()
             .filter(|progress| progress.generation == self.generation && progress.total > 0)?;
-        let plural = |count: usize| if count == 1 { "image" } else { "images" };
         let label = if progress.finished {
-            format!(
-                "{} of {} {} couldn't be loaded",
-                progress.failed,
+            trn!(
                 progress.total,
-                plural(progress.total)
+                "{failed} of {count} image couldn’t be loaded",
+                "{failed} of {count} images couldn’t be loaded",
+                failed = progress.failed
             )
         } else {
-            format!(
-                "Loading {} · {} of {}",
-                plural(progress.total),
-                progress.done,
-                progress.total
+            tr!(
+                "Loading images · {done} of {total}",
+                done = progress.done,
+                total = progress.total
             )
         };
         let fraction = progress.done as f32 / progress.total as f32;
@@ -6775,13 +6800,13 @@ fn current_epoch() -> i64 {
 fn relative_sync_time(timestamp: i64) -> String {
     let elapsed = current_epoch().saturating_sub(timestamp);
     if elapsed < 60 {
-        "just now".into()
+        tr("just now").into()
     } else if elapsed < 3_600 {
-        format!("{} min ago", elapsed / 60)
+        tr!("{count} min ago", count = elapsed / 60)
     } else if elapsed < 86_400 {
-        format!("{} hr ago", elapsed / 3_600)
+        tr!("{count} hr ago", count = elapsed / 3_600)
     } else {
-        format!("{} days ago", elapsed / 86_400)
+        trn!(elapsed / 86_400, "{count} day ago", "{count} days ago")
     }
 }
 
@@ -6819,7 +6844,7 @@ fn short_date(epoch: Option<i64>) -> String {
         .unwrap_or(0);
     let delta = now - epoch;
     if delta < 60 {
-        "now".into()
+        tr("now").into()
     } else if delta < 3600 {
         format!("{}m", delta / 60)
     } else if delta < 86_400 {
@@ -6850,8 +6875,8 @@ fn reading_timestamp(epoch: i64) -> String {
     Local
         .timestamp_opt(epoch, 0)
         .single()
-        .map(|value| value.format("%a, %b %-d · %-I:%M %p").to_string())
-        .unwrap_or_else(|| "unknown date".into())
+        .map(|value| words::date(&value, "%a, %b %-d · %-I:%M %p"))
+        .unwrap_or_else(|| tr("unknown date").into())
 }
 
 fn human_bytes(bytes: usize) -> String {
@@ -6859,9 +6884,9 @@ fn human_bytes(bytes: usize) -> String {
     const MIB: f64 = KIB * 1024.0;
     let bytes = bytes as f64;
     if bytes >= MIB {
-        format!("{:.1} MB", bytes / MIB)
+        tr!("{number} MB", number = words::decimal(bytes / MIB, 1))
     } else if bytes >= KIB {
-        format!("{:.0} KB", bytes / KIB)
+        tr!("{number} KB", number = words::decimal(bytes / KIB, 0))
     } else {
         format!("{} B", bytes as usize)
     }
@@ -6890,7 +6915,7 @@ pub(crate) fn safe_attachment_name(name: &str) -> String {
         })
         .collect();
     if safe.trim().is_empty() {
-        "attachment".into()
+        tr("attachment").into()
     } else {
         safe
     }
@@ -7114,7 +7139,7 @@ impl Render for Shell {
             )
             .id("shell")
             .role(Role::Group)
-            .aria_label("Snail")
+            .aria_label(tr("Snail"))
             .track_focus(&self.focus)
             // gpui-base deliberately propagates its own Escape action when the input has
             // nothing internal to dismiss. Bridge that third-party action back into Snail's

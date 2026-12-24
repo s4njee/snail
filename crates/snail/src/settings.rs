@@ -12,6 +12,7 @@ use snail_core::settings::SettingsStore;
 use snail_core::store::OfflineHistory;
 use snail_ui::commands::ShortcutPreset;
 use snail_ui::theme::Tint;
+use snail_ui::words::Language;
 
 use crate::style::{self, ThemePref, XcaliburLook};
 
@@ -387,6 +388,63 @@ impl Global for ThemeState {}
 
 pub fn load(paths: &Paths) -> ThemePref {
     SettingsStore::new(paths).load::<Section>("theme").mode
+}
+
+/// The language of the app (backlogv2 S4.6); `None` follows the computer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct LanguageSection {
+    #[serde(with = "language_tag")]
+    language: Option<Language>,
+}
+
+mod language_tag {
+    use serde::{Deserialize as _, Deserializer, Serialize as _, Serializer};
+    use snail_ui::words::Language;
+
+    pub fn serialize<S: Serializer>(
+        language: &Option<Language>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        language.map(Language::code).serialize(serializer)
+    }
+
+    /// A language this version does not have follows the computer.
+    pub fn deserialize<'a, D: Deserializer<'a>>(
+        deserializer: D,
+    ) -> Result<Option<Language>, D::Error> {
+        let tag = Option::<String>::deserialize(deserializer)?;
+        Ok(tag.and_then(|tag| Language::from_tag(&tag)))
+    }
+}
+
+pub fn language(cx: &App) -> Option<Language> {
+    let section: LanguageSection = cx.global::<ThemeSettings>().0.load("language");
+    section.language
+}
+
+/// Persist the language and repaint every window in it.
+pub fn set_language(language: Option<Language>, cx: &mut App) {
+    let store = &cx.global::<ThemeSettings>().0;
+    if let Err(error) = store.save("language", &LanguageSection { language }) {
+        log::warn!("could not save the language: {error}");
+    }
+    use_language(language);
+    crate::commands::rebind(cx);
+    cx.refresh_windows();
+}
+
+/// The first language of the computer's list that Snail has, or English.
+fn use_language(chosen: Option<Language>) {
+    let language = chosen
+        .or_else(|| sys_locale::get_locales().find_map(|tag| Language::from_tag(&tag)))
+        .unwrap_or_default();
+    snail_ui::words::set_language(language);
+}
+
+/// Set the language before anything is shown.
+pub fn load_language(store: &SettingsStore) {
+    use_language(store.load::<LanguageSection>("language").language);
 }
 
 /// How large text is painted, in percent (backlogv2 S4.2).

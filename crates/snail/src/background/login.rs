@@ -38,12 +38,14 @@ fn program() -> Result<PathBuf> {
 #[cfg(unix)]
 mod file {
     use anyhow::{Context as _, Result};
+    use snail_ui::tr;
     use std::path::Path;
 
     pub fn write(path: &Path, text: &str) -> Result<()> {
         let folder = path.parent().context("no folder for login items")?;
         std::fs::create_dir_all(folder)?;
-        std::fs::write(path, text).with_context(|| format!("could not write {}", path.display()))
+        std::fs::write(path, text)
+            .with_context(|| tr!("could not write {path}", path = path.display()))
     }
 
     pub fn remove(path: &Path) -> Result<()> {

@@ -5,6 +5,8 @@ use crate::crash::SpawnGuarded as _;
 use crate::reach;
 use crate::reach::Press as _;
 use crate::style::px;
+use snail_ui::words::tr;
+use snail_ui::{tr, trn, words};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -176,7 +178,7 @@ impl CalendarWorkspace {
                 match result {
                     Ok(value) => done(this, value, cx),
                     Err(error) => {
-                        let message = format!("{error:#}");
+                        let message = words::error_text(&error);
                         match &mut this.sheet {
                             Some(sheet) => sheet.set_error(message),
                             None => this.notice = Some(message),
@@ -340,10 +342,10 @@ impl CalendarWorkspace {
         self.add_menu_open = false;
         self.sheet_subscriptions.clear();
         let server = self.text_input("Server, e.g. https://caldav.fastmail.com", "", window, cx);
-        let username = cx.new(|cx| InputState::new(window, cx).placeholder("Username"));
+        let username = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Username")));
         let password = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Password or app password")
+                .placeholder(tr("Password or app password"))
                 .masked(true)
         });
         for input in [&username, &password] {
@@ -379,7 +381,7 @@ impl CalendarWorkspace {
     ) {
         let Some(hub) = self.sync.clone() else {
             if let Some(sheet) = &mut self.sheet {
-                sheet.set_error("Snail cannot connect accounts right now.".into());
+                sheet.set_error(tr("Snail cannot connect accounts right now.").into());
             }
             return;
         };
@@ -391,9 +393,10 @@ impl CalendarWorkspace {
             this.update(cx, |this, cx| {
                 match result {
                     Ok(count) => {
-                        this.notice = Some(format!(
-                            "Connected: {count} calendar{}. Events arrive with the first sync.",
-                            if count == 1 { "" } else { "s" }
+                        this.notice = Some(trn!(
+                            count,
+                            "Connected: {count} calendar. Events arrive with the first sync.",
+                            "Connected: {count} calendars. Events arrive with the first sync."
                         ));
                         this.close_sheet(cx);
                     }
@@ -410,7 +413,7 @@ impl CalendarWorkspace {
                             *untrusted = Some(found.clone());
                             *busy = false;
                         }
-                        (Some(sheet), _) => sheet.set_error(format!("{error:#}")),
+                        (Some(sheet), _) => sheet.set_error(words::error_text(&error)),
                         (None, _) => {}
                     },
                 }
@@ -438,8 +441,8 @@ impl CalendarWorkspace {
         };
         self.sheet_subscriptions.clear();
         let name = self.text_input("Calendar name", &calendar.name, window, cx);
-        let export_from = cx.new(|cx| InputState::new(window, cx).placeholder("First day"));
-        let export_to = cx.new(|cx| InputState::new(window, cx).placeholder("Last day"));
+        let export_from = cx.new(|cx| InputState::new(window, cx).placeholder(tr("First day")));
+        let export_to = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Last day")));
         self.sheet = Some(ManageSheet::Edit {
             swatch: calendar.swatch,
             export_from,
@@ -457,8 +460,8 @@ impl CalendarWorkspace {
     pub fn open_import(&mut self, cx: &mut Context<Self>) {
         self.add_menu_open = false;
         let Some(path) = rfd::FileDialog::new()
-            .set_title("Import calendar")
-            .add_filter("Calendar", &["ics", "ical", "ifb", "icalendar"])
+            .set_title(tr("Import calendar"))
+            .add_filter(tr("Calendar"), &["ics", "ical", "ifb", "icalendar"])
             .pick_file()
         else {
             cx.notify();
@@ -533,9 +536,9 @@ impl CalendarWorkspace {
             }
         };
         let Some(path) = rfd::FileDialog::new()
-            .set_title("Export calendar")
+            .set_title(tr("Export calendar"))
             .set_file_name(format!("{}.ics", calendar.name))
-            .add_filter("Calendar", &["ics"])
+            .add_filter(tr("Calendar"), &["ics"])
             .save_file()
         else {
             return;
@@ -545,9 +548,11 @@ impl CalendarWorkspace {
         self.run_then_reload(
             move |model| model.export_calendar(id, range.as_ref(), &path),
             move |this, count, cx| {
-                this.notice = Some(format!(
-                    "Exported {count} event{} from {name}.",
-                    if count == 1 { "" } else { "s" }
+                this.notice = Some(trn!(
+                    count,
+                    "Exported {count} event from {name}.",
+                    "Exported {count} events from {name}.",
+                    name = name
                 ));
                 cx.notify();
             },
@@ -572,7 +577,7 @@ impl CalendarWorkspace {
             }
             date_for(&text, self.today)
                 .map(Some)
-                .ok_or_else(|| format!("“{text}” isn't a day Snail understands."))
+                .ok_or_else(|| tr!("“{text}” isn't a day Snail understands.", text = text))
         };
         let (from, to) = (day(export_from)?, day(export_to)?);
         if from.is_none() && to.is_none() {
@@ -581,7 +586,7 @@ impl CalendarWorkspace {
         if let (Some(from), Some(to)) = (from, to)
             && to < from
         {
-            return Err("The last day is before the first.".into());
+            return Err(tr("The last day is before the first.").into());
         }
         Ok(Some(ExportRange {
             from,
@@ -593,7 +598,7 @@ impl CalendarWorkspace {
     /// Every calendar and reminder into a folder the user picks (C1.8).
     pub fn export_everything(&mut self, cx: &mut Context<Self>) {
         let Some(parent) = rfd::FileDialog::new()
-            .set_title("Choose where to save the export")
+            .set_title(tr("Choose where to save the export"))
             .pick_folder()
         else {
             return;
@@ -601,12 +606,12 @@ impl CalendarWorkspace {
         self.run_then_reload(
             move |model| model.export_everything(&parent, Utc::now().timestamp()),
             |this, report, cx| {
-                this.notice = Some(format!(
-                    "Exported {} calendars, {} events and {} reminders to {}.",
-                    report.calendars,
-                    report.events,
-                    report.tasks,
-                    report.folder.display()
+                this.notice = Some(tr!(
+                    "Exported {calendars}, {events} and {reminders} to {folder}.",
+                    calendars = trn!(report.calendars, "{count} calendar", "{count} calendars"),
+                    events = trn!(report.events, "{count} event", "{count} events"),
+                    reminders = trn!(report.tasks, "{count} reminder", "{count} reminders"),
+                    folder = report.folder.display()
                 ));
                 cx.notify();
             },
@@ -632,7 +637,7 @@ impl CalendarWorkspace {
         self.run_then_reload(
             move |model| model.move_event(event_id, calendar_id, copy, Utc::now().timestamp()),
             move |this, _, cx| {
-                this.notice = Some(if copy { "Copied." } else { "Moved." }.into());
+                this.notice = Some(tr(if copy { "Copied." } else { "Moved." }).into());
                 cx.notify();
             },
             cx,
@@ -660,7 +665,7 @@ impl CalendarWorkspace {
                 }
                 let name = name.read(cx).value().trim().to_string();
                 if name.is_empty() {
-                    *error = Some("A calendar needs a name.".into());
+                    *error = Some(tr("A calendar needs a name.").into());
                     cx.notify();
                     return;
                 }
@@ -696,7 +701,8 @@ impl CalendarWorkspace {
                 }
                 let address = address.read(cx).value().trim().to_string();
                 if address.is_empty() {
-                    *error = Some("Paste a calendar address, or pick a holiday calendar.".into());
+                    *error =
+                        Some(tr("Paste a calendar address, or pick a holiday calendar.").into());
                     cx.notify();
                     return;
                 }
@@ -719,7 +725,7 @@ impl CalendarWorkspace {
                 let username = username.read(cx).value().trim().to_string();
                 let password = password.read(cx).value().to_string();
                 if server.is_empty() || username.is_empty() || password.is_empty() {
-                    *error = Some("Fill in the server, username and password.".into());
+                    *error = Some(tr("Fill in the server, username and password.").into());
                     cx.notify();
                     return;
                 }
@@ -758,7 +764,10 @@ impl CalendarWorkspace {
                     move |_| calendar_management::edit(&accounts, id, rename.as_deref(), recolour),
                     |this, refused, cx| {
                         if let Some(reason) = refused {
-                            this.notice = Some(format!("Changed on this computer only. {reason}"));
+                            this.notice = Some(tr!(
+                                "Changed on this computer only. {reason}",
+                                reason = reason
+                            ));
                         }
                         this.close_sheet(cx);
                     },
@@ -784,16 +793,24 @@ impl CalendarWorkspace {
                 self.run_then_reload(
                     move |model| model.import(&preview, &target, Utc::now().timestamp()),
                     |this, report, cx| {
-                        let mut notice = format!(
-                            "Imported {} event{}.",
+                        let mut notice = trn!(
                             report.added,
-                            if report.added == 1 { "" } else { "s" }
+                            "Imported {count} event.",
+                            "Imported {count} events."
                         );
                         if report.duplicates > 0 {
-                            notice.push_str(&format!(" {} already there.", report.duplicates));
+                            notice.push_str(&trn!(
+                                report.duplicates,
+                                " {count} already there.",
+                                " {count} already there."
+                            ));
                         }
                         if report.skipped > 0 {
-                            notice.push_str(&format!(" {} could not be read.", report.skipped));
+                            notice.push_str(&trn!(
+                                report.skipped,
+                                " {count} could not be read.",
+                                " {count} could not be read."
+                            ));
                         }
                         this.notice = Some(notice);
                         this.close_sheet(cx);
@@ -1091,10 +1108,10 @@ impl CalendarWorkspace {
                                 HOLIDAY_CALENDARS.iter().enumerate().map(
                                     |(index, (label, url))| {
                                         let url = url.to_string();
-                                        let name = label.to_string();
+                                        let name = tr(label).to_string();
                                         self.chip(
                                             ("holiday", index),
-                                            label,
+                                            *label,
                                             false,
                                             cx.listener(move |this, _, _, cx| {
                                                 if let Some(ManageSheet::Subscribe {
@@ -1270,14 +1287,17 @@ impl CalendarWorkspace {
     ) -> AnyElement {
         let id = calendar.id;
         let where_text = match calendar.kind {
-            CalendarKind::Local => "On this computer.".to_string(),
+            CalendarKind::Local => tr("On this computer.").to_string(),
             CalendarKind::Subscription => match &calendar.error {
-                Some(error) => format!("Subscribed, read-only. Last refresh failed: {error}"),
-                None => "Subscribed, read-only. Refreshed automatically.".to_string(),
+                Some(error) => tr!(
+                    "Subscribed, read-only. Last refresh failed: {error}",
+                    error = error
+                ),
+                None => tr("Subscribed, read-only. Refreshed automatically.").to_string(),
             },
-            CalendarKind::Provider => format!(
-                "From {}. A new name or colour is changed there too, if the account allows it.",
-                calendar.group
+            CalendarKind::Provider => tr!(
+                "From {account}. A new name or colour is changed there too, if the account allows it.",
+                account = calendar.group
             ),
         };
         let removable = calendar.kind != CalendarKind::Provider;
@@ -1368,19 +1388,21 @@ impl CalendarWorkspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let count = preview.event_count();
-        let mut summary = format!(
-            "{} has {count} event{}.",
-            preview
+        let mut summary = trn!(
+            count,
+            "{file} has {count} event.",
+            "{file} has {count} events.",
+            file = preview
                 .path
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            if count == 1 { "" } else { "s" }
+                .unwrap_or_default()
         );
         if preview.parsed.skipped > 0 {
-            summary.push_str(&format!(
-                " {} could not be read and will be left out.",
-                preview.parsed.skipped
+            summary.push_str(&trn!(
+                preview.parsed.skipped,
+                " {count} could not be read and will be left out.",
+                " {count} could not be read and will be left out."
             ));
         }
         let writable: Vec<CalendarListItem> = self
@@ -1408,7 +1430,7 @@ impl CalendarWorkspace {
                     .gap_1()
                     .child(self.chip(
                         ("import-new", 0usize),
-                        &format!("New calendar “{new_name}”"),
+                        tr!("New calendar “{new_name}”", new_name = new_name),
                         target.is_none(),
                         cx.listener(|this, _, _, cx| {
                             if let Some(ManageSheet::Import { target, .. }) = &mut this.sheet {
@@ -1422,7 +1444,7 @@ impl CalendarWorkspace {
                         let id = calendar.id;
                         self.chip(
                             ("import-into", id as usize),
-                            &calendar.name,
+                            calendar.name,
                             target == Some(id),
                             cx.listener(move |this, _, _, cx| {
                                 if let Some(ManageSheet::Import { target, .. }) = &mut this.sheet {
@@ -1472,7 +1494,7 @@ impl CalendarWorkspace {
             .children(homes.enumerate().map(|(index, (home, name))| {
                 self.chip(
                     ("calendar-home", index),
-                    &name,
+                    name,
                     home == chosen,
                     cx.listener(move |this, _, _, cx| {
                         if let Some(ManageSheet::NewCalendar { account, .. }) = &mut this.sheet {
@@ -1496,7 +1518,7 @@ impl CalendarWorkspace {
                 div()
                     .id(("swatch", swatch as usize))
                     .chosen(swatch == selected)
-                    .named(format!("Colour {}", swatch + 1))
+                    .named(tr!("Colour {number}", number = swatch + 1))
                     .size(px(22.0))
                     .rounded(px(11.0))
                     .bg(color)
@@ -1522,7 +1544,7 @@ impl CalendarWorkspace {
     fn chip(
         &self,
         id: impl Into<ElementId>,
-        label: &str,
+        label: impl style::Words,
         selected: bool,
         on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         cx: &mut Context<Self>,
@@ -1546,14 +1568,14 @@ impl CalendarWorkspace {
             .cursor_pointer()
             .hover(|this| this.bg(style::color(palette.colors.sunken)))
             .on_press(on_click)
-            .child(style::text(label.to_string(), TextRole::ButtonLabel, cx))
+            .child(style::text(label, TextRole::ButtonLabel, cx))
             .into_any_element()
     }
 
     fn button(
         &self,
         id: &'static str,
-        label: &str,
+        label: &'static str,
         enabled: bool,
         on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         cx: &mut Context<Self>,
@@ -1577,7 +1599,7 @@ impl CalendarWorkspace {
             .when(!enabled, |this| this.opacity(0.55))
             .when(enabled, |this| this.cursor_pointer().on_press(on_click))
             .child(style::text(
-                label.to_string(),
+                label,
                 if primary {
                     TextRole::CalendarButtonLabelFilled
                 } else {

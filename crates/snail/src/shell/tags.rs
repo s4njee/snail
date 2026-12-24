@@ -2,6 +2,8 @@
 //! thing here: marks on a message that leave it where it is.
 use super::*;
 use crate::reach;
+use snail_ui::words::tr;
+use snail_ui::{tr, trn, words};
 
 /// The tag picker: what is on the chosen messages, and the highlighted row. The row after the last
 /// tag makes a new one.
@@ -66,7 +68,9 @@ impl Shell {
                     _typed: None,
                 });
             }
-            Err(error) => self.mail_action_notice(format!("Couldn’t read the tags: {error}"), cx),
+            Err(error) => {
+                self.mail_action_notice(tr!("Couldn’t read the tags: {error}", error = error), cx)
+            }
         }
         cx.notify();
     }
@@ -120,7 +124,7 @@ impl Shell {
     }
 
     fn name_new_tag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = cx.new(|cx| InputState::new(window, cx).placeholder("Name of the new tag"));
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Name of the new tag")));
         let typed = cx.subscribe_in(
             &name,
             window,
@@ -151,7 +155,7 @@ impl Shell {
                 self.close_tag_picker(window, cx);
                 self.apply_tag(account, messages, tag, true, cx);
             }
-            Err(error) => self.mail_action_notice(format!("{error:#}"), cx),
+            Err(error) => self.mail_action_notice(words::error_text(&error), cx),
         }
     }
 
@@ -165,9 +169,9 @@ impl Shell {
     ) {
         let mail = self.mail.clone();
         let label = if on {
-            format!("Tagged {}", tag.name)
+            tr!("Tagged {name}", name = tag.name)
         } else {
-            format!("Removed the tag {}", tag.name)
+            tr!("Removed the tag {name}", name = tag.name)
         };
         let task = cx
             .background_executor()
@@ -184,7 +188,7 @@ impl Shell {
                         });
                     }
                     Ok(_) => {}
-                    Err(error) => this.mail_action_notice(format!("{error:#}"), cx),
+                    Err(error) => this.mail_action_notice(words::error_text(&error), cx),
                 }
                 if let Some(picker) = &mut this.tag_picker
                     && let Ok((_, tags, _)) =
@@ -235,8 +239,8 @@ impl Shell {
             .gap_1()
             .child(div().px_3().py_1().child(style::text(
                 match picker.messages.len() {
-                    1 => "Tags".to_string(),
-                    count => format!("Tags on {count} messages"),
+                    1 => tr("Tags").to_string(),
+                    count => trn!(count, "Tags on {count} message", "Tags on {count} messages"),
                 },
                 TextRole::SectionLabel,
                 cx,

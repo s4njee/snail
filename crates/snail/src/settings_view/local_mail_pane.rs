@@ -4,6 +4,8 @@
 use crate::crash::SpawnGuarded as _;
 use crate::reach::Press as _;
 use crate::style::px;
+use snail_ui::words::tr;
+use snail_ui::{tr, trn, words};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,30 +35,27 @@ pub struct LocalMailPane {
 impl EventEmitter<Changed> for LocalMailPane {}
 
 fn messages(count: usize) -> String {
-    match count {
-        1 => "1 message".into(),
-        count => format!("{count} messages"),
-    }
+    trn!(count, "{count} message", "{count} messages")
 }
 
 fn summary(done: Report) -> Vec<String> {
-    let mut first = format!(
-        "{} added{}.",
-        messages(done.added),
-        match done.known {
-            0 => String::new(),
-            known => format!(", {known} imported before"),
-        }
-    );
+    let mut first = match done.known {
+        0 => tr!("{messages} added.", messages = messages(done.added)),
+        known => tr!(
+            "{messages} added, {count} imported before.",
+            messages = messages(done.added),
+            count = known
+        ),
+    };
     if done.cancelled {
-        first.push_str(" Stopped. Import again to go on where it left off.");
+        first.push_str(tr(" Stopped. Import again to go on where it left off."));
     } else if done.added > 0 {
-        first.push_str(" They are in Mail, under On this computer.");
+        first.push_str(tr(" They are in Mail, under On this computer."));
     }
     let failed = done
         .failed
         .into_iter()
-        .map(|error| format!("Could not read all of {error}"));
+        .map(|error| tr!("Could not read all of {error}", error = error));
     std::iter::once(first).chain(failed).collect()
 }
 
@@ -75,7 +74,7 @@ impl LocalMailPane {
             files: !folder,
             directories: folder,
             multiple: !folder,
-            prompt: Some("Import mail".into()),
+            prompt: Some(tr("Import mail").into()),
         });
         cx.spawn(async move |this, cx| {
             let picked = pick.await;
@@ -85,7 +84,7 @@ impl LocalMailPane {
                 }
                 Ok(Ok(None)) => {}
                 _ => {
-                    this.report = vec!["Could not open a file picker.".into()];
+                    this.report = vec![tr("Could not open a file picker.").into()];
                     cx.notify();
                 }
             })
@@ -109,7 +108,7 @@ impl LocalMailPane {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         self.running = Some(cancel.clone());
-        self.report = vec!["Looking for mail…".into()];
+        self.report = vec![tr("Looking for mail…").into()];
         let progress = Arc::new(std::sync::Mutex::new((String::new(), 0)));
         let model = self.model.clone();
         let task = {
@@ -130,7 +129,11 @@ impl LocalMailPane {
                 let alive = this.update(cx, |this, cx| {
                     let (folder, count) = progress.lock().unwrap().clone();
                     if this.running.is_some() && !folder.is_empty() {
-                        this.report = vec![format!("{folder}: {} so far", messages(count))];
+                        this.report = vec![tr!(
+                            "{folder}: {count} so far",
+                            folder = folder,
+                            count = messages(count)
+                        )];
                         cx.notify();
                     }
                     this.running.is_some()
@@ -147,7 +150,7 @@ impl LocalMailPane {
                 this.running = None;
                 this.report = match result {
                     Ok(done) => summary(done),
-                    Err(error) => vec![format!("{error:#}")],
+                    Err(error) => vec![words::error_text(&error)],
                 };
                 cx.emit(Changed);
                 cx.notify();
@@ -206,16 +209,13 @@ impl Render for LocalMailPane {
             .child(buttons)
             .when(self.emptying && trash > 0, |card| {
                 card.child(confirm_block(
-                    format!(
-                        "Delete {} from this computer’s Trash for good? This can’t be undone.",
-                        messages(trash)
-                    ),
+                    tr!("Delete {trash} from this computer’s Trash for good? This can’t be undone.", trash = messages(trash)),
                     labelled_button("local-mail-empty-yes".into(), "Delete for good", palette, cx)
                         .on_press(cx.listener(|this, _, _, cx| {
                             this.emptying = false;
                             this.report = vec![match this.model.empty_local_trash() {
-                                Ok(count) => format!("{} deleted.", messages(count)),
-                                Err(error) => format!("{error:#}"),
+                                Ok(count) => tr!("{count} deleted.", count = messages(count)),
+                                Err(error) => words::error_text(&error),
                             }];
                             cx.emit(Changed);
                             cx.notify();

@@ -9,6 +9,8 @@ use chrono::Timelike;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use snail_ui::tr;
+use snail_ui::words::tr;
 
 use snail_ui::text::TextRole;
 
@@ -55,12 +57,12 @@ impl SettingsWorkspace {
         let prefs = settings::calendar(cx);
         let timezone = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Follow the system, or e.g. Europe/London")
+                .placeholder(tr("Follow the system, or e.g. Europe/London"))
                 .default_value(prefs.timezone.clone().unwrap_or_default())
         });
         let second = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("None, or e.g. America/New_York")
+                .placeholder(tr("None, or e.g. America/New_York"))
                 .default_value(prefs.second_timezone.clone().unwrap_or_default())
         });
         let mut subscriptions = Vec::new();
@@ -91,7 +93,7 @@ impl SettingsWorkspace {
                     if let Some(input) = this.zone_inputs.as_mut() {
                         input.summary_error = minute
                             .is_none()
-                            .then(|| "Use a 24-hour time such as 08:00.".into());
+                            .then(|| tr("Use a 24-hour time such as 08:00.").into());
                     }
                     if let Some(minute) = minute {
                         this.change_calendar(cx, |prefs| prefs.morning_summary_minute = minute);
@@ -116,7 +118,7 @@ impl SettingsWorkspace {
             && zone.parse::<chrono_tz::Tz>().is_err()
         {
             if let Some(inputs) = &mut self.zone_inputs {
-                inputs.error = Some(format!("“{zone}” is not a time zone Snail knows."));
+                inputs.error = Some(tr!("“{zone}” is not a time zone Snail knows.", zone = zone));
             }
             cx.notify();
             return;
@@ -330,7 +332,7 @@ impl SettingsWorkspace {
                     pill(
                         format!("event-length-{minutes}").into(),
                         if minutes < 60 || minutes % 60 != 0 {
-                            format!("{minutes} min")
+                            tr!("{minutes} min", minutes = minutes)
                         } else {
                             format!("{} h", minutes / 60)
                         },
@@ -361,7 +363,7 @@ impl SettingsWorkspace {
                 .children(TIMED_ALERTS.map(|(value, label)| {
                     pill(
                         format!("alert-timed-{label}").into(),
-                        label.into(),
+                        tr(label).into(),
                         prefs.timed_alert == value,
                         cx,
                     )
@@ -379,7 +381,7 @@ impl SettingsWorkspace {
                 .children(ALL_DAY_ALERTS.map(|(value, label)| {
                     pill(
                         format!("alert-all-day-{label}").into(),
-                        label.into(),
+                        tr(label).into(),
                         prefs.all_day_alert == value,
                         cx,
                     )
@@ -448,9 +450,9 @@ impl SettingsWorkspace {
                 cx,
             )
             .child(style::text(
-                format!(
-                    "Calendar time zone · now {}",
-                    crate::calendar_model::CalendarModel::local_timezone()
+                tr!(
+                    "Calendar time zone · now {zone}",
+                    zone = crate::calendar_model::CalendarModel::local_timezone()
                 ),
                 TextRole::ReadingMeta,
                 cx,

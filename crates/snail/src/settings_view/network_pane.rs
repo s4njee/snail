@@ -5,6 +5,8 @@ use crate::crash::SpawnGuarded as _;
 use crate::reach;
 use crate::reach::Press as _;
 use crate::style::px;
+use snail_ui::words::tr;
+use snail_ui::{tr, words};
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
@@ -41,7 +43,7 @@ impl NetworkPane {
         let status = (settings.mode == ProxyMode::Socks)
             .then(|| parse_socks(&settings.socks).err())
             .flatten()
-            .map(|error| format!("Snail is offline. {error}"));
+            .map(|error| tr!("Snail is offline. {error}", error = error));
         Self {
             settings,
             address,
@@ -69,11 +71,14 @@ impl NetworkPane {
 
     fn save(&mut self, cx: &mut Context<Self>) {
         if let Err(error) = crate::settings::set_proxy(&self.settings, cx) {
-            self.status = Some(format!("This was not saved. {error:#}"));
+            self.status = Some(tr!(
+                "This was not saved. {error}",
+                error = words::error_text(&error)
+            ));
             cx.notify();
             return;
         }
-        self.status = Some("Checking the connection…".into());
+        self.status = Some(tr("Checking the connection…").into());
         self.checks += 1;
         let check = self.checks;
         let task = cx

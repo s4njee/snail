@@ -3,6 +3,7 @@
 use super::*;
 use crate::preview::{self, Kind, Picture};
 use crate::style::px;
+use snail_ui::{tr, words};
 
 pub(super) struct AttachmentPreview {
     index: usize,
@@ -103,7 +104,7 @@ impl Shell {
                         ))
                     }
                     Err(error) => {
-                        preview.error = Some(error.to_string());
+                        preview.error = Some(words::error_text(&error));
                         preview.picture.take()
                     }
                 };
@@ -146,7 +147,7 @@ impl Shell {
             )
             .when(pages > 1, |this| {
                 this.child(style::text(
-                    format!("Page {} of {pages}", page + 1),
+                    tr!("Page {page} of {pages}", page = page + 1, pages = pages),
                     TextRole::ReadingMeta,
                     cx,
                 ))

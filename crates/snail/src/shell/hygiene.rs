@@ -1,5 +1,6 @@
 use super::*;
 use crate::{hygiene::mail_changed, mail_model::SmartMailbox, message_actions::button};
+use snail_ui::{tr, words};
 
 impl Shell {
     pub(super) fn hygiene_actions(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -110,9 +111,9 @@ impl Shell {
                 this.px_6()
                     .py_2()
                     .child(style::text(
-                        format!(
-                            "Snoozed on this device until {}",
-                            crate::hygiene::format_time(at)
+                        tr!(
+                            "Snoozed on this device until {at}",
+                            at = crate::hygiene::format_time(at)
                         ),
                         TextRole::ReadingMeta,
                         cx,
@@ -173,7 +174,7 @@ impl Shell {
                 self.hygiene_error = None;
                 mail_changed(cx);
             }
-            Err(error) => self.hygiene_error = Some(format!("{error:#}")),
+            Err(error) => self.hygiene_error = Some(words::error_text(&error)),
         }
         cx.notify();
     }

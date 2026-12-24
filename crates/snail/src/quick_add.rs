@@ -12,6 +12,8 @@ use crate::crash::SpawnGuarded as _;
 use crate::reach;
 use crate::reach::spoken;
 use crate::style::px;
+use snail_ui::words::tr;
+use snail_ui::{tr, words};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -288,9 +290,9 @@ impl QuickAddPanel {
         let parsed = self.parsed.clone();
         if parsed.title.trim().is_empty() {
             self.error = Some(if self.context.event.is_some() {
-                "Type the event first.".into()
+                tr("Type the event first.").into()
             } else {
-                "Type what to remember first.".into()
+                tr("Type what to remember first.").into()
             });
             cx.notify();
             return;
@@ -331,7 +333,7 @@ impl QuickAddPanel {
                         this.reparse(cx);
                         cx.emit(QuickAddSaved(before));
                     }
-                    Err(error) => this.error = Some(format!("{error:#}")),
+                    Err(error) => this.error = Some(words::error_text(&error)),
                 }
                 cx.notify();
             })
@@ -416,7 +418,7 @@ impl QuickAddPanel {
                 .map(|project| format!("# {}", project.name)),
         };
         if self.context.event.is_none() {
-            chips.push((Part::Project, project.unwrap_or_else(|| "Inbox".into())));
+            chips.push((Part::Project, project.unwrap_or_else(|| tr("Inbox").into())));
         }
         for label in &self.parsed.labels {
             chips.push((Part::Label, format!("@{label}")));
@@ -451,7 +453,7 @@ impl QuickAddPanel {
                             .text_color(style::color(palette.colors.ink))
                             .mr_1()
                             .child(if self.parsed.title.is_empty() {
-                                "Untitled".to_string()
+                                tr("Untitled").to_string()
                             } else {
                                 self.parsed.title.clone()
                             }),
@@ -697,9 +699,11 @@ fn save_event(
         .find(|(part, _)| *part == Part::Date)
         .map(|(_, label)| format!(" · {label}"))
         .unwrap_or_default();
-    Ok(format!(
-        "Added “{}” to {}{when}",
-        draft.title, target.calendar_name
+    Ok(tr!(
+        "Added “{title}” to {calendar}{when}",
+        title = draft.title,
+        calendar = target.calendar_name,
+        when = when
     ))
 }
 
@@ -722,7 +726,7 @@ fn event_chips(parsed: &QuickAdd, target: &EventQuickAdd, today: NaiveDate) -> V
         chips.push((
             Part::Date,
             if draft.all_day {
-                format!("{day} · all day")
+                tr!("{day} · all day", day = day)
             } else {
                 let end = chrono::DateTime::from_timestamp(draft.end_utc, 0)
                     .map(|at| at.with_timezone(&zone).format("%H:%M").to_string())
@@ -741,7 +745,7 @@ fn event_chips(parsed: &QuickAdd, target: &EventQuickAdd, today: NaiveDate) -> V
         ));
     }
     if let Some(location) = &parsed.location {
-        chips.push((Part::Location, format!("at {location}")));
+        chips.push((Part::Location, tr!("at {place}", place = location)));
     }
     chips.push((Part::Project, target.calendar_name.clone()));
     chips
@@ -774,9 +778,9 @@ pub fn save(
                     .into_iter()
                     .find(|project| project.id == id)
                     .map(|project| project.name)
-                    .unwrap_or_else(|| "Inbox".into()),
+                    .unwrap_or_else(|| tr("Inbox").into()),
             ),
-            None => (None, "Inbox".into()),
+            None => (None, tr("Inbox").into()),
         },
     };
     let mut due = parsed.due().or_else(|| context.due.clone());
@@ -801,7 +805,7 @@ pub fn save(
         event_occurrence_start: context.event_occurrence_start,
         ..Default::default()
     };
-    let (verb, before) = if let Some(id) = context.existing_reminder {
+    let before = if let Some(id) = context.existing_reminder {
         let snapshot = store.reminder_snapshot(&[id])?;
         let mut item = snapshot
             .reminders
@@ -833,19 +837,30 @@ pub fn save(
             item.labels = new.labels;
         }
         store.update_reminder(&item)?;
-        ("Updated", Some(snapshot))
+        Some(snapshot)
     } else {
         store.insert_reminder(&new, now)?;
-        ("Added", None)
+        None
     };
     let when = due
         .map(|due| format!(" · {}", due_label(&due, Local::now().date_naive())))
         .unwrap_or_default();
-    let preposition = if before.is_some() { "in" } else { "to" };
-    Ok((
-        format!("{verb} “{}” {preposition} {project_name}{when}", new.title),
-        before,
-    ))
+    let line = if before.is_some() {
+        tr!(
+            "Updated “{title}” in {project}{when}",
+            title = new.title,
+            project = project_name,
+            when = when
+        )
+    } else {
+        tr!(
+            "Added “{title}” to {project}{when}",
+            title = new.title,
+            project = project_name,
+            when = when
+        )
+    };
+    Ok((line, before))
 }
 
 fn lists(store: &Store) -> (Vec<Project>, Vec<String>) {
@@ -889,14 +904,14 @@ fn part_colors(part: Part, palette: &snail_ui::theme::Theme) -> (Hsla, Hsla) {
 pub fn date_label(date: NaiveDate, today: NaiveDate) -> String {
     let days = (date - today).num_days();
     match days {
-        0 => "Today".into(),
-        1 => "Tomorrow".into(),
-        -1 => "Yesterday".into(),
-        2..=6 => date.format("%a").to_string(),
+        0 => tr("Today").into(),
+        1 => tr("Tomorrow").into(),
+        -1 => tr("Yesterday").into(),
+        2..=6 => words::date(&date, "%a"),
         _ if date.format("%Y").to_string() == today.format("%Y").to_string() => {
-            date.format("%-d %b").to_string()
+            words::date(&date, "%-d %b")
         }
-        _ => date.format("%-d %b %Y").to_string(),
+        _ => words::date(&date, "%-d %b %Y"),
     }
 }
 

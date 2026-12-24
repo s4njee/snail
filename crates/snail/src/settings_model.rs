@@ -1,6 +1,7 @@
 //! Background-capable model for Settings. Views never reach SQLite, the keychain, or disk paths
 //! directly; every destructive or potentially blocking operation comes through this boundary.
 
+use snail_ui::{tr, words};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -300,7 +301,7 @@ impl SettingsModel {
             let read = || {
                 snail_core::contacts::parse_address_book(&snail_core::contacts::read_file(path)?)
             };
-            people.extend(read().with_context(|| format!("Could not import {name}"))?);
+            people.extend(read().with_context(|| tr!("Could not import {name}", name = name))?);
         }
         self.store
             .import_local_contacts(people, chrono::Utc::now().timestamp())
@@ -550,12 +551,13 @@ impl SettingsModel {
     /// The text of *Copy diagnostics* (S3.2): counts and sizes, never names, then the latest
     /// crash report and the end of the log, with addresses and links taken out.
     pub fn diagnostics(&self) -> String {
-        let mut facts = vec![format!(
-            "Database schema {} of {}",
-            self.store
+        let mut facts = vec![tr!(
+            "Database schema {what} of {latest_version}",
+            what = self
+                .store
                 .schema_version()
                 .map_or_else(|_| "unreadable".into(), |version| version.to_string()),
-            snail_core::store::schema::latest_version()
+            latest_version = snail_core::store::schema::latest_version()
         )];
         match self.store.accounts() {
             Ok(accounts) => {
@@ -567,26 +569,32 @@ impl SettingsModel {
                     .iter()
                     .map(|(kind, count)| format!("{count} {kind}"))
                     .collect();
-                facts.push(format!(
-                    "Accounts: {}",
-                    if kinds.is_empty() {
+                facts.push(tr!(
+                    "Accounts: {what}",
+                    what = if kinds.is_empty() {
                         "none".into()
                     } else {
                         kinds.join(", ")
                     }
                 ));
             }
-            Err(error) => facts.push(format!("Accounts could not be read: {error:#}")),
+            Err(error) => facts.push(tr!(
+                "Accounts could not be read: {error}",
+                error = words::error_text(&error)
+            )),
         }
         match self.storage() {
-            Ok(storage) => facts.push(format!(
-                "{} messages, {} events, {} tasks, database {} MB",
-                storage.messages,
-                storage.events,
-                storage.tasks,
-                storage.database_bytes / (1024 * 1024)
+            Ok(storage) => facts.push(tr!(
+                "{messages} messages, {events} events, {tasks} tasks, database {database_bytes} MB",
+                messages = storage.messages,
+                events = storage.events,
+                tasks = storage.tasks,
+                database_bytes = storage.database_bytes / (1024 * 1024)
             )),
-            Err(error) => facts.push(format!("Storage could not be read: {error:#}")),
+            Err(error) => facts.push(tr!(
+                "Storage could not be read: {error}",
+                error = words::error_text(&error)
+            )),
         }
         snail_core::diagnostics::report(&self.paths, env!("CARGO_PKG_VERSION"), &facts)
     }
@@ -614,8 +622,9 @@ impl SettingsModel {
             .collect();
         let mut left = self.accounts.forget_everything(&keys);
         if let Err(error) = self.disable_system_search() {
-            left.push(format!(
-                "The system search files could not be deleted: {error:#}"
+            left.push(tr!(
+                "The system search files could not be deleted: {error}",
+                error = words::error_text(&error)
             ));
         }
         left
@@ -812,7 +821,9 @@ fn directory_size(path: &Path) -> Result<u64> {
         return Ok(path.metadata()?.len());
     }
     let mut size = 0u64;
-    for entry in std::fs::read_dir(path).with_context(|| format!("read {}", path.display()))? {
+    for entry in
+        std::fs::read_dir(path).with_context(|| tr!("read {path}", path = path.display()))?
+    {
         size = size.saturating_add(directory_size(&entry?.path())?);
     }
     Ok(size)

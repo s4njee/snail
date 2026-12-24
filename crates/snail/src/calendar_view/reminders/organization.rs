@@ -3,6 +3,8 @@
 use super::*;
 use crate::reach;
 use crate::style::px;
+use snail_ui::words;
+use snail_ui::words::tr;
 
 #[derive(Clone, Copy)]
 pub(super) enum DragItem {
@@ -60,11 +62,11 @@ impl CalendarWorkspace {
             this.update(cx, |this, cx| {
                 match result {
                     Ok(before) => this.offer_restore(
-                        label.into(),
+                        tr(label).into(),
                         move |store| store.restore_organization(&before),
                         cx,
                     ),
-                    Err(error) => this.notice = Some(format!("{error:#}")),
+                    Err(error) => this.notice = Some(words::error_text(&error)),
                 }
                 this.request_load(cx);
             })
@@ -114,8 +116,8 @@ impl CalendarWorkspace {
             let result = task.await;
             this.update(cx, |this, cx| {
                 match result {
-                    Ok(before) => this.offer_undo("Moved reminder".into(), before, cx),
-                    Err(error) => this.notice = Some(format!("{error:#}")),
+                    Ok(before) => this.offer_undo(tr("Moved reminder").into(), before, cx),
+                    Err(error) => this.notice = Some(words::error_text(&error)),
                 }
                 this.request_load(cx);
             })
@@ -185,7 +187,7 @@ impl CalendarWorkspace {
                 Ok(before) => {
                     this.reminders.project_editor = None;
                     this.offer_restore(
-                        "Updated project".into(),
+                        tr("Updated project").into(),
                         move |store| store.restore_organization(&before),
                         cx,
                     );
@@ -195,7 +197,7 @@ impl CalendarWorkspace {
                 Err(error) => {
                     if let Some(editor) = &mut this.reminders.project_editor {
                         editor.pending = false;
-                        editor.error = Some(format!("{error:#}"));
+                        editor.error = Some(words::error_text(&error));
                     }
                     cx.notify();
                 }
@@ -218,7 +220,7 @@ impl CalendarWorkspace {
                     && project.id != editor.id
             })
         });
-        let parents = std::iter::once((None, "Top level".to_string()))
+        let parents = std::iter::once((None, tr("Top level").to_string()))
             .chain(options.map(|p| (Some(p.id), p.name.clone())));
         let color_names = ["Blue", "Green", "Red", "Purple", "Orange"];
         Some(

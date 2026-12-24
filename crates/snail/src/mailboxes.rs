@@ -10,6 +10,8 @@ use gpui_kit::{
 };
 use snail_services::mailboxes::{Edit, display_imap_name};
 use snail_ui::text::TextRole;
+use snail_ui::words::tr;
+use snail_ui::{tr, words};
 
 use crate::{mail_model::MailModel, message_actions::button, style, sync_model::SyncHub};
 
@@ -26,10 +28,10 @@ pub fn open(mail: MailModel, cx: &mut App) {
             ..TitleBar::window_options()
         },
         move |window, cx| {
-            window.set_window_title("Folders and labels");
+            window.set_window_title(tr("Folders and labels"));
             let view = cx.new(|cx| {
-                let name =
-                    cx.new(|cx| InputState::new(window, cx).placeholder("Folder or label name"));
+                let name = cx
+                    .new(|cx| InputState::new(window, cx).placeholder(tr("Folder or label name")));
                 Manager {
                     rows: mail.server_mailboxes(),
                     mail,
@@ -139,7 +141,7 @@ impl Manager {
                             hub.local_mail_changed(cx);
                         });
                     }
-                    Err(error) => this.info = Some((false, format!("{error:#}"))),
+                    Err(error) => this.info = Some((false, words::error_text(&error))),
                 }
                 cx.notify();
             })
@@ -257,9 +259,9 @@ impl Render for Manager {
                             if !this.busy { this.pending = Some(folder.clone()); cx.notify(); }
                         })))))
                 .when_some(self.pending.clone(), |this, folder| {
-                    let note = if gmail { format!("Remove the label ‘{}’? Its messages stay in Gmail.", folder.name) }
-                        else if local { format!("Delete ‘{}’? Its messages go to the Trash on this computer.", folder.name) }
-                        else { format!("Delete ‘{}’ on the server? The folder’s messages may be permanently deleted.", display_imap_name(&folder.name)) };
+                    let note = if gmail { tr!("Remove the label ‘{name}’? Its messages stay in Gmail.", name = folder.name) }
+                        else if local { tr!("Delete ‘{name}’? Its messages go to the Trash on this computer.", name = folder.name) }
+                        else { tr!("Delete ‘{name}’ on the server? The folder’s messages may be permanently deleted.", name = display_imap_name(&folder.name)) };
                     this.child(div().p_2().flex().flex_col().gap_2().bg(style::color(palette.colors.sunken))
                         .child(style::text(note, TextRole::ReadingMeta, cx))
                         .child(div().flex().gap_2()

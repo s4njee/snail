@@ -4,6 +4,8 @@
 //! Untrusted parsing and sanitization live in `snail-core`; this adapter computes the restricted
 //! style subset, asks `snail-ui` for framework-free layout, then paints GPUI elements.
 
+use snail_ui::words::tr;
+use snail_ui::{tr, trn};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
@@ -488,20 +490,18 @@ pub fn privacy_notes(
         let mut notes = Vec::new();
         if doc.blocked_trackers > 0 {
             let count = doc.blocked_trackers;
-            notes.push(format!(
-                "{count} {} blocked",
-                if count == 1 { "tracker" } else { "trackers" }
+            notes.push(trn!(
+                count,
+                "{count} tracker blocked",
+                "{count} trackers blocked"
             ));
         }
         if doc.removed_link_parameters > 0 {
             let count = doc.removed_link_parameters;
-            notes.push(format!(
-                "{count} tracking {} removed",
-                if count == 1 {
-                    "parameter"
-                } else {
-                    "parameters"
-                }
+            notes.push(trn!(
+                count,
+                "{count} tracking parameter removed",
+                "{count} tracking parameters removed"
             ));
         }
         (!notes.is_empty()).then(|| notes.join(" · "))
@@ -510,13 +510,13 @@ pub fn privacy_notes(
         .when_some(tracking,|this,label|this.child(
             crate::style::text(label,snail_ui::text::TextRole::ReadingMeta,cx)))
         .when_some(warning,|this,report| {
-            let spf=report.spf.unwrap_or("not reported");
-            let dkim=if report.dkim.is_empty() {"not reported".into()} else {report.dkim.join(", ")};
+            let spf=report.spf.unwrap_or(tr("not reported"));
+            let dkim=if report.dkim.is_empty() {tr("not reported").into()} else {report.dkim.join(", ")};
             this.child(div().border_l(px(2.)).border_color(crate::style::color(palette.colors.danger))
                 .pl_2().py_1()
-                .child(crate::style::text(format!("Gmail reported a sender authentication failure for {}.",report.domain),
+                .child(crate::style::text(tr!("Gmail reported a sender authentication failure for {domain}.", domain = report.domain),
                     snail_ui::text::TextRole::ButtonLabel,cx))
-                .child(crate::style::text(format!("DMARC failed · SPF {spf} · DKIM {dkim}. Forwarding can also cause a failure."),
+                .child(crate::style::text(tr!("DMARC failed · SPF {spf} · DKIM {dkim}. Forwarding can also cause a failure.", spf = spf, dkim = dkim),
                     snail_ui::text::TextRole::ReadingMeta,cx)))
         })
 }
@@ -835,14 +835,18 @@ pub fn open_link(visible: String, target: String, window: &mut Window, cx: &mut 
         cx.open_url(&target);
         return;
     }
-    let detail = format!("The link text says “{visible}”, but it opens:\n{target}");
+    let detail = tr!(
+        "The link text says “{visible}”, but it opens:\n{target}",
+        visible = visible,
+        target = target
+    );
     let answer = window.prompt(
         PromptLevel::Warning,
         "Open a different link target?",
         Some(&detail),
         &[
-            PromptButton::ok("Open link"),
-            PromptButton::cancel("Cancel"),
+            PromptButton::ok(tr("Open link")),
+            PromptButton::cancel(tr("Cancel")),
         ],
         cx,
     );

@@ -6,6 +6,8 @@
 mod glance;
 pub(crate) use glance::{DaySummary, Glance, NextUp};
 
+use snail_ui::words::tr;
+use snail_ui::{tr, words};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -109,9 +111,9 @@ impl EventSearchHit {
         self.date(zone)
             .map(|at| {
                 if self.all_day {
-                    at.format("%a %-d %b %Y").to_string()
+                    words::date(&at, "%a %-d %b %Y")
                 } else {
-                    at.format("%a %-d %b %Y · %H:%M").to_string()
+                    words::date(&at, "%a %-d %b %Y · %H:%M")
                 }
             })
             .unwrap_or_default()
@@ -268,9 +270,9 @@ impl CalendarModel {
             .context("That event is no longer available.")?
             .draft;
         let due = follow_up_due(draft.end_utc, draft.all_day, zone);
-        let title = format!(
-            "Send notes from {}",
-            if draft.title.trim().is_empty() {
+        let title = tr!(
+            "Send notes from {event}",
+            event = if draft.title.trim().is_empty() {
                 "the event"
             } else {
                 draft.title.trim()
@@ -689,7 +691,7 @@ impl CalendarModel {
             hits.push(EventSearchHit {
                 event_id: hit.event_id,
                 title: if hit.title.is_empty() {
-                    "Untitled event".into()
+                    tr("Untitled event").into()
                 } else {
                     hit.title
                 },
@@ -980,7 +982,7 @@ impl CalendarModel {
                         .event
                         .summary
                         .clone()
-                        .unwrap_or_else(|| "Untitled event".into()),
+                        .unwrap_or_else(|| tr("Untitled event").into()),
                     location: row.event.location.clone(),
                     timezone: row.event.tz.clone(),
                     rendered,

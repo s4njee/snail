@@ -10,6 +10,8 @@
 use crate::reach;
 use crate::reach::{Press as _, spoken};
 use crate::style::px;
+use snail_ui::words::tr;
+use snail_ui::{tr, words};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -76,22 +78,23 @@ pub struct Onboarding {
 impl Onboarding {
     pub fn new(hub: Entity<SyncHub>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let client_id = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("1234-abc.apps.googleusercontent.com")
+            InputState::new(window, cx).placeholder(tr("1234-abc.apps.googleusercontent.com"))
         });
         let client_secret = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Client secret")
+                .placeholder(tr("Client secret"))
                 .masked(true)
         });
         let icloud_address =
-            cx.new(|cx| InputState::new(window, cx).placeholder("name@icloud.com"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("name@icloud.com")));
         let icloud_password = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("xxxx-xxxx-xxxx-xxxx")
+                .placeholder(tr("xxxx-xxxx-xxxx-xxxx"))
                 .masked(true)
         });
-        let icloud_username = cx
-            .new(|cx| InputState::new(window, cx).placeholder("IMAP username (optional override)"));
+        let icloud_username = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr("IMAP username (optional override)"))
+        });
         let load = hub.update(cx, |hub, cx| hub.load_client(cx));
         cx.spawn(async move |this, cx| {
             let client = load.await;
@@ -190,16 +193,22 @@ impl Onboarding {
     /// "Choose client JSON…": the file Google Cloud Console's "Download JSON" gives you.
     fn choose_file(&mut self, cx: &mut Context<Self>) {
         let Some(path) = rfd::FileDialog::new()
-            .set_title("Choose your Google OAuth client JSON")
+            .set_title(tr("Choose your Google OAuth client JSON"))
             .add_filter("JSON", &["json"])
             .pick_file()
         else {
             return;
         };
         let parsed = std::fs::read_to_string(&path)
-            .map_err(|error| format!("Could not read {}: {error}", path.display()))
+            .map_err(|error| {
+                tr!(
+                    "Could not read {path}: {error}",
+                    path = path.display(),
+                    error = error
+                )
+            })
             .and_then(|json| {
-                GoogleOAuth::from_client_json(&json).map_err(|error| error.to_string())
+                GoogleOAuth::from_client_json(&json).map_err(|error| words::error_text(&error))
             });
         self.use_client(parsed, cx);
     }
@@ -207,7 +216,7 @@ impl Onboarding {
     fn save_pasted(&mut self, cx: &mut Context<Self>) {
         let id = self.client_id.read(cx).value().to_string();
         let secret = self.client_secret.read(cx).value().to_string();
-        let parsed = GoogleOAuth::checked(&id, &secret).map_err(|error| error.to_string());
+        let parsed = GoogleOAuth::checked(&id, &secret).map_err(|error| words::error_text(&error));
         self.use_client(parsed, cx);
     }
 
@@ -271,7 +280,7 @@ impl Onboarding {
                     }
                     Err(error) => {
                         // A cancel is the user's own choice; say nothing.
-                        this.error = (error != "Sign-in was cancelled.").then_some(error);
+                        this.error = (error != tr("Sign-in was cancelled.")).then_some(error);
                         this.step = Step::SignIn;
                     }
                 }
@@ -434,12 +443,11 @@ impl Render for Onboarding {
         let reconnecting = self.hub.read(cx).has_accounts();
 
         let (label, title, body): (&str, &str, String) = match self.step {
-            Step::Loading => ("Accounts", "Connect an account", "Checking the keychain…".into()),
+            Step::Loading => ("Accounts", "Connect an account", tr("Checking the keychain…").into()),
             Step::Provider => (
                 "First run",
                 "Connect an account",
-                "Choose your mail provider. Snail keeps credentials in the operating system’s secure store."
-                    .into(),
+                tr("Choose your mail provider. Snail keeps credentials in the operating system’s secure store.").into(),
             ),
             Step::Client => (
                 "Step 1 of 3",
@@ -455,12 +463,9 @@ impl Render for Onboarding {
                 } else {
                     "Sign in with Google"
                 },
-                format!(
-                    "Your browser opens Google's sign-in page. Snail never sees your password — it \
-                     keeps only a refresh token, in {}. Google will warn that the app is not \
-                     verified: it is your own client, so choose Advanced, then continue.",
-                    keychain_name()
-                ),
+                tr!("Your browser opens Google's sign-in page. Snail never sees your password — it \
+                     keeps only a refresh token, in {keychain_name}. Google will warn that the app is not \
+                     verified: it is your own client, so choose Advanced, then continue.", keychain_name = keychain_name()),
             ),
             Step::Waiting => (
                 "Step 2 of 3",
@@ -476,32 +481,25 @@ impl Render for Onboarding {
                 } else {
                     "Connect iCloud"
                 },
-                format!(
-                    "Use an app-specific password, not your Apple Account password. Snail stores it in {} and verifies both Calendar and Mail before saving the account.",
-                    keychain_name()
-                ),
+                tr!("Use an app-specific password, not your Apple Account password. Snail stores it in {keychain_name} and verifies both Calendar and Mail before saving the account.", keychain_name = keychain_name()),
             ),
             Step::ICloudWaiting => (
                 "iCloud",
                 "Checking your iCloud account…",
-                "Snail is discovering the CalDAV account, IMAP login, mailboxes, and service endpoints. Nothing is downloaded until you choose what to sync."
-                    .into(),
+                tr("Snail is discovering the CalDAV account, IMAP login, mailboxes, and service endpoints. Nothing is downloaded until you choose what to sync.").into(),
             ),
             Step::Mail => (
                 "Mail",
                 "Connect a mail account",
-                "Choose your provider or look up the server settings for any IMAP mailbox.".into(),
+                tr("Choose your provider or look up the server settings for any IMAP mailbox.").into(),
             ),
             Step::Choose => (
                 "Step 3 of 3",
                 "Choose what to sync",
-                format!(
-                    "{} is connected. Turn off anything you do not want stored locally, then \
-                     start the first sync.",
-                    self.connected_address
+                tr!("{youraccount} is connected. Turn off anything you do not want stored locally, then \
+                     start the first sync.", youraccount = self.connected_address
                         .as_deref()
-                        .unwrap_or("Your account")
-                ),
+                        .unwrap_or(tr("Your account"))),
             ),
         };
 
@@ -695,8 +693,12 @@ impl Render for Onboarding {
                     .child(self.app_password_button(cx))
                     .child(
                         div().min_w_0().child(
-                            style::text(format!("Client {client_id}"), TextRole::SidebarCount, cx)
-                                .truncate(),
+                            style::text(
+                                tr!("Client {client_id}", client_id = client_id),
+                                TextRole::SidebarCount,
+                                cx,
+                            )
+                            .truncate(),
                         ),
                     );
             }

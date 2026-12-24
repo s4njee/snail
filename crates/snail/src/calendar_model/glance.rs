@@ -3,6 +3,7 @@
 
 use chrono::{DateTime, Days, NaiveDate, Utc};
 use snail_core::{meeting::MeetingLink, reminders::Due};
+use snail_ui::{tr, trn, words};
 
 use super::*;
 
@@ -33,19 +34,16 @@ pub(crate) struct DaySummary {
 
 impl DaySummary {
     pub fn message(&self) -> String {
-        let mut body = format!(
-            "Today: {} {}, {} {}",
-            self.events,
-            if self.events == 1 { "event" } else { "events" },
-            self.reminders,
-            if self.reminders == 1 {
-                "reminder"
-            } else {
-                "reminders"
-            },
+        let mut body = tr!(
+            "Today: {events}, {reminders}",
+            events = trn!(self.events, "{count} event", "{count} events"),
+            reminders = trn!(self.reminders, "{count} reminder", "{count} reminders")
         );
         if let Some(minute) = self.first_minute {
-            body.push_str(&format!(", first at {:02}:{:02}", minute / 60, minute % 60));
+            body.push_str(&tr!(
+                ", first at {time}",
+                time = format_args!("{:02}:{:02}", minute / 60, minute % 60)
+            ));
         }
         body
     }
@@ -177,9 +175,9 @@ fn next_up(event: CalendarOccurrence, now: i64, today: NaiveDate, tz: Tz) -> Opt
     let when = if start.date_naive() == today {
         start.format("%H:%M").to_string()
     } else if today.succ_opt() == Some(start.date_naive()) {
-        format!("Tomorrow {}", start.format("%H:%M"))
+        tr!("Tomorrow {time}", time = start.format("%H:%M"))
     } else {
-        start.format("%a %-d %b · %H:%M").to_string()
+        words::date(&start, "%a %-d %b · %H:%M")
     };
     Some(NextUp {
         event_id: event.event_id,

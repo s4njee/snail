@@ -5,6 +5,8 @@ use crate::crash::SpawnGuarded as _;
 use crate::reach;
 use crate::reach::Press as _;
 use crate::style::px;
+use snail_ui::words::tr;
+use snail_ui::{tr, trn, words};
 use std::collections::HashMap;
 use std::sync::{
     Arc,
@@ -72,10 +74,6 @@ fn usable(folder: &MailboxRow) -> bool {
     snail_core::store::notification_mailbox_kind(&folder.kind)
 }
 
-fn plural(count: usize, one: &str) -> String {
-    format!("{count} {one}{}", if count == 1 { "" } else { "s" })
-}
-
 impl FiltersPane {
     pub fn new(
         model: SettingsModel,
@@ -116,7 +114,12 @@ impl FiltersPane {
         self.load_tags();
         match self.model.filters() {
             Ok(filters) => self.filters = filters,
-            Err(error) => self.note = Some(format!("Could not load filters. {error:#}")),
+            Err(error) => {
+                self.note = Some(tr!(
+                    "Could not load filters. {error}",
+                    error = words::error_text(&error)
+                ))
+            }
         }
         self.confirm = None;
         self.load_server_state();
@@ -168,7 +171,10 @@ impl FiltersPane {
                     Err(error) => {
                         this.server_note.insert(
                             account,
-                            format!("The filters on the server were not changed. {error:#}"),
+                            tr!(
+                                "The filters on the server were not changed. {error}",
+                                error = words::error_text(&error)
+                            ),
                         );
                     }
                 }
@@ -198,8 +204,11 @@ impl FiltersPane {
                 this.server_note.insert(
                     account,
                     match result {
-                        Ok(()) => "The filters are off the server and run only here.".into(),
-                        Err(error) => format!("The filters are still on the server. {error:#}"),
+                        Ok(()) => tr("The filters are off the server and run only here.").into(),
+                        Err(error) => tr!(
+                            "The filters are still on the server. {error}",
+                            error = words::error_text(&error)
+                        ),
                     },
                 );
                 cx.notify();
@@ -219,32 +228,29 @@ impl FiltersPane {
         }
         let on = state != ServerFilters::Off;
         let text = if self.sending == Some(account) {
-            "Talking to the mail server…".to_string()
+            tr("Talking to the mail server…").to_string()
         } else {
             match state {
                 ServerFilters::Off => {
-                    "These filters run while Snail is open. Your mail server may be able to run them all the time.".into()
+                    tr("These filters run while Snail is open. Your mail server may be able to run them all the time.").into()
                 }
-                ServerFilters::Changed => "The mail server still has an older version of these filters.".into(),
+                ServerFilters::Changed => tr("The mail server still has an older version of these filters.").into(),
                 ServerFilters::Current { included: 0, left_out } if left_out > 0 => {
-                    "The mail server can’t do the first filter, so all of them run only while Snail is open.".into()
+                    tr("The mail server can’t do the first filter, so all of them run only while Snail is open.").into()
                 }
-                ServerFilters::Current { included, left_out } if left_out > 0 => format!(
-                    "The first {included} also run on the mail server. It can’t do the next one, so the rest run only while Snail is open."
-                ),
-                _ => "These filters also run on the mail server, when Snail is closed too.".into(),
+                ServerFilters::Current { included, left_out } if left_out > 0 => tr!("The first {included} also run on the mail server. It can’t do the next one, so the rest run only while Snail is open.", included = included),
+                _ => tr("These filters also run on the mail server, when Snail is closed too.").into(),
             }
         };
         let question = match &self.confirm {
             Some(Confirm::Send(asked)) if *asked == account => Some(
-                "Put these filters on the mail server? It works on servers with ManageSieve. Later changes to the filters are sent by themselves."
-                    .to_string(),
+                tr("Put these filters on the mail server? It works on servers with ManageSieve. Later changes to the filters are sent by themselves.").to_string(),
             ),
             Some(Confirm::Replace(asked, name)) if *asked == account => {
                 Some(if name == snail_core::sieve::SCRIPT_NAME {
-                    "The server already has filters from Snail that this computer did not send, perhaps from another computer. Replace them with the ones here?".to_string()
+                    tr("The server already has filters from Snail that this computer did not send, perhaps from another computer. Replace them with the ones here?").to_string()
                 } else {
-                    format!("The server is running another set of rules, “{name}”, and it can only run one. Switch that off and run Snail’s filters instead? It stays on the server, and comes back on if you take Snail’s off.")
+                    tr!("The server is running another set of rules, “{name}”, and it can only run one. Switch that off and run Snail’s filters instead? It stays on the server, and comes back on if you take Snail’s off.", name = name)
                 })
             }
             _ => None,
@@ -365,7 +371,7 @@ impl FiltersPane {
                 );
             }
             Err(error) => {
-                self.note = Some(format!("{error:#}"));
+                self.note = Some(words::error_text(&error));
                 cx.notify();
             }
         }
@@ -409,12 +415,12 @@ impl FiltersPane {
                 self.editing = None;
                 self.reload(cx);
                 self.note = Some(if new {
-                    "Filter added. It applies to new mail. Use Run on a folder for mail you already have.".into()
+                    tr("Filter added. It applies to new mail. Use Run on a folder for mail you already have.").into()
                 } else {
-                    "Filter saved".into()
+                    tr("Filter saved").into()
                 });
             }
-            Err(error) => self.note = Some(format!("{error:#}")),
+            Err(error) => self.note = Some(words::error_text(&error)),
         }
         cx.notify();
     }
@@ -423,7 +429,7 @@ impl FiltersPane {
         self.note = None;
         self.reload(cx);
         if let Err(error) = result {
-            self.note = Some(format!("{error:#}"));
+            self.note = Some(words::error_text(&error));
         }
     }
 
@@ -434,7 +440,7 @@ impl FiltersPane {
         self.running = true;
         self.choosing_folder = None;
         self.undo.clear();
-        self.note = Some(format!("Running filters on {}…", folder.name));
+        self.note = Some(tr!("Running filters on {name}…", name = folder.name));
         let model = self.model.clone();
         let task = cx.background_executor().spawn_guarded(async move {
             model
@@ -449,12 +455,22 @@ impl FiltersPane {
                     Ok((name, (count, operations))) => {
                         this.undo = operations;
                         this.note = Some(if count == 0 {
-                            format!("Nothing to change in {name}")
+                            tr!("Nothing to change in {name}", name = name)
                         } else {
-                            format!("Filtered {} in {name}", plural(count, "message"))
+                            trn!(
+                                count,
+                                "Filtered {count} message in {name}",
+                                "Filtered {count} messages in {name}",
+                                name = name
+                            )
                         });
                     }
-                    Err(error) => this.note = Some(format!("Could not run the filters. {error:#}")),
+                    Err(error) => {
+                        this.note = Some(tr!(
+                            "Could not run the filters. {error}",
+                            error = words::error_text(&error)
+                        ))
+                    }
                 }
                 this.mail_changed(cx);
             })
@@ -470,7 +486,7 @@ impl FiltersPane {
             return;
         }
         self.running = true;
-        self.note = Some("Undoing…".into());
+        self.note = Some(tr("Undoing…").into());
         let model = self.model.clone();
         let task = cx
             .background_executor()
@@ -480,8 +496,11 @@ impl FiltersPane {
             this.update(cx, |this, cx| {
                 this.running = false;
                 this.note = Some(match result {
-                    Ok(()) => "The messages are back as they were".into(),
-                    Err(error) => format!("Could not undo everything. {error:#}"),
+                    Ok(()) => tr("The messages are back as they were").into(),
+                    Err(error) => tr!(
+                        "Could not undo everything. {error}",
+                        error = words::error_text(&error)
+                    ),
                 });
                 this.mail_changed(cx);
             })
@@ -510,7 +529,10 @@ impl FiltersPane {
         let cancel = Arc::new(AtomicBool::new(false));
         self.google = Some(cancel.clone());
         self.confirm = None;
-        self.note = Some(format!("Choose {address} in the Google sign-in window."));
+        self.note = Some(tr!(
+            "Choose {address} in the Google sign-in window.",
+            address = address
+        ));
         let model = self.model.clone();
         let task = cx
             .background_executor()
@@ -532,17 +554,18 @@ impl FiltersPane {
         let mut parts = Vec::new();
         match filter.place {
             FilterPlace::Stay => {}
-            FilterPlace::Folder(id) => parts.push(format!(
-                "Move to {}",
-                self.folders
+            FilterPlace::Folder(id) => parts.push(tr!(
+                "Move to {what}",
+                what = self
+                    .folders
                     .iter()
                     .find(|folder| folder.id == id)
-                    .map_or("a folder", |folder| folder.name.as_str())
+                    .map_or(tr("a folder"), |folder| folder.name.as_str())
             )),
-            FilterPlace::Archive => parts.push("Archive".into()),
-            FilterPlace::Trash => parts.push("Move to Trash".into()),
+            FilterPlace::Archive => parts.push(tr("Archive").into()),
+            FilterPlace::Trash => parts.push(tr("Move to Trash").into()),
             FilterPlace::MissingFolder => {
-                parts.push("Off: its folder is gone. Edit it to choose another".into())
+                parts.push(tr("Off: its folder is gone. Edit it to choose another").into())
             }
         }
         for (on, text) in [
@@ -551,17 +574,17 @@ impl FiltersPane {
             (filter.quiet, "No notification"),
         ] {
             if on {
-                parts.push(text.into());
+                parts.push(tr(text).into());
             }
         }
         if let Some(tag) = filter
             .tag
             .and_then(|id| self.tags.iter().find(|tag| tag.id == id))
         {
-            parts.push(format!("Tag {}", tag.name));
+            parts.push(tr!("Tag {name}", name = tag.name));
         }
         if filter.gmail_filter.is_some() {
-            parts.push("Also a Gmail filter".into());
+            parts.push(tr("Also a Gmail filter").into());
         }
         parts.join(" · ")
     }
@@ -639,7 +662,7 @@ impl FiltersPane {
                 places.child(
                     Self::chip(
                         ("filter-place", index),
-                        label.into(),
+                        tr(label).into(),
                         filter.place == place,
                         cx,
                     )

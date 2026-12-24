@@ -10,6 +10,8 @@ use crate::crash::SpawnGuarded as _;
 use crate::reach;
 use crate::reach::Press as _;
 use crate::style::px;
+use snail_ui::words::tr;
+use snail_ui::{tr, words};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -61,29 +63,33 @@ pub fn status_text(status: &Status) -> String {
     let session = status.session;
     let ratio = (session.stored > 0).then(|| session.original as f64 / session.stored as f64);
     let mut text = match &status.activity {
-        Activity::Paused(PauseReason::User) => "Paused by you".to_string(),
-        Activity::Paused(PauseReason::LowDisk) => "Paused: low disk space".to_string(),
+        Activity::Paused(PauseReason::User) => tr("Paused by you").to_string(),
+        Activity::Paused(PauseReason::LowDisk) => tr("Paused: low disk space").to_string(),
         Activity::Working { job, done, total } => {
             let mut text = format!("{} · {}", job.describe(), count_label(*done));
             match total {
-                Some(total) => text.push_str(&format!(" of {}", count_label(*total))),
-                None => text.push_str(" so far"),
+                Some(total) => text.push_str(&tr!(" of {total}", total = count_label(*total))),
+                None => text.push_str(tr(" so far")),
             }
             if let Some(ratio) = ratio {
-                text.push_str(&format!(" · {ratio:.1}× this session"));
+                text.push_str(&tr!(
+                    " · {ratio}× this session",
+                    ratio = words::decimal(ratio, 1)
+                ));
             }
             text
         }
         Activity::Idle => match ratio {
-            Some(ratio) => format!(
-                "Idle · {} objects this session, {ratio:.1}×",
-                count_label(session.objects)
+            Some(ratio) => tr!(
+                "Idle · {count} objects this session, {ratio}×",
+                count = count_label(session.objects),
+                ratio = words::decimal(ratio, 1)
             ),
-            None => "Idle".to_string(),
+            None => tr("Idle").to_string(),
         },
     };
     if status.on_battery && !matches!(status.activity, Activity::Paused(_)) {
-        text.push_str(" · Low on battery");
+        text.push_str(tr(" · Low on battery"));
     }
     if let Some(problem) = &status.problem {
         text.push_str(" · ");
@@ -183,9 +189,9 @@ impl Render for ArchiverIcon {
             .cursor_pointer()
             .hover(|this| this.bg(style::color(palette.colors.accent_tint)))
             .tooltip(|window, cx| {
-                gpui_kit::component::tooltip::Tooltip::new(format!(
-                    "Compression: {}",
-                    status_text(&activity::status())
+                gpui_kit::component::tooltip::Tooltip::new(tr!(
+                    "Compression: {status}",
+                    status = status_text(&activity::status())
                 ))
                 .build(window, cx)
             })
@@ -489,9 +495,9 @@ impl CompressionPanel {
         ));
         if let Some(totals) = self.totals {
             lines = lines.child(style::text(
-                format!(
-                    "Stored now: {}",
-                    totals_text(totals.logical, totals.physical)
+                tr!(
+                    "Stored now: {size}",
+                    size = totals_text(totals.logical, totals.physical)
                 ),
                 TextRole::ReadingMeta,
                 cx,
@@ -499,10 +505,10 @@ impl CompressionPanel {
         }
         if session.objects > 0 {
             lines = lines.child(style::text(
-                format!(
-                    "This session: {} objects, {}",
-                    count_label(session.objects),
-                    totals_text(session.original, session.stored)
+                tr!(
+                    "This session: {count} objects, {size}",
+                    count = count_label(session.objects),
+                    size = totals_text(session.original, session.stored)
                 ),
                 TextRole::ReadingMeta,
                 cx,
@@ -855,22 +861,22 @@ pub fn cpu_text(level: CpuUse) -> &'static str {
 /// "84.2 MB → 19.1 MB on disk (4.4×), 65.1 MB saved".
 fn totals_text(original: u64, stored: u64) -> String {
     if stored == 0 {
-        return format!("{} stored", bytes_label(original));
+        return tr!("{size} stored", size = bytes_label(original));
     }
-    format!(
-        "{} → {} on disk ({:.1}×), {} saved",
-        bytes_label(original),
-        bytes_label(stored),
-        original as f64 / stored as f64,
-        bytes_label(original.saturating_sub(stored))
+    tr!(
+        "{before} → {after} on disk ({ratio}×), {saved} saved",
+        before = bytes_label(original),
+        after = bytes_label(stored),
+        ratio = words::decimal(original as f64 / stored as f64, 1),
+        saved = bytes_label(original.saturating_sub(stored))
     )
 }
 
 /// "3 ms", "2.1 s", "<1 ms".
 fn duration_text(micros: u64) -> String {
     match micros {
-        0..1_000 => "<1 ms".into(),
-        1_000..1_000_000 => format!("{} ms", micros / 1_000),
+        0..1_000 => tr("<1 ms").into(),
+        1_000..1_000_000 => tr!("{count} ms", count = micros / 1_000),
         _ => format!("{:.1} s", micros as f64 / 1_000_000.0),
     }
 }
@@ -925,9 +931,10 @@ pub fn format_line(
         } => {
             if *outcome == Outcome::Damaged {
                 return format!(
-                    "{time}  {:<10} {}  does not match its fingerprint; left as is",
-                    "error",
-                    activity::short_hash(hash)
+                    "{time}  {error} {hash}  does not match its fingerprint; left as is",
+                    time = time,
+                    error = format_args!("{:<10}", "error"),
+                    hash = activity::short_hash(hash)
                 );
             }
             let what = match label {
@@ -940,13 +947,13 @@ pub fn format_line(
                     format!(
                         "{:<14} {month} “{}”",
                         truncate(&short_address(&label.address), 14),
-                        truncate(label.subject.as_deref().unwrap_or("(no subject)"), 30)
+                        truncate(label.subject.as_deref().unwrap_or(tr("(no subject)")), 30)
                     )
                 }
                 _ => activity::short_hash(hash),
             };
             let codec = if *outcome == Outcome::Raw {
-                "stored raw".to_string()
+                tr("stored raw").to_string()
             } else {
                 codec.clone()
             };

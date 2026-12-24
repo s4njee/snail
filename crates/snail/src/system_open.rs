@@ -4,6 +4,7 @@
 use crate::crash::SpawnGuarded as _;
 use anyhow::{Context as _, Result, ensure};
 use gpui_kit::*;
+use snail_ui::words;
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -305,7 +306,7 @@ fn dispatch(args: Vec<String>, mail: &MailModel, cx: &mut App) {
             Err(error) => {
                 cx.activate(true);
                 log::warn!("Could not open a desktop request: {error:#}");
-                crate::local_message::show_error(error.to_string(), cx);
+                crate::local_message::show_error(words::error_text(&error), cx);
             }
         }
     }
@@ -460,7 +461,7 @@ pub fn request_default(cx: &mut App) {
         });
         cx.spawn(async move |cx| {
             if let Err(error) = task.await {
-                cx.update(|cx| crate::local_message::show_error(error.to_string(), cx));
+                cx.update(|cx| crate::local_message::show_error(words::error_text(&error), cx));
             }
         })
         .detach();

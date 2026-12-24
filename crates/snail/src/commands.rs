@@ -6,6 +6,7 @@ use snail_ui::commands::{
     Command, CommandContext, CommandId, InputGuard, MenuGroup, ShortcutPlatform, ShortcutPreset,
     bindings, bindings_label, commands, context_predicate, display_binding,
 };
+use snail_ui::words::tr;
 
 use crate::settings::QuickAddShortcut;
 
@@ -127,11 +128,9 @@ pub fn native_menus() -> Vec<Menu> {
                 .collect();
             entries.sort_by_key(|(order, _)| *order);
             (!entries.is_empty()).then(|| {
-                Menu::new(group.title()).items(
-                    entries.into_iter().map(|(_, command)| {
-                        MenuItem::action(command.title, RunCommand(command.id))
-                    }),
-                )
+                Menu::new(tr(group.title())).items(entries.into_iter().map(|(_, command)| {
+                    MenuItem::action(tr(command.title), RunCommand(command.id))
+                }))
             })
         })
         .collect()

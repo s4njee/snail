@@ -6,6 +6,8 @@ use crate::reach::Press as _;
 use crate::style::px;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use snail_ui::words::tr;
+use snail_ui::{tr, trn};
 
 use snail_ui::text::TextRole;
 
@@ -138,10 +140,8 @@ impl Shell {
             let result = task.await;
             this.update(cx, |this, cx| {
                 let stage = match result {
-                    Ok(_) => Stage::Done(format!(
-                        "{name} is in Feeds. Its feed settings can archive new issues from the Inbox."
-                    )),
-                    Err(error) => Stage::Done(format!("Couldn't add it to Feeds: {error}")),
+                    Ok(_) => Stage::Done(tr!("{name} is in Feeds. Its feed settings can archive new issues from the Inbox.", name = name)),
+                    Err(error) => Stage::Done(tr!("Couldn't add it to Feeds: {error}", error = error)),
                 };
                 this.set_newsletter_stage(stage, cx);
                 this.feeds.update(cx, |feeds, cx| feeds.load_sources(cx));
@@ -172,14 +172,14 @@ impl Shell {
                         if can_leave {
                             Stage::ConfirmUnsubscribe
                         } else {
-                            Stage::Done("Subscribed to its feed in Feeds.".into())
+                            Stage::Done(tr("Subscribed to its feed in Feeds.").into())
                         },
                         cx,
                     );
                 }
                 Err(error) => {
                     this.set_newsletter_stage(
-                        Stage::Done(format!("Couldn't subscribe: {error}")),
+                        Stage::Done(tr!("Couldn't subscribe: {error}", error = error)),
                         cx,
                     );
                 }
@@ -216,11 +216,11 @@ impl Shell {
                         }
                         this.set_newsletter_stage(
                             Stage::Done(match result {
-                                Ok(()) => format!(
-                                    "Unsubscribed from {}. Mail already sent may still arrive.",
-                                    letter.name
+                                Ok(()) => tr!(
+                                    "Unsubscribed from {name}. Mail already sent may still arrive.",
+                                    name = letter.name
                                 ),
-                                Err(error) => format!("Couldn't unsubscribe: {error}"),
+                                Err(error) => tr!("Couldn't unsubscribe: {error}", error = error),
                             }),
                             cx,
                         );
@@ -237,7 +237,7 @@ impl Shell {
                     });
                     crate::compose::open(self.mail.clone(), draft, cx);
                     self.set_newsletter_stage(
-                        Stage::Done("Send the email in Compose to unsubscribe.".into()),
+                        Stage::Done(tr("Send the email in Compose to unsubscribe.").into()),
                         cx,
                     );
                 }
@@ -245,7 +245,9 @@ impl Shell {
             Some(Leave::Web(url)) => {
                 cx.open_url(&url);
                 self.set_newsletter_stage(
-                    Stage::Done("The sender's unsubscribe page is open in your browser.".into()),
+                    Stage::Done(
+                        tr("The sender's unsubscribe page is open in your browser.").into(),
+                    ),
                     cx,
                 );
             }
@@ -309,50 +311,56 @@ impl Shell {
                     cx,
                 ))
         };
-        let issues = if letter.messages == 1 {
-            "1 issue in your mail".to_string()
-        } else {
-            format!("{} issues in your mail", letter.messages)
-        };
+        let issues = trn!(
+            letter.messages,
+            "{count} issue in your mail",
+            "{count} issues in your mail"
+        );
         let (title, detail): (String, String) = match &banner.stage {
             Stage::Idle => (
-                format!("Newsletter · {}", letter.name),
+                tr!("Newsletter · {name}", name = letter.name),
                 match (feeds, letter.feed_id) {
                     (false, _) => issues.clone(),
-                    (true, Some(_)) => format!("{issues}. You read it in Feeds."),
-                    (true, None) => format!("{issues}. Read it in Feeds, next to your news."),
+                    (true, Some(_)) => tr!("{issues}. You read it in Feeds.", issues = issues),
+                    (true, None) => tr!(
+                        "{issues}. Read it in Feeds, next to your news.",
+                        issues = issues
+                    ),
                 },
             ),
             Stage::Looking => (
-                format!("Newsletter · {}", letter.name),
-                "Looking for a feed on its site…".into(),
+                tr!("Newsletter · {name}", name = letter.name),
+                tr("Looking for a feed on its site…").into(),
             ),
             Stage::SiteFeed(candidate) => (
-                format!("{} has a feed", letter.name),
-                format!(
-                    "Following {} brings the same posts to Feeds without the email.",
-                    candidate.title.as_deref().unwrap_or(&candidate.url)
+                tr!("{name} has a feed", name = letter.name),
+                tr!(
+                    "Following {feed} brings the same posts to Feeds without the email.",
+                    feed = candidate.title.as_deref().unwrap_or(&candidate.url)
                 ),
             ),
             Stage::ConfirmUnsubscribe => (
-                format!("Unsubscribe from {}?", letter.name),
+                tr!("Unsubscribe from {name}?", name = letter.name),
                 match &leave {
                     Some(Leave::OneClick(_)) => {
-                        "Snail tells the sender directly. No email is sent and no page opens."
+                        tr("Snail tells the sender directly. No email is sent and no page opens.")
                             .into()
                     }
                     Some(Leave::Mail(_)) => {
-                        "Snail opens the unsubscribe email in Compose for you to send.".into()
+                        tr("Snail opens the unsubscribe email in Compose for you to send.").into()
                     }
-                    Some(Leave::Web(url)) => format!(
-                        "Opens the sender's unsubscribe page in your browser: {}",
-                        host_of(url)
+                    Some(Leave::Web(url)) => tr!(
+                        "Opens the sender's unsubscribe page in your browser: {site}",
+                        site = host_of(url)
                     ),
                     None => String::new(),
                 },
             ),
-            Stage::Working(text) => (format!("Newsletter · {}", letter.name), (*text).into()),
-            Stage::Done(text) => (format!("Newsletter · {}", letter.name), text.clone()),
+            Stage::Working(text) => (
+                tr!("Newsletter · {name}", name = letter.name),
+                (*text).into(),
+            ),
+            Stage::Done(text) => (tr!("Newsletter · {name}", name = letter.name), text.clone()),
         };
         let mut actions = div().flex().flex_wrap().gap_2();
         match &banner.stage {
@@ -360,14 +368,14 @@ impl Shell {
                 if feeds {
                     actions = match letter.feed_id {
                         Some(feed_id) => actions.child(
-                            button("newsletter-open", "Open in Feeds".into(), true).on_press(
+                            button("newsletter-open", tr("Open in Feeds").into(), true).on_press(
                                 cx.listener(move |this, _, window, cx| {
                                     this.open_newsletter_in_feeds(feed_id, window, cx)
                                 }),
                             ),
                         ),
                         None => actions.child(
-                            button("newsletter-read", "Read in Feeds".into(), true).on_press(
+                            button("newsletter-read", tr("Read in Feeds").into(), true).on_press(
                                 cx.listener(|this, _, _, cx| this.read_newsletter_in_feeds(cx)),
                             ),
                         ),
@@ -375,7 +383,7 @@ impl Shell {
                 }
                 if leave.is_some() {
                     actions = actions.child(
-                        button("newsletter-unsubscribe", "Unsubscribe".into(), false).on_press(
+                        button("newsletter-unsubscribe", tr("Unsubscribe").into(), false).on_press(
                             cx.listener(|this, _, _, cx| {
                                 this.set_newsletter_stage(Stage::ConfirmUnsubscribe, cx)
                             }),
@@ -387,15 +395,19 @@ impl Shell {
                 let candidate = candidate.clone();
                 actions = actions
                     .child(
-                        button("newsletter-follow", "Follow its feed".into(), true).on_press(
+                        button("newsletter-follow", tr("Follow its feed").into(), true).on_press(
                             cx.listener(move |this, _, _, cx| {
                                 this.follow_newsletter_site(candidate.clone(), cx)
                             }),
                         ),
                     )
                     .child(
-                        button("newsletter-mail", "Read the email in Feeds".into(), false)
-                            .on_press(cx.listener(|this, _, _, cx| this.read_mail_in_feeds(cx))),
+                        button(
+                            "newsletter-mail",
+                            tr("Read the email in Feeds").into(),
+                            false,
+                        )
+                        .on_press(cx.listener(|this, _, _, cx| this.read_mail_in_feeds(cx))),
                     );
             }
             Stage::ConfirmUnsubscribe => {
@@ -404,16 +416,16 @@ impl Shell {
                         button(
                             "newsletter-confirm",
                             match leave {
-                                Some(Leave::Mail(_)) => "Write the email".into(),
-                                Some(Leave::Web(_)) => "Open the page".into(),
-                                _ => "Unsubscribe".into(),
+                                Some(Leave::Mail(_)) => tr("Write the email").into(),
+                                Some(Leave::Web(_)) => tr("Open the page").into(),
+                                _ => tr("Unsubscribe").into(),
                             },
                             true,
                         )
                         .on_press(cx.listener(|this, _, _, cx| this.unsubscribe_newsletter(cx))),
                     )
                     .child(
-                        button("newsletter-cancel", "Cancel".into(), false).on_press(
+                        button("newsletter-cancel", tr("Cancel").into(), false).on_press(
                             cx.listener(|this, _, _, cx| {
                                 this.set_newsletter_stage(Stage::Idle, cx)
                             }),

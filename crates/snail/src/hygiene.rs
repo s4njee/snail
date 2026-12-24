@@ -2,6 +2,8 @@ use crate::crash::SpawnGuarded as _;
 use crate::reach;
 use crate::reach::Press as _;
 use crate::style::px;
+use snail_ui::words::tr;
+use snail_ui::{tr, words};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -30,11 +32,7 @@ pub fn mail_changed(cx: &mut App) {
 
 pub fn format_time(at: i64) -> String {
     chrono::DateTime::from_timestamp(at, 0)
-        .map(|at| {
-            at.with_timezone(&Local)
-                .format("%a, %b %-d at %H:%M")
-                .to_string()
-        })
+        .map(|at| words::date(&at.with_timezone(&Local), "%a, %b %-d at %H:%M"))
         .unwrap_or_default()
 }
 
@@ -54,7 +52,7 @@ fn options(width: f32, height: f32, cx: &App) -> WindowOptions {
 
 pub fn open_snooze(mail: MailModel, id: i64, cx: &mut App) {
     cx.open_window(options(510., 316., cx), move |window, cx| {
-        window.set_window_title("Remind Me");
+        window.set_window_title(tr("Remind Me"));
         let view = cx.new(|cx| {
             let at = mail
                 .message_hygiene(id)
@@ -98,7 +96,7 @@ impl Snooze {
                 window.remove_window();
             }
             Err(error) => {
-                self.error = Some(format!("{error:#}"));
+                self.error = Some(words::error_text(&error));
                 cx.notify();
             }
         }
@@ -139,7 +137,7 @@ impl Render for Snooze {
 
 pub fn open_manager(mail: MailModel, cx: &mut App) {
     cx.open_window(options(650., 520., cx), move |window, cx| {
-        window.set_window_title("Inbox hygiene");
+        window.set_window_title(tr("Inbox hygiene"));
         let view = cx.new(|_| Manager {
             rows: mail.blocked_senders().unwrap_or_default(),
             followup: mail.followup_enabled(),
@@ -172,10 +170,10 @@ impl Drop for Manager {
 
 impl Manager {
     fn update_rows(&mut self, result: anyhow::Result<()>, cx: &mut Context<Self>) {
-        self.info = result.err().map(|error| format!("{error:#}"));
+        self.info = result.err().map(|error| words::error_text(&error));
         match self.mail.blocked_senders() {
             Ok(rows) => self.rows = rows,
-            Err(error) => self.info = Some(format!("{error:#}")),
+            Err(error) => self.info = Some(words::error_text(&error)),
         }
         self.followup = self.mail.followup_enabled();
         mail_changed(cx);
@@ -193,9 +191,9 @@ impl Manager {
         let mail = self.mail.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         self.busy = Some(cancel.clone());
-        self.info = Some(format!(
-            "Choose {} in the Google sign-in window.",
-            sender.account_name
+        self.info = Some(tr!(
+            "Choose {address} in the Google sign-in window.",
+            address = sender.account_name
         ));
         let task = cx.background_executor().spawn_guarded(async move {
             mail.edit_gmail_block_filter(&accounts, &sender, &cancel)
@@ -240,8 +238,8 @@ impl Render for Manager {
                     div().py_2().border_b_1().border_color(style::color(palette.colors.border_soft))
                         .child(style::text(row.address.clone(),TextRole::SidebarItem,cx))
                         .child(style::text(format!("{} · {}{}",row.account_name,
-                            if row.local_enabled { "Blocked in Snail" } else { "Not blocked in Snail" },
-                            if filter_exists { " · Gmail filter on" } else { "" }),TextRole::ReadingMeta,cx))
+                            if row.local_enabled { tr("Blocked in Snail") } else { tr("Not blocked in Snail") },
+                            if filter_exists { tr(" · Gmail filter on") } else { "" }),TextRole::ReadingMeta,cx))
                         .when(!busy, |this| this.child(div().flex().flex_wrap().gap_2().pt_1()
                             .child(button(("local-block",i),if row.local_enabled { "Unblock in Snail" } else { "Block in Snail" },cx).on_press(cx.listener(move |this,_,_,cx| {
                                 let result=this.mail.block_sender(rule.account,&rule.address,!rule.local_enabled);
@@ -257,9 +255,9 @@ impl Render for Manager {
                 })))
             .when_some(self.pending.as_ref(), |this,row| this.child(div().flex().flex_col().gap_2()
                 .child(style::text(if row.gmail_filter.is_some() {
-                    format!("Remove the filter Snail created for {}? It won’t restore messages already in Trash.",row.address)
+                    tr!("Remove the filter Snail created for {address}? It won’t restore messages already in Trash.", address = row.address)
                 } else {
-                    format!("Send future Gmail messages matching {} to Trash on all devices? Google will ask for permission to manage filters.",row.address)
+                    tr!("Send future Gmail messages matching {address} to Trash on all devices? Google will ask for permission to manage filters.", address = row.address)
                 },TextRole::ReadingMeta,cx))
                 .child(div().flex().gap_2()
                     .child(button("confirm-gmail-filter",if row.gmail_filter.is_some() { "Remove filter" } else { "Create filter" },cx)
