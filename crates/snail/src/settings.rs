@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use snail_core::activity::CpuUse;
 use snail_core::archive::pack::PackCodec;
 use snail_core::paths::Paths;
+use snail_core::proxy::ProxySettings;
 use snail_core::settings::SettingsStore;
 use snail_core::store::OfflineHistory;
 use snail_ui::theme::Tint;
@@ -616,6 +617,17 @@ pub fn set_general(value: GeneralSettings, cx: &mut App) {
     if let Err(error) = store.save("mail", &mail) {
         log::warn!("could not update undo-send compatibility setting: {error}");
     }
+}
+
+pub fn proxy(cx: &App) -> ProxySettings {
+    cx.global::<ThemeSettings>().0.load("network")
+}
+
+/// Save how Snail reaches the internet, and use it for every connection from now on.
+pub fn set_proxy(value: &ProxySettings, cx: &App) -> anyhow::Result<()> {
+    cx.global::<ThemeSettings>().0.save("network", value)?;
+    snail_core::proxy::apply(value);
+    Ok(())
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

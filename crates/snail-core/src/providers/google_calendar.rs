@@ -100,7 +100,7 @@ impl GoogleCalendarClient {
     pub fn new(tokens: Arc<dyn TokenSource>) -> Result<Self> {
         Ok(Self {
             base: BASE.into(),
-            http: Client::builder()
+            http: crate::proxy::http()
                 .timeout(Duration::from_secs(30))
                 .user_agent("snail/0.1 (calendar)")
                 .build()?,

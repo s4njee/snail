@@ -109,7 +109,7 @@ fn filter_client(
         .google_client()?
         .context("Connect this Gmail account first.")?;
     let tokens = oauth.authorize_scoped_loopback(cancel, LOOPBACK_TIMEOUT, FILTER_SCOPES)?;
-    let identity: serde_json::Value = reqwest::blocking::Client::builder()
+    let identity: serde_json::Value = snail_core::proxy::http()
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
         .build()?

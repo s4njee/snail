@@ -9,9 +9,13 @@
 use std::time::Duration;
 
 use crate::pinned_tls::{self, Trust};
+use mail_send::smtp::AssertReply as _;
 use mail_send::smtp::message::{Address, Message, Parameters};
-use mail_send::{Credentials, SmtpClientBuilder};
+use mail_send::{Credentials, SmtpClient, SmtpClientBuilder};
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+use tokio_rustls::client::TlsStream;
 
 use snail_core::mime;
 use snail_core::providers::TerminalSendError;
@@ -299,16 +303,81 @@ async fn builder(config: &SmtpConfig) -> Result<SmtpClientBuilder<String>, SmtpE
     Ok(builder.credentials(credentials).timeout(config.timeout))
 }
 
+/// [`SmtpClientBuilder::connect`] opens its own socket, which knows no proxy. This is the same
+/// conversation on a connection made by [`crate::tcp`].
+async fn connect_tls(
+    builder: &SmtpClientBuilder<String>,
+    config: &SmtpConfig,
+) -> mail_send::Result<SmtpClient<TlsStream<TcpStream>>> {
+    tokio::time::timeout(config.timeout, async {
+        let mut client = SmtpClient {
+            stream: crate::tcp::connect(&config.host, config.port).await?,
+            timeout: config.timeout,
+        };
+        let mut client = if config.security == SmtpSecurity::ImplicitTls {
+            let mut client = client
+                .into_tls(&builder.tls_connector, &builder.tls_hostname)
+                .await?;
+            client.read().await?.assert_positive_completion()?;
+            client
+        } else {
+            client.read().await?.assert_positive_completion()?;
+            client.ehlo(&builder.local_host).await?;
+            // A server that does not offer STARTTLS refuses the command, and nothing else is
+            // said to it.
+            client
+                .start_tls(&builder.tls_connector, &builder.tls_hostname)
+                .await
+                .map_err(|error| match error {
+                    mail_send::Error::UnexpectedReply(_) => mail_send::Error::MissingStartTls,
+                    other => other,
+                })?
+        };
+        sign_in(&mut client, builder).await?;
+        Ok(client)
+    })
+    .await
+    .map_err(|_| mail_send::Error::Timeout)?
+}
+
+async fn connect_plain(
+    builder: &SmtpClientBuilder<String>,
+    config: &SmtpConfig,
+) -> mail_send::Result<SmtpClient<TcpStream>> {
+    tokio::time::timeout(config.timeout, async {
+        let mut client = SmtpClient {
+            stream: crate::tcp::connect(&config.host, config.port).await?,
+            timeout: config.timeout,
+        };
+        client.read().await?.assert_positive_completion()?;
+        sign_in(&mut client, builder).await?;
+        Ok(client)
+    })
+    .await
+    .map_err(|_| mail_send::Error::Timeout)?
+}
+
+async fn sign_in<T: AsyncRead + AsyncWrite + Unpin>(
+    client: &mut SmtpClient<T>,
+    builder: &SmtpClientBuilder<String>,
+) -> mail_send::Result<()> {
+    let capabilities = client.ehlo(&builder.local_host).await?;
+    if let Some(credentials) = &builder.credentials {
+        client.authenticate(credentials, &capabilities).await?;
+    }
+    Ok(())
+}
+
 /// Check SMTP authentication without submitting any messages.
 pub async fn probe(config: &SmtpConfig) -> Result<(), SmtpError> {
     let builder = builder(config).await?;
     if config.security == SmtpSecurity::Plain {
-        let client = builder.connect_plain().await.map_err(from_mail_send)?;
+        let client = connect_plain(&builder, config)
+            .await
+            .map_err(from_mail_send)?;
         let _ = client.quit().await;
     } else {
-        let client = builder
-            .implicit_tls(config.security == SmtpSecurity::ImplicitTls)
-            .connect()
+        let client = connect_tls(&builder, config)
             .await
             .map_err(from_mail_send)?;
         let _ = client.quit().await;
@@ -336,14 +405,14 @@ pub async fn send(config: &SmtpConfig, raw: &[u8]) -> Result<mime::SmtpEnvelope,
     let builder = builder(config).await?;
     match config.security {
         SmtpSecurity::Plain => {
-            let mut client = builder.connect_plain().await.map_err(from_mail_send)?;
+            let mut client = connect_plain(&builder, config)
+                .await
+                .map_err(from_mail_send)?;
             client.send(message).await.map_err(from_mail_send)?;
             let _ = client.quit().await;
         }
         SmtpSecurity::StartTls | SmtpSecurity::ImplicitTls => {
-            let mut client = builder
-                .implicit_tls(config.security == SmtpSecurity::ImplicitTls)
-                .connect()
+            let mut client = connect_tls(&builder, config)
                 .await
                 .map_err(from_mail_send)?;
             client.send(message).await.map_err(from_mail_send)?;

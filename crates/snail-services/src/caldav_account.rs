@@ -111,7 +111,7 @@ fn open(
     server: &Url,
     trusted: Option<&TrustedCertificate>,
 ) -> Result<CalDavClient> {
-    let mut http = reqwest::blocking::Client::builder();
+    let mut http = snail_core::proxy::http();
     if let Some(entry) = trusted {
         http = http.use_preconfigured_tls(pinned_tls::client_config(
             &entry.host,

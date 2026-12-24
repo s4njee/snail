@@ -370,7 +370,7 @@ impl GoogleOAuth {
     }
 
     pub fn exchange(&self, code: &str, redirect_uri: &str, verifier: &str) -> Result<Tokens> {
-        let response = reqwest::blocking::Client::builder()
+        let response = snail_core::proxy::http()
             .timeout(Duration::from_secs(30))
             .build()?
             .post(GOOGLE_TOKEN_URL)
@@ -388,7 +388,7 @@ impl GoogleOAuth {
 
     /// Refresh ahead of expiry. A refresh may return a new refresh token; keep it if so.
     pub fn refresh(&self, refresh_token: &str) -> Result<Tokens> {
-        let response = reqwest::blocking::Client::builder()
+        let response = snail_core::proxy::http()
             .timeout(Duration::from_secs(30))
             .build()?
             .post(GOOGLE_TOKEN_URL)
@@ -517,7 +517,7 @@ fn parse_token_response(response: reqwest::blocking::Response) -> Result<Tokens>
 /// Revoke a Google refresh token before removing its local account. A 400 means the token is
 /// already invalid and therefore already revoked for our purposes.
 pub fn revoke_google_token(token: &str) -> Result<()> {
-    let response = reqwest::blocking::Client::builder()
+    let response = snail_core::proxy::http()
         .timeout(Duration::from_secs(30))
         .build()?
         .post(GOOGLE_REVOKE_URL)

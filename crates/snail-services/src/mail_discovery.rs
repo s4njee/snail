@@ -114,7 +114,7 @@ pub fn discover(address: &str) -> Result<Option<MailServers>> {
     }
     // Never supply an address, password, or token to these requests. Restrict URLs to HTTPS
     // and don't follow provider-controlled redirects to unrelated domains.
-    let client = reqwest::blocking::Client::builder()
+    let client = snail_core::proxy::http()
         .timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;

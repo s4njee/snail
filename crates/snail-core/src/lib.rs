@@ -28,6 +28,7 @@ pub mod pgp;
 pub mod pgp_mime;
 pub mod privacy;
 pub mod providers;
+pub mod proxy;
 pub mod quickadd;
 pub mod receipt;
 pub mod release;

@@ -995,7 +995,7 @@ impl GmailClient {
         BASE
     }
     pub fn new(tokens: Arc<dyn TokenSource>) -> Result<Self> {
-        let http = reqwest::blocking::Client::builder()
+        let http = crate::proxy::http()
             .timeout(Duration::from_secs(60))
             .build()?;
         Ok(Self {

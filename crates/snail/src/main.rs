@@ -123,6 +123,7 @@ fn main() {
     };
     let theme_pref = settings::load(&paths);
     let settings_store = snail_core::settings::SettingsStore::new(&paths);
+    snail_core::proxy::apply(&settings_store.load("network"));
 
     // One store, opened before the window. Only the running app repairs a damaged one: a
     // command can run beside it (backlogv2 S3.1).

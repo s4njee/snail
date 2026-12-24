@@ -69,13 +69,14 @@ pub struct Fetcher {
 
 /// Remote resources in email never use cookies, Referer, embedded credentials or the system's
 /// HTTP proxy. DNS and each redirect are checked by the same public-address policy as articles.
+/// Through a SOCKS proxy the person chose, the proxy looks names up instead, so there only
+/// addresses written out in the link are checked.
 pub struct MailResourceFetcher(reqwest::blocking::Client);
 
 impl MailResourceFetcher {
     pub fn new() -> Result<Self> {
         Ok(Self(
-            client_builder()
-                .no_proxy()
+            with_limits(snail_core::proxy::http_for_mail_content())
                 .timeout(Duration::from_secs(15))
                 .user_agent("Snail (desktop mail client)")
                 .dns_resolver(Arc::new(PublicOnly))
@@ -118,7 +119,11 @@ impl std::fmt::Display for PrivateAddress {
 impl std::error::Error for PrivateAddress {}
 
 pub(crate) fn client_builder() -> reqwest::blocking::ClientBuilder {
-    reqwest::blocking::Client::builder()
+    with_limits(snail_core::proxy::http())
+}
+
+fn with_limits(client: reqwest::blocking::ClientBuilder) -> reqwest::blocking::ClientBuilder {
+    client
         .user_agent(user_agent())
         .redirect(reqwest::redirect::Policy::none())
         .referer(false)

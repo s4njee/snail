@@ -189,8 +189,7 @@ pub fn presented_by(
         .ok()?
         .block_on(async {
             let _ = tokio::time::timeout(timeout, async {
-                let host = host.trim_matches(['[', ']']);
-                let tcp = tokio::net::TcpStream::connect((host, port)).await?;
+                let tcp = crate::tcp::connect(host, port).await?;
                 connector.connect(name, tcp).await
             })
             .await;

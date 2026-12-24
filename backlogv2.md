@@ -324,8 +324,12 @@ and a way out.
       *(Templates open from the compose window and stay on this computer. A receipt can be
       requested per message. A request from someone else shows two buttons, and nothing is sent
       until one is pressed.)*
-- [ ] **S7.9 — Proxy support (P2).** Honour the system proxy and a SOCKS setting for IMAP and
+- [x] **S7.9 — Proxy support (P2).** Honour the system proxy and a SOCKS setting for IMAP and
       SMTP. Only feeds, CardDAV and PDF fetches mention a proxy today.
+      *(Settings, General, Internet connection. The computer's own proxy is used by default, and a
+      SOCKS5 proxy carries everything: web requests, IMAP and SMTP. Of the system's settings, only
+      a SOCKS proxy applies to mail servers. A SOCKS proxy set only in the macOS network settings
+      is not read, so it has to be entered here.)*
 - [ ] **S7.10 — Server-side rules through ManageSieve (P2).** For Fastmail, Dovecot and similar,
       once S7.1 exists.
 

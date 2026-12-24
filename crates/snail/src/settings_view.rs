@@ -8,6 +8,7 @@ pub mod contacts_pane;
 mod feed_service_pane;
 mod filters_pane;
 mod local_mail_pane;
+mod network_pane;
 mod reminders_exchange;
 mod storage;
 mod thunderbird_pane;
@@ -144,6 +145,7 @@ pub struct SettingsWorkspace {
     reading_addresses: Option<i64>,
     contacts: Entity<contacts_pane::ContactsPane>,
     local_mail: Entity<local_mail_pane::LocalMailPane>,
+    network: Entity<network_pane::NetworkPane>,
     thunderbird: Option<(Entity<thunderbird_pane::ThunderbirdPane>, Subscription)>,
     filters: Entity<filters_pane::FiltersPane>,
     icloud_address: Entity<InputState>,
@@ -256,6 +258,7 @@ impl SettingsWorkspace {
         let filters =
             cx.new(|cx| filters_pane::FiltersPane::new(model.clone(), sync.clone(), window, cx));
         let contacts = cx.new(|cx| contacts_pane::ContactsPane::new(model.clone(), window, cx));
+        let network = cx.new(|cx| network_pane::NetworkPane::new(window, cx));
         let local_mail = cx.new(|_| local_mail_pane::LocalMailPane::new(model.clone()));
         let address = cx.new(|cx| InputState::new(window, cx).placeholder("name@icloud.com"));
         let password = cx.new(|cx| {
@@ -334,6 +337,7 @@ impl SettingsWorkspace {
             reading_addresses: None,
             contacts,
             local_mail,
+            network,
             thunderbird: None,
             filters,
             icloud_address: address,
@@ -1659,7 +1663,10 @@ impl SettingsWorkspace {
     fn pane_body(&self, cx: &mut Context<Self>) -> AnyElement {
         let content = match self.pane {
             Pane::Accounts => self.accounts_pane(cx),
-            Pane::General => self.general_pane(cx),
+            Pane::General => div()
+                .child(self.general_pane(cx))
+                .child(self.network.clone())
+                .into_any_element(),
             Pane::Addresses => self.addresses_pane(cx),
             Pane::Contacts => self.contacts.clone().into_any_element(),
             Pane::Filters => self.filters.clone().into_any_element(),

@@ -99,7 +99,7 @@ impl MicrosoftOAuth {
     fn exchange(&self, fields: &[(&str, &str)]) -> Result<Tokens> {
         let mut form = vec![("client_id", self.client_id.as_str()), ("scope", SCOPE)];
         form.extend_from_slice(fields);
-        let response = reqwest::blocking::Client::builder()
+        let response = snail_core::proxy::http()
             .timeout(Duration::from_secs(25))
             .redirect(reqwest::redirect::Policy::none())
             .build()?

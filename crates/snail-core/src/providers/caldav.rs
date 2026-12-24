@@ -101,7 +101,7 @@ impl CalDavClient {
     }
 
     pub fn with_root(username: &str, app_password: &str, root: &str) -> Result<Self> {
-        Self::with_http(username, app_password, root, Client::builder())
+        Self::with_http(username, app_password, root, crate::proxy::http())
     }
 
     /// Like [`Self::with_root`] with the caller's TLS settings, for a server whose certificate

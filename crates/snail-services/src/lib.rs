@@ -37,5 +37,6 @@ pub mod sync;
 pub mod system_search;
 
 pub mod task_sync;
+mod tcp;
 pub mod thunderbird;
 pub mod transfer;

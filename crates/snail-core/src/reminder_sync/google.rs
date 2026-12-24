@@ -29,7 +29,7 @@ pub struct GoogleTasks {
 impl GoogleTasks {
     pub fn new(token: Arc<dyn TokenSource>) -> Result<Self> {
         Ok(Self {
-            client: Client::builder()
+            client: crate::proxy::http()
                 .timeout(Duration::from_secs(35))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,

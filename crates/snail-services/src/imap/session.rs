@@ -362,7 +362,7 @@ impl Connection {
         let timeout = config.timeout;
         let tcp = with_timeout(
             timeout,
-            TcpStream::connect((config.host.as_str(), config.port)),
+            crate::tcp::connect(&config.host, config.port),
             "connect",
         )
         .await?

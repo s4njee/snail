@@ -229,7 +229,7 @@ impl GoogleContacts {
 }
 
 pub(super) fn client() -> Result<Client> {
-    Ok(Client::builder()
+    Ok(snail_core::proxy::http()
         .redirect(reqwest::redirect::Policy::none())
         .referer(false)
         .timeout(Duration::from_secs(15))
