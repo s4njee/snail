@@ -1,12 +1,14 @@
 //! Shared IMAP account form for Settings and first run.
 use crate::crash::SpawnGuarded as _;
+use crate::reach;
+use crate::reach::Press as _;
 use crate::style::px;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use snail_services::imap_account::{
@@ -445,8 +447,20 @@ impl AccountForm {
                         div()
                             .flex()
                             .gap_2()
-                            .child(div().flex_1().child(Input::new(&fields.host)))
-                            .child(div().w(px(76.0)).child(Input::new(&fields.port)))
+                            .child(div().flex_1().child(reach::field(&fields.host).named(
+                                if inbound {
+                                    "Incoming mail server"
+                                } else {
+                                    "Outgoing mail server"
+                                },
+                            )))
+                            .child(div().w(px(76.0)).child(reach::field(&fields.port).named(
+                                if inbound {
+                                    "Incoming port"
+                                } else {
+                                    "Outgoing port"
+                                },
+                            )))
                             .child(
                                 button(
                                     if inbound { "imap-tls" } else { "smtp-tls" },
@@ -456,12 +470,16 @@ impl AccountForm {
                                     },
                                     cx,
                                 )
-                                .on_click(cx.listener(
+                                .on_press(cx.listener(
                                     move |this, _, _, cx| this.toggle_security(inbound, cx),
                                 )),
                             ),
                     )
-                    .child(Input::new(&fields.username)),
+                    .child(reach::field(&fields.username).named(if inbound {
+                        "Incoming username"
+                    } else {
+                        "Outgoing username"
+                    })),
             );
         }
         content
@@ -496,7 +514,7 @@ impl Render for AccountForm {
                             .when(preset == self.preset, |button| {
                                 button.bg(style::color(palette.colors.accent_tint))
                             })
-                            .on_click(cx.listener(
+                            .on_press(cx.listener(
                                 move |this, _, window, cx| this.choose(preset, window, cx),
                             ))
                         },
@@ -526,7 +544,7 @@ impl Render for AccountForm {
                                             TextRole::ButtonLabel,
                                             cx,
                                         ))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                        .on_press(cx.listener(move |this, _, window, cx| {
                                             this.use_thunderbird(&account, window, cx)
                                         }))
                                 },
@@ -537,17 +555,17 @@ impl Render for AccountForm {
         content = if let Some((_, address)) = &self.reconnect {
             content.child(style::text(address.clone(), TextRole::EventTitle, cx))
         } else {
-            content.child(Input::new(&self.address))
+            content.child(reach::field(&self.address).named("Email address"))
         };
         if self.preset == Preset::Microsoft {
             if snail_services::microsoft::MicrosoftOAuth::configured().is_none()
                 || !read(&self.client_id, cx).is_empty()
             {
                 content = content.child(style::text("Use the client ID from a Microsoft Entra desktop app registration with IMAP and SMTP permission.", TextRole::ReadingMeta, cx))
-                    .child(Input::new(&self.client_id));
+                    .child(reach::field(&self.client_id).named("Client ID"));
             }
         } else {
-            content = content.child(Input::new(&self.password));
+            content = content.child(reach::field(&self.password));
             if self.preset == Preset::Bridge {
                 content = content.child(
                     button(
@@ -559,7 +577,7 @@ impl Render for AccountForm {
                         },
                         cx,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| this.choose_certificate(cx))),
+                    .on_press(cx.listener(|this, _, _, cx| this.choose_certificate(cx))),
                 );
             }
             if self.preset == Preset::Other
@@ -576,7 +594,7 @@ impl Render for AccountForm {
                             self.preset == Preset::Other && self.reconnect.is_none(),
                             |row| {
                                 row.child(
-                                    button("mail-discover-servers", "Find settings", cx).on_click(
+                                    button("mail-discover-servers", "Find settings", cx).on_press(
                                         cx.listener(|this, _, window, cx| {
                                             this.discover(window, cx)
                                         }),
@@ -594,7 +612,7 @@ impl Render for AccountForm {
                                 },
                                 cx,
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_press(cx.listener(|this, _, _, cx| {
                                 if !this.busy {
                                     this.expanded = !this.expanded;
                                     cx.notify();
@@ -636,7 +654,7 @@ impl Render for AccountForm {
         };
         if self.busy {
             if self.cancel.is_some() {
-                content = content.child(button("mail-cancel-sign-in", "Cancel", cx).on_click(
+                content = content.child(button("mail-cancel-sign-in", "Cancel", cx).on_press(
                     cx.listener(|this, _, _, _| {
                         if let Some(cancel) = &this.cancel {
                             cancel.store(true, Ordering::Relaxed);
@@ -648,7 +666,7 @@ impl Render for AccountForm {
             content = content.child(
                 button("mail-connect-account", connect, cx)
                     .bg(style::color(palette.colors.accent_tint))
-                    .on_click(cx.listener(|this, _, window, cx| this.connect(window, cx))),
+                    .on_press(cx.listener(|this, _, window, cx| this.connect(window, cx))),
             );
         }
         content

@@ -1,6 +1,8 @@
 //! In-window Settings workspace (plan.md E14): a 236px navigation rail and card-and-row panes.
 
 use crate::crash::SpawnGuarded as _;
+use crate::reach;
+use crate::reach::Press as _;
 use crate::style::px;
 mod addresses_pane;
 mod calendar_pane;
@@ -19,7 +21,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -644,6 +646,7 @@ impl SettingsWorkspace {
                     "offline-{}-{label}",
                     account.id
                 )))
+                .chosen(selected)
                 .px_3()
                 .h(px(28.0))
                 .flex()
@@ -653,7 +656,7 @@ impl SettingsWorkspace {
                 .when(selected, |this| {
                     this.bg(style::color(palette.colors.accent_tint))
                 })
-                .on_click(cx.listener(move |this, _, _, cx| this.choose_history(&account, all, cx)))
+                .on_press(cx.listener(move |this, _, _, cx| this.choose_history(&account, all, cx)))
                 .child(style::text(label, TextRole::SidebarCount, cx))
         };
         let mut controls = div()
@@ -677,7 +680,7 @@ impl SettingsWorkspace {
             if let Some((label, pause)) = action {
                 controls = controls.child(
                     labelled_button(format!("history-{label}-{account_id}"), label, palette, cx)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_press(cx.listener(move |this, _, _, cx| {
                             this.pause_history(account_id, pause, cx)
                         })),
                 );
@@ -722,11 +725,11 @@ impl SettingsWorkspace {
                          several gigabytes of disk even compressed. Choose Last 30 days to stop."
                     },
                     labelled_button(format!("history-confirm-{account_id}"), "Download all mail", palette, cx)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_press(cx.listener(move |this, _, _, cx| {
                             this.confirm_all_mail(&confirm, cx)
                         })),
                     labelled_button(format!("history-cancel-{account_id}"), "Cancel", palette, cx)
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_press(cx.listener(|this, _, _, cx| {
                             this.history_confirm = None;
                             cx.notify();
                         })),
@@ -756,14 +759,14 @@ impl SettingsWorkspace {
                         cx,
                     )
                     .text_color(style::color(palette.colors.danger))
-                    .on_click(cx.listener(move |this, _, _, cx| this.remove_history(&remove, cx))),
+                    .on_press(cx.listener(move |this, _, _, cx| this.remove_history(&remove, cx))),
                     labelled_button(
                         format!("history-remove-no-{account_id}"),
                         "Cancel",
                         palette,
                         cx,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_press(cx.listener(|this, _, _, cx| {
                         this.remove_history_confirm = None;
                         cx.notify();
                     })),
@@ -780,7 +783,7 @@ impl SettingsWorkspace {
                             palette,
                             cx,
                         )
-                        .on_click(
+                        .on_press(
                             cx.listener(move |this, _, _, cx| this.remove_history(&remove, cx)),
                         ),
                     ),
@@ -1023,6 +1026,7 @@ impl SettingsWorkspace {
                     .child(clickable_toggle(
                         ("account-mail-notifications", id as u64),
                         enabled,
+                        "Notify about new mail",
                         cx.listener(move |this, _, _, cx| {
                             this.change_mail_notifications(id, None, !enabled, cx)
                         }),
@@ -1040,7 +1044,7 @@ impl SettingsWorkspace {
                     cx,
                 )
                 .id(("show-mail-notification-folders", id as u64))
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_press(cx.listener(move |this, _, _, cx| {
                     this.notification_mailboxes = if expanded { None } else { Some(id) };
                     cx.notify();
                 })),
@@ -1098,6 +1102,7 @@ impl SettingsWorkspace {
                                         row.child(clickable_toggle(
                                             ("mailbox-notifications", mailbox as u64),
                                             notify,
+                                            "Notify about new mail",
                                             cx.listener(move |this, _, _, cx| {
                                                 this.change_mail_notifications(
                                                     id,
@@ -1160,7 +1165,7 @@ impl SettingsWorkspace {
                     .when(
                         self.contact_job.is_none() && google && state.google_access.is_none(),
                         |row| {
-                            row.child(button("Enable read-only contacts", palette, cx).on_click(
+                            row.child(button("Enable read-only contacts", palette, cx).on_press(
                                 cx.listener(move |this, _, _, cx| {
                                     this.refresh_account_contacts(id, Some(ContactAccess::Read), cx)
                                 }),
@@ -1172,7 +1177,7 @@ impl SettingsWorkspace {
                             && google
                             && state.google_access != Some(ContactAccess::Create),
                         |row| {
-                            row.child(button("Allow adding contacts", palette, cx).on_click(
+                            row.child(button("Allow adding contacts", palette, cx).on_press(
                                 cx.listener(move |this, _, _, cx| {
                                     this.refresh_account_contacts(
                                         id,
@@ -1188,7 +1193,7 @@ impl SettingsWorkspace {
                             self.contact_job.is_none() && google && state.last_error.is_some()
                         }),
                         |row, access| {
-                            row.child(button("Reconnect Contacts", palette, cx).on_click(
+                            row.child(button("Reconnect Contacts", palette, cx).on_press(
                                 cx.listener(move |this, _, _, cx| {
                                     this.refresh_account_contacts(id, Some(access), cx)
                                 }),
@@ -1198,7 +1203,7 @@ impl SettingsWorkspace {
                     .when(
                         self.contact_job.is_none() && (!google || state.google_access.is_some()),
                         |row| {
-                            row.child(button("Sync contacts now", palette, cx).on_click(
+                            row.child(button("Sync contacts now", palette, cx).on_press(
                                 cx.listener(move |this, _, _, cx| {
                                     this.refresh_account_contacts(id, None, cx)
                                 }),
@@ -1208,7 +1213,7 @@ impl SettingsWorkspace {
                     .when_some(selected_job.filter(|job| job.2), |row, (_, cancel, _)| {
                         let cancel = cancel.clone();
                         row.child(
-                            button("Cancel sign-in", palette, cx).on_click(move |_, _, _| {
+                            button("Cancel sign-in", palette, cx).on_press(move |_, _, _| {
                                 cancel.store(true, Ordering::Relaxed);
                             }),
                         )
@@ -1590,6 +1595,7 @@ impl SettingsWorkspace {
                 let selected = pane == self.pane;
                 div()
                     .id(("settings-pane", pane as usize))
+                    .chosen(selected)
                     .h(px(34.0))
                     .px_3()
                     .flex()
@@ -1597,7 +1603,7 @@ impl SettingsWorkspace {
                     .rounded(px(palette.radii.button))
                     .cursor_pointer()
                     .when(selected, |this| this.bg(style::color(palette.colors.card)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_press(cx.listener(move |this, _, window, cx| {
                         this.pane = pane;
                         this.notice = None;
                         this.error = None;
@@ -1739,6 +1745,7 @@ impl SettingsWorkspace {
                             "settings-collection",
                             ((collection.kind as u64) << 32) | collection.id as u64,
                         ))
+                        .aria_toggled(enabled.into())
                         .h(px(30.0))
                         .px_3()
                         .flex()
@@ -1749,7 +1756,7 @@ impl SettingsWorkspace {
                         .border_color(style::color(palette.colors.border_soft))
                         .cursor_pointer()
                         .opacity(if enabled { 1.0 } else { 0.55 })
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_toggle(cx.listener(move |this, _, _, cx| {
                             this.toggle_collection(item.clone(), cx)
                         }))
                         .child(
@@ -1810,7 +1817,7 @@ impl SettingsWorkspace {
                                     .child(div().size(px(7.0)).rounded_full().bg(status_color))
                                     .child(style::text(status_text, TextRole::SidebarCount, cx)),
                             )
-                            .child(button("Sync now", palette, cx).on_click(move |_, _, cx| {
+                            .child(button("Sync now", palette, cx).on_press(move |_, _, cx| {
                                 sync.update(cx, |hub, cx| {
                                     hub.sync_account_now(sync_account_id, cx)
                                 });
@@ -1839,7 +1846,7 @@ impl SettingsWorkspace {
                                     .when(
                                         reconnect_form.is_none() && password_form.is_none(),
                                         |row| {
-                                            row.child(button("Reconnect", palette, cx).on_click(
+                                            row.child(button("Reconnect", palette, cx).on_press(
                                                 cx.listener(move |this, _, window, cx| {
                                                     this.reconnect_account(
                                                         reconnect_account.clone(),
@@ -1882,7 +1889,7 @@ impl SettingsWorkspace {
                                     TextRole::ReadingMeta,
                                     cx,
                                 ))
-                                .child(Input::new(&self.reconnect_password))
+                                .child(reach::field(&self.reconnect_password))
                                 .when_some(self.untrusted.as_ref(), |this, untrusted| {
                                     let accepted = untrusted.certificate.clone();
                                     this.child(crate::certificate::question(
@@ -1901,12 +1908,12 @@ impl SettingsWorkspace {
                                     div()
                                         .flex()
                                         .gap_2()
-                                        .child(button("Save and reconnect", palette, cx).on_click(
+                                        .child(button("Save and reconnect", palette, cx).on_press(
                                             cx.listener(|this, _, window, cx| {
                                                 this.save_reconnect_password(None, window, cx)
                                             }),
                                         ))
-                                        .child(button("Cancel", palette, cx).on_click(
+                                        .child(button("Cancel", palette, cx).on_press(
                                             cx.listener(|this, _, _, cx| {
                                                 if !this.busy {
                                                     this.password_account = None;
@@ -1941,6 +1948,7 @@ impl SettingsWorkspace {
                                         "sync-cadence",
                                         ((account.id as u64) << 32) | minutes as u64,
                                     ))
+                                    .chosen(selected)
                                     .px_3()
                                     .h(px(28.0))
                                     .flex()
@@ -1950,7 +1958,7 @@ impl SettingsWorkspace {
                                     .when(selected, |this| {
                                         this.bg(style::color(palette.colors.accent_tint))
                                     })
-                                    .on_click(cx.listener(move |_this, _, _, cx| {
+                                    .on_press(cx.listener(move |_this, _, _, cx| {
                                         settings::set_account_sync_minutes(&address, minutes, cx);
                                         sync.update(cx, |hub, cx| {
                                             hub.set_account_cadence(account_id, minutes, cx)
@@ -1971,7 +1979,7 @@ impl SettingsWorkspace {
                                     cx,
                                 )
                                 .text_color(style::color(palette.colors.danger))
-                                .on_click(cx.listener(
+                                .on_press(cx.listener(
                                     move |this, _, _, cx| {
                                         this.remove_account(card_account.clone(), cx)
                                     },
@@ -1996,7 +2004,7 @@ impl SettingsWorkspace {
                 .border_dashed()
                 .border_color(style::color(palette.colors.border_strong))
                 .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_press(cx.listener(|this, _, _, cx| {
                     this.add_provider = !this.add_provider;
                     this.add_icloud = false;
                     this.close_mail_form();
@@ -2011,25 +2019,25 @@ impl SettingsWorkspace {
                     .flex_wrap()
                     .gap_2()
                     .child(
-                        button("Google", palette, cx).on_click(
+                        button("Google", palette, cx).on_press(
                             cx.listener(|_this, _, _, cx| cx.emit(SettingsEvent::AddGoogle)),
                         ),
                     )
                     .child(
-                        button("iCloud", palette, cx).on_click(cx.listener(|this, _, _, cx| {
+                        button("iCloud", palette, cx).on_press(cx.listener(|this, _, _, cx| {
                             this.close_mail_form();
                             this.add_icloud = true;
                             cx.notify();
                         })),
                     )
-                    .child(button("From Thunderbird", palette, cx).on_click(
+                    .child(button("From Thunderbird", palette, cx).on_press(
                         cx.listener(|this, _, window, cx| this.show_thunderbird(window, cx)),
                     ))
-                    .child(button("Other mail provider", palette, cx).on_click(
+                    .child(button("Other mail provider", palette, cx).on_press(
                         cx.listener(|this, _, window, cx| this.open_mail_form(None, window, cx)),
                     ))
                     .child(
-                        button("Other calendar server (CalDAV)", palette, cx).on_click(
+                        button("Other calendar server (CalDAV)", palette, cx).on_press(
                             cx.listener(|_this, _, _, cx| cx.emit(SettingsEvent::AddCalDav)),
                         ),
                     ),
@@ -2046,7 +2054,7 @@ impl SettingsWorkspace {
             content = content.child(self.mail_form_panel(form.clone(), cx));
         }
         if self.reconnect_cancel.is_some() {
-            content = content.child(button("Cancel Gmail sign-in", palette, cx).on_click(
+            content = content.child(button("Cancel Gmail sign-in", palette, cx).on_press(
                 cx.listener(|this, _, _, _| {
                     if let Some(cancel) = &this.reconnect_cancel {
                         cancel.store(true, Ordering::Relaxed);
@@ -2076,7 +2084,7 @@ impl SettingsWorkspace {
             .border_color(style::color(palette.colors.border_soft))
             .child(form)
             .child(
-                button("Close form", palette, cx).on_click(cx.listener(|this, _, _, cx| {
+                button("Close form", palette, cx).on_press(cx.listener(|this, _, _, cx| {
                     this.close_mail_form();
                     cx.notify();
                 })),
@@ -2100,9 +2108,9 @@ impl SettingsWorkspace {
                 TextRole::ReadingMeta,
                 cx,
             ))
-            .child(Input::new(&self.icloud_address))
-            .child(Input::new(&self.icloud_password))
-            .child(Input::new(&self.icloud_username))
+            .child(reach::field(&self.icloud_address).named("iCloud address"))
+            .child(reach::field(&self.icloud_password).named("App-specific password"))
+            .child(reach::field(&self.icloud_username))
             .child(style::text(
                 "Usually Snail tries the full address, then its name part. Legacy @me.com, @mac.com, and custom-domain accounts can override the IMAP username here.",
                 TextRole::SidebarCount,
@@ -2112,7 +2120,7 @@ impl SettingsWorkspace {
                 div()
                     .flex()
                     .justify_end()
-                    .child(primary_button(if self.busy { "Connecting…" } else { "Connect iCloud" }, palette, cx).on_click(
+                    .child(primary_button(if self.busy { "Connecting…" } else { "Connect iCloud" }, palette, cx).on_press(
                         cx.listener(|this, _, _, cx| this.connect_icloud(cx)),
                     )),
             )
@@ -2174,6 +2182,7 @@ impl SettingsWorkspace {
                 clickable_toggle(
                     "general-remote-images",
                     self.general.load_remote_images,
+"Load remote images",
                     cx.listener(|this, _, _, cx| {
                         this.general.load_remote_images = !this.general.load_remote_images;
                         this.save_general(cx);
@@ -2188,6 +2197,7 @@ impl SettingsWorkspace {
                 clickable_toggle(
                     "general-threading",
                     self.general.group_by_thread,
+"Group messages by thread",
                     cx.listener(|this, _, _, cx| {
                         this.general.group_by_thread = !this.general.group_by_thread;
                         this.save_general(cx);
@@ -2205,6 +2215,7 @@ impl SettingsWorkspace {
                     clickable_toggle(
                         "general-keep-running",
                         self.general.keep_running,
+"Keep running when the window is closed",
                         cx.listener(|this, _, _, cx| {
                             this.general.keep_running = !this.general.keep_running;
                             this.save_general(cx);
@@ -2225,6 +2236,7 @@ impl SettingsWorkspace {
                     clickable_toggle(
                         "general-start-at-login",
                         self.starts_at_login,
+"Start at login",
                         cx.listener(|this, _, _, cx| {
                             if let Err(error) = login::set(!this.starts_at_login) {
                                 this.notice =
@@ -2290,14 +2302,14 @@ impl SettingsWorkspace {
             .when(!self.system_search_busy, |view| {
                 if self.system_search_folder.is_some() {
                     view.child(div().flex().flex_wrap().gap_2()
-                        .child(button("Refresh search cards",palette,cx).on_click(cx.listener(|this,_,_,cx| {
+                        .child(button("Refresh search cards",palette,cx).on_press(cx.listener(|this,_,_,cx| {
                             this.run_system_search(None,false,cx);
                         })))
-                        .child(button("Turn off and remove cards",palette,cx).on_click(cx.listener(|this,_,_,cx| {
+                        .child(button("Turn off and remove cards",palette,cx).on_press(cx.listener(|this,_,_,cx| {
                             this.run_system_search(None,true,cx);
                         }))))
                 } else {
-                    view.child(button("Choose local index folder…",palette,cx).on_click(cx.listener(|this,_,_,cx|{
+                    view.child(button("Choose local index folder…",palette,cx).on_press(cx.listener(|this,_,_,cx|{
                         if let Some(path)=rfd::FileDialog::new()
                             .set_title("Choose a local, indexed folder for subject and sender cards").pick_folder() {
                             this.run_system_search(Some(path),false,cx);
@@ -2388,7 +2400,7 @@ impl SettingsWorkspace {
         content =
             content
                 .child(key_card)
-                .child(button("Manage keys…", palette, cx).on_click(
+                .child(button("Manage keys…", palette, cx).on_press(
                     cx.listener(|_this, _, _, cx| cx.emit(SettingsEvent::OpenPgpManager)),
                 ))
                 .child(settings_row(
@@ -2418,6 +2430,7 @@ impl SettingsWorkspace {
                     clickable_toggle(
                         "pgp-default-sign",
                         self.pgp.sign_by_default,
+                        "Sign messages by default",
                         cx.listener(|this, _, _, cx| {
                             this.pgp.sign_by_default = !this.pgp.sign_by_default;
                             this.save_pgp(cx);
@@ -2433,6 +2446,7 @@ impl SettingsWorkspace {
                     clickable_toggle(
                         "pgp-default-encrypt",
                         self.pgp.encrypt_by_default,
+                        "Encrypt when every recipient has a key",
                         cx.listener(|this, _, _, cx| {
                             this.pgp.encrypt_by_default = !this.pgp.encrypt_by_default;
                             this.save_pgp(cx);
@@ -2448,6 +2462,7 @@ impl SettingsWorkspace {
                     clickable_toggle(
                         "pgp-wkd",
                         self.pgp.wkd_discovery,
+                        "Discover keys through WKD",
                         cx.listener(|this, _, _, cx| {
                             this.pgp.wkd_discovery = !this.pgp.wkd_discovery;
                             this.save_pgp(cx);
@@ -2472,6 +2487,7 @@ impl SettingsWorkspace {
                 let selected = settings::pref(cx) == preference;
                 div()
                     .id(("appearance", preference as usize))
+                    .chosen(selected)
                     .w(px(150.0))
                     .h(px(92.0))
                     .p_4()
@@ -2483,7 +2499,7 @@ impl SettingsWorkspace {
                         palette.colors.border_soft
                     }))
                     .cursor_pointer()
-                    .on_click(cx.listener(move |_this, _, _, cx| {
+                    .on_press(cx.listener(move |_this, _, _, cx| {
                         settings::set(preference, cx);
                         cx.notify();
                     }))
@@ -2558,6 +2574,7 @@ impl SettingsWorkspace {
             let selected = percent == current;
             div()
                 .id((id, percent as usize))
+                .chosen(selected)
                 .px_3()
                 .py(px(6.0))
                 .rounded(px(palette.radii.button))
@@ -2571,7 +2588,7 @@ impl SettingsWorkspace {
                     this.bg(style::color(palette.colors.accent_tint))
                 })
                 .cursor_pointer()
-                .on_click(cx.listener(move |_, _, _, cx| {
+                .on_press(cx.listener(move |_, _, _, cx| {
                     settings::set_text_size(with(settings::text_size(cx), percent), cx);
                     cx.notify();
                 }))
@@ -2606,6 +2623,7 @@ impl SettingsWorkspace {
                 .unwrap_or(theme::XCALIBUR.accent_fill);
             div()
                 .id(("xcalibur-accent", index))
+                .named(name)
                 .debug_selector(move || format!("xcalibur-accent-{index}"))
                 .size(px(24.0))
                 .flex_none()
@@ -2621,7 +2639,7 @@ impl SettingsWorkspace {
                 .tooltip(move |window, cx| {
                     gpui_kit::component::tooltip::Tooltip::new(name).build(window, cx)
                 })
-                .on_click(cx.listener(move |_this, _, _, cx| {
+                .on_press(cx.listener(move |_this, _, _, cx| {
                     settings::set_xcalibur_look(style::XcaliburLook { accent, ..look }, cx);
                     cx.notify();
                 }))
@@ -2679,7 +2697,7 @@ impl SettingsWorkspace {
                     chip.bg(style::color(palette.colors.accent_tint))
                 })
                 .cursor_pointer()
-                .on_click(cx.listener(move |_this, _, _, cx| {
+                .on_press(cx.listener(move |_this, _, _, cx| {
                     settings::set_xcalibur_look(style::XcaliburLook { tint, ..look }, cx);
                     cx.notify();
                 }))
@@ -2893,6 +2911,7 @@ impl SettingsWorkspace {
         let row = |id: &'static str, title: &'static str, helper: &'static str, on: bool| {
             div()
                 .id(id)
+                .aria_toggled(on.into())
                 .p_4()
                 .flex()
                 .items_center()
@@ -2958,7 +2977,7 @@ impl SettingsWorkspace {
                             .border_color(style::color(palette.colors.border_soft))
                             .cursor_pointer()
                             .child(style::text(text, TextRole::ReadingMeta, cx))
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                            .on_press(cx.listener(move |this, _, window, cx| {
                                 this.change_feed_mute(None, Some(id), window, cx)
                             }))
                     },
@@ -2969,13 +2988,13 @@ impl SettingsWorkspace {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().child(Input::new(&self.mute_input)))
-                    .child(button("Hide", palette, cx).on_click(cx.listener(
+                    .child(div().flex_1().child(reach::field(&self.mute_input)))
+                    .child(button("Hide", palette, cx).on_press(cx.listener(
                         |this, _, window, cx| {
                             this.change_feed_mute(Some(MuteAction::Hide), None, window, cx)
                         },
                     )))
-                    .child(button("Mark read", palette, cx).on_click(cx.listener(
+                    .child(button("Mark read", palette, cx).on_press(cx.listener(
                         |this, _, window, cx| {
                             this.change_feed_mute(Some(MuteAction::MarkRead), None, window, cx)
                         },
@@ -2992,7 +3011,7 @@ impl SettingsWorkspace {
                     "The Feeds workspace and its titlebar button. Nothing is fetched until you open it.",
                     feeds.show,
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_toggle(cx.listener(|this, _, _, cx| {
                     this.set_feeds(|feeds| feeds.show = !feeds.show, cx)
                 })),
             )
@@ -3003,7 +3022,7 @@ impl SettingsWorkspace {
                     "Unread articles join unread mail in the Dock or taskbar badge.",
                     feeds.in_badge,
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_toggle(cx.listener(|this, _, _, cx| {
                     this.set_feeds(|feeds| feeds.in_badge = !feeds.in_badge, cx)
                 })),
             )
@@ -3014,7 +3033,7 @@ impl SettingsWorkspace {
                     "Off: articles show text only, and pictures load when you ask. Each feed can also turn its own off.",
                     feeds.load_images,
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_toggle(cx.listener(|this, _, _, cx| {
                     this.set_feeds(|feeds| feeds.load_images = !feeds.load_images, cx)
                 })),
             )
@@ -3082,7 +3101,7 @@ impl SettingsWorkspace {
                                         } else {
                                             palette.colors.sunken
                                         }))
-                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                        .on_press(cx.listener(move |_, _, _, cx| {
                                             settings::set_quick_add_shortcut(choice, cx);
                                             cx.notify();
                                         }))
@@ -3113,7 +3132,7 @@ impl SettingsWorkspace {
                     palette.colors.sunken
                 }))
                 .child(style::text(label, TextRole::ButtonLabel, cx))
-                .on_click(cx.listener(move |_, _, _, cx| {
+                .on_press(cx.listener(move |_, _, _, cx| {
                     settings::set_shortcut_preset(value, cx);
                     cx.notify();
                 }))
@@ -3169,6 +3188,7 @@ impl SettingsWorkspace {
             let selected = feeds.episode_limit_gb == gigabytes;
             div()
                 .id(("episode-limit", gigabytes as usize))
+                .chosen(selected)
                 .h(px(28.0))
                 .px_3()
                 .flex()
@@ -3185,7 +3205,7 @@ impl SettingsWorkspace {
                 })
                 .cursor_pointer()
                 .child(style::text(label, TextRole::ButtonLabel, cx))
-                .on_click(cx.listener(move |this, _, _, cx| this.set_episode_limit(gigabytes, cx)))
+                .on_press(cx.listener(move |this, _, _, cx| this.set_episode_limit(gigabytes, cx)))
         };
         let remove_played = feeds.remove_played;
         div()
@@ -3221,7 +3241,7 @@ impl SettingsWorkspace {
                                 palette,
                                 cx,
                             )
-                            .on_click(cx.listener(|this, _, _, cx| this.remove_all_episodes(cx))),
+                            .on_press(cx.listener(|this, _, _, cx| this.remove_all_episodes(cx))),
                         )
                     }),
             )
@@ -3243,11 +3263,12 @@ impl SettingsWorkspace {
             .child(
                 div()
                     .id("episodes-remove-played")
+.aria_toggled(remove_played.into())
                     .flex()
                     .items_center()
                     .gap_4()
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_toggle(cx.listener(move |this, _, _, cx| {
                         this.set_feeds(|feeds| feeds.remove_played = !remove_played, cx)
                     }))
                     .child(
@@ -3336,14 +3357,14 @@ impl SettingsWorkspace {
                             .gap_2()
                             .when(can_install, |row| {
                                 row.child(
-                                    primary_button("Install on next quit", palette, cx).on_click(
+                                    primary_button("Install on next quit", palette, cx).on_press(
                                         move |_, _, cx| hub.update(cx, |hub, cx| hub.stage(cx)),
                                     ),
                                 )
                             })
                             .child(
                                 button("Release page", palette, cx)
-                                    .on_click(move |_, _, cx| cx.open_url(&url)),
+                                    .on_press(move |_, _, cx| cx.open_url(&url)),
                             ),
                     );
             }
@@ -3351,7 +3372,7 @@ impl SettingsWorkspace {
                 card = card.child(
                     div()
                         .flex()
-                        .child(button("Cancel scheduled update", palette, cx).on_click(
+                        .child(button("Cancel scheduled update", palette, cx).on_press(
                             move |_, _, cx| updates.update(cx, |hub, cx| hub.cancel(cx)),
                         )),
                 );
@@ -3360,7 +3381,7 @@ impl SettingsWorkspace {
                 card = card.child(
                     div().flex().child(
                         button("Check for updates", palette, cx)
-                            .on_click(move |_, _, cx| updates.update(cx, |hub, cx| hub.check(cx))),
+                            .on_press(move |_, _, cx| updates.update(cx, |hub, cx| hub.check(cx))),
                     ),
                 );
             }
@@ -3389,7 +3410,7 @@ impl SettingsWorkspace {
         card = match &self.wipe {
             WipeStep::Closed => card.child(
                 buttons.child(
-                    labelled_button("wipe-open".into(), "Remove all data…", palette, cx).on_click(
+                    labelled_button("wipe-open".into(), "Remove all data…", palette, cx).on_press(
                         cx.listener(|this, _, _, cx| {
                             this.wipe = WipeStep::Asking {
                                 unsent: this.model.unsent(),
@@ -3424,10 +3445,10 @@ impl SettingsWorkspace {
                                 palette,
                                 cx,
                             )
-                            .on_click(cx.listener(|this, _, _, cx| this.start_wipe(cx))),
+                            .on_press(cx.listener(|this, _, _, cx| this.start_wipe(cx))),
                         )
                         .child(
-                            labelled_button("wipe-cancel".into(), "Cancel", palette, cx).on_click(
+                            labelled_button("wipe-cancel".into(), "Cancel", palette, cx).on_press(
                                 cx.listener(|this, _, _, cx| {
                                     this.wipe = WipeStep::Closed;
                                     cx.notify();
@@ -3448,7 +3469,7 @@ impl SettingsWorkspace {
                 .child(
                     buttons.child(
                         labelled_button("wipe-finish".into(), "Delete the rest and quit", palette, cx)
-                            .on_click(cx.listener(|_, _, _, cx| crate::store_problem::wipe_and_quit(cx))),
+                            .on_press(cx.listener(|_, _, _, cx| crate::store_problem::wipe_and_quit(cx))),
                     ),
                 ),
         };
@@ -3537,14 +3558,14 @@ impl SettingsWorkspace {
                     cx,
                 ))
                 .when(!self.fallback_unlocked, |this| {
-                    this.child(Input::new(&self.fallback_passphrase)).child(
+                    this.child(reach::field(&self.fallback_passphrase)).child(
                         div().flex().justify_end().child(
                             primary_button(
                                 if self.busy { "Unlocking…" } else { "Unlock or create" },
                                 palette,
                                 cx,
                             )
-                            .on_click(cx.listener(|this, _, window, cx| {
+                            .on_press(cx.listener(|this, _, window, cx| {
                                 this.unlock_secret_fallback(window, cx)
                             })),
                         ),
@@ -3598,7 +3619,7 @@ impl SettingsWorkspace {
                         palette,
                         cx,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_press(cx.listener(|this, _, _, cx| {
                         let text = this.model.diagnostics();
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
                         this.diagnostics_copied = true;
@@ -3633,7 +3654,7 @@ impl SettingsWorkspace {
                             cx,
                         )),
                 )
-                .child(primary_button("Export…", palette, cx).on_click(
+                .child(primary_button("Export…", palette, cx).on_press(
                     cx.listener(|_this, _, _, cx| cx.emit(SettingsEvent::ExportCalendars)),
                 )),
         );
@@ -3642,6 +3663,7 @@ impl SettingsWorkspace {
         content = content.child(
             div()
                 .id("experimental-mail-by-month")
+.aria_toggled(mail_by_month.into())
                 .p_4()
                 .flex()
                 .items_center()
@@ -3650,7 +3672,7 @@ impl SettingsWorkspace {
                 .border_1()
                 .border_color(style::color(palette.colors.border_soft))
                 .cursor_pointer()
-                .on_click(cx.listener(move |_this, _, _, cx| {
+                .on_toggle(cx.listener(move |_this, _, _, cx| {
                     settings::set_mail_by_month(!mail_by_month, cx);
                     cx.notify();
                 }))
@@ -3847,13 +3869,16 @@ fn toggle(on: bool, palette: &snail_ui::theme::Theme) -> Div {
 fn clickable_toggle(
     id: impl Into<ElementId>,
     on: bool,
-    listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    name: impl Into<SharedString>,
+    listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     palette: &snail_ui::theme::Theme,
 ) -> Stateful<Div> {
     toggle(on, palette)
         .id(id)
         .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, listener)
+        .named(name)
+        .aria_toggled(on.into())
+        .on_press_as(Role::Switch, listener)
 }
 
 fn cycle_button(
@@ -3874,7 +3899,7 @@ fn cycle_button(
         .border_1()
         .border_color(style::color(palette.colors.border_soft))
         .cursor_pointer()
-        .on_click(listener)
+        .on_press(listener)
         .child(style::text(label, TextRole::ButtonLabel, cx))
 }
 
@@ -3939,7 +3964,7 @@ fn advanced_action(
                 .child(style::text(helper.to_string(), TextRole::ReadingMeta, cx)),
         )
         .child(div().flex_1())
-        .child(button(action, palette, cx).on_click(listener))
+        .child(button(action, palette, cx).on_press(listener))
         .into_any_element()
 }
 

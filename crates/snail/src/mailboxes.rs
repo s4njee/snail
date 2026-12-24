@@ -1,11 +1,10 @@
 use crate::crash::SpawnGuarded as _;
 use crate::mail_model::{AccountRow, MailboxRow};
+use crate::reach;
+use crate::reach::Press as _;
 use crate::style::px;
 use gpui_kit::{
-    component::{
-        Root, TitleBar,
-        input::{Input, InputState},
-    },
+    component::{Root, TitleBar, input::InputState},
     prelude::*,
     *,
 };
@@ -215,7 +214,7 @@ impl Render for Manager {
                     .when(builtin, |row| {
                         row.child(style::text("Built-in", TextRole::SidebarCount, cx))
                     })
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_press(cx.listener(move |this, _, window, cx| {
                         this.select(entry.clone(), window, cx)
                     }))
             });
@@ -225,7 +224,7 @@ impl Render for Manager {
                 .child(div().flex().flex_wrap().gap_2().children(self.accounts.iter().enumerate().map(|(index, account)| {
                     button(("mailbox-account", account.id as u64), account_name(account), cx)
                         .when(index == self.account, |row| row.bg(style::color(palette.colors.accent_tint_deep)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                        .on_press(cx.listener(move |this, _, window, cx| {
                             if this.busy { return; }
                             this.account = index;
                             this.folder = None;
@@ -242,19 +241,19 @@ impl Render for Manager {
                 } else {
                     "Enter the complete folder path. To move a folder, change its parent path in this field."
                 }, TextRole::ReadingMeta, cx))
-                .child(Input::new(&self.name))
+                .child(reach::field(&self.name))
                 .child(div().flex().flex_wrap().gap_2()
-                    .child(button("server-folder-create", "Create", cx).on_click(cx.listener(|this, _, window, cx| {
+                    .child(button("server-folder-create", "Create", cx).on_press(cx.listener(|this, _, window, cx| {
                         let name = this.name.read(cx).value().trim().to_string();
                         this.submit(Edit::Create { name }, window, cx);
                     })))
                     .when_some(selected.clone(), |row, folder| row.child(
-                        button("server-folder-rename", "Rename / Move", cx).on_click(cx.listener(move |this, _, window, cx| {
+                        button("server-folder-rename", "Rename / Move", cx).on_press(cx.listener(move |this, _, window, cx| {
                             let name = this.name.read(cx).value().trim().to_string();
                             this.submit(Edit::Rename { folder: folder.clone(), name }, window, cx);
                         }))))
                     .when_some(selected, |row, folder| row.child(
-                        button("server-folder-delete", "Delete…", cx).on_click(cx.listener(move |this, _, _, cx| {
+                        button("server-folder-delete", "Delete…", cx).on_press(cx.listener(move |this, _, _, cx| {
                             if !this.busy { this.pending = Some(folder.clone()); cx.notify(); }
                         })))))
                 .when_some(self.pending.clone(), |this, folder| {
@@ -265,9 +264,9 @@ impl Render for Manager {
                         .child(style::text(note, TextRole::ReadingMeta, cx))
                         .child(div().flex().gap_2()
                             .child(button("server-folder-confirm-delete", if local { "Delete folder" } else { "Delete on server" }, cx)
-                                .on_click(cx.listener(move |this, _, window, cx| this.submit(Edit::Delete { folder: folder.clone() }, window, cx))))
+                                .on_press(cx.listener(move |this, _, window, cx| this.submit(Edit::Delete { folder: folder.clone() }, window, cx))))
                             .child(button("server-folder-cancel-delete", "Cancel", cx)
-                                .on_click(cx.listener(|this, _, _, cx| { this.pending = None; cx.notify(); })))))
+                                .on_press(cx.listener(|this, _, _, cx| { this.pending = None; cx.notify(); })))))
                 })
                 .when(self.busy, |this| this.child(style::text("Working…", TextRole::ReadingMeta, cx)))
                 .when_some(self.info.clone(), |this, (ok, text)| this.child(style::text(text, TextRole::ReadingMeta, cx)

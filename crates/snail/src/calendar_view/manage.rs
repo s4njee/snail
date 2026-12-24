@@ -2,6 +2,8 @@
 //! colours and names, moving events by dropping them on a calendar, ICS import and export.
 
 use crate::crash::SpawnGuarded as _;
+use crate::reach;
+use crate::reach::Press as _;
 use crate::style::px;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use chrono::Utc;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use snail_services::calendar_management;
@@ -863,6 +865,7 @@ impl CalendarWorkspace {
                 .child(
                     div()
                         .id("calendar-add")
+                        .named("Add a calendar")
                         .size(px(22.0))
                         .flex()
                         .items_center()
@@ -870,7 +873,7 @@ impl CalendarWorkspace {
                         .rounded(px(palette.radii.button))
                         .cursor_pointer()
                         .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_press(cx.listener(|this, _, _, cx| {
                             this.add_menu_open = !this.add_menu_open;
                             cx.notify();
                         }))
@@ -896,20 +899,20 @@ impl CalendarWorkspace {
                     .border_1()
                     .border_color(style::color(palette.colors.border_soft))
                     .bg(style::color(palette.colors.card))
-                    .child(item("calendar-new", "New calendar", cx).on_click(
+                    .child(item("calendar-new", "New calendar", cx).on_press(
                         cx.listener(|this, _, window, cx| this.open_new_calendar(window, cx)),
                     ))
                     .child(
-                        item("calendar-subscribe", "Subscribe to a calendar…", cx).on_click(
+                        item("calendar-subscribe", "Subscribe to a calendar…", cx).on_press(
                             cx.listener(|this, _, window, cx| this.open_subscribe(window, cx)),
                         ),
                     )
                     .child(
                         item("calendar-import", "Import a calendar file…", cx)
-                            .on_click(cx.listener(|this, _, _, cx| this.open_import(cx))),
+                            .on_press(cx.listener(|this, _, _, cx| this.open_import(cx))),
                     )
                     .child(
-                        item("calendar-caldav", "Connect a CalDAV server…", cx).on_click(
+                        item("calendar-caldav", "Connect a CalDAV server…", cx).on_press(
                             cx.listener(|this, _, window, cx| this.open_connect_caldav(window, cx)),
                         ),
                     ),
@@ -964,7 +967,7 @@ impl CalendarWorkspace {
                     },
                 ))
             })
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_calendar(id, cx)))
+            .on_press(cx.listener(move |this, _, _, cx| this.toggle_calendar(id, cx)))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, _, window, cx| {
@@ -1009,6 +1012,7 @@ impl CalendarWorkspace {
             .child(
                 div()
                     .id(("calendar-settings", id as u64))
+                    .named("Calendar settings")
                     .absolute()
                     .right(px(4.0))
                     .px_1()
@@ -1016,7 +1020,7 @@ impl CalendarWorkspace {
                     .invisible()
                     .group_hover(group, |this| this.visible())
                     .hover(|this| this.bg(style::color(palette.colors.card)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_press(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.open_calendar_settings(id, window, cx);
                     }))
@@ -1046,7 +1050,7 @@ impl CalendarWorkspace {
                         .flex()
                         .flex_col()
                         .gap_3()
-                        .child(self.field(Input::new(name).into_any_element(), cx))
+                        .child(self.field(reach::field(name).into_any_element(), cx))
                         .child(self.swatch_picker(*swatch, cx))
                         .when(!accounts.is_empty(), |this| {
                             this.child(self.calendar_homes(accounts, *account, cx))
@@ -1076,7 +1080,7 @@ impl CalendarWorkspace {
                             .flex()
                             .flex_col()
                             .gap_3()
-                            .child(self.field(Input::new(address).into_any_element(), cx))
+                            .child(self.field(reach::field(address).into_any_element(), cx))
                             .child(style::text(
                                 "Read-only, refreshed once a day or as often as the calendar asks. \
                              Or pick a public holiday calendar:",
@@ -1136,9 +1140,9 @@ impl CalendarWorkspace {
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .child(self.field(Input::new(server).into_any_element(), cx))
-                        .child(self.field(Input::new(username).into_any_element(), cx))
-                        .child(self.field(Input::new(password).into_any_element(), cx))
+                        .child(self.field(reach::field(server).into_any_element(), cx))
+                        .child(self.field(reach::field(username).into_any_element(), cx))
+                        .child(self.field(reach::field(password).into_any_element(), cx))
                         .child(style::text(
                             "Any CalDAV server over https: Fastmail (caldav.fastmail.com), \
                              Nextcloud (your-server/remote.php/dav), Radicale, a work server. \
@@ -1199,9 +1203,7 @@ impl CalendarWorkspace {
             };
 
         Some(
-            div()
-                .absolute()
-                .inset_0()
+            reach::dialog("manage-dialog", "Calendars")
                 .bg(hsla(0.0, 0.0, 0.0, 0.34))
                 .flex()
                 .justify_center()
@@ -1290,7 +1292,7 @@ impl CalendarWorkspace {
             .flex()
             .flex_col()
             .gap_3()
-            .child(self.field(Input::new(name).into_any_element(), cx))
+            .child(self.field(reach::field(name).into_any_element(), cx))
             .child(self.swatch_picker(swatch, cx))
             .child(style::text(where_text, TextRole::SettingsRowHelper, cx))
             .child(style::text(
@@ -1306,12 +1308,12 @@ impl CalendarWorkspace {
                     .child(
                         div()
                             .flex_1()
-                            .child(self.field(Input::new(export_from).into_any_element(), cx)),
+                            .child(self.field(reach::field(export_from).into_any_element(), cx)),
                     )
                     .child(
                         div()
                             .flex_1()
-                            .child(self.field(Input::new(export_to).into_any_element(), cx)),
+                            .child(self.field(reach::field(export_to).into_any_element(), cx)),
                     ),
             )
             .child(
@@ -1493,6 +1495,8 @@ impl CalendarWorkspace {
                 let color = calendar_color(swatch, palette);
                 div()
                     .id(("swatch", swatch as usize))
+                    .chosen(swatch == selected)
+                    .named(format!("Colour {}", swatch + 1))
                     .size(px(22.0))
                     .rounded(px(11.0))
                     .bg(color)
@@ -1503,7 +1507,7 @@ impl CalendarWorkspace {
                     } else {
                         color
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_press(cx.listener(move |this, _, _, cx| {
                         match &mut this.sheet {
                             Some(ManageSheet::NewCalendar { swatch: chosen, .. })
                             | Some(ManageSheet::Edit { swatch: chosen, .. }) => *chosen = swatch,
@@ -1526,6 +1530,7 @@ impl CalendarWorkspace {
         let palette = style::palette(cx);
         div()
             .id(id)
+            .chosen(selected)
             .px_2()
             .py_1()
             .rounded(px(palette.radii.button))
@@ -1540,7 +1545,7 @@ impl CalendarWorkspace {
             })
             .cursor_pointer()
             .hover(|this| this.bg(style::color(palette.colors.sunken)))
-            .on_click(on_click)
+            .on_press(on_click)
             .child(style::text(label.to_string(), TextRole::ButtonLabel, cx))
             .into_any_element()
     }
@@ -1570,7 +1575,7 @@ impl CalendarWorkspace {
                     .border_color(style::color(palette.colors.border_soft))
             })
             .when(!enabled, |this| this.opacity(0.55))
-            .when(enabled, |this| this.cursor_pointer().on_click(on_click))
+            .when(enabled, |this| this.cursor_pointer().on_press(on_click))
             .child(style::text(
                 label.to_string(),
                 if primary {

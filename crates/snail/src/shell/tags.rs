@@ -1,6 +1,7 @@
 //! Tags in the list, the reader and the tag picker (backlogv2 S7.3). Gmail labels are the same
 //! thing here: marks on a message that leave it where it is.
 use super::*;
+use crate::reach;
 
 /// The tag picker: what is on the chosen messages, and the highlighted row. The row after the last
 /// tag makes a new one.
@@ -209,7 +210,7 @@ impl Shell {
                     .id(("reading-tag", index))
                     .cursor_pointer()
                     .child(chip(tag, cx))
-                    .on_click(cx.listener(|this, _, _, cx| this.open_tag_picker(cx))),
+                    .on_press(cx.listener(|this, _, _, cx| this.open_tag_picker(cx))),
             );
         }
         Some(line.into_any_element())
@@ -265,19 +266,19 @@ impl Shell {
                         .when(*on, |this| {
                             this.child(style::text("✓", TextRole::SidebarItem, cx))
                         })
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                        .on_press(cx.listener(move |this, _, window, cx| {
                             this.toggle_tag(index, window, cx)
                         })),
                 );
         }
         if let Some(name) = &picker.name {
-            card = card.child(div().px_2().py_1().child(Input::new(name)));
+            card = card.child(div().px_2().py_1().child(reach::field(name)));
         } else if picker.can_create {
             let index = picker.tags.len();
             card = card.child(
                 row(index)
                     .child(style::text("New tag…", TextRole::SidebarItem, cx))
-                    .on_click(
+                    .on_press(
                         cx.listener(move |this, _, window, cx| this.toggle_tag(index, window, cx)),
                     ),
             );

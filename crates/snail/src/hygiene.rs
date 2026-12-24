@@ -1,4 +1,6 @@
 use crate::crash::SpawnGuarded as _;
+use crate::reach;
+use crate::reach::Press as _;
 use crate::style::px;
 use std::sync::{
     Arc,
@@ -7,10 +9,7 @@ use std::sync::{
 
 use chrono::{Local, TimeZone, Utc};
 use gpui_kit::{
-    component::{
-        Root, TitleBar,
-        input::{Input, InputState},
-    },
+    component::{Root, TitleBar, input::InputState},
     prelude::*,
     *,
 };
@@ -114,10 +113,10 @@ impl Render for Snooze {
             .child(style::text("Remind Me",TextRole::ListHeaderTitle,cx))
             .child(style::text("This message comes back to the top of the Inbox unread. The snooze only applies in Snail on this device.",TextRole::ReadingMeta,cx))
             .child(div().flex().items_center().gap_2()
-                .child(button("snooze-one-hour","In 1 hour",cx).on_click(cx.listener(|this, _, window, cx| {
+                .child(button("snooze-one-hour","In 1 hour",cx).on_press(cx.listener(|this, _, window, cx| {
                     this.save(Ok(Utc::now().timestamp()+3600),window,cx);
                 })))
-                .child(button("snooze-tomorrow","Tomorrow at 09:00",cx).on_click(cx.listener(|this, _, window, cx| {
+                .child(button("snooze-tomorrow","Tomorrow at 09:00",cx).on_press(cx.listener(|this, _, window, cx| {
                     let tomorrow = Local::now().date_naive().succ_opt()
                         .and_then(|date| date.and_hms_opt(9,0,0))
                         .and_then(|date| Local.from_local_datetime(&date).single())
@@ -126,15 +125,15 @@ impl Render for Snooze {
                     this.save(tomorrow,window,cx);
                 }))))
             .child(div().flex().items_center().gap_2()
-                .child(div().flex_1().child(Input::new(&self.input)))
-                .child(button("snooze-custom","Use local time",cx).on_click(cx.listener(|this, _, window, cx| {
+                .child(div().flex_1().child(reach::field(&self.input).named("Come back at")))
+                .child(button("snooze-custom","Use local time",cx).on_press(cx.listener(|this, _, window, cx| {
                     let at = crate::compose::schedule_epoch(&this.input.read(cx).value(), Local, Utc::now().timestamp())
                         .map_err(|error| anyhow::anyhow!("{error}"));
                     this.save(at,window,cx);
                 }))))
             .when_some(self.error.clone(), |this,error| this.child(style::text(error,TextRole::ReadingMeta,cx)))
             .child(div().flex().justify_end().child(button("snooze-close","Cancel",cx)
-                .on_click(|_,window,_| window.remove_window())))
+                .on_press(|_,window,_| window.remove_window())))
     }
 }
 
@@ -225,7 +224,7 @@ impl Render for Manager {
             .child(style::text("Inbox hygiene",TextRole::ListHeaderTitle,cx))
             .child(div().flex().flex_wrap().items_center().gap_2()
                 .child(button("followup-preference",if enabled { "Turn off Follow Up" } else { "Turn on Follow Up" },cx)
-                    .on_click(cx.listener(move |this,_,_,cx| {
+                    .on_press(cx.listener(move |this,_,_,cx| {
                         let result=this.mail.set_followup_enabled(!enabled);
                         this.update_rows(result,cx);
                     })))
@@ -244,14 +243,14 @@ impl Render for Manager {
                             if row.local_enabled { "Blocked in Snail" } else { "Not blocked in Snail" },
                             if filter_exists { " · Gmail filter on" } else { "" }),TextRole::ReadingMeta,cx))
                         .when(!busy, |this| this.child(div().flex().flex_wrap().gap_2().pt_1()
-                            .child(button(("local-block",i),if row.local_enabled { "Unblock in Snail" } else { "Block in Snail" },cx).on_click(cx.listener(move |this,_,_,cx| {
+                            .child(button(("local-block",i),if row.local_enabled { "Unblock in Snail" } else { "Block in Snail" },cx).on_press(cx.listener(move |this,_,_,cx| {
                                 let result=this.mail.block_sender(rule.account,&rule.address,!rule.local_enabled);
                                 this.pending=None;
                                 this.update_rows(result,cx);
                             })))
                             .when(row.gmail, |this| this.child(button(("gmail-filter",i),
                                 if filter_exists { "Remove Gmail filter…" } else { "Create Gmail filter…" },cx)
-                                .on_click(cx.listener(move |this,_,_,cx| {
+                                .on_press(cx.listener(move |this,_,_,cx| {
                                     this.pending=Some(row.clone());
                                     cx.notify();
                                 })))) ))
@@ -264,15 +263,15 @@ impl Render for Manager {
                 },TextRole::ReadingMeta,cx))
                 .child(div().flex().gap_2()
                     .child(button("confirm-gmail-filter",if row.gmail_filter.is_some() { "Remove filter" } else { "Create filter" },cx)
-                        .on_click(cx.listener(|this,_,_,cx| this.submit_filter(cx))))
-                    .child(button("cancel-gmail-filter","Cancel",cx).on_click(cx.listener(|this,_,_,cx| {
+                        .on_press(cx.listener(|this,_,_,cx| this.submit_filter(cx))))
+                    .child(button("cancel-gmail-filter","Cancel",cx).on_press(cx.listener(|this,_,_,cx| {
                         this.pending=None;
                         cx.notify();
                     }))))))
             .when_some(self.info.clone(), |this,msg| this.child(style::text(msg,TextRole::ReadingMeta,cx)))
             .child(div().flex().justify_end().gap_2()
                 .when(busy, |this| this.child(button("cancel-filter-login","Cancel Google sign-in",cx)
-                    .on_click(cx.listener(|this,_,_,_| if let Some(cancel)=&this.busy { cancel.store(true,Ordering::Relaxed); }))))
-                .child(button("close-mail-hygiene","Done",cx).on_click(|_,window,_| window.remove_window())))
+                    .on_press(cx.listener(|this,_,_,_| if let Some(cancel)=&this.busy { cancel.store(true,Ordering::Relaxed); }))))
+                .child(button("close-mail-hygiene","Done",cx).on_press(|_,window,_| window.remove_window())))
     }
 }

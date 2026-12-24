@@ -1,8 +1,9 @@
 //! Settings → From addresses (backlogv2 S7.2): every address each account can send from, with
 //! its own name, reply-to and signature.
 
+use crate::reach;
+use crate::reach::Press as _;
 use crate::style::px;
-use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -196,6 +197,7 @@ impl SettingsWorkspace {
                 chips = chips.child(
                     div()
                         .id(("from-address", id as usize))
+                        .chosen(selected)
                         .h(px(32.0))
                         .px_3()
                         .flex()
@@ -207,7 +209,7 @@ impl SettingsWorkspace {
                         .when(selected, |this| {
                             this.bg(style::color(palette.colors.accent_tint))
                         })
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                        .on_press(cx.listener(move |this, _, window, cx| {
                             this.select_identity(id, window, cx)
                         }))
                         .child(style::text(label, TextRole::ButtonLabel, cx)),
@@ -236,7 +238,7 @@ impl SettingsWorkspace {
                                         palette,
                                         cx,
                                     )
-                                    .on_click(cx.listener(
+                                    .on_press(cx.listener(
                                         move |this, _, _, cx| {
                                             this.read_gmail_addresses(account_id, cx)
                                         },
@@ -247,12 +249,11 @@ impl SettingsWorkspace {
                     .child(chips),
             );
         }
-        let mut add = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(div().w(px(260.0)).child(Input::new(&self.new_address)));
+        let mut add = div().flex().flex_wrap().items_center().gap_2().child(
+            div()
+                .w(px(260.0))
+                .child(reach::field(&self.new_address).named("New From address")),
+        );
         for account in &accounts {
             let id = account.id;
             let button = if several {
@@ -273,7 +274,7 @@ impl SettingsWorkspace {
                     .bg(style::color(palette.colors.card))
                     .cursor_pointer()
                     .child(style::text(button, TextRole::ButtonLabel, cx))
-                    .on_click(
+                    .on_press(
                         cx.listener(move |this, _, window, cx| this.add_address(id, window, cx)),
                     ),
             );
@@ -321,12 +322,16 @@ impl SettingsWorkspace {
                     .child(style::text(address.clone(), TextRole::EventTitle, cx))
                     .child(field(
                         "Name",
-                        Input::new(&self.identity_name).into_any_element(),
+                        reach::field(&self.identity_name)
+                            .named("Name")
+                            .into_any_element(),
                         cx,
                     ))
                     .child(field(
                         "Reply to",
-                        Input::new(&self.identity_reply_to).into_any_element(),
+                        reach::field(&self.identity_reply_to)
+                            .named("Replies go to")
+                            .into_any_element(),
                         cx,
                     ))
                     .child(style::text("Signature", TextRole::EventTitle, cx))
@@ -337,7 +342,8 @@ impl SettingsWorkspace {
                             .border_1()
                             .border_color(style::color(palette.colors.border_soft))
                             .child(
-                                Textarea::new(&self.signature)
+                                reach::text_area(&self.signature)
+                                    .named("Signature")
                                     .size_full()
                                     .font_family(style::family_name(Family::Serif, cx))
                                     .text_size(px(15.0))
@@ -353,7 +359,7 @@ impl SettingsWorkspace {
                             .when(!own, |this| {
                                 this.child(
                                     labelled_button("remove-address".into(), "Remove", palette, cx)
-                                        .on_click(cx.listener(|this, _, window, cx| {
+                                        .on_press(cx.listener(|this, _, window, cx| {
                                             this.remove_address(window, cx)
                                         })),
                                 )
@@ -366,7 +372,7 @@ impl SettingsWorkspace {
                                         palette,
                                         cx,
                                     )
-                                    .on_click(cx.listener(
+                                    .on_press(cx.listener(
                                         move |this, _, _, cx| {
                                             let result = this.model.set_default_identity(id);
                                             this.identity_result(
@@ -380,7 +386,7 @@ impl SettingsWorkspace {
                             })
                             .child(
                                 primary_button("Save", palette, cx)
-                                    .on_click(cx.listener(|this, _, _, cx| this.save_identity(cx))),
+                                    .on_press(cx.listener(|this, _, _, cx| this.save_identity(cx))),
                             ),
                     ),
             )

@@ -1,5 +1,6 @@
 //! The day as a single, compressed planning line, with a tray for work not yet placed.
 
+use crate::reach::Press as _;
 use crate::style::px;
 use std::sync::Arc;
 
@@ -9,6 +10,7 @@ use snail_core::store::{Reminder, TimelineTray};
 use snail_ui::calendar::{CivilDate, Interval, timeline as layout};
 use snail_ui::text::TextRole;
 
+use super::read_out;
 use super::{
     CalendarOccurrence, CalendarWorkspace, calendar_color, calendar_tint, event_accent, event_tint,
 };
@@ -388,7 +390,7 @@ impl CalendarWorkspace {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let palette = style::palette(cx);
-        let (title, accent, tint, icon, done, writable) = match node.id {
+        let (title, name, accent, tint, icon, done, writable) = match node.id {
             ItemKey::Event(id, at) => {
                 let event = self
                     .occurrences()
@@ -396,6 +398,7 @@ impl CalendarWorkspace {
                     .find(|event| event.event_id == id && event.occurrence_start_utc == at)?;
                 (
                     event.title.clone(),
+                    read_out::event(event),
                     event_accent(event, palette),
                     event_tint(event, palette),
                     "●",
@@ -410,6 +413,11 @@ impl CalendarWorkspace {
                     .map_or(1, |id| self.timeline_project_swatch(id));
                 (
                     item.title.clone(),
+                    read_out::reminder(
+                        item,
+                        u16::try_from(node.minutes.start).ok(),
+                        self.project_name(item),
+                    ),
                     calendar_color(swatch, palette),
                     calendar_tint(swatch, palette),
                     if item.is_done() { "✓" } else { "□" },
@@ -490,6 +498,8 @@ impl CalendarWorkspace {
                         .child(
                             div()
                                 .id("timeline-card")
+                                .named(name)
+                                .chosen(selection)
                                 .relative()
                                 .size_full()
                                 .flex()
@@ -503,10 +513,10 @@ impl CalendarWorkspace {
                                     accent.opacity(0.45)
                                 })
                                 .bg(tint)
-                                .on_click(cx.listener(
+                                .on_press(cx.listener(
                                     move |this, event: &ClickEvent, window, cx| {
                                         this.select_timeline(key, window, cx);
-                                        if event.click_count() > 1 {
+                                        if event.click_count() > 1 || event.is_keyboard() {
                                             this.open_timeline_item(key, window, cx);
                                         }
                                     },
@@ -881,6 +891,7 @@ impl CalendarWorkspace {
         };
         div()
             .id(("timeline-tray-item", item.id as u64))
+            .named(read_out::reminder(item, None, self.project_name(item)))
             .px_2()
             .py_2()
             .flex()
@@ -894,9 +905,9 @@ impl CalendarWorkspace {
             })
             .cursor_move()
             .on_drag(drag, |drag, _, _, cx| cx.new(|_| DragPreview(*drag)))
-            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+            .on_press(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.select_timeline(key, window, cx);
-                if event.click_count() > 1 {
+                if event.click_count() > 1 || event.is_keyboard() {
                     this.open_timeline_item(key, window, cx);
                 }
             }))
@@ -928,7 +939,7 @@ impl CalendarWorkspace {
             .cursor_pointer()
             .rounded(px(palette.radii.label))
             .hover(|div| div.bg(style::color(palette.colors.accent_tint)))
-            .on_click(cx.listener(move |this, event, window, cx| {
+            .on_press(cx.listener(move |this, event, window, cx| {
                 cx.stop_propagation();
                 click(this, event, window, cx);
             }))

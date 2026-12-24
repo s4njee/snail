@@ -2,6 +2,8 @@
 //! attachments (7.7), a minimal rich-text mode (7.8), draft autosave (7.6) and undo send (7.10).
 
 use crate::crash::SpawnGuarded as _;
+use crate::reach;
+use crate::reach::{Press as _, spoken};
 use crate::style::px;
 use std::{
     cell::RefCell,
@@ -10,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::{Root, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -247,6 +249,12 @@ impl Compose {
 
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        // Start where the typing does: a new message needs someone to go to.
+        if draft.to.is_empty() {
+            to_input.update(cx, |input, cx| input.focus(window, cx));
+        } else {
+            body.update(cx, |body, cx| body.focus(window, cx));
+        }
         let restore_focus = focus.clone();
         let focus_lost = cx.on_focus_lost(window, move |_this, window, cx| {
             if window.is_window_active() {
@@ -972,7 +980,10 @@ impl Compose {
         self.rich = true;
         let body = self.body.clone();
         let snippet = format!("<{tag}></{tag}>");
-        body.update(cx, |state, cx| state.insert(snippet, window, cx));
+        body.update(cx, |state, cx| {
+            state.insert(snippet, window, cx);
+            state.focus(window, cx);
+        });
         self.mark_dirty(cx);
     }
 
@@ -1123,16 +1134,14 @@ impl Render for Compose {
                 ))
                 .child(
                     div()
+                        .id("compose-undo-send")
                         .px_3()
                         .py_1()
                         .rounded(px(palette.radii.button))
                         .border_1()
                         .border_color(style::color(palette.colors.border_strong))
                         .text_color(style::color(palette.colors.secondary))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _w, cx| this.undo_send(cx)),
-                        )
+                        .on_press(cx.listener(|this, _, _w, cx| this.undo_send(cx)))
                         .child(style::text("Undo", TextRole::ButtonLabel, cx)),
                 )
                 .into_any_element()
@@ -1143,33 +1152,29 @@ impl Render for Compose {
                 .gap_2()
                 .child(
                     div()
+                        .id("compose-close")
                         .px_3()
                         .py_1()
                         .rounded(px(palette.radii.button))
                         .border_1()
                         .border_color(style::color(palette.colors.border_strong))
                         .text_color(style::color(palette.colors.secondary))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
-                                if this.prepare_close(cx) {
-                                    window.remove_window();
-                                }
-                            }),
-                        )
+                        .on_press(cx.listener(|this, _, window, cx| {
+                            if this.prepare_close(cx) {
+                                window.remove_window();
+                            }
+                        }))
                         .child(style::text("Cancel", TextRole::ButtonLabel, cx)),
                 )
                 .child(
                     div()
+                        .id("compose-send")
                         .px_3()
                         .py_1()
                         .rounded(px(palette.radii.button))
                         .bg(style::color(palette.colors.accent_fill))
                         .text_color(style::color(palette.colors.on_accent))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _w, cx| this.begin_send(cx)),
-                        )
+                        .on_press(cx.listener(|this, _, _w, cx| this.begin_send(cx)))
                         .child(style::text("Send", TextRole::ButtonLabelFilled, cx)),
                 )
                 .into_any_element()
@@ -1201,27 +1206,29 @@ impl Render for Compose {
                         .bg(style::color(palette.colors.accent_tint))
                         .text_size(px(12.0))
                         .text_color(style::color(color))
-                        .child(
+                        .child(spoken(
                             recipient
                                 .name
                                 .clone()
                                 .unwrap_or_else(|| recipient.address.clone()),
-                        )
+                        ))
                         .child(
                             div()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _w, cx| {
-                                        this.remove_token(to, index, cx);
-                                    }),
-                                )
+                                .id(SharedString::from(format!(
+                                    "remove-recipient-{index}-{}",
+                                    recipient.address
+                                )))
+                                .named(format!("Remove {}", recipient.address))
+                                .on_press(cx.listener(move |this, _, _w, cx| {
+                                    this.remove_token(to, index, cx);
+                                }))
                                 .child("×"),
                         ),
                 );
             }
             let _ = this;
             let _ = input;
-            row.child(div().flex_1().min_w_0().child(Input::new(input)))
+            row.child(div().flex_1().min_w_0().child(reach::field(input)))
         };
 
         let field = |label: &str, content: AnyElement, cx: &mut Context<Self>| {
@@ -1257,6 +1264,7 @@ impl Render for Compose {
                         |(index, contact)| {
                             let address = contact.address.clone();
                             div()
+                                .id(("recipient-suggestion", index))
                                 .px_2()
                                 .py_1()
                                 .rounded(px(palette.radii.control))
@@ -1265,15 +1273,11 @@ impl Render for Compose {
                                 .hover(|this| {
                                     this.bg(style::color(snail_ui::theme::LIGHT.accent_tint))
                                 })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, window, cx| {
-                                        if let Some(contact) = this.suggestions.get(index).cloned()
-                                        {
-                                            this.commit_suggestion(contact, window, cx);
-                                        }
-                                    }),
-                                )
+                                .on_press(cx.listener(move |this, _, window, cx| {
+                                    if let Some(contact) = this.suggestions.get(index).cloned() {
+                                        this.commit_suggestion(contact, window, cx);
+                                    }
+                                }))
                                 .child(match &contact.name {
                                     Some(name) => format!("{name} <{address}>"),
                                     None => address,
@@ -1395,7 +1399,7 @@ impl Render for Compose {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(div().w(px(180.)).child(Input::new(&self.schedule)))
+                                .child(div().w(px(180.)).child(reach::field(&self.schedule).named("Send at, year month day hour minute")))
                                 .child(compose_button(
                                     "Schedule",
                                     cx.listener(|this, _, _, cx| this.schedule_send(cx)),
@@ -1446,7 +1450,7 @@ impl Render for Compose {
                     .items_center()
                     .gap_2()
                     .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_from_choices(cx)))
+                    .on_press(cx.listener(|this, _, _, cx| this.toggle_from_choices(cx)))
                     .child(style::text(
                         from_label(
                             self.draft.from_name.as_deref(),
@@ -1485,7 +1489,7 @@ impl Render for Compose {
                                     TextRole::ButtonLabel,
                                     cx,
                                 ))
-                                .on_click(cx.listener(move |this, _, window, cx| {
+                                .on_press(cx.listener(move |this, _, window, cx| {
                                     this.choose_from(choice.clone(), window, cx)
                                 }))
                         }))
@@ -1540,13 +1544,13 @@ impl Render for Compose {
             .when(self.show_bcc, |this| {
                 this.child(field(
                     "Bcc",
-                    Input::new(&self.bcc_input).into_any_element(),
+                    reach::field(&self.bcc_input).into_any_element(),
                     cx,
                 ))
             })
             .child(field(
                 "Subject",
-                Input::new(&self.subject).into_any_element(),
+                reach::field(&self.subject).into_any_element(),
                 cx,
             ))
             .child(
@@ -1566,8 +1570,9 @@ impl Render for Compose {
                             .size_full()
                             .relative()
                             .child(
-                                Textarea::new(&self.body)
+                                reach::text_area(&self.body)
                                     .size_full()
+.with(|input| input
                                     .readonly(sending || self.preparing_pgp)
                                     .on_paste({
                                         let compose = cx.entity().downgrade();
@@ -1585,7 +1590,7 @@ impl Render for Compose {
                                             }
                                             None => menu,
                                         }
-                                    }),
+                                    })),
                             )
                             .child(
                                 gpui::canvas(
@@ -1668,25 +1673,22 @@ impl Render for Compose {
                             .into_iter()
                             .map(|(label, tag)| {
                                 let tag = tag.to_string();
-                                div()
+                                div().id(SharedString::from(format!("compose-format-{tag}")))
                                     .px_2()
                                     .py_1()
                                     .rounded(px(palette.radii.control))
                                     .text_size(px(12.0))
                                     .text_color(style::color(palette.colors.muted))
                                     .hover(|this| this.bg(style::color(palette.colors.card)))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, window, cx| {
+                                    .on_press(cx.listener(move |this, _, window, cx| {
                                             this.format(&tag, window, cx)
-                                        }),
-                                    )
-                                    .child(label)
+                                        }))
+                                    .child(spoken(label))
                             }),
                     )
                     .child(div().flex_1())
                     .child(
-                        div()
+                        div().id("compose-pgp-sign")
                             .px_2()
                             .py_1()
                             .rounded(px(palette.radii.control))
@@ -1697,9 +1699,7 @@ impl Render for Compose {
                                 palette.colors.muted
                             }))
                             .hover(|this| this.bg(style::color(palette.colors.card)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _w, cx| {
+                            .on_press(cx.listener(|this, _, _w, cx| {
                                     this.pgp_sign = !this.pgp_sign;
                                     if this.pgp_sign {
                                         this.pgp_encrypt |= this.smime_encrypt;
@@ -1710,12 +1710,11 @@ impl Render for Compose {
                                     }
                                     this.pgp_error = None;
                                     cx.notify();
-                                }),
-                            )
-                            .child(if self.pgp_sign { "✓ Sign" } else { "Sign" }),
+                                }))
+                            .child(spoken(if self.pgp_sign { "✓ Sign" } else { "Sign" })),
                     )
                     .child(
-                        div()
+                        div().id("compose-pgp-encrypt")
                             .px_2()
                             .py_1()
                             .rounded(px(palette.radii.control))
@@ -1726,9 +1725,7 @@ impl Render for Compose {
                                 palette.colors.muted
                             }))
                             .hover(|this| this.bg(style::color(palette.colors.card)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _w, cx| {
+                            .on_press(cx.listener(|this, _, _w, cx| {
                                     this.pgp_encrypt = !this.pgp_encrypt;
                                     if this.pgp_encrypt {
                                         this.pgp_sign |= this.smime_sign;
@@ -1739,13 +1736,8 @@ impl Render for Compose {
                                     this.pgp_error = None;
                                     this.refresh_pgp_preflight(cx);
                                     cx.notify();
-                                }),
-                            )
-                            .child(if self.pgp_encrypt {
-                                "✓ Encrypt"
-                            } else {
-                                "Encrypt"
-                            }),
+                                }))
+                            .child(spoken(if self.pgp_encrypt { "✓ Encrypt" } else { "Encrypt" })),
                     )
                     .child(compose_button(
                         if self.smime_sign {
@@ -1801,18 +1793,15 @@ impl Render for Compose {
                         cx,
                     ))
                     .child(
-                        div()
+                        div().id("compose-attach")
                             .px_2()
                             .py_1()
                             .rounded(px(palette.radii.control))
                             .text_size(px(12.0))
                             .text_color(style::color(palette.colors.muted))
                             .hover(|this| this.bg(style::color(palette.colors.card)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| this.attach(window, cx)),
-                            )
-                            .child("Attach…"),
+                            .on_press(cx.listener(|this, _, window, cx| this.attach(window, cx)))
+                            .child(spoken("Attach…")),
                     )
                     .children(self.attachments.clone().into_iter().enumerate().map(
                         |(index, attachment)| {
@@ -1832,22 +1821,19 @@ impl Render for Compose {
                                         palette.colors.secondary
                                     },
                                 ))
-                                .child(format!(
+                                .child(spoken(format!(
                                     "{} · {}",
                                     attachment.filename,
                                     human_size(attachment.bytes.len())
-                                ))
+                                )))
                                 .child(
-                                    div()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _w, cx| {
+                                    div().id(("remove-attachment", index)).named(format!("Remove {}", attachment.filename))
+                                        .on_press(cx.listener(move |this, _, _w, cx| {
                                                 if index < this.attachments.len() {
                                                     this.attachments.remove(index);
                                                 }
                                                 this.mark_dirty(cx);
-                                            }),
-                                        )
+                                            }))
                                         .child("×"),
                                 )
                         },
@@ -1859,17 +1845,18 @@ impl Render for Compose {
 
 fn compose_button(
     label: &'static str,
-    click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     cx: &App,
-) -> Div {
+) -> Stateful<Div> {
     let palette = style::palette(cx);
     div()
+        .id(label)
         .px_2()
         .py_1()
         .rounded(px(palette.radii.button))
         .border_1()
         .border_color(style::color(palette.colors.border_strong))
-        .on_mouse_down(MouseButton::Left, click)
+        .on_press(click)
         .child(style::text(label, TextRole::ButtonLabel, cx))
 }
 

@@ -3,9 +3,9 @@
 Every place where Snail removes something from a mail, calendar, contacts or feed server, what
 stops it from hitting the wrong thing, and the test that says so. A new one belongs in this list.
 
-"Empty Trash" is only for mail kept on this computer: Snail has none for server accounts and never deletes a message for good: Trash is a
-move. It never sends a plain IMAP `EXPUNGE`, which would also remove mail that another client had
-marked.
+For a server account Snail never deletes a message for good: Trash is a move, and "Empty Trash" is
+only there for mail kept on this computer. It never sends a plain IMAP `EXPUNGE`, which would also
+remove mail that another client had marked.
 
 | What | How | Guard | Test |
 | --- | --- | --- | --- |

@@ -6,6 +6,7 @@
 //! resumes there. Video still opens in the system's player.
 
 use crate::crash::SpawnGuarded as _;
+use crate::reach::Press as _;
 use crate::style::px;
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -572,24 +573,24 @@ impl FeedsWorkspace {
         let play = {
             let enclosure = enclosure.clone();
             self.button(("enclosure-play", index), play_label, true, cx)
-                .on_click(cx.listener(move |this, _, _, cx| this.play_episode(&enclosure, cx)))
+                .on_press(cx.listener(move |this, _, _, cx| this.play_episode(&enclosure, cx)))
         };
         let download = match self.episodes.downloads.get(&url) {
             Some(_) => self
                 .button(("enclosure-download", index), "Cancel download", false, cx)
-                .on_click(cx.listener({
+                .on_press(cx.listener({
                     let url = url.clone();
                     move |this, _, _, cx| this.cancel_download(&url, cx)
                 })),
             None if downloaded => self
                 .button(("enclosure-download", index), "Remove download", false, cx)
-                .on_click(cx.listener({
+                .on_press(cx.listener({
                     let url = url.clone();
                     move |this, _, _, cx| this.remove_episode_download(&url, cx)
                 })),
             None => self
                 .button(("enclosure-download", index), "Download", false, cx)
-                .on_click(cx.listener({
+                .on_press(cx.listener({
                     let url = url.clone();
                     move |this, _, _, cx| {
                         let Some(reader) = &this.reader else {
@@ -775,13 +776,14 @@ impl FeedsWorkspace {
                 .child(badge)
                 .child(titles)
                 .child(
-                    self.icon_button("episode-back", Icon::SkipBack, cx)
+                    self.icon_button("episode-back", Icon::SkipBack, "Skip back", cx)
                         .tooltip(tip("Back 15 seconds"))
-                        .on_click(cx.listener(|this, _, _, cx| this.skip_episode(-BACK_SECS, cx))),
+                        .on_press(cx.listener(|this, _, _, cx| this.skip_episode(-BACK_SECS, cx))),
                 )
                 .child(
                     div()
                         .id("episode-play")
+                        .named(if playing { "Pause" } else { "Play" })
                         .flex_none()
                         .size(px(36.0))
                         .rounded_full()
@@ -796,12 +798,12 @@ impl FeedsWorkspace {
                                 .text_color(style::color(palette.colors.on_accent)),
                         )
                         .tooltip(tip(if playing { "Pause" } else { "Play" }))
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_playback(cx))),
+                        .on_press(cx.listener(|this, _, _, cx| this.toggle_playback(cx))),
                 )
                 .child(
-                    self.icon_button("episode-forward", Icon::SkipForward, cx)
+                    self.icon_button("episode-forward", Icon::SkipForward, "Skip forward", cx)
                         .tooltip(tip("Forward 30 seconds"))
-                        .on_click(
+                        .on_press(
                             cx.listener(|this, _, _, cx| this.skip_episode(FORWARD_SECS, cx)),
                         ),
                 )
@@ -809,12 +811,12 @@ impl FeedsWorkspace {
                 .child(
                     self.button("episode-speed", player::speed_label(speed), false, cx)
                         .tooltip(tip("Playback speed"))
-                        .on_click(cx.listener(|this, _, _, cx| this.cycle_speed(cx))),
+                        .on_press(cx.listener(|this, _, _, cx| this.cycle_speed(cx))),
                 )
                 .child(
-                    self.icon_button("episode-close", Icon::Close, cx)
+                    self.icon_button("episode-close", Icon::Close, "Close player", cx)
                         .tooltip(tip("Close the player"))
-                        .on_click(cx.listener(|this, _, _, cx| this.close_player(cx))),
+                        .on_press(cx.listener(|this, _, _, cx| this.close_player(cx))),
                 )
                 .into_any_element(),
         )

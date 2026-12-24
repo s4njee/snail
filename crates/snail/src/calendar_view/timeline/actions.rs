@@ -1,4 +1,5 @@
 use crate::crash::SpawnGuarded as _;
+use crate::reach;
 use crate::style::px;
 use std::collections::BTreeSet;
 
@@ -619,9 +620,7 @@ impl CalendarWorkspace {
             cx,
         ));
         Some(
-            div()
-                .absolute()
-                .inset_0()
+            reach::dialog("timeline-dialog", "Timeline")
                 .bg(hsla(0., 0., 0., 0.34))
                 .flex()
                 .justify_center()

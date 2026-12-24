@@ -178,6 +178,7 @@ pub fn install(id: ThemeId, cx: &mut App) {
         id => theme::Theme::by_id(id),
     };
     cx.set_global(ActivePalette(palette));
+    crate::reach::set_ring(color(palette.colors.accent), color(palette.colors.card));
     map_component_theme(palette, cx);
 }
 
@@ -277,7 +278,7 @@ pub fn text(content: impl Into<SharedString>, role: TextRole, cx: &App) -> Div {
             px(spec.size * spec.tracking_em),
         ))
     } else {
-        style.child(content)
+        style.child(crate::reach::spoken(content))
     }
 }
 
@@ -293,7 +294,7 @@ pub fn wrapping_text(content: impl Into<SharedString>, role: TextRole, cx: &App)
         .font_weight(weight(spec.weight))
         .line_height(px(spec.size * spec.line_height))
         .text_color(color(color_for(&palette.colors, spec.color)))
-        .child(content.into())
+        .child(crate::reach::spoken(content))
 }
 
 fn font(spec: &text::TextSpec, cx: &App) -> Font {

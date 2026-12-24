@@ -1,11 +1,10 @@
 //! S/MIME certificates for the current session. Private keys are never saved by Snail.
 use crate::crash::SpawnGuarded as _;
+use crate::reach;
+use crate::reach::Press as _;
 use crate::style::px;
 use gpui_kit::{
-    component::{
-        Root, TitleBar,
-        input::{Input, InputState},
-    },
+    component::{Root, TitleBar, input::InputState},
     prelude::*,
     *,
 };
@@ -105,11 +104,11 @@ impl Render for Manager {
             .child(style::text("An identity is your certificate and private key for signing and decryption. A recipient certificate lets you encrypt to that address. Verify its fingerprint with the recipient before importing it.",TextRole::ReadingMeta,cx))
             .child(style::text("Imports last until Snail quits. Private keys and decrypted bodies aren’t saved by Snail.",TextRole::ReadingMeta,cx))
             .child(div().flex().flex_wrap().items_center().gap_2()
-                .child(div().min_w(px(195.)).flex_1().child(Input::new(&self.password)))
+                .child(div().min_w(px(195.)).flex_1().child(reach::field(&self.password)))
                 .child(button("smime-import-identity","Import identity…",cx)
-                    .on_click(cx.listener(|this,_,window,cx|this.import(true,window,cx))))
+                    .on_press(cx.listener(|this,_,window,cx|this.import(true,window,cx))))
                 .child(button("smime-import-recipient","Import recipient…",cx)
-                    .on_click(cx.listener(|this,_,window,cx|this.import(false,window,cx)))))
+                    .on_press(cx.listener(|this,_,window,cx|this.import(false,window,cx)))))
             .child(div().id("smime-imported-list").min_h_0().flex_1().overflow_y_scroll()
                 .when(self.certificates.is_empty(),|this|this.child(style::text("No certificates are loaded.",TextRole::ReadingMeta,cx)))
                 .children(self.certificates.iter().map(|cert|div().py_2()
@@ -119,12 +118,12 @@ impl Render for Manager {
             .when_some(self.status.clone(),|this,status|this.child(style::text(status,TextRole::ReadingMeta,cx)))
             .child(div().flex().justify_end().gap_2()
                 .when(!self.certificates.is_empty() && !self.busy,|this|this.child(button("smime-clear","Clear session certificates",cx)
-                    .on_click(cx.listener(|this,_,_,cx| {
+                    .on_press(cx.listener(|this,_,_,cx| {
                         this.mail.clear_smime();
                         this.certificates.clear();
                         this.status=Some("Cleared the session certificates.".into());
                         cx.notify();
                     }))))
-                .child(button("smime-close","Done",cx).on_click(|_,window,_|window.remove_window())))
+                .child(button("smime-close","Done",cx).on_press(|_,window,_|window.remove_window())))
     }
 }

@@ -9,13 +9,15 @@
 //! for the next one; `Esc` closes it.
 
 use crate::crash::SpawnGuarded as _;
+use crate::reach;
+use crate::reach::spoken;
 use crate::style::px;
 use std::ops::Range;
 use std::sync::Arc;
 
 use anyhow::Result;
 use chrono::{Local, NaiveDate};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{IndentInline, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -227,16 +229,12 @@ impl QuickAddPanel {
         cx.notify();
     }
 
-    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let plain = !keystroke.modifiers.control
             && !keystroke.modifiers.platform
             && !keystroke.modifiers.alt;
         match keystroke.key.as_str() {
-            "tab" if plain && !keystroke.modifiers.shift => {
-                self.accept_suggestion(window, cx);
-                cx.stop_propagation();
-            }
             "backspace" if plain => {
                 let (cursor, selected) = {
                     let state = self.input.read(cx);
@@ -466,7 +464,7 @@ impl QuickAddPanel {
                             .bg(tint)
                             .text_color(ink)
                             .text_size(px(12.0))
-                            .child(label)
+                            .child(spoken(label))
                     })),
             )
             .into_any_element()
@@ -521,9 +519,7 @@ impl Render for QuickAddPanel {
         } else {
             "Tab completes · Enter adds · Esc closes"
         };
-        div()
-            .absolute()
-            .inset_0()
+        reach::dialog("quick-add-dialog", title)
             .bg(rgba(0x11182742))
             .flex()
             .justify_center()
@@ -538,9 +534,16 @@ impl Render for QuickAddPanel {
                     .id("quick-add")
                     .key_context("QuickAdd")
                     .track_focus(&self.focus)
-                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                        this.on_key(event, window, cx)
+                    // Tab in a line to type in arrives as this action, never as a key.
+                    .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                        if !this.suggestions.is_empty() {
+                            this.accept_suggestion(window, cx);
+                            cx.stop_propagation();
+                        }
                     }))
+                    .capture_key_down(
+                        cx.listener(|this, event: &KeyDownEvent, _, cx| this.on_key(event, cx)),
+                    )
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .w(px(600.0))
                     .max_w(relative(0.94))
@@ -563,7 +566,11 @@ impl Render for QuickAddPanel {
                             .rounded(px(palette.radii.button))
                             .border_1()
                             .border_color(style::color(palette.colors.accent))
-                            .child(div().flex_1().child(Input::new(&self.input))),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(reach::field(&self.input).named("Quick add")),
+                            ),
                     )
                     .when(!self.suggestions.is_empty(), |this| {
                         this.child(div().flex().gap_1().children(

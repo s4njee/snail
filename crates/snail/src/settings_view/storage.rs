@@ -3,6 +3,7 @@
 //! Verify and Repair, and Export.
 
 use crate::crash::SpawnGuarded as _;
+use crate::reach::Press as _;
 use crate::style::px;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -262,6 +263,7 @@ impl SettingsWorkspace {
         let pill = |id: &'static str, label: String, selected: bool, target: StorageCodec| {
             div()
                 .id(id)
+                .chosen(selected)
                 .px_3()
                 .h(px(28.0))
                 .flex()
@@ -271,7 +273,7 @@ impl SettingsWorkspace {
                 .when(selected, |this| {
                     this.bg(style::color(palette.colors.accent_tint))
                 })
-                .on_click(cx.listener(move |this, _, _, cx| this.set_codec(target, cx)))
+                .on_press(cx.listener(move |this, _, _, cx| this.set_codec(target, cx)))
                 .child(style::text(label, TextRole::SidebarCount, cx))
         };
         let custom = codec.preset().is_none();
@@ -321,14 +323,14 @@ impl SettingsWorkspace {
         if custom {
             row = row
                 .child(
-                    labelled_button("codec-lower".into(), "−", palette, cx).on_click(cx.listener(
+                    labelled_button("codec-lower".into(), "−", palette, cx).on_press(cx.listener(
                         move |this, _, _, cx| {
                             this.set_codec(StorageCodec::Zstd { level: level - 1 }, cx)
                         },
                     )),
                 )
                 .child(
-                    labelled_button("codec-higher".into(), "+", palette, cx).on_click(cx.listener(
+                    labelled_button("codec-higher".into(), "+", palette, cx).on_press(cx.listener(
                         move |this, _, _, cx| {
                             this.set_codec(StorageCodec::Zstd { level: level + 1 }, cx)
                         },
@@ -338,7 +340,7 @@ impl SettingsWorkspace {
         if let StorageCodec::Xz { preset, extreme } = codec {
             row = row
                 .child(
-                    labelled_button("xz-lower".into(), "−", palette, cx).on_click(cx.listener(
+                    labelled_button("xz-lower".into(), "−", palette, cx).on_press(cx.listener(
                         move |this, _, _, cx| {
                             let preset = preset.saturating_sub(1);
                             this.set_codec(StorageCodec::Xz { preset, extreme }, cx)
@@ -346,7 +348,7 @@ impl SettingsWorkspace {
                     )),
                 )
                 .child(
-                    labelled_button("xz-higher".into(), "+", palette, cx).on_click(cx.listener(
+                    labelled_button("xz-higher".into(), "+", palette, cx).on_press(cx.listener(
                         move |this, _, _, cx| {
                             let preset = preset + 1;
                             this.set_codec(StorageCodec::Xz { preset, extreme }, cx)
@@ -400,7 +402,7 @@ impl SettingsWorkspace {
                             palette,
                             cx,
                         )
-                        .on_click(
+                        .on_press(
                             cx.listener(move |this, _, _, cx| this.pause_recompress(!paused, cx)),
                         ),
                     ),
@@ -419,8 +421,8 @@ impl SettingsWorkspace {
                         recompress_estimate(bytes, target)
                     ),
                     labelled_button("recompress-yes".into(), "Recompress archive", palette, cx)
-                        .on_click(cx.listener(|this, _, _, cx| this.start_recompress(cx))),
-                    labelled_button("recompress-no".into(), "Cancel", palette, cx).on_click(
+                        .on_press(cx.listener(|this, _, _, cx| this.start_recompress(cx))),
+                    labelled_button("recompress-no".into(), "Cancel", palette, cx).on_press(
                         cx.listener(|this, _, _, cx| {
                             this.recompress_confirm = false;
                             cx.notify();
@@ -451,7 +453,7 @@ impl SettingsWorkspace {
                                 palette,
                                 cx,
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_press(cx.listener(|this, _, _, cx| {
                                 this.recompress_confirm = true;
                                 cx.notify();
                             })),
@@ -543,7 +545,7 @@ impl SettingsWorkspace {
                             palette,
                             cx,
                         )
-                        .on_click(cx.listener(|this, _, _, cx| this.verify_archive(cx))),
+                        .on_press(cx.listener(|this, _, _, cx| this.verify_archive(cx))),
                     )
                     .child(
                         labelled_button(
@@ -556,7 +558,7 @@ impl SettingsWorkspace {
                             palette,
                             cx,
                         )
-                        .on_click(cx.listener(|this, _, _, cx| this.export_mail(cx))),
+                        .on_press(cx.listener(|this, _, _, cx| this.export_mail(cx))),
                     ),
             );
         match &self.archive_check {
@@ -593,7 +595,7 @@ impl SettingsWorkspace {
                                 palette,
                                 cx,
                             )
-                            .on_click(cx.listener(|this, _, _, cx| this.repair_archive(cx))),
+                            .on_press(cx.listener(|this, _, _, cx| this.repair_archive(cx))),
                         ),
                     );
                 }

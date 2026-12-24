@@ -2,9 +2,11 @@
 //! for everything, or none.
 
 use crate::crash::SpawnGuarded as _;
+use crate::reach;
+use crate::reach::Press as _;
 use crate::style::px;
 
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -124,11 +126,11 @@ impl Render for NetworkPane {
                     .flex_wrap()
                     .gap_2()
                     .child(
-                        choice("Use this computer’s proxy settings", ProxyMode::System).on_click(
+                        choice("Use this computer’s proxy settings", ProxyMode::System).on_press(
                             cx.listener(|this, _, _, cx| this.choose(ProxyMode::System, cx)),
                         ),
                     )
-                    .child(choice("No proxy", ProxyMode::Direct).on_click(
+                    .child(choice("No proxy", ProxyMode::Direct).on_press(
                         cx.listener(|this, _, _, cx| this.choose(ProxyMode::Direct, cx)),
                     )),
             )
@@ -139,10 +141,14 @@ impl Render for NetworkPane {
                     .items_center()
                     .gap_2()
                     .child(style::text("SOCKS5 proxy", TextRole::ButtonLabel, cx))
-                    .child(div().w(px(220.)).child(Input::new(&self.address)))
+                    .child(
+                        div()
+                            .w(px(220.))
+                            .child(reach::field(&self.address).named("Proxy address")),
+                    )
                     .child(
                         choice("Use this SOCKS proxy", ProxyMode::Socks)
-                            .on_click(cx.listener(|this, _, _, cx| this.use_socks(cx))),
+                            .on_press(cx.listener(|this, _, _, cx| this.use_socks(cx))),
                     ),
             )
             .child(style::text(

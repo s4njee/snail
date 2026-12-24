@@ -4,6 +4,8 @@
 //! E5.12's job.
 
 use crate::crash::SpawnGuarded as _;
+use crate::reach;
+use crate::reach::{Press as _, spoken};
 use crate::style::px;
 mod attachment_preview;
 mod everyday;
@@ -17,9 +19,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::input::{
-    Escape as InputEscape, Input, InputEvent, InputState, Textarea, TextareaState,
-};
+use gpui_kit::component::input::{Escape as InputEscape, InputEvent, InputState, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -532,9 +532,7 @@ impl Shell {
             _ => {}
         });
         let palette_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Type a command, reminder, event or date…")
-                .clean_on_escape()
+            InputState::new(window, cx).placeholder("Type a command, reminder, event or date…")
         });
         let palette_sub = cx.subscribe(&palette_input, |this, state, event, cx| {
             if matches!(event, InputEvent::Change) {
@@ -2745,6 +2743,7 @@ impl Shell {
             results = results.child(
                 div()
                     .id(("palette-result", index))
+                    .chosen(selected)
                     .h(px(44.0))
                     .px_3()
                     .flex()
@@ -2755,13 +2754,11 @@ impl Shell {
                         this.bg(style::color(palette.colors.accent_tint))
                     })
                     .when(enabled, |this| {
-                        this.cursor_pointer().on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
+                        this.cursor_pointer()
+                            .on_press(cx.listener(move |this, _, window, cx| {
                                 this.palette_selected = index;
                                 this.activate_palette(window, cx);
-                            }),
-                        )
+                            }))
                     })
                     .child(style::text(candidate.title, TextRole::EventTitle, cx))
                     .child(div().flex_1())
@@ -2779,9 +2776,7 @@ impl Shell {
             );
         }
         Some(
-            div()
-                .absolute()
-                .inset_0()
+            reach::dialog("palette-dialog", "Commands")
                 .bg(rgba(0x11182742))
                 .flex()
                 .justify_center()
@@ -2799,7 +2794,7 @@ impl Shell {
                         .border_color(style::color(palette.colors.border_strong))
                         .bg(style::color(palette.colors.card))
                         .shadow_lg()
-                        .child(div().px_2().pb_2().child(Input::new(&self.palette_input)))
+                        .child(div().px_2().pb_2().child(reach::field(&self.palette_input)))
                         .child(results),
                 )
                 .into_any_element(),
@@ -2823,7 +2818,7 @@ impl Shell {
             .rounded(px(palette.radii.button))
             .cursor_pointer()
             .hover(|this| this.bg(style::color(palette.colors.sunken)))
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_press(cx.listener(|this, _, _, cx| {
                 this.app_menu_open = !this.app_menu_open;
                 if this.app_menu_open {
                     this.app_menu_scroll.set_offset(point(px(0.0), px(0.0)));
@@ -2885,7 +2880,7 @@ impl Shell {
                     .opacity(if enabled { 1.0 } else { 0.45 })
                     .when(enabled, |this| {
                         this.cursor_pointer()
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                            .on_press(cx.listener(move |this, _, window, cx| {
                                 this.app_menu_open = false;
                                 this.execute_command(id, window, cx);
                             }))
@@ -3014,7 +3009,7 @@ impl Shell {
                                 .rounded(px(palette.radii.button))
                                 .cursor_pointer()
                                 .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                                .on_click(cx.listener(|this, _, window, cx| {
+                                .on_press(cx.listener(|this, _, window, cx| {
                                     if this.palette_open {
                                         this.close_palette(window, cx);
                                     } else {
@@ -3053,6 +3048,7 @@ impl Shell {
                             this.child(
                                 div()
                                     .id("return-to-list")
+                                    .named("Back to the list")
                                     .flex_none()
                                     .size(px(30.0))
                                     .flex()
@@ -3061,7 +3057,7 @@ impl Shell {
                                     .rounded(px(palette.radii.button))
                                     .cursor_pointer()
                                     .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                                    .on_click(cx.listener(|this, _, _, cx| this.return_to_list(cx)))
+                                    .on_press(cx.listener(|this, _, _, cx| this.return_to_list(cx)))
                                     .child(
                                         icon(Icon::Back)
                                             .text_color(style::color(palette.colors.secondary)),
@@ -3095,6 +3091,7 @@ impl Shell {
                             let calendar = self.calendar.clone();
                             div()
                                 .id(("calendar-view", view as usize))
+                                .chosen(selected)
                                 .flex_none()
                                 .h(px(30.0))
                                 .px_3()
@@ -3107,7 +3104,7 @@ impl Shell {
                                         .text_color(style::color(palette.colors.accent))
                                 })
                                 .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                                .on_click(move |_, _, cx| {
+                                .on_press(move |_, _, cx| {
                                     calendar.update(cx, |calendar, cx| calendar.set_view(view, cx));
                                 })
                                 .child(style::text(view.label(), TextRole::ButtonLabel, cx))
@@ -3127,6 +3124,7 @@ impl Shell {
                             this.child(
                                 div()
                                     .id("toggle-message-list")
+                                    .named("Message list")
                                     .flex_none()
                                     .size(px(30.0))
                                     .flex()
@@ -3135,7 +3133,7 @@ impl Shell {
                                     .rounded(px(palette.radii.button))
                                     .cursor_pointer()
                                     .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_press(cx.listener(|this, _, _, cx| {
                                         this.list_collapsed = !this.list_collapsed;
                                         cx.notify();
                                     }))
@@ -3148,6 +3146,7 @@ impl Shell {
                         .child(
                             div()
                                 .id("archive-toolbar")
+                                .named("Archive")
                                 .flex_none()
                                 .size(px(30.0))
                                 .flex()
@@ -3158,7 +3157,7 @@ impl Shell {
                                 .when(has_selection, |this| {
                                     this.cursor_pointer()
                                         .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                                        .on_click(cx.listener(|this, _, window, cx| {
+                                        .on_press(cx.listener(|this, _, window, cx| {
                                             this.execute_command(CommandId::Archive, window, cx);
                                         }))
                                 })
@@ -3170,6 +3169,7 @@ impl Shell {
                         .child(
                             div()
                                 .id("trash-toolbar")
+                                .named("Move to Trash")
                                 .flex_none()
                                 .size(px(30.0))
                                 .flex()
@@ -3180,7 +3180,7 @@ impl Shell {
                                 .when(has_selection, |this| {
                                     this.cursor_pointer()
                                         .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                                        .on_click(cx.listener(|this, _, window, cx| {
+                                        .on_press(cx.listener(|this, _, window, cx| {
                                             this.execute_command(CommandId::Trash, window, cx);
                                         }))
                                 })
@@ -3193,6 +3193,7 @@ impl Shell {
                             // C3.9: Add to Reminders, linked to the message.
                             div()
                                 .id("remind-toolbar")
+                                .named("Add to Reminders")
                                 .flex_none()
                                 .size(px(30.0))
                                 .flex()
@@ -3209,7 +3210,7 @@ impl Shell {
                                             )
                                             .build(window, cx)
                                         })
-                                        .on_click(cx.listener(|this, _, window, cx| {
+                                        .on_press(cx.listener(|this, _, window, cx| {
                                             this.execute_command(
                                                 CommandId::AddToReminders,
                                                 window,
@@ -3239,7 +3240,7 @@ impl Shell {
                                         this.bg(style::color(palette.colors.accent_tint))
                                     })
                                     .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_press(cx.listener(|this, _, _, cx| {
                                         this.toggle_timeline_reply_marker(cx)
                                     }))
                                     .child(style::text(
@@ -3256,6 +3257,7 @@ impl Shell {
                         .child(
                             div()
                                 .id("reply-toolbar")
+                                .named("Reply")
                                 .flex_none()
                                 .size(px(30.0))
                                 .flex()
@@ -3266,7 +3268,7 @@ impl Shell {
                                 .when(has_selection, |this| {
                                     this.cursor_pointer()
                                         .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                                        .on_click(cx.listener(|this, _, window, cx| {
+                                        .on_press(cx.listener(|this, _, window, cx| {
                                             this.execute_command(CommandId::Reply, window, cx);
                                         }))
                                 })
@@ -3282,7 +3284,7 @@ impl Shell {
                                     .min_w(px(72.0))
                                     .flex_shrink(1.0)
                                     .key_context("Search")
-                                    .child(Input::new(&self.search_input)),
+                                    .child(reach::field(&self.search_input)),
                             )
                         }),
                 )
@@ -3349,7 +3351,7 @@ impl Shell {
                     .h(px(24.0))
                     .cursor_pointer()
                     .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_press(cx.listener(move |this, _, window, cx| {
                         this.workspace = WorkspaceMode::Calendar;
                         this.calendar.update(cx, |calendar, cx| {
                             calendar.open_event(event, start, window, cx)
@@ -3388,7 +3390,7 @@ impl Shell {
                         .rounded(px(palette.radii.button))
                         .bg(style::color(palette.colors.accent_tint))
                         .cursor_pointer()
-                        .on_click(move |_, _, cx| cx.open_url(&url))
+                        .on_press(move |_, _, cx| cx.open_url(&url))
                         .child(
                             style::text("Join", TextRole::ButtonLabel, cx)
                                 .text_color(style::color(palette.colors.accent)),
@@ -3409,6 +3411,7 @@ impl Shell {
         let selected = self.workspace == mode;
         div()
             .id(id)
+            .chosen(selected)
             .h(px(30.0))
             .px_3()
             .flex()
@@ -3420,7 +3423,7 @@ impl Shell {
                     .text_color(style::color(palette.colors.accent))
             })
             .hover(|this| this.bg(style::color(palette.colors.sunken)))
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_press(cx.listener(move |this, _, window, cx| {
                 this.workspace = mode;
                 if mode == WorkspaceMode::Feeds {
                     this.feeds
@@ -3511,12 +3514,9 @@ impl Shell {
                     .px_2()
                     .pb_2()
                     .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _window, cx| {
-                            crate::pgp_keys::open(this.mail.clone(), cx);
-                        }),
-                    )
+                    .on_press(cx.listener(|this, _, _window, cx| {
+                        crate::pgp_keys::open(this.mail.clone(), cx);
+                    }))
                     .child(style::text(
                         "Mailboxes · PGP keys…",
                         TextRole::SectionLabel,
@@ -3525,16 +3525,16 @@ impl Shell {
             )
             .child(
                 crate::message_actions::button("manage-server-folders", "Manage folders", cx)
-                    .on_click(cx.listener(|this, _, _, cx| this.show_folder_manager(cx))),
+                    .on_press(cx.listener(|this, _, _, cx| this.show_folder_manager(cx))),
             )
             .child(
                 crate::message_actions::button("manage-inbox-hygiene", "Inbox hygiene", cx)
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_press(cx.listener(|this, _, _, cx| {
                         crate::hygiene::open_manager(this.mail.clone(), cx)
                     })),
             )
             .child(
-                crate::message_actions::button("manage-smime", "S/MIME certificates", cx).on_click(
+                crate::message_actions::button("manage-smime", "S/MIME certificates", cx).on_press(
                     cx.listener(|this, _, _, cx| crate::smime_keys::open(this.mail.clone(), cx)),
                 ),
             )
@@ -3614,14 +3614,12 @@ impl Shell {
                         .when(!scheduled.is_empty(), |this| {
                             this.child(
                                 div()
+                                    .id("scheduled-sends")
                                     .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.scheduled_open = !this.scheduled_open;
-                                            cx.notify();
-                                        }),
-                                    )
+                                    .on_press(cx.listener(|this, _, _, cx| {
+                                        this.scheduled_open = !this.scheduled_open;
+                                        cx.notify();
+                                    }))
                                     .child(style::text(
                                         format!("{} scheduled", scheduled.len()),
                                         TextRole::SidebarCount,
@@ -3656,10 +3654,10 @@ impl Shell {
                                                 .child(style::text(at, TextRole::ReadingMeta, cx))
                                                 .child(
                                                     div()
+                                                        .id(("cancel-scheduled", item.id as u64))
                                                         .cursor_pointer()
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(move |this, _, _, cx| {
+                                                        .on_press(cx.listener(
+                                                            move |this, _, _, cx| {
                                                                 if this
                                                                     .mail
                                                                     .cancel_scheduled_send(item.id)
@@ -3674,8 +3672,8 @@ impl Shell {
                                                                     );
                                                                 }
                                                                 cx.notify();
-                                                            }),
-                                                        )
+                                                            },
+                                                        ))
                                                         .child(style::text(
                                                             "Move back to Drafts",
                                                             TextRole::ReadingMeta,
@@ -3696,13 +3694,11 @@ impl Shell {
                         .when(failed > 0, |this| {
                             this.child(
                                 div()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _window, cx| {
-                                            this.mail.retry_failed_sends();
-                                            cx.notify();
-                                        }),
-                                    )
+                                    .id("retry-failed-sends")
+                                    .on_press(cx.listener(|this, _, _window, cx| {
+                                        this.mail.retry_failed_sends();
+                                        cx.notify();
+                                    }))
                                     .child(style::text(
                                         format!("{failed} failed · retry"),
                                         TextRole::SidebarCount,
@@ -3896,24 +3892,20 @@ impl Shell {
             .rounded(px(palette.radii.button))
             .hover(|this| this.bg(style::color(palette.colors.accent_tint)))
             .when(action, |this| {
-                this.cursor_pointer().on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
+                this.cursor_pointer()
+                    .on_press(cx.listener(|this, _, _, cx| {
                         this.workspace = WorkspaceMode::Settings;
                         this.settings_workspace
                             .update(cx, |settings, cx| settings.show_accounts(cx));
                         cx.notify();
-                    }),
-                )
+                    }))
             })
             .when(!action, |this| {
-                this.cursor_pointer().on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
+                this.cursor_pointer()
+                    .on_press(cx.listener(|this, _, _, cx| {
                         this.sync_details_open = !this.sync_details_open;
                         cx.notify();
-                    }),
-                )
+                    }))
             })
             .when_some(tooltip, |this, tooltip| {
                 this.tooltip(move |window, cx| {
@@ -3958,13 +3950,11 @@ impl Shell {
             .child(
                 div()
                     .id("sync-now")
+                    .named("Check for mail now")
                     .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.sync.update(cx, |hub, cx| hub.sync_now(cx));
-                        }),
-                    )
+                    .on_press(cx.listener(|this, _, _, cx| {
+                        this.sync.update(cx, |hub, cx| hub.sync_now(cx));
+                    }))
                     .child(style::text("Sync now", TextRole::SidebarItemSelected, cx)),
             )
             .into_any_element()
@@ -4048,6 +4038,7 @@ impl Shell {
         };
         div()
             .id(("mailbox-drop", target as u64))
+            .chosen(selected)
             .flex()
             .flex_row()
             .items_center()
@@ -4058,13 +4049,10 @@ impl Shell {
             .when(selected, |this| {
                 this.bg(style::color(palette.colors.accent_tint_deep))
             })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _event, window, cx| {
-                    this.select_mailbox(index, window, cx);
-                    cx.notify();
-                }),
-            )
+            .on_press(cx.listener(move |this, _event, window, cx| {
+                this.select_mailbox(index, window, cx);
+                cx.notify();
+            }))
             .drag_over::<everyday::MailDrag>(move |style, _, _, _| style.bg(drag_color))
             .on_drop(
                 cx.listener(move |this, drag: &everyday::MailDrag, window, cx| {
@@ -4183,7 +4171,7 @@ impl Shell {
             })
             .cursor_pointer()
             .hover(|this| this.bg(style::color(palette.colors.sunken)))
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_month_picker(cx)))
+            .on_press(cx.listener(|this, _, _, cx| this.toggle_month_picker(cx)))
             .child(icon(Icon::Calendar).text_color(style::color(if scoped {
                 palette.colors.accent_text
             } else {
@@ -4204,7 +4192,8 @@ impl Shell {
             .when(scoped, |this| {
                 this.child(
                     small_button("time-scope-previous", Icon::Back)
-                        .on_click(cx.listener(|this, _, _, cx| this.step_time_scope(-1, cx))),
+                        .named("Earlier")
+                        .on_press(cx.listener(|this, _, _, cx| this.step_time_scope(-1, cx))),
                 )
             })
             .child(chip)
@@ -4220,7 +4209,7 @@ impl Shell {
                         .rounded(px(palette.radii.button))
                         .bg(style::color(palette.colors.accent_tint))
                         .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| this.set_event_narrow(None, cx)))
+                        .on_press(cx.listener(|this, _, _, cx| this.set_event_narrow(None, cx)))
                         .child(style::text(
                             format!("Around: {}", narrow.title),
                             TextRole::ButtonLabel,
@@ -4234,12 +4223,14 @@ impl Shell {
             .when(scoped, |this| {
                 this.child(
                     small_button("time-scope-next", Icon::ChevronRight)
-                        .on_click(cx.listener(|this, _, _, cx| this.step_time_scope(1, cx))),
+                        .named("Later")
+                        .on_press(cx.listener(|this, _, _, cx| this.step_time_scope(1, cx))),
                 )
                 .child(div().flex_1())
                 .child(
                     small_button("time-scope-clear", Icon::Close)
-                        .on_click(cx.listener(|this, _, _, cx| this.set_time_scope(None, cx))),
+                        .named("Any time")
+                        .on_press(cx.listener(|this, _, _, cx| this.set_time_scope(None, cx))),
                 )
             })
             .into_any_element()
@@ -4279,7 +4270,7 @@ impl Shell {
                 .when(enabled, |this| {
                     this.cursor_pointer()
                         .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                        .on_click(
+                        .on_press(
                             cx.listener(move |this, _, _, cx| this.load_picker_year(target, cx)),
                         )
                 })
@@ -4332,7 +4323,7 @@ impl Shell {
                     }))
                     .cursor_pointer()
                     .hover(|this| this.border_color(style::color(palette.colors.accent)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_press(cx.listener(move |this, _, _, cx| {
                         this.set_time_scope(Some(TimeScope::month(ym)), cx)
                     }))
                     .child(style::text(
@@ -4399,7 +4390,7 @@ impl Shell {
                     .rounded(px(palette.radii.button))
                     .cursor_pointer()
                     .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                    .on_click(cx.listener(|this, _, _, cx| this.set_time_scope(None, cx)))
+                    .on_press(cx.listener(|this, _, _, cx| this.set_time_scope(None, cx)))
                     .child(style::text("Any time", TextRole::ButtonLabel, cx)),
             );
         Some(
@@ -4497,7 +4488,7 @@ impl Shell {
             .when(self.person_narrow.is_some(), |this| {
                 this.child(
                     crate::message_actions::button("clear-person-mail", "Clear contact filter", cx)
-                        .on_click(cx.listener(|this, _, window, cx| this.clear_search(window, cx))),
+                        .on_press(cx.listener(|this, _, window, cx| this.clear_search(window, cx))),
                 )
             })
             .when(settings::mail_by_month(cx), |this| {
@@ -4570,6 +4561,9 @@ impl Shell {
             .bg(style::color(palette.colors.list_ground))
             .border_r_1()
             .border_color(style::color(palette.colors.border_soft))
+            .id("message-list")
+            .role(Role::ListBox)
+            .aria_label("Messages")
             .key_context("List")
             .track_focus(&self.list_focus)
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -4743,6 +4737,13 @@ impl Shell {
         };
         let base = div()
             .id(("mail-message-row", id as u64))
+            .in_list(
+                format!(
+                    "{}{sender}, {subject}, {timestamp}",
+                    if unread { "Unread, " } else { "" }
+                ),
+                selected,
+            )
             .relative()
             .w_full()
             // Tall enough for its own text (derived from the text roles), so clipping it below can
@@ -5157,7 +5158,7 @@ impl Shell {
                 .bg(style::color(palette.colors.card))
                 .cursor_pointer()
                 .hover(|this| this.bg(style::color(palette.colors.accent_tint)))
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_press(cx.listener(|this, _, _, cx| {
                     crate::compose::open(this.mail.clone(), Default::default(), cx)
                 }))
                 // An svg is painted with its own text colour, not the parent's.
@@ -5260,7 +5261,7 @@ impl Shell {
                                 cx,
                             )),
                     )
-                    .on_click(
+                    .on_press(
                         cx.listener(move |this, _, _, cx| this.toggle_scope_day(day as u32, cx)),
                     ),
             );
@@ -5300,7 +5301,7 @@ impl Shell {
                             })
                             .cursor_pointer()
                             .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_press(cx.listener(move |this, _, _, cx| {
                                 let next = if active { None } else { Some(narrow.clone()) };
                                 this.set_event_narrow(next, cx)
                             }))
@@ -5342,7 +5343,7 @@ impl Shell {
                         .rounded(px(palette.radii.button))
                         .cursor_pointer()
                         .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                        .on_press(cx.listener(move |this, _, window, cx| {
                             // `from:` ANDs with the month, so this is "their mail, this month".
                             let input = this.search_input.clone();
                             let text = query.clone();
@@ -5412,6 +5413,7 @@ impl Shell {
                     .child(
                         div()
                             .id("month-rail-close")
+                            .named("Close")
                             .size(px(26.0))
                             .flex()
                             .items_center()
@@ -5419,7 +5421,7 @@ impl Shell {
                             .rounded(px(palette.radii.button))
                             .cursor_pointer()
                             .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                            .on_click(cx.listener(|this, _, _, cx| this.set_time_scope(None, cx)))
+                            .on_press(cx.listener(|this, _, _, cx| this.set_time_scope(None, cx)))
                             .child(
                                 icon(Icon::Close)
                                     .text_color(style::color(palette.colors.secondary)),
@@ -5846,6 +5848,7 @@ impl Shell {
             let avatar_identity = message.from_addr.as_deref().unwrap_or(&sender).to_string();
             strip = strip.child(
                 div()
+                    .id(("conversation-message", id as u64))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -5854,12 +5857,9 @@ impl Shell {
                     .py_2()
                     .rounded(px(palette.radii.button))
                     .hover(|this| this.bg(style::color(palette.colors.card)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _event, window, cx| {
-                            this.select_message(id, window, cx);
-                        }),
-                    )
+                    .on_press(cx.listener(move |this, _event, window, cx| {
+                        this.select_message(id, window, cx);
+                    }))
                     .child(avatar(&avatar_identity, &sender, 28.0, cx))
                     .child(
                         div()
@@ -5995,7 +5995,7 @@ impl Shell {
             .bg(style::color(palette.colors.card))
             .cursor_pointer()
             .hover(|this| this.bg(style::color(palette.colors.sunken)))
-            .on_click(cx.listener(move |this, _, _window, cx| match preview {
+            .on_press(cx.listener(move |this, _, _window, cx| match preview {
                 Some(kind) => this.toggle_preview(index, kind, open_name.clone(), cx),
                 None => this.open_attachment(index, open_name.clone(), cx),
             }))
@@ -6021,16 +6021,21 @@ impl Shell {
                         div()
                             .text_size(px(10.5))
                             .text_color(style::color(palette.colors.muted))
-                            .child(format!("{} · {}", kind, human_bytes(attachment.size))),
+                            .child(spoken(format!(
+                                "{} · {}",
+                                kind,
+                                human_bytes(attachment.size)
+                            ))),
                     ),
             )
             .child(
                 div()
                     .id(("save-attachment", index))
+                    .named("Save attachment")
                     .p_1()
                     .rounded(px(palette.radii.button))
                     .hover(|this| this.bg(style::color(palette.colors.accent_tint)))
-                    .on_click(cx.listener(move |this, _, _window, cx| {
+                    .on_press(cx.listener(move |this, _, _window, cx| {
                         cx.stop_propagation();
                         this.save_attachment(index, save_name.clone(), cx);
                     }))
@@ -6105,6 +6110,7 @@ impl Shell {
         );
         let action = |label: &str| {
             div()
+                .id(SharedString::from(label.to_string()))
                 .px_2()
                 .py_1()
                 .rounded(px(palette.radii.button))
@@ -6113,7 +6119,7 @@ impl Shell {
                 .text_size(px(11.0))
                 .text_color(style::color(palette.colors.secondary))
                 .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                .child(label.to_string())
+                .child(spoken(label.to_string()))
         };
         // The conversation, if this message has siblings (E8.2). Computed before the body so the
         // strip is the first child and the open message is the expanded one below it.
@@ -6138,6 +6144,9 @@ impl Shell {
             .flex()
             .flex_col()
             .bg(style::color(palette.colors.canvas))
+            .id("reading-pane")
+            .role(Role::Document)
+            .aria_label("Message")
             .key_context("Reading")
             .track_focus(&self.reading_focus)
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -6170,62 +6179,53 @@ impl Shell {
                             .gap_2()
                             .when_some(crypto_label, |this, label| this.child(action(&label)))
                             .when(crypto_retry, |this| {
-                                this.child(action("Retry PGP").on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _window, cx| {
+                                this.child(action("Retry PGP").on_press(cx.listener(
+                                    |this, _, _window, cx| {
                                         this.schedule_pgp_analysis(cx);
-                                    }),
-                                ))
+                                    },
+                                )))
                             })
-                            .child(action(preference_label).on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
+                            .child(action(preference_label).on_press(cx.listener(
+                                |this, _, window, cx| {
                                     settings::toggle_body_preference(cx);
                                     let _ = window;
                                     this.load_reading(cx);
                                     cx.notify();
-                                }),
-                            ))
-                            .child(action("Reply").on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.compose_reply(false, true, window, cx);
-                                }),
-                            ))
-                            .child(action("Forward").on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _window, cx| {
+                                },
+                            )))
+                            .child(action("Reply").on_press(cx.listener(|this, _, window, cx| {
+                                this.compose_reply(false, true, window, cx);
+                            })))
+                            .child(action("Forward").on_press(cx.listener(
+                                |this, _, _window, cx| {
                                     this.compose_forward(cx);
-                                }),
-                            ))
+                                },
+                            )))
                             .child(
                                 crate::message_actions::button("message-actions-more", "More", cx)
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_press(cx.listener(|this, _, _, cx| {
                                         this.action_menu = !this.action_menu;
                                         cx.notify();
                                     })),
                             )
                             .when(is_html, |this| {
-                                this.child(action("Open in browser").on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _window, cx| {
+                                this.child(action("Open in browser").on_press(cx.listener(
+                                    |this, _, _window, cx| {
                                         this.open_current_in_browser(cx);
-                                    }),
-                                ))
+                                    },
+                                )))
                             })
                             .when(has_blocked_remote, |this| {
-                                this.child(action("Load images").on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
+                                this.child(action("Load images").on_press(cx.listener(
+                                    |this, _, window, cx| {
                                         this.forced_message = this.selection.cursor();
                                         let _ = window;
                                         this.load_reading(cx);
                                         cx.notify();
-                                    }),
-                                ))
+                                    },
+                                )))
                                 .child(
-                                    action("Always load images from this sender").on_mouse_down(
-                                        MouseButton::Left,
+                                    action("Always load images from this sender").on_press(
                                         cx.listener(|this, _, window, cx| {
                                             this.allow_sender_images(window, cx);
                                         }),
@@ -6257,7 +6257,7 @@ impl Shell {
                                         "S/MIME certificates",
                                         cx,
                                     )
-                                    .on_click(cx.listener(
+                                    .on_press(cx.listener(
                                         |this, _, _, cx| {
                                             crate::smime_keys::open(this.mail.clone(), cx)
                                         },
@@ -6269,7 +6269,7 @@ impl Shell {
                                         "Retry decryption",
                                         cx,
                                     )
-                                    .on_click(cx.listener(|this, _, _, cx| this.load_reading(cx))),
+                                    .on_press(cx.listener(|this, _, _, cx| this.load_reading(cx))),
                                 )
                             },
                         ),
@@ -6341,7 +6341,7 @@ impl Shell {
                                     .border_color(style::color(palette.colors.border_soft))
                                     .bg(style::color(palette.colors.card))
                                     .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_press(cx.listener(move |this, _, _, cx| {
                                         this.rsvp_from_mail(status, cx)
                                     }))
                                     .child(style::text(label, TextRole::ButtonLabel, cx))
@@ -6419,25 +6419,27 @@ impl Shell {
                                     } else {
                                         visible.clone()
                                     };
-                                    gpui_kit::component::text::TextView::html(
-                                        "plain-message-body",
-                                        snail_core::html::literal_plain_html(&text),
-                                    )
-                                    .selectable(true)
-                                    .scrollable(false)
-                                    .font_family(style::family_name(Family::Serif, cx))
-                                    .text_size(style::message_px(15.0))
-                                    .line_height(style::message_px(25.5))
-                                    .into_any_element()
+                                    crate::reach::article(crate::reach::paragraphs(&text))
+                                        .child(
+                                            gpui_kit::component::text::TextView::html(
+                                                "plain-message-body",
+                                                snail_core::html::literal_plain_html(&text),
+                                            )
+                                            .selectable(true)
+                                            .scrollable(false)
+                                            .font_family(style::family_name(Family::Serif, cx))
+                                            .text_size(style::message_px(15.0))
+                                            .line_height(style::message_px(25.5)),
+                                        )
+                                        .into_any_element()
                                 }
                             })
                             .when(quotes_collapsed, |this| {
-                                this.child(action("•••  Show quoted text").on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
+                                this.child(action("•••  Show quoted text").on_press(cx.listener(
+                                    |this, _, window, cx| {
                                         this.expand_quotes(window, cx);
-                                    }),
-                                ))
+                                    },
+                                )))
                             })
                             .when(!reading.attachments.is_empty(), |this| {
                                 this.child(
@@ -6471,7 +6473,7 @@ impl Shell {
                                                             "Save all…",
                                                             cx,
                                                         )
-                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                        .on_press(cx.listener(|this, _, _, cx| {
                                                             this.save_all_attachments(cx)
                                                         })),
                                                     )
@@ -6522,24 +6524,23 @@ impl Shell {
                                     .flex()
                                     .flex_col()
                                     .gap_2()
-                                    .child(Textarea::new(&self.inline_reply).h(px(110.0)))
+                                    .child(
+                                        reach::text_area(&self.inline_reply)
+                                            .with(|input| input.h(px(110.0))),
+                                    )
                                     .child(
                                         div()
                                             .flex()
                                             .justify_end()
                                             .gap_2()
-                                            .child(action("Pop out").on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, window, cx| {
+                                            .child(action("Pop out").on_press(cx.listener(
+                                                |this, _, window, cx| {
                                                     this.inline_pop_out(window, cx)
-                                                }),
-                                            ))
-                                            .child(action("Send").on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, window, cx| {
-                                                    this.inline_send(window, cx)
-                                                }),
-                                            )),
+                                                },
+                                            )))
+                                            .child(action("Send").on_press(cx.listener(
+                                                |this, _, window, cx| this.inline_send(window, cx),
+                                            ))),
                                     ),
                             ),
                     )
@@ -6547,6 +6548,7 @@ impl Shell {
                 } else {
                     base.child(
                         div()
+                            .id("inline-reply-open")
                             .rounded(px(palette.radii.card))
                             .border_1()
                             .border_color(style::color(palette.colors.border))
@@ -6555,16 +6557,13 @@ impl Shell {
                             .py_2()
                             .text_size(px(13.0))
                             .text_color(style::color(palette.colors.faint))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.inline_open = true;
-                                    let state = this.inline_reply.clone();
-                                    state.update(cx, |state, cx| state.focus(window, cx));
-                                    cx.notify();
-                                }),
-                            )
-                            .child("Write a reply…"),
+                            .on_press(cx.listener(|this, _, window, cx| {
+                                this.inline_open = true;
+                                let state = this.inline_reply.clone();
+                                state.update(cx, |state, cx| state.focus(window, cx));
+                                cx.notify();
+                            }))
+                            .child(spoken("Write a reply…")),
                     )
                     .into_any_element()
                 }
@@ -6617,7 +6616,7 @@ impl Shell {
                 .text_color(style::color(palette.colors.canvas))
                 .text_size(px(11.0))
                 .opacity(0.92)
-                .child(label)
+                .child(spoken(label))
                 .when(!progress.finished, |this| {
                     this.child(
                         div()
@@ -7042,6 +7041,7 @@ impl Render for Shell {
                 let highlighted = index == picker.selected;
                 card = card.child(
                     div()
+                        .id(("move-target", id as u64))
                         .px_3()
                         .py_2()
                         .rounded(px(palette.radii.button))
@@ -7049,12 +7049,9 @@ impl Render for Shell {
                             this.bg(style::color(palette.colors.accent_tint))
                         })
                         .child(style::text(name, TextRole::SidebarItem, cx))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _event, window, cx| {
-                                this.select_move_target(id, window, cx);
-                            }),
-                        ),
+                        .on_press(cx.listener(move |this, _event, window, cx| {
+                            this.select_move_target(id, window, cx);
+                        })),
                 );
             }
             div()
@@ -7115,6 +7112,9 @@ impl Render for Shell {
                     }
                 },
             )
+            .id("shell")
+            .role(Role::Group)
+            .aria_label("Snail")
             .track_focus(&self.focus)
             // gpui-base deliberately propagates its own Escape action when the input has
             // nothing internal to dismiss. Bridge that third-party action back into Snail's
@@ -7229,18 +7229,16 @@ impl Render for Shell {
                                 .bg(style::color(palette.colors.ink))
                                 .text_color(style::color(palette.colors.canvas))
                                 .text_size(px(12.0))
-                                .child(label)
+                                .child(spoken(label))
                                 .when(has_ops, |this| {
                                     this.child(
                                         div()
+                                            .id("shell-undo")
                                             .text_color(style::color(palette.colors.accent))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, window, cx| {
-                                                    this.undo_last(window, cx)
-                                                }),
-                                            )
-                                            .child("Undo"),
+                                            .on_press(cx.listener(|this, _, window, cx| {
+                                                this.undo_last(window, cx)
+                                            }))
+                                            .child(spoken("Undo")),
                                     )
                                 }),
                         ),
@@ -7277,18 +7275,18 @@ impl Render for Shell {
                                 .bg(style::color(palette.colors.ink))
                                 .text_color(style::color(palette.colors.canvas))
                                 .text_size(px(12.0))
-                                .child(label)
+                                .child(spoken(label))
                                 .child(
                                     div()
                                         .id("linked-reminder-undo")
                                         .cursor_pointer()
                                         .text_color(style::color(palette.colors.accent))
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                        .on_press(cx.listener(|this, _, _, cx| {
                                             this.calendar.update(cx, |calendar, cx| {
                                                 calendar.try_undo_reminder(cx)
                                             });
                                         }))
-                                        .child("Undo"),
+                                        .child(spoken("Undo")),
                                 ),
                         ),
                 )

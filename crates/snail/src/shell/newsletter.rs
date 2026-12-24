@@ -2,6 +2,7 @@
 //! newsletter in Feeds, follow its site's feed instead, or unsubscribe.
 
 use crate::crash::SpawnGuarded as _;
+use crate::reach::Press as _;
 use crate::style::px;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -359,14 +360,14 @@ impl Shell {
                 if feeds {
                     actions = match letter.feed_id {
                         Some(feed_id) => actions.child(
-                            button("newsletter-open", "Open in Feeds".into(), true).on_click(
+                            button("newsletter-open", "Open in Feeds".into(), true).on_press(
                                 cx.listener(move |this, _, window, cx| {
                                     this.open_newsletter_in_feeds(feed_id, window, cx)
                                 }),
                             ),
                         ),
                         None => actions.child(
-                            button("newsletter-read", "Read in Feeds".into(), true).on_click(
+                            button("newsletter-read", "Read in Feeds".into(), true).on_press(
                                 cx.listener(|this, _, _, cx| this.read_newsletter_in_feeds(cx)),
                             ),
                         ),
@@ -374,7 +375,7 @@ impl Shell {
                 }
                 if leave.is_some() {
                     actions = actions.child(
-                        button("newsletter-unsubscribe", "Unsubscribe".into(), false).on_click(
+                        button("newsletter-unsubscribe", "Unsubscribe".into(), false).on_press(
                             cx.listener(|this, _, _, cx| {
                                 this.set_newsletter_stage(Stage::ConfirmUnsubscribe, cx)
                             }),
@@ -386,7 +387,7 @@ impl Shell {
                 let candidate = candidate.clone();
                 actions = actions
                     .child(
-                        button("newsletter-follow", "Follow its feed".into(), true).on_click(
+                        button("newsletter-follow", "Follow its feed".into(), true).on_press(
                             cx.listener(move |this, _, _, cx| {
                                 this.follow_newsletter_site(candidate.clone(), cx)
                             }),
@@ -394,7 +395,7 @@ impl Shell {
                     )
                     .child(
                         button("newsletter-mail", "Read the email in Feeds".into(), false)
-                            .on_click(cx.listener(|this, _, _, cx| this.read_mail_in_feeds(cx))),
+                            .on_press(cx.listener(|this, _, _, cx| this.read_mail_in_feeds(cx))),
                     );
             }
             Stage::ConfirmUnsubscribe => {
@@ -409,10 +410,10 @@ impl Shell {
                             },
                             true,
                         )
-                        .on_click(cx.listener(|this, _, _, cx| this.unsubscribe_newsletter(cx))),
+                        .on_press(cx.listener(|this, _, _, cx| this.unsubscribe_newsletter(cx))),
                     )
                     .child(
-                        button("newsletter-cancel", "Cancel".into(), false).on_click(
+                        button("newsletter-cancel", "Cancel".into(), false).on_press(
                             cx.listener(|this, _, _, cx| {
                                 this.set_newsletter_stage(Stage::Idle, cx)
                             }),

@@ -408,9 +408,11 @@ The morning summary, titlebar preview and reminder badge count are opt-in under
 - [ ] **C8.3 — Time-zone and DST tests** for floating and zoned reminders, recurring reminders
       across DST in both directions, "every! N days" across a DST change, and alerts while the
       laptop was asleep (E13.7's rules).
-- [ ] **C8.4 — Accessibility.** The Timeline and lists are reachable and operable by keyboard
+- [x] **C8.4 — Accessibility.** The Timeline and lists are reachable and operable by keyboard
       alone, with focus rings and screen-reader labels ("Draft Q1 plan, 11:00 for 1 hour,
       priority 1, Work").
+      *(Done with backlogv2 S4.4: an item reads as "Reminder: Draft plan, 11:00 for 1 hour,
+      priority 1, Work". Moving through a month with the arrows is not announced yet.)*
 - [ ] **C8.5 — Fixture data.** The fixture store gains local calendars, projects, recurring
       reminders and a full day, so screenshots and benchmarks need no account.
 

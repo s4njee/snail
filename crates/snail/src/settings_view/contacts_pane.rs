@@ -2,9 +2,11 @@
 //! edited and imported into, beside the contacts synced from accounts, which cannot.
 
 use crate::crash::SpawnGuarded as _;
+use crate::reach;
+use crate::reach::Press as _;
 use crate::style::px;
 
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -238,20 +240,28 @@ impl ContactsPane {
                 TextRole::EventTitle,
                 cx,
             ))
-            .child(field("Name", Input::new(&self.name).into_any_element(), cx))
+            .child(field(
+                "Name",
+                reach::field(&self.name).named("Name").into_any_element(),
+                cx,
+            ))
             .child(field(
                 "Email addresses",
-                Input::new(&self.emails).into_any_element(),
+                reach::field(&self.emails)
+                    .named("Email addresses")
+                    .into_any_element(),
                 cx,
             ))
             .child(field(
                 "Phone numbers",
-                Input::new(&self.phones).into_any_element(),
+                reach::field(&self.phones)
+                    .named("Phone numbers")
+                    .into_any_element(),
                 cx,
             ))
             .child(field(
                 "Note",
-                Textarea::new(&self.note_field)
+                reach::text_area(&self.note_field)
                     .h(px(90.0))
                     .into_any_element(),
                 cx,
@@ -265,10 +275,10 @@ impl ContactsPane {
                     .gap_2()
                     .child(
                         primary_button("Save contact", palette, cx)
-                            .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
+                            .on_press(cx.listener(|this, _, _, cx| this.save(cx))),
                     )
                     .child(
-                        labelled_button("contact-cancel".into(), "Cancel", palette, cx).on_click(
+                        labelled_button("contact-cancel".into(), "Cancel", palette, cx).on_press(
                             cx.listener(|this, _, _, cx| {
                                 this.editing = None;
                                 this.note = None;
@@ -307,13 +317,13 @@ impl ContactsPane {
                 buttons = buttons
                     .child(
                         labelled_button(format!("contact-edit-{id}"), "Edit", palette, cx)
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                            .on_press(cx.listener(move |this, _, window, cx| {
                                 this.edit(edited.clone(), window, cx)
                             })),
                     )
                     .child(
                         labelled_button(format!("contact-delete-{id}"), "Delete…", palette, cx)
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_press(cx.listener(move |this, _, _, cx| {
                                 this.deleting = Some(asked.clone());
                                 cx.notify();
                             })),
@@ -357,8 +367,8 @@ impl ContactsPane {
                 this.child(confirm_block(
                     format!("Delete {title} from the address book on this computer?"),
                     labelled_button(format!("contact-yes-{id}"), "Delete contact", palette, cx)
-                        .on_click(cx.listener(move |this, _, _, cx| this.delete(&id, cx))),
-                    labelled_button("contact-no".into(), "Cancel", palette, cx).on_click(
+                        .on_press(cx.listener(move |this, _, _, cx| this.delete(&id, cx))),
+                    labelled_button("contact-no".into(), "Cancel", palette, cx).on_press(
                         cx.listener(|this, _, _, cx| {
                             this.deleting = None;
                             cx.notify();
@@ -393,9 +403,9 @@ impl Render for ContactsPane {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(div().w(px(300.0)).child(Input::new(&self.search)))
+                    .child(div().w(px(300.0)).child(reach::field(&self.search)))
                     .child(
-                        labelled_button("contact-new".into(), "New contact", palette, cx).on_click(
+                        labelled_button("contact-new".into(), "New contact", palette, cx).on_press(
                             cx.listener(|this, _, window, cx| {
                                 this.edit(Contact::default(), window, cx)
                             }),
@@ -412,7 +422,7 @@ impl Render for ContactsPane {
                             palette,
                             cx,
                         )
-                        .on_click(cx.listener(|this, _, _, cx| this.import(cx))),
+                        .on_press(cx.listener(|this, _, _, cx| this.import(cx))),
                     ),
             )
             .when_some(

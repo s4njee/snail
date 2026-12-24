@@ -2,6 +2,7 @@
 //! that no server has, and empty their Trash.
 
 use crate::crash::SpawnGuarded as _;
+use crate::reach::Press as _;
 use crate::style::px;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -166,22 +167,22 @@ impl Render for LocalMailPane {
         let buttons = if let Some(cancel) = self.running.clone() {
             buttons.child(
                 labelled_button("local-mail-stop".into(), "Stop", palette, cx)
-                    .on_click(move |_, _, _| cancel.store(true, Ordering::Relaxed)),
+                    .on_press(move |_, _, _| cancel.store(true, Ordering::Relaxed)),
             )
         } else {
             buttons
                 .child(
                     labelled_button("local-mail-files".into(), "Import mail files…", palette, cx)
-                        .on_click(cx.listener(|this, _, _, cx| this.pick(false, cx))),
+                        .on_press(cx.listener(|this, _, _, cx| this.pick(false, cx))),
                 )
                 .child(
                     labelled_button("local-mail-folder".into(), "Import a folder…", palette, cx)
-                        .on_click(cx.listener(|this, _, _, cx| this.pick(true, cx))),
+                        .on_press(cx.listener(|this, _, _, cx| this.pick(true, cx))),
                 )
                 .when(trash > 0, |row| {
                     row.child(
                         labelled_button("local-mail-empty".into(), "Empty Trash…", palette, cx)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_press(cx.listener(|this, _, _, cx| {
                                 this.emptying = true;
                                 cx.notify();
                             })),
@@ -210,7 +211,7 @@ impl Render for LocalMailPane {
                         messages(trash)
                     ),
                     labelled_button("local-mail-empty-yes".into(), "Delete for good", palette, cx)
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_press(cx.listener(|this, _, _, cx| {
                             this.emptying = false;
                             this.report = vec![match this.model.empty_local_trash() {
                                 Ok(count) => format!("{} deleted.", messages(count)),
@@ -219,7 +220,7 @@ impl Render for LocalMailPane {
                             cx.emit(Changed);
                             cx.notify();
                         })),
-                    labelled_button("local-mail-empty-no".into(), "Cancel", palette, cx).on_click(
+                    labelled_button("local-mail-empty-no".into(), "Cancel", palette, cx).on_press(
                         cx.listener(|this, _, _, cx| {
                             this.emptying = false;
                             cx.notify();

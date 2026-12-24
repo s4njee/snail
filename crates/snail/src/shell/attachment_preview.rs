@@ -129,7 +129,7 @@ impl Shell {
         );
         let button = crate::message_actions::button;
         let turn = |id: &'static str, label: &'static str, to: usize, cx: &mut Context<Self>| {
-            button(id, label, cx).on_click(cx.listener(move |this, _, _, cx| {
+            button(id, label, cx).on_press(cx.listener(move |this, _, _, cx| {
                 this.draw_preview(to, cx);
             }))
         };
@@ -157,12 +157,12 @@ impl Shell {
                     this.child(turn("preview-next", "Next page", page + 1, cx))
                 })
             })
-            .child(button("preview-open", "Open", cx).on_click(
+            .child(button("preview-open", "Open", cx).on_press(
                 cx.listener(move |this, _, _, cx| this.open_attachment(index, name.clone(), cx)),
             ))
             .child(
                 button("preview-close", "Close", cx)
-                    .on_click(cx.listener(|this, _, _, cx| this.close_preview(cx))),
+                    .on_press(cx.listener(|this, _, _, cx| this.close_preview(cx))),
             );
         let body = if let Some(error) = &preview.error {
             style::text(error.clone(), TextRole::ReadingMeta, cx).into_any_element()

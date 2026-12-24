@@ -19,7 +19,7 @@ impl Shell {
             let from = sender.clone();
             actions.push(
                 button("mail-filter-like-this", "Filter messages like this…", cx)
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_press(cx.listener(move |this, _, window, cx| {
                         this.action_menu = false;
                         this.new_filter(state.account, from.clone(), window, cx);
                     }))
@@ -27,7 +27,7 @@ impl Shell {
             );
             actions.push(
                 button("mail-block-sender", label, cx)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_press(cx.listener(move |this, _, _, cx| {
                         let result = this
                             .mail
                             .block_sender(state.account, &sender, !state.blocked);
@@ -43,7 +43,7 @@ impl Shell {
         };
         actions.push(
             button("mail-mute-thread", label, cx)
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_press(cx.listener(move |this, _, _, cx| {
                     let result = this.mail.mute_thread(id, !state.muted);
                     this.hygiene_result(result, cx);
                 }))
@@ -57,7 +57,7 @@ impl Shell {
             };
             actions.push(
                 button("mail-remind-me", label, cx)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_press(cx.listener(move |this, _, _, cx| {
                         this.action_menu = false;
                         crate::hygiene::open_snooze(this.mail.clone(), id, cx);
                         cx.notify();
@@ -118,7 +118,7 @@ impl Shell {
                         cx,
                     ))
                     .child(
-                        button("mail-cancel-snooze", "Return to Inbox", cx).on_click(cx.listener(
+                        button("mail-cancel-snooze", "Return to Inbox", cx).on_press(cx.listener(
                             move |this, _, _, cx| {
                                 let result = this.mail.cancel_snooze(id);
                                 this.hygiene_result(result, cx);
@@ -137,7 +137,7 @@ impl Shell {
                             cx,
                         ))
                         .child(
-                            button("mail-compose-followup", "Compose follow-up", cx).on_click(
+                            button("mail-compose-followup", "Compose follow-up", cx).on_press(
                                 cx.listener(move |this, _, _, cx| {
                                     if let Some(parsed) = this.mail.parsed(id) {
                                         let mut draft = this.mail.reply_draft(
@@ -154,7 +154,7 @@ impl Shell {
                             ),
                         )
                         .child(
-                            button("mail-dismiss-followup", "Dismiss suggestion", cx).on_click(
+                            button("mail-dismiss-followup", "Dismiss suggestion", cx).on_press(
                                 cx.listener(move |this, _, _, cx| {
                                     let result = this.mail.dismiss_followup(id);
                                     this.hygiene_result(result, cx);

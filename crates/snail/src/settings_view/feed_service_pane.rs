@@ -1,8 +1,10 @@
 //! Settings → Feeds: the feed service Snail syncs with (backlog-rss R10).
 
 use crate::crash::SpawnGuarded as _;
+use crate::reach;
+use crate::reach::Press as _;
 use crate::style::px;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -241,7 +243,7 @@ impl FeedServicePane {
                         .gap_2()
                         .child(
                             labelled_button("feed-service-sync".into(), "Sync now", palette, cx)
-                                .on_click(
+                                .on_press(
                                     cx.listener(|this, _, window, cx| this.sync(window, cx)),
                                 ),
                         )
@@ -252,7 +254,7 @@ impl FeedServicePane {
                                 palette,
                                 cx,
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_press(cx.listener(|this, _, _, cx| {
                                 this.confirm = true;
                                 cx.notify();
                             })),
@@ -271,8 +273,8 @@ impl FeedServicePane {
                         status.kind.label()
                     ),
                     labelled_button("feed-service-yes".into(), "Disconnect", palette, cx)
-                        .on_click(cx.listener(|this, _, window, cx| this.disconnect(window, cx))),
-                    labelled_button("feed-service-no".into(), "Cancel", palette, cx).on_click(
+                        .on_press(cx.listener(|this, _, window, cx| this.disconnect(window, cx))),
+                    labelled_button("feed-service-no".into(), "Cancel", palette, cx).on_press(
                         cx.listener(|this, _, _, cx| {
                             this.confirm = false;
                             cx.notify();
@@ -296,7 +298,7 @@ impl FeedServicePane {
                     TextRole::ButtonLabel,
                     cx,
                 )))
-                .child(div().w(px(340.0)).child(Input::new(input)))
+                .child(div().w(px(340.0)).child(reach::field(input).named(label)))
         };
         let add_feeds = self.add_feeds;
         div()
@@ -315,7 +317,7 @@ impl FeedServicePane {
                                 choice == kind,
                                 cx,
                             )
-                            .on_click(cx.listener(
+                            .on_press(cx.listener(
                                 move |this: &mut Self, _, _, cx| {
                                     this.form = Some(choice);
                                     this.note = None;
@@ -348,6 +350,7 @@ impl FeedServicePane {
                         .child(clickable_toggle(
                             "feed-service-add-feeds",
                             add_feeds,
+                            "Add my feeds to the service",
                             cx.listener(|this, _, _, cx| {
                                 this.add_feeds = !this.add_feeds;
                                 cx.notify();
@@ -374,13 +377,13 @@ impl FeedServicePane {
                     div()
                         .flex()
                         .gap_2()
-                        .child(primary_button("Connect", palette, cx).on_click(
+                        .child(primary_button("Connect", palette, cx).on_press(
                             cx.listener(move |this, _, window, cx| this.connect(kind, window, cx)),
                         ))
                         .child(
                             labelled_button("feed-service-cancel".into(), "Cancel", palette, cx)
                                 .h(px(34.0))
-                                .on_click(cx.listener(|this, _, window, cx| {
+                                .on_press(cx.listener(|this, _, window, cx| {
                                     this.form = None;
                                     this.note = None;
                                     this.secret
@@ -406,7 +409,7 @@ impl Render for FeedServicePane {
                     palette,
                     cx,
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_press(cx.listener(|this, _, _, cx| {
                     this.form = Some(ServiceKind::FreshRss);
                     this.note = None;
                     this.reload(cx);

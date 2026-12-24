@@ -2,6 +2,8 @@
 //! an editor, and a run over a folder with Undo.
 
 use crate::crash::SpawnGuarded as _;
+use crate::reach;
+use crate::reach::Press as _;
 use crate::style::px;
 use std::collections::HashMap;
 use std::sync::{
@@ -9,7 +11,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -270,7 +272,7 @@ impl FiltersPane {
                                     palette,
                                     cx,
                                 )
-                                .on_click(cx.listener(
+                                .on_press(cx.listener(
                                     move |this, _, _, cx| {
                                         this.confirm = Some(Confirm::Send(account));
                                         cx.notify();
@@ -288,7 +290,7 @@ impl FiltersPane {
                                         palette,
                                         cx,
                                     )
-                                    .on_click(cx.listener(
+                                    .on_press(cx.listener(
                                         move |this, _, _, cx| this.send(account, false, cx),
                                     )),
                                 )
@@ -302,7 +304,7 @@ impl FiltersPane {
                                     palette,
                                     cx,
                                 )
-                                .on_click(cx.listener(
+                                .on_press(cx.listener(
                                     move |this, _, _, cx| this.take_off_server(account, cx),
                                 )),
                             )
@@ -323,7 +325,7 @@ impl FiltersPane {
                             palette,
                             cx,
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_press(cx.listener(move |this, _, _, cx| {
                             this.confirm = None;
                             this.send(account, replace, cx);
                         })),
@@ -333,7 +335,7 @@ impl FiltersPane {
                             palette,
                             cx,
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_press(cx.listener(|this, _, _, cx| {
                             this.confirm = None;
                             cx.notify();
                         })),
@@ -573,6 +575,7 @@ impl FiltersPane {
         let palette = style::palette(cx);
         div()
             .id(id)
+            .chosen(selected)
             .h(px(28.0))
             .px_3()
             .flex()
@@ -603,7 +606,7 @@ impl FiltersPane {
                     TextRole::ButtonLabel,
                     cx,
                 )))
-                .child(div().w(px(340.0)).child(Input::new(input)))
+                .child(div().w(px(340.0)).child(reach::field(input).named(label)))
         };
         let switch = |id: &'static str,
                       label: &'static str,
@@ -617,6 +620,7 @@ impl FiltersPane {
                 .child(clickable_toggle(
                     id,
                     on,
+                    label,
                     cx.listener(move |this, _, _, cx| this.change(change, cx)),
                     palette,
                 ))
@@ -639,7 +643,7 @@ impl FiltersPane {
                         filter.place == place,
                         cx,
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_press(cx.listener(move |this, _, _, cx| {
                         this.change(|filter| filter.place = place, cx)
                     })),
                 );
@@ -658,7 +662,7 @@ impl FiltersPane {
                         filter.place == place,
                         cx,
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_press(cx.listener(move |this, _, _, cx| {
                         this.change(|filter| filter.place = place, cx)
                     })),
                 );
@@ -678,7 +682,7 @@ impl FiltersPane {
                     tag.id != 0 && filter.tag == Some(tag.id),
                     cx,
                 )
-                .on_click(cx.listener(move |this, _, _, cx| this.choose_tag(&tag, cx))),
+                .on_press(cx.listener(move |this, _, _, cx| this.choose_tag(&tag, cx))),
             );
         }
         let has_tags = self.tags.iter().any(|tag| tag.account_id == filter.account);
@@ -693,7 +697,7 @@ impl FiltersPane {
                         filter.account == id,
                         cx,
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_press(cx.listener(move |this, _, _, cx| {
                         this.change(
                             |filter| {
                                 if filter.account != id {
@@ -795,7 +799,7 @@ impl FiltersPane {
                             }),
                     )
                     .child(
-                        labelled_button("filter-cancel".into(), "Cancel", palette, cx).on_click(
+                        labelled_button("filter-cancel".into(), "Cancel", palette, cx).on_press(
                             cx.listener(|this, _, _, cx| {
                                 this.editing = None;
                                 this.note = None;
@@ -805,7 +809,7 @@ impl FiltersPane {
                     )
                     .child(
                         primary_button("Save filter", palette, cx)
-                            .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
+                            .on_press(cx.listener(|this, _, _, cx| this.save(cx))),
                     ),
             )
             .into_any_element()
@@ -826,14 +830,14 @@ impl FiltersPane {
         let mut buttons = div().flex().flex_wrap().gap_2();
         if !in_gmail {
             buttons = buttons.child(
-                labelled_button(format!("filter-edit-{id}"), "Edit", palette, cx).on_click(
+                labelled_button(format!("filter-edit-{id}"), "Edit", palette, cx).on_press(
                     cx.listener(move |this, _, window, cx| this.edit(edited.clone(), window, cx)),
                 ),
             );
         }
         if !first {
             buttons = buttons.child(
-                labelled_button(format!("filter-up-{id}"), "Move up", palette, cx).on_click(
+                labelled_button(format!("filter-up-{id}"), "Move up", palette, cx).on_press(
                     cx.listener(move |this, _, _, cx| {
                         let result = this.model.raise_filter(id);
                         this.apply(result, cx);
@@ -853,7 +857,7 @@ impl FiltersPane {
                     palette,
                     cx,
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_press(cx.listener(move |this, _, _, cx| {
                     this.confirm = Some(Confirm::Gmail(id));
                     cx.notify();
                 })),
@@ -861,7 +865,7 @@ impl FiltersPane {
         }
         if !in_gmail {
             buttons = buttons.child(
-                labelled_button(format!("filter-delete-{id}"), "Delete…", palette, cx).on_click(
+                labelled_button(format!("filter-delete-{id}"), "Delete…", palette, cx).on_press(
                     cx.listener(move |this, _, _, cx| {
                         this.confirm = Some(Confirm::Delete(id));
                         cx.notify();
@@ -913,6 +917,7 @@ impl FiltersPane {
                     .child(clickable_toggle(
                         ("filter-enabled", id as usize),
                         enabled,
+                        "Filter is on",
                         cx.listener(move |this, _, _, cx| {
                             let result = this.model.set_filter_enabled(id, !enabled);
                             this.apply(result, cx);
@@ -924,7 +929,7 @@ impl FiltersPane {
             .when_some(question, |this, question| {
                 this.child(confirm_block(
                     question,
-                    labelled_button(format!("filter-yes-{id}"), "Go ahead", palette, cx).on_click(
+                    labelled_button(format!("filter-yes-{id}"), "Go ahead", palette, cx).on_press(
                         cx.listener(move |this, _, _, cx| match this.confirm.take() {
                             Some(Confirm::Delete(id)) => {
                                 let result = this.model.delete_filter(id);
@@ -934,7 +939,7 @@ impl FiltersPane {
                             _ => {}
                         }),
                     ),
-                    labelled_button(format!("filter-no-{id}"), "Cancel", palette, cx).on_click(
+                    labelled_button(format!("filter-no-{id}"), "Cancel", palette, cx).on_press(
                         cx.listener(|this, _, _, cx| {
                             this.confirm = None;
                             cx.notify();
@@ -978,7 +983,7 @@ impl Render for FiltersPane {
                     .when(!self.undo.is_empty() && !self.running, |this| {
                         this.child(
                             labelled_button("filter-undo".into(), "Undo", palette, cx)
-                                .on_click(cx.listener(|this, _, _, cx| this.undo(cx))),
+                                .on_press(cx.listener(|this, _, _, cx| this.undo(cx))),
                         )
                     })
                     .when_some(self.google.clone(), |this, cancel| {
@@ -989,7 +994,7 @@ impl Render for FiltersPane {
                                 palette,
                                 cx,
                             )
-                            .on_click(move |_, _, _| cancel.store(true, Ordering::Relaxed)),
+                            .on_press(move |_, _, _| cancel.store(true, Ordering::Relaxed)),
                         )
                     }),
             );
@@ -1023,7 +1028,7 @@ impl Render for FiltersPane {
                                 palette,
                                 cx,
                             )
-                            .on_click(cx.listener(
+                            .on_press(cx.listener(
                                 move |this, _, _, cx| {
                                     this.choosing_folder =
                                         (this.choosing_folder != Some(id)).then_some(id);
@@ -1034,7 +1039,7 @@ impl Render for FiltersPane {
                     })
                     .child(
                         labelled_button(format!("filter-new-{id}"), "New filter", palette, cx)
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                            .on_press(cx.listener(move |this, _, window, cx| {
                                 this.edit(
                                     MailFilter {
                                         account: id,
@@ -1062,7 +1067,7 @@ impl Render for FiltersPane {
                             false,
                             cx,
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| this.run(folder.clone(), cx))),
+                        .on_press(cx.listener(move |this, _, _, cx| this.run(folder.clone(), cx))),
                     );
                 }
                 section = section

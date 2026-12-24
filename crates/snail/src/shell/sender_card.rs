@@ -57,7 +57,7 @@ impl Shell {
             .rounded(px(palette.radii.button))
             .cursor_pointer()
             .hover(|this| this.bg(style::color(palette.colors.sunken)))
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_sender_card(cx)))
+            .on_press(cx.listener(|this, _, _, cx| this.toggle_sender_card(cx)))
             .child(identity)
             .child(style::text(
                 if self.sender_card_open { "▴" } else { "▾" },
@@ -156,7 +156,7 @@ impl Shell {
                     .gap_2()
                     .child(
                         crate::message_actions::button("contact-copy", "Copy address", cx)
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_press(cx.listener(move |this, _, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                     copy_address.clone(),
                                 ));
@@ -166,7 +166,7 @@ impl Shell {
                     )
                     .child(
                         crate::message_actions::button("contact-compose", "New message", cx)
-                            .on_click(move |_, _, cx| {
+                            .on_press(move |_, _, cx| {
                                 crate::compose::open(
                                     compose_mail.clone(),
                                     snail_core::compose::Draft {
@@ -187,7 +187,7 @@ impl Shell {
                             "Mail with this person",
                             cx,
                         )
-                        .on_click(cx.listener(
+                        .on_press(cx.listener(
                             move |this, _, window, cx| {
                                 this.open_person_mail(
                                     search_name.clone(),
@@ -202,7 +202,7 @@ impl Shell {
                         add_label.filter(|_| !already_saved && !self.sender_card_busy),
                         |this, label| {
                             this.child(
-                                crate::message_actions::button("contact-add", label, cx).on_click(
+                                crate::message_actions::button("contact-add", label, cx).on_press(
                                     cx.listener(|this, _, _, cx| this.add_sender_to_contacts(cx)),
                                 ),
                             )
@@ -219,7 +219,7 @@ impl Shell {
                                     "Set up Google Contacts",
                                     cx,
                                 )
-                                .on_click(cx.listener(
+                                .on_press(cx.listener(
                                     |this, _, _, cx| {
                                         this.workspace = WorkspaceMode::Settings;
                                         this.settings_workspace

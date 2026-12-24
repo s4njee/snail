@@ -3,8 +3,10 @@
 //! intentionally absent in v1.
 
 use crate::crash::SpawnGuarded as _;
+use crate::reach;
+use crate::reach::{Press as _, spoken};
 use crate::style::px;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::{Root, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -154,6 +156,7 @@ impl Render for KeyManager {
         let palette = style::palette(cx);
         let button = |label: &str| {
             div()
+                .id(SharedString::from(label.to_string()))
                 .px_3()
                 .py_1()
                 .rounded(px(palette.radii.button))
@@ -162,7 +165,7 @@ impl Render for KeyManager {
                 .text_size(px(12.0))
                 .text_color(style::color(palette.colors.secondary))
                 .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                .child(label.to_string())
+                .child(spoken(label.to_string()))
         };
         let selected = self.selected_secret;
         div()
@@ -185,10 +188,7 @@ impl Render for KeyManager {
                     .border_color(style::color(palette.colors.border_hairline))
                     .child(style::text("OpenPGP keys", TextRole::ListHeaderTitle, cx))
                     .child(
-                        button("Import key…").on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| this.choose_key(cx)),
-                        ),
+                        button("Import key…").on_press(cx.listener(|this, _, _, cx| this.choose_key(cx))),
                     ),
             ))
             .when(!self.wkd_enabled, |this| {
@@ -217,11 +217,8 @@ impl Render for KeyManager {
                     .border_b_1()
                     .border_color(style::color(palette.colors.border_soft))
                     .child(style::text("Find with WKD", TextRole::ComposeLabel, cx))
-                    .child(div().flex_1().child(Input::new(&self.wkd_address)))
-                    .child(button("Look up").on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| this.lookup_wkd(cx)),
-                    )),
+                    .child(div().flex_1().child(reach::field(&self.wkd_address).named("Address to look up")))
+                    .child(button("Look up").on_press(cx.listener(|this, _, _, cx| this.lookup_wkd(cx)))),
             )
             .child(
                 div()
@@ -283,14 +280,11 @@ impl Render for KeyManager {
                             .when(key.secret, |this| {
                                 this.child(
                                     button(if selected == Some(index) { "Selected" } else { "Unlock…" })
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
+                                        .on_press(cx.listener(move |this, _, _, cx| {
                                                 this.selected_secret = Some(index);
                                                 this.status = None;
                                                 cx.notify();
-                                            }),
-                                        ),
+                                            })),
                                 )
                             })
                     })),
@@ -305,21 +299,15 @@ impl Render for KeyManager {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(div().flex_1().child(Input::new(&self.passphrase)))
+                        .child(div().flex_1().child(reach::field(&self.passphrase)))
                         .child(
                             button(if self.remember { "✓ Remember in keychain" } else { "Remember in keychain" })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
+                                .on_press(cx.listener(|this, _, _, cx| {
                                         this.remember = !this.remember;
                                         cx.notify();
-                                    }),
-                                ),
+                                    })),
                         )
-                        .child(button("Unlock").on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| this.unlock(window, cx)),
-                        )),
+                        .child(button("Unlock").on_press(cx.listener(|this, _, window, cx| this.unlock(window, cx)))),
                 )
             })
             .when_some(self.status.clone(), |this, status| {

@@ -100,7 +100,7 @@ impl Compose {
                                     style::text(template.name.clone(), TextRole::ButtonLabel, cx)
                                         .truncate(),
                                 )
-                                .on_click(cx.listener(move |this, _, window, cx| {
+                                .on_press(cx.listener(move |this, _, window, cx| {
                                     this.use_template(&template, window, cx)
                                 })),
                         )
@@ -110,7 +110,7 @@ impl Compose {
                                 "Delete",
                                 cx,
                             )
-                            .on_click(cx.listener(
+                            .on_press(cx.listener(
                                 move |this, _, _, cx| {
                                     this.template_note = this
                                         .mail
@@ -134,7 +134,7 @@ impl Compose {
                         "Save this message as a template",
                         cx,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| this.keep_template(cx))),
+                    .on_press(cx.listener(|this, _, _, cx| this.keep_template(cx))),
                 )
                 .into_any_element(),
         )

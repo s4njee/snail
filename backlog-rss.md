@@ -416,8 +416,9 @@ So read state matches the phone. Local feeds keep working; one service account a
       processed, and that a 10 MB cap holds while streaming, not after.
 - [ ] **R11.5 — Retention.** Prune read, unstarred items past their feed's retention; cap any one
       feed at 5,000 items; show Feeds' share of the store in Settings → Advanced.
-- [ ] **R11.6 — Accessibility and themes.** Every Feeds view through the theme tokens (all four
+- [x] **R11.6 — Accessibility and themes.** Every Feeds view through the theme tokens (all four
       themes) and text roles; keyboard reachable; the same contrast tests as mail.
+      *(Done with backlogv2 S4.4. The view already took its colours and text from the theme.)*
 
 ---
 

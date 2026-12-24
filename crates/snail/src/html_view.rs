@@ -7,11 +7,13 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
+use crate::reach::Press as _;
 use crate::style::message_px as px;
 use snail_core::html::{HtmlNode as CoreNode, SanitizedDocument};
 use snail_ui::html::{
@@ -193,6 +195,9 @@ pub struct HtmlView {
     width: f32,
     pub height: f32,
     selection: gpui_kit::base::TextSelectionHandle,
+    /// The text a paragraph at a time, for screen readers: on screen it is one element a word,
+    /// and only the words in view.
+    paragraphs: Rc<[String]>,
     /// The colours `adopt_colors` last painted the fragments in.
     adopted: Option<ReaderColors>,
 }
@@ -279,6 +284,7 @@ pub fn layout_document(
         width,
         height: result.height,
         selection,
+        paragraphs: crate::reach::paragraphs(&document.plain_text),
         adopted: None,
     })
 }
@@ -552,7 +558,7 @@ fn paint_on(
     let overscan = 320.0;
     let min_y = (visible_top - overscan).max(0.0);
     let max_y = visible_top + visible_height.max(600.0) + overscan;
-    div()
+    crate::reach::article(view.paragraphs.clone())
         .relative()
         .w(px(view.width))
         .h(px(view.height))
@@ -681,6 +687,7 @@ fn paint_fragment(
                     .when(*strike, |this| this.line_through())
                     .when(font.italic, |this| this.italic())
                     .href(target.clone())
+                    .accessibility_label(visible.clone())
                     .when_some(status.cloned(), |this, status| {
                         let target = target.clone();
                         this.on_hover(move |inside, _, cx| {
@@ -791,7 +798,7 @@ fn paint_fragment(
                         .when(status.is_none(), |this| {
                             this.tooltip(move |window, cx| link_tooltip(&tooltip, window, cx))
                         })
-                        .on_click(move |_, window, cx| {
+                        .on_press(move |_, window, cx| {
                             // No visible text to disagree with the target, so nothing to confirm.
                             open_link(String::new(), target.clone(), window, cx)
                         })

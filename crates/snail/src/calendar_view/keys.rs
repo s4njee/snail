@@ -6,13 +6,15 @@
 //! is it deleted for real (and on the server). Undo just puts it back, so nothing is sent twice.
 
 use crate::crash::SpawnGuarded as _;
+use crate::reach;
+use crate::reach::{Press as _, spoken};
 use crate::style::px;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{TimeZone, Utc};
 use chrono_tz::Tz;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -837,6 +839,7 @@ impl CalendarWorkspace {
                             let found = hit.clone();
                             div()
                                 .id(("event-search-hit", index))
+                                .chosen(selected)
                                 .px_3()
                                 .py_2()
                                 .flex()
@@ -848,7 +851,7 @@ impl CalendarWorkspace {
                                     this.bg(style::color(palette.colors.accent_tint))
                                 })
                                 .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                                .on_click(cx.listener(move |this, _, window, cx| {
+                                .on_press(cx.listener(move |this, _, window, cx| {
                                     this.keys.prompt = None;
                                     window.focus(&this.focus, cx);
                                     this.show_found_event(&found, window, cx);
@@ -889,9 +892,7 @@ impl CalendarWorkspace {
             PromptKind::Search => "↑ ↓ choose · Enter shows it · Esc closes",
         };
         Some(
-            div()
-                .absolute()
-                .inset_0()
+            reach::dialog("calendar-prompt-dialog", title)
                 .bg(rgba(0x11182742))
                 .flex()
                 .justify_center()
@@ -947,7 +948,12 @@ impl CalendarWorkspace {
                                 .rounded(px(palette.radii.button))
                                 .border_1()
                                 .border_color(style::color(palette.colors.accent))
-                                .child(div().flex_1().child(Input::new(&prompt.input))),
+                                .child(div().flex_1().child(reach::field(&prompt.input).named(
+                                    match prompt.kind {
+                                        PromptKind::GoTo => "Go to a date",
+                                        PromptKind::Search => "Search the calendar",
+                                    },
+                                ))),
                         )
                         .child(body)
                         .child(style::text(hint, TextRole::SidebarCount, cx)),
@@ -1008,9 +1014,7 @@ impl CalendarWorkspace {
                 }))
         };
         Some(
-            div()
-                .absolute()
-                .inset_0()
+            reach::dialog("cheat-sheet-dialog", "Keyboard shortcuts")
                 .bg(rgba(0x11182742))
                 .flex()
                 .justify_center()
@@ -1086,14 +1090,14 @@ impl CalendarWorkspace {
                         .bg(style::color(palette.colors.ink))
                         .text_color(style::color(palette.colors.canvas))
                         .text_size(px(12.0))
-                        .child(label)
+                        .child(spoken(label))
                         .child(
                             div()
                                 .id("event-undo")
                                 .text_color(style::color(palette.colors.accent))
                                 .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| this.undo_delete(cx)))
-                                .child("Undo"),
+                                .on_press(cx.listener(|this, _, _, cx| this.undo_delete(cx)))
+                                .child(spoken("Undo")),
                         ),
                 )
                 .into_any_element(),

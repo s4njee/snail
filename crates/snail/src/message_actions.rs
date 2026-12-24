@@ -1,4 +1,6 @@
 use crate::crash::SpawnGuarded as _;
+use crate::reach;
+use crate::reach::Press as _;
 use crate::style::px;
 use std::{
     path::{Path, PathBuf},
@@ -6,10 +8,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result};
-use gpui_kit::component::{
-    Root, TitleBar,
-    input::{Input, InputState},
-};
+use gpui_kit::component::{Root, TitleBar, input::InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use snail_core::compose;
@@ -274,7 +273,7 @@ impl Render for Source {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(button("source-copy", "Copy source text", cx).on_click(
+                    .child(button("source-copy", "Copy source text", cx).on_press(
                         move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string((*source).clone()))
                         },
@@ -400,11 +399,11 @@ impl Render for Redirect {
                 .child(div().flex().flex_wrap().gap_2().children(self.accounts.iter().enumerate().map(|(index, sender)| {
                     button(("redirect-sender", sender.id as u64), sender.address.clone(), cx)
                         .when(index == self.selected, |item| item.bg(style::color(palette.colors.accent_tint_deep)))
-                        .on_click(cx.listener(move |this, _, _, cx| { this.selected = index; cx.notify(); }))
+                        .on_press(cx.listener(move |this, _, _, cx| { this.selected = index; cx.notify(); }))
                 })))
-                .child(Input::new(&self.to))
+                .child(reach::field(&self.to).named("Send to"))
                 .when_some(self.error.clone(), |this, error| this.child(style::text(error, TextRole::ReadingMeta, cx)))
-                .child(button("send-redirect", "Send redirect", cx).on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))))
+                .child(button("send-redirect", "Send redirect", cx).on_press(cx.listener(|this, _, window, cx| this.send(window, cx)))))
     }
 }
 

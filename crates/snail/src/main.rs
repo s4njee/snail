@@ -53,6 +53,7 @@ mod pgp_keys;
 mod player;
 mod preview;
 mod quick_add;
+mod reach;
 mod reminder_model;
 mod rss;
 mod settings;
@@ -264,6 +265,7 @@ fn main() {
 
         settings::install(settings_store.clone(), theme_pref, cx);
         commands::install(cx);
+        reach::install(cx);
         startup::mark("component_theme");
         let mail = mail_model::MailModel::new(store.clone());
         let calendar = calendar_model::CalendarModel::new(store.clone());

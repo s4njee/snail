@@ -5,6 +5,7 @@ use gpui_kit::*;
 use snail_services::pinned_tls::UntrustedCertificate;
 use snail_ui::text::TextRole;
 
+use crate::reach::Press as _;
 use crate::style::{self, px};
 
 pub fn question(
@@ -59,7 +60,7 @@ pub fn question(
                     TextRole::ButtonLabel,
                     cx,
                 ))
-                .on_click(on_trust),
+                .on_press(on_trust),
         )
         .into_any_element()
 }

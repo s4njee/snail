@@ -1,6 +1,7 @@
 //! Settings → Accounts → Import from Thunderbird (backlogv2 S6.1, S6.4).
 
 use crate::crash::SpawnGuarded as _;
+use crate::reach::Press as _;
 use crate::style::px;
 use std::path::PathBuf;
 
@@ -152,7 +153,7 @@ impl ThunderbirdPane {
                 let account = account.clone();
                 buttons = buttons.child(
                     labelled_button(format!("thunderbird-setup-{index}"), "Set up…", palette, cx)
-                        .on_click(
+                        .on_press(
                             cx.listener(move |_, _, _, cx| cx.emit(Wanted::SetUp(account.clone()))),
                         ),
                 );
@@ -166,7 +167,7 @@ impl ThunderbirdPane {
                         palette,
                         cx,
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_press(cx.listener(move |this, _, _, cx| {
                         let identities = identities.clone();
                         this.run(
                             move |model| {
@@ -191,7 +192,7 @@ impl ThunderbirdPane {
                             palette,
                             cx,
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_press(cx.listener(move |this, _, _, cx| {
                             let account = account.clone();
                             this.run(
                                 move |model| Ok(filter_report(model.import_filters(id, &account)?)),
@@ -211,7 +212,7 @@ impl ThunderbirdPane {
                     palette,
                     cx,
                 )
-                .on_click(cx.listener(move |_, _, _, cx| {
+                .on_press(cx.listener(move |_, _, _, cx| {
                     cx.emit(Wanted::Mail {
                         folder: folder.clone(),
                         under: under.clone(),
@@ -314,7 +315,7 @@ impl Render for ThunderbirdPane {
                                 cx,
                             )
                             .self_start()
-                            .on_click(cx.listener(move |_, _, _, cx| {
+                            .on_press(cx.listener(move |_, _, _, cx| {
                                 cx.emit(Wanted::Mail {
                                     folder: local.clone(),
                                     under: String::new(),
@@ -330,7 +331,7 @@ impl Render for ThunderbirdPane {
                             cx,
                         )
                         .self_start()
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_press(cx.listener(move |this, _, _, cx| {
                             let folder = folder.clone();
                             this.run(
                                 move |model| {
@@ -360,7 +361,7 @@ impl Render for ThunderbirdPane {
                     cx,
                 )
                 .self_start()
-                .on_click(cx.listener(|this, _, _, cx| this.choose_folder(cx))),
+                .on_press(cx.listener(|this, _, _, cx| this.choose_folder(cx))),
             )
     }
 }

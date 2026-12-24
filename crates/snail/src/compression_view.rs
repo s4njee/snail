@@ -7,6 +7,8 @@
 //! up by hash for the lines on show, kept in this window's memory, and never written anywhere.
 
 use crate::crash::SpawnGuarded as _;
+use crate::reach;
+use crate::reach::Press as _;
 use crate::style::px;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -170,6 +172,7 @@ impl Render for ArchiverIcon {
         };
         div()
             .id("archiver-icon")
+            .named("Compression")
             .relative()
             .size(px(26.0))
             .flex()
@@ -186,7 +189,7 @@ impl Render for ArchiverIcon {
                 ))
                 .build(window, cx)
             })
-            .on_click(|_, window, cx| {
+            .on_press(|_, window, cx| {
                 window
                     .dispatch_action(Box::new(RunCommand(CommandId::ShowCompressionActivity)), cx);
             })
@@ -519,7 +522,7 @@ impl CompressionPanel {
                     .child(lines),
             )
             .child(
-                button("compression-close", "Close", palette, cx).on_click(cx.listener(
+                button("compression-close", "Close", palette, cx).on_press(cx.listener(
                     |_, _, _, cx| {
                         cx.emit(DismissEvent);
                     },
@@ -550,7 +553,7 @@ impl CompressionPanel {
                     palette,
                     cx,
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_press(cx.listener(move |this, _, _, cx| {
                     this.update_settings(|value| value.cpu = level, cx)
                 })),
             );
@@ -581,7 +584,7 @@ impl CompressionPanel {
                             palette,
                             cx,
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_press(cx.listener(move |this, _, _, cx| {
                             this.update_settings(|value| value.low_on_battery = !low_on_battery, cx)
                         })),
                     )
@@ -596,7 +599,7 @@ impl CompressionPanel {
                             palette,
                             cx,
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_press(cx.listener(move |this, _, _, cx| {
                             this.update_settings(|value| value.paused = !paused, cx)
                         })),
                     ),
@@ -615,7 +618,7 @@ impl CompressionPanel {
                 palette,
                 cx,
             )
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_press(cx.listener(|this, _, _, cx| {
                 this.job_filter = None;
                 this.follow = true;
                 this.scroll_to_end();
@@ -631,7 +634,7 @@ impl CompressionPanel {
                     palette,
                     cx,
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_press(cx.listener(move |this, _, _, cx| {
                     this.job_filter = Some(job);
                     this.follow = true;
                     this.scroll_to_end();
@@ -648,7 +651,7 @@ impl CompressionPanel {
                     palette,
                     cx,
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_press(cx.listener(|this, _, _, cx| {
                     this.errors_only = !this.errors_only;
                     this.follow = true;
                     this.scroll_to_end();
@@ -656,7 +659,7 @@ impl CompressionPanel {
                 })),
             )
             .child(
-                pill("hide-subjects".into(), "Hide subjects", hide, palette, cx).on_click(
+                pill("hide-subjects".into(), "Hide subjects", hide, palette, cx).on_press(
                     cx.listener(move |this, _, _, cx| {
                         this.update_settings(|value| value.hide_subjects = !hide, cx);
                         if hide {
@@ -672,7 +675,7 @@ impl CompressionPanel {
                     palette,
                     cx,
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.copy(cx))),
+                .on_press(cx.listener(|this, _, _, cx| this.copy(cx))),
             )
             .into_any_element()
     }
@@ -735,7 +738,7 @@ impl CompressionPanel {
             .child(list)
             .when(!self.follow && count > 0, |this| {
                 this.child(div().absolute().bottom(px(8.0)).right(px(12.0)).child(
-                    button("jump-latest", "Jump to latest", palette, cx).on_click(cx.listener(
+                    button("jump-latest", "Jump to latest", palette, cx).on_press(cx.listener(
                         |this, _, _, cx| {
                             this.follow = true;
                             this.scroll_to_end();
@@ -751,9 +754,7 @@ impl CompressionPanel {
 impl Render for CompressionPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = style::palette(cx);
-        div()
-            .absolute()
-            .inset_0()
+        reach::dialog("compression-dialog", "Old attachments")
             .bg(rgba(0x11182742))
             .flex()
             .justify_center()
@@ -801,6 +802,7 @@ fn pill(
 ) -> Stateful<Div> {
     div()
         .id(id)
+        .chosen(selected)
         .px_2()
         .h(px(26.0))
         .flex()

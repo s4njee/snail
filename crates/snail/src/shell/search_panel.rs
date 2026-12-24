@@ -172,7 +172,7 @@ impl Shell {
                                     label,
                                     cx,
                                 )
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_press(cx.listener(move |this, _, _, cx| {
                                     this.request_server_search(target.clone(), false, cx)
                                 }))
                                 .into_any_element(),
@@ -235,7 +235,7 @@ impl Shell {
                                     .truncate(),
                                 )
                                 .child(style::text(detail, TextRole::ReadingMeta, cx).truncate())
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_press(cx.listener(move |this, _, _, cx| {
                                     let task = this.sync.read(cx).open_remote(
                                         target.clone(),
                                         key.clone(),
@@ -259,7 +259,7 @@ impl Shell {
                             "More server results",
                             cx,
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_press(cx.listener(move |this, _, _, cx| {
                             this.request_server_search(target.clone(), true, cx)
                         })),
                     )
@@ -353,7 +353,7 @@ impl Shell {
                             .child(style::text(text, TextRole::ButtonLabel, cx).truncate()),
                     )
                     .child(style::text(hit.kind, TextRole::ReadingMeta, cx))
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_press(cx.listener(move |this, _, window, cx| {
                         this.dismiss_search_suggestions(cx);
                         this.person_narrow = None;
                         this.search_input.update(cx, |state, cx| {

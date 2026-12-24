@@ -90,7 +90,9 @@ owner's to make, and several have lead times, so they come before the work.
    server". For Thunderbird users it often is not: Local Folders and POP accounts hold mail that
    exists nowhere else. *Recommended: Adapt, as S6.2 describes.*
 7. **Screen-reader support.** This depends on GPUI, not on Snail. Decide after the S4.1 spike
-   whether 1.0 waits for it or ships with a stated limitation.
+   whether 1.0 waits for it or ships with a stated limitation. *Answered by the spike on
+   2026-12-24: the pinned GPUI already speaks to all three systems, so Snail labels its views now.
+   What is missing is listed in `docs/ACCESSIBILITY.md`.*
 
 ---
 
@@ -215,10 +217,13 @@ A mail client that loses or corrupts mail once is uninstalled and not forgiven.
 Thunderbird works with screen readers and ships in dozens of languages. Snail has neither, and
 this is the section most dependent on code Snail does not own.
 
-- [ ] **S4.1 — Screen-reader spike (P0 to decide, D10.1).** Find out what the pinned GPUI
+- [x] **S4.1 — Screen-reader spike (P0 to decide, D10.1).** Find out what the pinned GPUI
       (`gpui-pre 0.3.5`) exposes to VoiceOver, NVDA and Orca, and what upstream plans. Output: a
       dated decision for decision 7, and either a labelling plan or a stated limitation in the
       README.
+      *(Done 2026-12-24. GPUI 0.3.5 carries AccessKit for AT-SPI, Windows and macOS; only ids and
+      roles were missing, so the answer is to label the views, not to state a limitation. See
+      docs/ACCESSIBILITY.md.)*
 - [x] **S4.2 — Text size (P0, D10.2).** A setting for interface and message text, and
       Cmd/Ctrl `+` / `-` in the reading pane. There is no such setting today.
       *(Done: Settings, Appearance has an interface size and a message text size, 80% to 200%.
@@ -227,8 +232,10 @@ this is the section most dependent on code Snail does not own.
       `snail-ui/src/theme.rs`.
       *(Done, for the timestamp and label tones of Light and Dark on every ground too, not only
       the two pinned pairs.)*
-- [ ] **S4.4 — Keyboard reach and focus ring (P1, D10.4, C8.4, R11.6).** Every control reachable
+- [x] **S4.4 — Keyboard reach and focus ring (P1, D10.4, C8.4, R11.6).** Every control reachable
       and visibly focused, in all three workspaces.
+      *(Done: Tab reaches every control in all three workspaces with a ring, F6 leaves a box where
+      Tab indents, and Tab stays inside a dialog. Tried on Linux; Windows and macOS not run.)*
 - [ ] **S4.5 — Input methods (P0 to verify).** Confirm that CJK IME composition, dead keys and
       emoji input work in Compose, search and Quick Add on all three platforms. A client that
       cannot type Japanese is not usable in Japan regardless of translation.

@@ -2,9 +2,11 @@
 //! working hours, a new event's length and alerts, declined events, the time zone and a second
 //! time zone.
 
+use crate::reach;
+use crate::reach::Press as _;
 use crate::style::px;
 use chrono::Timelike;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -168,6 +170,7 @@ impl SettingsWorkspace {
         let pill = |id: SharedString, label: String, selected: bool, cx: &mut Context<Self>| {
             div()
                 .id(id)
+                .chosen(selected)
                 .h(px(28.0))
                 .px_3()
                 .flex()
@@ -193,6 +196,7 @@ impl SettingsWorkspace {
                           cx: &mut Context<Self>| {
             div()
                 .id(id)
+                .aria_toggled(on.into())
                 .p_4()
                 .flex()
                 .items_center()
@@ -221,7 +225,7 @@ impl SettingsWorkspace {
                     prefs.week_start == day,
                     cx,
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_press(cx.listener(move |this, _, _, cx| {
                     this.change_calendar(cx, |prefs| prefs.week_start = day)
                 }))
             })),
@@ -234,7 +238,7 @@ impl SettingsWorkspace {
                 false,
                 cx,
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_press(cx.listener(move |this, _, _, cx| {
                 this.change_calendar(cx, |prefs| {
                     let step = |value: u16| (i32::from(value) + delta).clamp(0, 24 * 60) as u16;
                     if start {
@@ -280,7 +284,7 @@ impl SettingsWorkspace {
                     false,
                     cx,
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_press(cx.listener(move |this, _, _, cx| {
                     this.change_calendar(cx, |prefs| {
                         let step = |value: u16| (i32::from(value) + delta).clamp(0, 1440) as u16;
                         if start {
@@ -333,7 +337,7 @@ impl SettingsWorkspace {
                         prefs.default_minutes == minutes,
                         cx,
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_press(cx.listener(move |this, _, _, cx| {
                         this.change_calendar(cx, |prefs| prefs.default_minutes = minutes)
                     }))
                 }),
@@ -361,7 +365,7 @@ impl SettingsWorkspace {
                         prefs.timed_alert == value,
                         cx,
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_press(cx.listener(move |this, _, _, cx| {
                         this.change_calendar(cx, |prefs| prefs.timed_alert = value)
                     }))
                 })),
@@ -379,7 +383,7 @@ impl SettingsWorkspace {
                         prefs.all_day_alert == value,
                         cx,
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_press(cx.listener(move |this, _, _, cx| {
                         this.change_calendar(cx, |prefs| prefs.all_day_alert = value)
                     }))
                 })),
@@ -394,7 +398,7 @@ impl SettingsWorkspace {
             "morning-summary", "Morning summary",
             "Get today’s event and reminder counts. Click the notification to open Timeline.",
             prefs.morning_summary, cx,
-        ).on_click(cx.listener(|this, _, _, cx| {
+        ).on_toggle(cx.listener(|this, _, _, cx| {
             this.change_calendar(cx, |prefs| prefs.morning_summary = !prefs.morning_summary);
         })))
         .when(prefs.morning_summary, |this| {
@@ -402,7 +406,7 @@ impl SettingsWorkspace {
                 this.child(
                     div().px_4().pb_2().flex().flex_col().gap_2()
                         .child(style::text("Summary time in your calendar time zone", TextRole::ReadingMeta, cx))
-                        .child(div().w(px(105.0)).child(Input::new(&input.summary_time)))
+                        .child(div().w(px(105.0)).child(reach::field(&input.summary_time).named("Time of the daily summary")))
                         .when_some(input.summary_error.clone(), |this, error| {
                             this.child(style::text(error, TextRole::ReadingMeta, cx)
                                 .text_color(style::color(palette.colors.danger)))
@@ -414,19 +418,19 @@ impl SettingsWorkspace {
             "next-up", "Next up in the titlebar",
             "Show the next timed event in the coming 45 days and count down its last 15 minutes.",
             prefs.next_up, cx,
-        ).on_click(cx.listener(|this, _, _, cx| {
+        ).on_toggle(cx.listener(|this, _, _, cx| {
             this.change_calendar(cx, |prefs| prefs.next_up = !prefs.next_up);
         })))
         .child(toggle_row(
             "calendar-reminders-in-badge", "Count today’s reminders in the app badge",
             "Open reminders due today join mail and Feeds on platforms with an app badge.",
             prefs.reminders_in_badge, cx,
-        ).on_click(cx.listener(|this, _, _, cx| {
+        ).on_toggle(cx.listener(|this, _, _, cx| {
             this.change_calendar(cx, |prefs| prefs.reminders_in_badge = !prefs.reminders_in_badge);
         })));
 
         let zones = self.zone_inputs.as_ref().map(|inputs| {
-            let field = |input: &Entity<InputState>| {
+            let field = |name: &'static str, input: &Entity<InputState>| {
                 div()
                     .h(px(34.0))
                     .px_2()
@@ -435,7 +439,7 @@ impl SettingsWorkspace {
                     .rounded(px(palette.radii.button))
                     .border_1()
                     .border_color(style::color(palette.colors.border_soft))
-                    .child(div().flex_1().child(Input::new(input)))
+                    .child(div().flex_1().child(reach::field(input).named(name)))
             };
             card(
                 "Time zones",
@@ -451,9 +455,9 @@ impl SettingsWorkspace {
                 TextRole::ReadingMeta,
                 cx,
             ))
-            .child(field(&inputs.timezone))
+            .child(field("Calendar time zone", &inputs.timezone))
             .child(style::text("Second time zone", TextRole::ReadingMeta, cx))
-            .child(field(&inputs.second))
+            .child(field("Second time zone", &inputs.second))
             .when_some(inputs.error.clone(), |this, error| {
                 this.child(
                     div()
@@ -477,7 +481,7 @@ impl SettingsWorkspace {
                     prefs.week_numbers,
                     cx,
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_toggle(cx.listener(|this, _, _, cx| {
                     this.change_calendar(cx, |prefs| prefs.week_numbers = !prefs.week_numbers)
                 })),
             )
@@ -485,16 +489,16 @@ impl SettingsWorkspace {
             .child(timeline_hours)
             .child(day_glance)
             .child(toggle_row("timeline-anchors", "Show Timeline day anchors", "Label the start and end of your waking hours.", prefs.timeline_anchors, cx)
-                .on_click(cx.listener(|this, _, _, cx| this.change_calendar(cx, |prefs| prefs.timeline_anchors = !prefs.timeline_anchors))))
+                .on_toggle(cx.listener(|this, _, _, cx| this.change_calendar(cx, |prefs| prefs.timeline_anchors = !prefs.timeline_anchors))))
             .child(toggle_row("today-opens-timeline", "Open Timeline from Today", "Use Timeline when you jump to today in the calendar.", prefs.today_opens_timeline, cx)
-                .on_click(cx.listener(|this, _, _, cx| this.change_calendar(cx, |prefs| prefs.today_opens_timeline = !prefs.today_opens_timeline))))
+                .on_toggle(cx.listener(|this, _, _, cx| this.change_calendar(cx, |prefs| prefs.today_opens_timeline = !prefs.today_opens_timeline))))
             .child(toggle_row("timeline-plan-day", "Plan my day", "Offer a skippable review of overdue reminders and the Inbox when you click Today.", prefs.plan_my_day, cx)
-                .on_click(cx.listener(|this, _, _, cx| this.change_calendar(cx, |prefs| prefs.plan_my_day = !prefs.plan_my_day))))
+                .on_toggle(cx.listener(|this, _, _, cx| this.change_calendar(cx, |prefs| prefs.plan_my_day = !prefs.plan_my_day))))
             .when(prefs.plan_my_day, |view| view.child(toggle_row("timeline-plan-notice", "Morning planning notification", "Offer the review at the start of your working day if you haven’t opened it already.", prefs.plan_day_notification, cx)
-                .on_click(cx.listener(|this, _, _, cx| this.change_calendar(cx, |prefs| prefs.plan_day_notification = !prefs.plan_day_notification)))))
+                .on_toggle(cx.listener(|this, _, _, cx| this.change_calendar(cx, |prefs| prefs.plan_day_notification = !prefs.plan_day_notification)))))
             .when(settings::mail_by_month(cx), |view| view.child(toggle_row("timeline-mail", "Mail to answer on Timeline",
                 "Show today’s flagged mail and messages marked for reply in your day tray.", prefs.timeline_mail, cx)
-                .on_click(cx.listener(|this, _, _, cx| this.change_calendar(cx, |prefs| prefs.timeline_mail = !prefs.timeline_mail)))))
+                .on_toggle(cx.listener(|this, _, _, cx| this.change_calendar(cx, |prefs| prefs.timeline_mail = !prefs.timeline_mail)))))
             .child(length)
             .child(alerts)
             .child(
@@ -505,25 +509,25 @@ impl SettingsWorkspace {
                     prefs.show_declined,
                     cx,
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_toggle(cx.listener(|this, _, _, cx| {
                     this.change_calendar(cx, |prefs| prefs.show_declined = !prefs.show_declined)
                 })),
             )
             .child(toggle_row("calendar-reminders-month", "Reminders in Month", "Show dated reminders in the month cells.",
-                prefs.reminders_in_month, cx).on_click(cx.listener(|this, _, _, cx| {
+                prefs.reminders_in_month, cx).on_toggle(cx.listener(|this, _, _, cx| {
                     this.change_calendar(cx, |prefs| prefs.reminders_in_month = !prefs.reminders_in_month);
                 })))
             .child(toggle_row("calendar-reminders-week", "Reminders in Week and 3-day", "Show all-day chips and timed blocks.",
-                prefs.reminders_in_week, cx).on_click(cx.listener(|this, _, _, cx| {
+                prefs.reminders_in_week, cx).on_toggle(cx.listener(|this, _, _, cx| {
                     this.change_calendar(cx, |prefs| prefs.reminders_in_week = !prefs.reminders_in_week);
                 })))
             .child(toggle_row("calendar-reminders-day", "Reminders in Day", "Show reminders in the grid and the Day rail.",
-                prefs.reminders_in_day, cx).on_click(cx.listener(|this, _, _, cx| {
+                prefs.reminders_in_day, cx).on_toggle(cx.listener(|this, _, _, cx| {
                     this.change_calendar(cx, |prefs| prefs.reminders_in_day = !prefs.reminders_in_day);
                 })))
             .child(toggle_row("calendar-reminder-history", "Keep one year of completed reminders",
                 "Older history entries are removed. Open reminders and their recurrence schedules stay unchanged.",
-                prefs.prune_reminder_history, cx).on_click(cx.listener(|this, _, _, cx| {
+                prefs.prune_reminder_history, cx).on_toggle(cx.listener(|this, _, _, cx| {
                     this.change_calendar(cx, |prefs| prefs.prune_reminder_history = !prefs.prune_reminder_history);
                 })))
             .when_some(zones, |this, zones| this.child(zones))

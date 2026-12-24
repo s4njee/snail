@@ -257,9 +257,12 @@ See [New-mail notifications](docs/MAIL_NOTIFICATIONS.md) for defaults and platfo
 Apple Mail inherits VoiceOver, Dynamic Type and localization from macOS. Thunderbird has
 screen-reader support and dozens of languages.
 
-- [ ] **D10.1 — Screen reader (P0).** GPUI's platform accessibility support is limited; check
+- [x] **D10.1 — Screen reader (P0).** GPUI's platform accessibility support is limited; check
       where it stands upstream and expose roles and labels for the list, reading pane, buttons and
       Compose. Without this, Snail is unusable for screen-reader users.
+      *(Done with backlogv2 S4.1 and S4.4: list, reading pane, buttons, fields, dialogs and
+      Compose have names and roles. Checked on Linux through AT-SPI; nobody has listened with NVDA
+      or VoiceOver yet.)*
 - [x] **D10.2 — Text size (P0, Adopt).** A setting for interface and message text size, plus
       Cmd/Ctrl `+` / `-` in the reading pane, as Apple Mail has.
       *(Done with backlogv2 S4.2.)*
@@ -267,7 +270,8 @@ screen-reader support and dozens of languages.
       `#5b8ee0`), below AA for 12 px text; the theme test pins it. Light's `soft` timestamp grey is
       3.52:1 on its ground. Fix both and remove the pinned exceptions.
       *(Done with backlogv2 S4.3.)*
-- [ ] **D10.4 — Focus visibility (P1).** A visible focus ring on every control reachable by keyboard.
+- [x] **D10.4 — Focus visibility (P1).** A visible focus ring on every control reachable by keyboard.
+      *(Done with backlogv2 S4.4.)*
 - [ ] **D10.5 — Localization (P1).** Move strings out of the views, then format dates, times and
       numbers for the locale. Add right-to-left layout in the renderer for Arabic and Hebrew mail
       (bidi text and `dir="rtl"`).

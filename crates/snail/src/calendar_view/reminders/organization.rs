@@ -1,6 +1,7 @@
 //! Project/section management and drag-and-drop in the reminders pane.
 
 use super::*;
+use crate::reach;
 use crate::style::px;
 
 #[derive(Clone, Copy)]
@@ -221,9 +222,7 @@ impl CalendarWorkspace {
             .chain(options.map(|p| (Some(p.id), p.name.clone())));
         let color_names = ["Blue", "Green", "Red", "Purple", "Orange"];
         Some(
-            div()
-                .absolute()
-                .inset_0()
+            reach::dialog("project-dialog", "Project")
                 .bg(hsla(0., 0., 0., 0.34))
                 .flex()
                 .justify_center()
@@ -243,7 +242,7 @@ impl CalendarWorkspace {
                         .bg(style::color(palette.colors.card))
                         .shadow_lg()
                         .child(style::text("Edit project", TextRole::ListHeaderTitle, cx))
-                        .child(Input::new(&editor.name))
+                        .child(reach::field(&editor.name).named("Name"))
                         .child(style::text("Colour", TextRole::EventTime, cx))
                         .child(div().flex().flex_wrap().gap_2().children(
                             color_names.into_iter().enumerate().map(|(index, name)| {
@@ -262,7 +261,7 @@ impl CalendarWorkspace {
                                     } else {
                                         palette.colors.sunken
                                     }))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_press(cx.listener(move |this, _, _, cx| {
                                         if let Some(editor) = &mut this.reminders.project_editor {
                                             editor.color = choice;
                                             cx.notify();
@@ -295,7 +294,7 @@ impl CalendarWorkspace {
                                         } else {
                                             palette.colors.sunken
                                         }))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                        .on_press(cx.listener(move |this, _, _, cx| {
                                             if let Some(editor) = &mut this.reminders.project_editor
                                             {
                                                 editor.parent = choice;

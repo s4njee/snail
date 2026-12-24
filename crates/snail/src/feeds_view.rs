@@ -5,12 +5,14 @@
 //! 6), so switching the experimental flag on contacts no site by itself.
 
 use crate::crash::SpawnGuarded as _;
+use crate::reach;
+use crate::reach::{Press as _, spoken};
 use crate::style::px;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -2277,6 +2279,7 @@ impl FeedsWorkspace {
         let palette = style::palette(cx);
         div()
             .id(id)
+            .chosen(selected)
             .h(px(28.0))
             .px_3()
             .flex()
@@ -2329,10 +2332,17 @@ impl FeedsWorkspace {
             })
     }
 
-    fn icon_button(&self, id: impl Into<ElementId>, glyph: Icon, cx: &App) -> Stateful<Div> {
+    fn icon_button(
+        &self,
+        id: impl Into<ElementId>,
+        glyph: Icon,
+        name: impl Into<SharedString>,
+        cx: &App,
+    ) -> Stateful<Div> {
         let palette = style::palette(cx);
         div()
             .id(id)
+            .named(name)
             .size(px(28.0))
             .flex()
             .flex_none()
@@ -2364,6 +2374,7 @@ impl FeedsWorkspace {
         };
         div()
             .id(id)
+            .chosen(selected)
             .flex()
             .items_center()
             .gap_2()
@@ -2378,7 +2389,7 @@ impl FeedsWorkspace {
             .when(!selected, |this| {
                 this.hover(|this| this.bg(style::color(palette.colors.sunken)))
             })
-            .on_click(cx.listener(move |this, _, _, cx| this.select_source(source, cx)))
+            .on_press(cx.listener(move |this, _, _, cx| this.select_source(source, cx)))
             .child(icon(glyph).text_color(style::color(if selected {
                 palette.colors.accent
             } else {
@@ -2428,16 +2439,21 @@ impl FeedsWorkspace {
             cx.new(|_| DraggedFeedPreview(drag.title.clone()))
         })
         .child(
-            self.icon_button(("feed-settings", feed_id as u64), Icon::Overflow, cx)
-                .size(px(20.0))
-                .when(!selected, |this| {
-                    this.invisible()
-                        .group_hover("feed-row", |this| this.visible())
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.open_settings(feed_id, window, cx);
-                })),
+            self.icon_button(
+                ("feed-settings", feed_id as u64),
+                Icon::Overflow,
+                "Feed settings",
+                cx,
+            )
+            .size(px(20.0))
+            .when(!selected, |this| {
+                this.invisible()
+                    .group_hover("feed-row", |this| this.visible())
+            })
+            .on_press(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.open_settings(feed_id, window, cx);
+            })),
         )
         .when(troubled, |this| {
             this.text_color(style::color(palette.colors.danger))
@@ -2521,29 +2537,39 @@ impl FeedsWorkspace {
                     this.move_feed(dragged.id, Some(folder_id), cx);
                 }))
                 .child(
-                    self.icon_button(("folder-toggle", folder_id as u64), Icon::List, cx)
-                        .size(px(20.0))
-                        .invisible()
-                        .group_hover("folder-row", |this| this.visible())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            if !this.collapsed.remove(&folder_id) {
-                                this.collapsed.insert(folder_id);
-                            }
-                            cx.notify();
-                        })),
+                    self.icon_button(
+                        ("folder-toggle", folder_id as u64),
+                        Icon::List,
+                        "Show or hide this folder’s feeds",
+                        cx,
+                    )
+                    .size(px(20.0))
+                    .invisible()
+                    .group_hover("folder-row", |this| this.visible())
+                    .on_press(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if !this.collapsed.remove(&folder_id) {
+                            this.collapsed.insert(folder_id);
+                        }
+                        cx.notify();
+                    })),
                 )
                 .child(
-                    self.icon_button(("folder-settings", folder_id as u64), Icon::Overflow, cx)
-                        .size(px(20.0))
-                        .when(!selected, |this| {
-                            this.invisible()
-                                .group_hover("folder-row", |this| this.visible())
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.open_folder_sheet(folder_id, window, cx);
-                        })),
+                    self.icon_button(
+                        ("folder-settings", folder_id as u64),
+                        Icon::Overflow,
+                        "Folder settings",
+                        cx,
+                    )
+                    .size(px(20.0))
+                    .when(!selected, |this| {
+                        this.invisible()
+                            .group_hover("folder-row", |this| this.visible())
+                    })
+                    .on_press(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.open_folder_sheet(folder_id, window, cx);
+                    })),
                 ),
             );
             if !collapsed {
@@ -2631,19 +2657,30 @@ impl FeedsWorkspace {
                         div()
                             .flex()
                             .gap_1()
-                            .child(self.icon_button("feeds-add", Icon::Plus, cx).on_click(
-                                cx.listener(|this, _, window, cx| this.open_add(window, cx)),
-                            ))
                             .child(
-                                self.icon_button("feeds-refresh", Icon::Repeat, cx)
-                                    .on_click(cx.listener(|this, _, _, cx| this.refresh_now(cx))),
+                                self.icon_button("feeds-add", Icon::Plus, "Add feed", cx)
+                                    .on_press(
+                                        cx.listener(|this, _, window, cx| {
+                                            this.open_add(window, cx)
+                                        }),
+                                    ),
                             )
-                            .child(self.icon_button("feeds-more", Icon::Overflow, cx).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.more_menu = !this.more_menu;
-                                    cx.notify();
-                                }),
-                            )),
+                            .child(
+                                self.icon_button(
+                                    "feeds-refresh",
+                                    Icon::Repeat,
+                                    "Check feeds now",
+                                    cx,
+                                )
+                                .on_press(cx.listener(|this, _, _, cx| this.refresh_now(cx))),
+                            )
+                            .child(
+                                self.icon_button("feeds-more", Icon::Overflow, "More", cx)
+                                    .on_press(cx.listener(|this, _, _, cx| {
+                                        this.more_menu = !this.more_menu;
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
             .child(column)
@@ -2735,8 +2772,8 @@ impl FeedsWorkspace {
                     ))
                     .child(style::text(meta, TextRole::ListHeaderMeta, cx))
                     .child(
-                        self.icon_button("feeds-mark-menu", Icon::Archive, cx)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                        self.icon_button("feeds-mark-menu", Icon::Archive, "Mark as read", cx)
+                            .on_press(cx.listener(|this, _, _, cx| {
                                 this.mark_menu = !this.mark_menu;
                                 cx.notify();
                             })),
@@ -2752,11 +2789,9 @@ impl FeedsWorkspace {
                     .rounded(px(palette.radii.control))
                     .bg(style::color(palette.colors.search_fill))
                     .child(icon(Icon::Search).text_color(style::color(palette.colors.muted)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(Input::new(&self.search_input).appearance(false)),
-                    ),
+                    .child(div().flex_1().child(
+                        reach::field(&self.search_input).with(|input| input.appearance(false)),
+                    )),
             )
             .when_some(feed_health, |this, health| {
                 this.child(style::text(health, TextRole::ListHeaderMeta, cx))
@@ -2787,11 +2822,11 @@ impl FeedsWorkspace {
                         .gap_2()
                         .child(
                             self.button("defaults-keep", "Keep", true, cx)
-                                .on_click(cx.listener(|this, _, _, cx| this.keep_defaults(cx))),
+                                .on_press(cx.listener(|this, _, _, cx| this.keep_defaults(cx))),
                         )
                         .child(
                             self.button("defaults-remove", "Remove all", false, cx)
-                                .on_click(cx.listener(|this, _, _, cx| this.remove_defaults(cx))),
+                                .on_press(cx.listener(|this, _, _, cx| this.remove_defaults(cx))),
                         ),
                 )
         });
@@ -2919,7 +2954,7 @@ impl FeedsWorkspace {
                     .rounded(px(palette.radii.button))
                     .cursor_pointer()
                     .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                    .on_click(cx.listener(move |this, _, _, cx| this.mark_all_read(older, cx)))
+                    .on_press(cx.listener(move |this, _, _, cx| this.mark_all_read(older, cx)))
                     .child(style::text(label, TextRole::SidebarItem, cx))
             };
         let beside = |id: &'static str, label: &'static str, side: Side, cx: &mut Context<Self>| {
@@ -2930,7 +2965,7 @@ impl FeedsWorkspace {
                 .rounded(px(palette.radii.button))
                 .cursor_pointer()
                 .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                .on_click(cx.listener(move |this, _, _, cx| this.mark_beside_read(side, cx)))
+                .on_press(cx.listener(move |this, _, _, cx| this.mark_beside_read(side, cx)))
                 .child(style::text(label, TextRole::SidebarItem, cx))
         };
         div()
@@ -3012,7 +3047,7 @@ impl FeedsWorkspace {
             .when_some(reader.mail_message_id, |this, message| {
                 this.child(
                     self.button("article-mail", "Open in Mail", true, cx)
-                        .on_click(cx.listener(move |_this, _, _, cx| {
+                        .on_press(cx.listener(move |_this, _, _, cx| {
                             cx.emit(FeedsEvent::OpenMessage(message))
                         })),
                 )
@@ -3020,22 +3055,22 @@ impl FeedsWorkspace {
             .when(has_link, |this| {
                 this.child(
                     self.button("article-open", "Open in browser", true, cx)
-                        .on_click(cx.listener(|this, _, _, cx| this.open_in_browser(cx))),
+                        .on_press(cx.listener(|this, _, _, cx| this.open_in_browser(cx))),
                 )
                 .when_some(full_label, |this, label| {
                     this.child(
                         self.button("article-full", label, false, cx)
-                            .on_click(cx.listener(|this, _, _, cx| this.load_full_article(cx))),
+                            .on_press(cx.listener(|this, _, _, cx| this.load_full_article(cx))),
                     )
                 })
                 .child(
                     self.button("article-copy", "Copy link", false, cx)
-                        .on_click(cx.listener(|this, _, _, cx| this.copy_link(cx))),
+                        .on_press(cx.listener(|this, _, _, cx| this.copy_link(cx))),
                 )
             })
             .child(
                 self.button("article-email", "Email this article", false, cx)
-                    .on_click(cx.listener(|this, _, _, cx| this.email_article(cx))),
+                    .on_press(cx.listener(|this, _, _, cx| this.email_article(cx))),
             )
             .child(
                 self.button(
@@ -3048,7 +3083,7 @@ impl FeedsWorkspace {
                     false,
                     cx,
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_star(cx))),
+                .on_press(cx.listener(|this, _, _, cx| this.toggle_star(cx))),
             )
             .child(
                 self.button(
@@ -3057,7 +3092,7 @@ impl FeedsWorkspace {
                     false,
                     cx,
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_read(cx))),
+                .on_press(cx.listener(|this, _, _, cx| this.toggle_read(cx))),
             );
 
         let artwork = reader.artwork.as_ref().and_then(|url| {
@@ -3158,10 +3193,11 @@ impl FeedsWorkspace {
                                                 self.icon_button(
                                                     ("enclosure-save", index),
                                                     Icon::Download,
+                                                    "Save a copy…",
                                                     cx,
                                                 )
                                                 .tooltip(tip("Save a copy…"))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                .on_press(cx.listener(move |this, _, _, cx| {
                                                     this.download_enclosure(
                                                         &feed_url, &download, cx,
                                                     )
@@ -3172,7 +3208,7 @@ impl FeedsWorkspace {
                                     // Video plays in the system's player (R8.1).
                                     card.child(
                                         self.button(("enclosure-play", index), "Play", true, cx)
-                                            .on_click(move |_, _, cx| cx.open_url(&url)),
+                                            .on_press(move |_, _, cx| cx.open_url(&url)),
                                     )
                                     .child(
                                         self.button(
@@ -3185,7 +3221,7 @@ impl FeedsWorkspace {
                                             false,
                                             cx,
                                         )
-                                        .on_click(
+                                        .on_press(
                                             cx.listener(move |this, _, _, cx| {
                                                 this.download_enclosure(&feed_url, &download, cx)
                                             }),
@@ -3194,7 +3230,7 @@ impl FeedsWorkspace {
                                 })
                                 .child(
                                     self.button(("enclosure-copy", index), "Copy link", false, cx)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                        .on_press(cx.listener(move |this, _, _, cx| {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
                                                 copy.clone(),
                                             ));
@@ -3347,7 +3383,11 @@ impl FeedsWorkspace {
             .border_1()
             .border_color(style::color(palette.colors.border))
             .bg(style::color(palette.colors.canvas))
-            .child(div().flex_1().child(Input::new(input).appearance(false)))
+            .child(
+                div()
+                    .flex_1()
+                    .child(reach::field(input).with(|input| input.appearance(false))),
+            )
     }
 
     fn add_sheet(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -3385,7 +3425,7 @@ impl FeedsWorkspace {
                             .rounded(px(palette.radii.button))
                             .cursor_pointer()
                             .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_press(cx.listener(move |this, _, _, cx| {
                                 this.subscribe(url.clone(), None, cx)
                             }))
                             .child(style::text(
@@ -3424,7 +3464,7 @@ impl FeedsWorkspace {
                     .child(div().flex_1().child(self.input_box(&add.input, cx)))
                     .child(
                         self.button("add-find", "Subscribe", true, cx)
-                            .on_click(cx.listener(|this, _, _, cx| this.discover(cx))),
+                            .on_press(cx.listener(|this, _, _, cx| this.discover(cx))),
                     ),
             )
             .child(state)
@@ -3438,7 +3478,7 @@ impl FeedsWorkspace {
                         .child(style::text("Folder", TextRole::SectionLabel, cx))
                         .child(
                             self.chip("add-folder-none", "None", current_folder.is_none(), cx)
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_press(cx.listener(|this, _, _, cx| {
                                     if let Some(add) = this.add.as_mut() {
                                         add.folder = None;
                                     }
@@ -3453,7 +3493,7 @@ impl FeedsWorkspace {
                                 current_folder.as_deref() == Some(folder.name.as_str()),
                                 cx,
                             )
-                            .on_click(cx.listener(
+                            .on_press(cx.listener(
                                 move |this, _, _, cx| {
                                     if let Some(add) = this.add.as_mut() {
                                         add.folder = Some(name.clone());
@@ -3477,7 +3517,7 @@ impl FeedsWorkspace {
             .child(div().flex().flex_wrap().gap_2().children(
                 directory.topics.iter().enumerate().map(|(index, topic)| {
                     self.chip(("topic", index), topic.name.clone(), index == add.topic, cx)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_press(cx.listener(move |this, _, _, cx| {
                             if let Some(add) = this.add.as_mut() {
                                 add.topic = index;
                             }
@@ -3533,7 +3573,7 @@ impl FeedsWorkspace {
                                     .into_any_element()
                             } else {
                                 self.button(("directory-add", index), "Add", false, cx)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_press(cx.listener(move |this, _, _, cx| {
                                         this.subscribe(url.clone(), Some(title.clone()), cx)
                                     }))
                                     .into_any_element()
@@ -3543,7 +3583,7 @@ impl FeedsWorkspace {
             .child(
                 div().flex().justify_end().child(
                     self.button("add-close", "Done", false, cx)
-                        .on_click(cx.listener(|this, _, window, cx| {
+                        .on_press(cx.listener(|this, _, window, cx| {
                             this.cancel(window, cx);
                         })),
                 ),
@@ -3649,7 +3689,7 @@ impl FeedsWorkspace {
                                             folder_choice.is_none(),
                                             cx,
                                         )
-                                        .on_click(
+                                        .on_press(
                                             cx.listener(|this, _, _, cx| {
                                                 if let Some(sheet) = this.settings.as_mut() {
                                                     sheet.folder_id = None;
@@ -3666,7 +3706,7 @@ impl FeedsWorkspace {
                                             folder_choice == Some(id),
                                             cx,
                                         )
-                                        .on_click(
+                                        .on_press(
                                             cx.listener(move |this, _, _, cx| {
                                                 if let Some(sheet) = this.settings.as_mut() {
                                                     sheet.folder_id = Some(id);
@@ -3700,7 +3740,7 @@ impl FeedsWorkspace {
                                         refresh_choice == minutes,
                                         cx,
                                     )
-                                    .on_click(cx.listener(
+                                    .on_press(cx.listener(
                                         move |this, _, _, cx| {
                                             if let Some(sheet) = this.settings.as_mut() {
                                                 sheet.refresh_minutes = minutes;
@@ -3732,7 +3772,7 @@ impl FeedsWorkspace {
                                         retention_choice == days,
                                         cx,
                                     )
-                                    .on_click(cx.listener(
+                                    .on_press(cx.listener(
                                         move |this, _, _, cx| {
                                             if let Some(sheet) = this.settings.as_mut() {
                                                 sheet.retention_days = days;
@@ -3752,7 +3792,7 @@ impl FeedsWorkspace {
                     .child(label("Show", cx))
                     .child(
                         self.chip("settings-images", "Images", sheet.load_images, cx)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_press(cx.listener(|this, _, _, cx| {
                                 if let Some(sheet) = this.settings.as_mut() {
                                     sheet.load_images = !sheet.load_images;
                                 }
@@ -3761,7 +3801,7 @@ impl FeedsWorkspace {
                     )
                     .child(
                         self.chip("settings-oldest", "Oldest first", sheet.oldest_first, cx)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_press(cx.listener(|this, _, _, cx| {
                                 if let Some(sheet) = this.settings.as_mut() {
                                     sheet.oldest_first = !sheet.oldest_first;
                                 }
@@ -3776,7 +3816,7 @@ impl FeedsWorkspace {
                                 sheet.mail_archive,
                                 cx,
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_press(cx.listener(|this, _, _, cx| {
                                 if let Some(sheet) = this.settings.as_mut() {
                                     sheet.mail_archive = !sheet.mail_archive;
                                 }
@@ -3787,7 +3827,7 @@ impl FeedsWorkspace {
                     .when(!sheet.paywalled && !is_mail, |this| {
                         this.child(
                             self.chip("settings-full", "Full articles", sheet.full_article, cx)
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_press(cx.listener(|this, _, _, cx| {
                                     if let Some(sheet) = this.settings.as_mut() {
                                         sheet.full_article = !sheet.full_article;
                                     }
@@ -3797,7 +3837,7 @@ impl FeedsWorkspace {
                     })
                     .child(
                         self.chip("settings-notify", "Notifications", sheet.notify, cx)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_press(cx.listener(|this, _, _, cx| {
                                 if let Some(sheet) = this.settings.as_mut() {
                                     sheet.notify = !sheet.notify;
                                 }
@@ -3829,7 +3869,7 @@ impl FeedsWorkspace {
                                             }
                                         };
                                         self.chip(("settings-mute", id as u64), text, false, cx)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            .on_press(cx.listener(move |this, _, _, cx| {
                                                 this.change_mutes(None, Some(id), cx)
                                             }))
                                     }),
@@ -3845,14 +3885,14 @@ impl FeedsWorkspace {
                                             .min_w_0()
                                             .child(self.input_box(&sheet.mute_input, cx)),
                                     )
-                                    .child(self.button("settings-mute-hide", "Hide", false, cx).on_click(
+                                    .child(self.button("settings-mute-hide", "Hide", false, cx).on_press(
                                         cx.listener(|this, _, window, cx| {
                                             this.add_feed_mute(MuteAction::Hide, window, cx)
                                         }),
                                     ))
                                     .child(
                                         self.button("settings-mute-read", "Mark read", false, cx)
-                                            .on_click(cx.listener(|this, _, window, cx| {
+                                            .on_press(cx.listener(|this, _, window, cx| {
                                                 this.add_feed_mute(MuteAction::MarkRead, window, cx)
                                             })),
                                     ),
@@ -3886,7 +3926,7 @@ impl FeedsWorkspace {
                                     cx,
                                 )
                                 .text_color(style::color(palette.colors.danger))
-                                .on_click(cx.listener(
+                                .on_press(cx.listener(
                                     |this, _, window, cx| {
                                         let confirm = this
                                             .settings
@@ -3904,7 +3944,7 @@ impl FeedsWorkspace {
                             .when_some(site, |this, site| {
                                 this.child(
                                     self.button("settings-site", "Open site", false, cx)
-                                        .on_click(move |_, _, cx| cx.open_url(&site)),
+                                        .on_press(move |_, _, cx| cx.open_url(&site)),
                                 )
                             }),
                     )
@@ -3914,11 +3954,11 @@ impl FeedsWorkspace {
                             .gap_2()
                             .child(
                                 self.button("settings-cancel", "Cancel", false, cx)
-                                    .on_click(cx.listener(|this, _, window, cx| {
+                                    .on_press(cx.listener(|this, _, window, cx| {
                                         this.cancel(window, cx);
                                     })),
                             )
-                            .child(self.button("settings-save", "Save", true, cx).on_click(
+                            .child(self.button("settings-save", "Save", true, cx).on_press(
                                 cx.listener(|this, _, window, cx| this.save_settings(window, cx)),
                             )),
                     ),
@@ -3959,7 +3999,7 @@ impl FeedsWorkspace {
                                     cx,
                                 )
                                 .text_color(style::color(palette.colors.danger))
-                                .on_click(cx.listener(
+                                .on_press(cx.listener(
                                     |this, _, window, cx| {
                                         let confirm = this
                                             .folder_sheet
@@ -3976,7 +4016,7 @@ impl FeedsWorkspace {
                             )
                             .child(
                                 self.button("folder-export", "Export OPML…", false, cx)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_press(cx.listener(move |this, _, _, cx| {
                                         this.export_opml(Some(id), cx)
                                     })),
                             ),
@@ -3985,12 +4025,12 @@ impl FeedsWorkspace {
                         div()
                             .flex()
                             .gap_2()
-                            .child(self.button("folder-cancel", "Cancel", false, cx).on_click(
+                            .child(self.button("folder-cancel", "Cancel", false, cx).on_press(
                                 cx.listener(|this, _, window, cx| {
                                     this.cancel(window, cx);
                                 }),
                             ))
-                            .child(self.button("folder-save", "Save", true, cx).on_click(
+                            .child(self.button("folder-save", "Save", true, cx).on_press(
                                 cx.listener(|this, _, window, cx| this.save_folder(window, cx)),
                             )),
                     ),
@@ -4029,9 +4069,9 @@ impl FeedsWorkspace {
                 .shadow_lg()
                 .child(
                     entry("more-add", "Add feed…")
-                        .on_click(cx.listener(|this, _, window, cx| this.open_add(window, cx))),
+                        .on_press(cx.listener(|this, _, window, cx| this.open_add(window, cx))),
                 )
-                .child(entry("more-folder", "New folder").on_click(cx.listener(
+                .child(entry("more-folder", "New folder").on_press(cx.listener(
                     |this, _, window, cx| {
                         this.more_menu = false;
                         let model = this.model.clone();
@@ -4075,21 +4115,18 @@ impl FeedsWorkspace {
                 )))
                 .child(
                     entry("more-import", "Import OPML…")
-                        .on_click(cx.listener(|this, _, window, cx| this.import_opml(window, cx))),
+                        .on_press(cx.listener(|this, _, window, cx| this.import_opml(window, cx))),
                 )
                 .child(
                     entry("more-export", "Export OPML…")
-                        .on_click(cx.listener(|this, _, _, cx| this.export_opml(None, cx))),
+                        .on_press(cx.listener(|this, _, _, cx| this.export_opml(None, cx))),
                 )
                 .into_any_element(),
         )
     }
 
     fn overlay(&self, content: Div, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .id("feeds-overlay")
-            .absolute()
-            .inset_0()
+        reach::dialog("feeds-overlay", "Feeds")
             .flex()
             .items_center()
             .justify_center()
@@ -4140,8 +4177,8 @@ impl FeedsWorkspace {
                                 .text_color(style::color(palette.colors.accent_tint))
                                 .text_size(px(13.0))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .on_click(cx.listener(|this, _, _, cx| this.undo_mark_all(cx)))
-                                .child("Undo"),
+                                .on_press(cx.listener(|this, _, _, cx| this.undo_mark_all(cx)))
+                                .child(spoken("Undo")),
                         ),
                 )
                 .into_any_element(),
@@ -4166,6 +4203,15 @@ fn article_row(
     }
     div()
         .id(("feed-item", id as u64))
+        .in_list(
+            format!(
+                "{}{}, {}",
+                if unread { "Unread, " } else { "" },
+                single_line(item.title.as_deref().unwrap_or("Untitled")),
+                single_line(&source)
+            ),
+            selected,
+        )
         .relative()
         .w_full()
         .h(px(ROW_HEIGHT))
@@ -4317,6 +4363,9 @@ impl Render for FeedsWorkspace {
             .size_full()
             .flex()
             .flex_col()
+            .id("feeds")
+            .role(Role::Group)
+            .aria_label("Feeds")
             .track_focus(&self.focus)
             .child(
                 div()

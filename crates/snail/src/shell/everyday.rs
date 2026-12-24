@@ -208,7 +208,7 @@ impl Shell {
                         .child(div().flex_1().min_w_0().child(
                             style::text(saved.name.clone(), TextRole::SidebarItem, cx).truncate(),
                         ))
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                        .on_press(cx.listener(move |this, _, window, cx| {
                             this.run_saved_search(query.clone(), window, cx);
                         }))
                 }))
@@ -303,6 +303,7 @@ impl Shell {
                     let selected = self.smart_mailbox == Some(scope);
                     div()
                         .id(id)
+                        .chosen(selected)
                         .px_2()
                         .py_1()
                         .flex()
@@ -327,7 +328,7 @@ impl Shell {
                                 cx,
                             ))
                         })
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                        .on_press(cx.listener(move |this, _, window, cx| {
                             this.leave_saved_search(window, cx);
                             this.person_narrow = None;
                             this.smart_mailbox = Some(scope);
@@ -381,7 +382,7 @@ impl Shell {
                     .into_iter()
                     .enumerate()
                     .map(|(index, (label, id, active))| {
-                        chip(id, label, active).on_click(cx.listener(move |this, _, _, cx| {
+                        chip(id, label, active).on_press(cx.listener(move |this, _, _, cx| {
                             match index {
                                 0 => this.quick.unread = !this.quick.unread,
                                 1 => this.quick.flagged = !this.quick.flagged,
@@ -392,7 +393,7 @@ impl Shell {
                     }),
             )
             .child(
-                chip("quick-sort", sort, false).on_click(cx.listener(|this, _, _, cx| {
+                chip("quick-sort", sort, false).on_press(cx.listener(|this, _, _, cx| {
                     this.quick.sort = match this.quick.sort {
                         MailSort::Grouped | MailSort::Date => MailSort::Sender,
                         MailSort::Sender => MailSort::Size,
@@ -402,7 +403,7 @@ impl Shell {
                 })),
             )
             .child(
-                chip("mark-all-read", "Mark all read", false).on_click(cx.listener(
+                chip("mark-all-read", "Mark all read", false).on_press(cx.listener(
                     |this, _, _, cx| {
                         this.mark_all_mail_read(cx);
                     },
@@ -410,12 +411,12 @@ impl Shell {
             )
             .when_some(self.search_to_keep(), |row, query| {
                 row.child(match self.open_saved_search() {
-                    Some(id) => chip("remove-saved-search", "Remove from sidebar", true).on_click(
+                    Some(id) => chip("remove-saved-search", "Remove from sidebar", true).on_press(
                         cx.listener(move |this, _, _, cx| {
                             this.remove_saved_search(id, cx);
                         }),
                     ),
-                    None => chip("save-search", "Save search", false).on_click(
+                    None => chip("save-search", "Save search", false).on_press(
                         cx.listener(move |this, _, _, cx| this.keep_search(query.clone(), cx)),
                     ),
                 })
@@ -455,7 +456,7 @@ impl Shell {
                     ]
                     .map(|(name, label, send)| {
                         let to = to.clone();
-                        button(name, label, cx).on_click(cx.listener(move |this, _, _, cx| {
+                        button(name, label, cx).on_press(cx.listener(move |this, _, _, cx| {
                             this.answer_receipt(id, &to, send, cx);
                         }))
                     }),
@@ -544,7 +545,7 @@ impl Shell {
             .flex_wrap()
             .gap_2()
             .children(actions.map(|(id, label, key)| {
-                crate::message_actions::button(key, label, cx).on_click(cx.listener(
+                crate::message_actions::button(key, label, cx).on_press(cx.listener(
                     move |this, _, window, cx| {
                         this.action_menu = false;
                         this.execute_command(id, window, cx);
@@ -583,7 +584,7 @@ impl Shell {
                 ("Not sent", send.reason.clone())
             };
             let act = |label: &'static str, run: fn(&MailModel, i64) -> bool| {
-                crate::message_actions::button((label, id as u64), label, cx).on_click(cx.listener(
+                crate::message_actions::button((label, id as u64), label, cx).on_press(cx.listener(
                     move |this, _, _, cx| {
                         if run(&this.mail, id) {
                             this.sync.update(cx, |hub, cx| {

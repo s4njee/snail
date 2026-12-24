@@ -1,6 +1,7 @@
 //! The window shown when the store cannot be opened (backlogv2 S3.1). An empty mailbox in its
 //! place would look as if the mail were gone, and anything written there would be lost.
 
+use crate::reach::Press as _;
 use crate::style::px;
 use gpui_kit::component::TitleBar;
 use gpui_kit::prelude::*;
@@ -205,7 +206,7 @@ impl Render for Problem {
                     .flex_wrap()
                     .justify_end()
                     .gap_2()
-                    .child(button("problem-copy", "Copy diagnostics", cx).on_click(
+                    .child(button("problem-copy", "Copy diagnostics", cx).on_press(
                         move |_, _, cx| {
                             let text = diagnostics::report(&paths, env!("CARGO_PKG_VERSION"), &[]);
                             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -214,13 +215,13 @@ impl Render for Problem {
                     .when(self.can_skip, |this| {
                         this.child(
                             button("problem-skip", "Upgrade without a copy", cx)
-                                .on_click(|_, _, cx| relaunch(Some(WITHOUT_BACKUP), cx)),
+                                .on_press(|_, _, cx| relaunch(Some(WITHOUT_BACKUP), cx)),
                         )
                     })
-                    .child(button("problem-quit", "Quit", cx).on_click(|_, _, cx| cx.quit()))
+                    .child(button("problem-quit", "Quit", cx).on_press(|_, _, cx| cx.quit()))
                     .child(
                         button("problem-retry", "Try again", cx)
-                            .on_click(|_, _, cx| relaunch(None, cx)),
+                            .on_press(|_, _, cx| relaunch(None, cx)),
                     ),
             )
     }

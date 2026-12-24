@@ -25,7 +25,7 @@ pub fn tracked(
 ) -> Div {
     let text: SharedString = text.into();
     if spacing == px(0.0) {
-        return div().flex().flex_none().child(text);
+        return div().flex().flex_none().child(crate::reach::spoken(text));
     }
     div().flex().flex_none().child(TrackedLine {
         text,
@@ -46,7 +46,7 @@ struct TrackedLine {
 }
 
 impl RenderOnce for TrackedLine {
-    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let run = TextRun {
             len: self.text.len(),
             font: self.font,
@@ -65,6 +65,9 @@ impl RenderOnce for TrackedLine {
         // can take that below zero, so clamp.
         let width = (line.width() + spacing * count).max(px(0.0));
         div()
+            .id(crate::reach::text_id(&self.text, window, cx))
+            .role(Role::Label)
+            .aria_value(self.text.clone())
             .relative()
             .flex_none()
             .w(width)

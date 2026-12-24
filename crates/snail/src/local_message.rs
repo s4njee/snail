@@ -1,6 +1,7 @@
 //! Read a local .eml in a separate window. No account, cache entry, or import is involved.
 
 use crate::crash::SpawnGuarded as _;
+use crate::reach::Press as _;
 use crate::style::px;
 use anyhow::{Context as _, Result, ensure};
 use gpui_kit::component::{Root, TitleBar};
@@ -336,14 +337,17 @@ impl Render for Reader {
                         .or_else(|| message.html.as_ref().map(|doc| doc.plain_text.clone()))
                         .unwrap_or_default(),
                 };
-                gpui_kit::component::text::TextView::html(
-                    "local-message-body",
-                    snail_core::html::literal_plain_html(&text),
-                )
-                .selectable(true)
-                .scrollable(false)
-                .text_size(style::message_px(15.0))
-                .into_any_element()
+                crate::reach::article(crate::reach::paragraphs(&text))
+                    .child(
+                        gpui_kit::component::text::TextView::html(
+                            "local-message-body",
+                            snail_core::html::literal_plain_html(&text),
+                        )
+                        .selectable(true)
+                        .scrollable(false)
+                        .text_size(style::message_px(15.0)),
+                    )
+                    .into_any_element()
             };
             let from = match (&message.parsed.from_name, &message.parsed.from_addr) {
                 (Some(name), Some(address)) => format!("{name} <{address}>"),
@@ -429,13 +433,10 @@ impl Render for Reader {
                                 div()
                                     .flex()
                                     .gap_2()
-                                    .child(action("reader-reply", "Reply").on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
+                                    .child(action("reader-reply", "Reply").on_press(cx.listener(|this, _, _, cx| {
                                             this.reply_or_forward(false, cx)
-                                        }),
-                                    ))
-                                    .child(action("reader-forward", "Forward").on_click(
+                                        })))
+                                    .child(action("reader-forward", "Forward").on_press(
                                         cx.listener(|this, _, _, cx| {
                                             this.reply_or_forward(true, cx)
                                         }),
@@ -449,7 +450,7 @@ impl Render for Reader {
                                                 "Archive"
                                             },
                                         )
-                                        .on_click(cx.listener(|this, _, _, cx| this.archive(cx))),
+                                        .on_press(cx.listener(|this, _, _, cx| this.archive(cx))),
                                     ),
                             )
                         })
@@ -481,7 +482,7 @@ impl Render for Reader {
                                         TextRole::ButtonLabel,
                                         cx,
                                     ))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_press(cx.listener(move |this, _, _, cx| {
                                         this.save_attachment(index, cx)
                                     }))
                             },

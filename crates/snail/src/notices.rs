@@ -10,6 +10,7 @@ use snail_core::store::{Store, StoreRepair, damage_seen};
 use snail_ui::text::TextRole;
 
 use crate::message_actions::button;
+use crate::reach::Press as _;
 use crate::settings_model::SettingsModel;
 use crate::style;
 
@@ -128,7 +129,7 @@ impl Render for Notices {
                         cx,
                     )))
                     .child(
-                        button(("app-notice-copy", index), "Copy diagnostics", cx).on_click(
+                        button(("app-notice-copy", index), "Copy diagnostics", cx).on_press(
                             cx.listener(|this, _, _, cx| {
                                 let text = this.settings.diagnostics();
                                 cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -136,7 +137,7 @@ impl Render for Notices {
                         ),
                     )
                     .child(
-                        button(("app-notice-dismiss", index), "Dismiss", cx).on_click(cx.listener(
+                        button(("app-notice-dismiss", index), "Dismiss", cx).on_press(cx.listener(
                             move |this, _, _, cx| {
                                 this.shown.remove(index);
                                 cx.notify();
