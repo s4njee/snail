@@ -399,6 +399,13 @@ assumption), where open standards matter more than Google and Apple integrations
 - [ ] **S8.4 — Invitation round trip.** Send an invitation from Snail and answer one in Snail,
       with the other side on Outlook, Google Calendar and Thunderbird. Confirm each side shows
       the right state.
+      *(Built 2026-12-24; open until the live round trips are done. Google and CalDAV servers that schedule
+      write to guests themselves; for every other calendar Snail now mails invitations, changes
+      and cancellations, sends answers as text/calendar replies from the invited address, and
+      notes answers that come from the guest. Editing one day of a shared series no longer loses
+      the organizer, other changed days or other apps' properties; checked against Radicale. Still
+      to be tried with real accounts: Google Calendar, Outlook and Thunderbird as the other
+      side.)*
 - [ ] **S8.5 — Free/busy (P2).** Only if S8.4 shows people asking for it.
 
 ## S9 — Performance at Thunderbird scale · **P1**

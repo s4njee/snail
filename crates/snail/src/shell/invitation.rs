@@ -266,6 +266,9 @@ impl Shell {
                             } else {
                                 palette.colors.card
                             }))
+                            .when(chosen, |this| {
+                                this.border_color(style::color(palette.colors.accent))
+                            })
                             .aria_selected(chosen)
                             .on_press(
                                 cx.listener(move |this, _, _, cx| {

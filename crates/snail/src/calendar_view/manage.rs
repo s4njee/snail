@@ -515,9 +515,14 @@ impl CalendarWorkspace {
                 let target = this.load.as_ref().and_then(|load| {
                     // Import into a calendar of the same name if there is one.
                     let name = preview.suggested_name();
-                    load.calendars
-                        .iter()
-                        .find(|item| !item.read_only && item.name.eq_ignore_ascii_case(&name))
+                    let mut writable = load.calendars.iter().filter(|item| !item.read_only);
+                    let named = writable
+                        .clone()
+                        .find(|item| item.name.eq_ignore_ascii_case(&name));
+                    // One event, as from a mail, does not need a calendar of its own.
+                    let single = preview.parsed.events.len() == 1;
+                    named
+                        .or_else(|| single.then(|| writable.next()).flatten())
                         .map(|item| item.id)
                 });
                 this.sheet = Some(ManageSheet::Import {

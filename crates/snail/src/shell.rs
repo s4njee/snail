@@ -6783,10 +6783,13 @@ fn human_bytes(bytes: usize) -> String {
 }
 
 fn attachment_name(index: usize, attachment: &snail_core::mime::Attachment) -> String {
-    attachment
-        .filename
-        .clone()
-        .unwrap_or_else(|| format!("attachment-{}", index + 1))
+    attachment.filename.clone().unwrap_or_else(|| {
+        if crate::message_actions::is_calendar(attachment) {
+            "invite.ics".into()
+        } else {
+            format!("attachment-{}", index + 1)
+        }
+    })
 }
 
 pub(crate) fn safe_attachment_name(name: &str) -> String {

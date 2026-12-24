@@ -914,6 +914,27 @@ mod tests {
     }
 
     #[test]
+    fn an_invitation_travels_beside_the_text() {
+        let raw = build_raw(&Draft {
+            from_addr: Some("me@example.com".into()),
+            subject: "Invitation: Lunch".into(),
+            body_text: "Lunch".into(),
+            calendar: Some(CalendarPart {
+                method: "REQUEST",
+                ics: "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nEND:VCALENDAR\r\n".into(),
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        let text = String::from_utf8(raw).unwrap();
+        // Outlook looks for the method here, not in the calendar.
+        assert!(text.contains("multipart/alternative"), "{text}");
+        assert!(text.contains("text/calendar"));
+        assert!(text.contains("method=\"REQUEST\"") || text.contains("method=REQUEST"));
+        assert!(!text.contains("multipart/mixed") && !text.contains("Content-Disposition"));
+    }
+
+    #[test]
     fn reply_quotes_the_selected_text_and_only_it() {
         let message = original();
         let selected = reply_selected(&message, &[], true, Some("grid checks\nSecond"));

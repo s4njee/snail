@@ -227,3 +227,100 @@ fn contacts_are_read_and_offered_to_mail_accounts() {
     assert_eq!(total, 2, "{people:?}");
     assert!(people.iter().all(|person| person.account.is_some()));
 }
+
+#[test]
+#[ignore = "needs scripts/caldav-test/run.sh"]
+fn a_shared_series_survives_edits_of_single_days() {
+    use snail_core::calendar::{CalendarAttendee, EventEditScope};
+    use snail_core::ical::{
+        caldav_event_removal, caldav_event_revision, expand_event_between, organizer,
+        with_organizer, with_timezones,
+    };
+    const DAY: i64 = 86_400;
+    /// 9:00 in Berlin on Thursday 25 March 2027. The clocks change on the fourth day.
+    const START: i64 = 1_805_961_600;
+    let (_, _, client) = connect();
+    let made = client.create_calendar("Shared", "#1765c2").unwrap();
+    let calendar = listed(&client, &made.remote_id);
+    let send = |event: &CalendarEvent| {
+        let write = CalendarWrite::Put {
+            calendar: calendar.clone(),
+            base_etag: event.etag.clone(),
+            event: event.clone(),
+        };
+        match client.apply(&[write]).unwrap().remove(0) {
+            WriteOutcome::Applied(event) => *event,
+            other => panic!("{other:?}"),
+        }
+    };
+    let mut event = CalendarEvent {
+        remote_id: "local-2".into(),
+        ical_uid: Some("snail-live-2@example.test".into()),
+        summary: Some("Stand-up".into()),
+        description: Some("Room 2\nBring notes".into()),
+        start_utc: Some(START),
+        end_utc: Some(START + 1800),
+        tz: Some("Europe/Berlin".into()),
+        rrule: Some("FREQ=DAILY;COUNT=6".into()),
+        attendees: vec![CalendarAttendee {
+            email: "ann@example.test".into(),
+            display_name: Some("Ann, from sales".into()),
+            role: "optional".into(),
+            status: "needs-action".into(),
+            is_self: false,
+        }],
+        ..Default::default()
+    };
+    let text = with_organizer(
+        &serialize_event(&event).unwrap(),
+        ("me@example.test", Some("Me")),
+    )
+    .unwrap();
+    event.raw_ical = Some(with_timezones(&text).unwrap());
+    let saved = send(&event);
+
+    let mut form = saved.clone();
+    form.start_utc = Some(START + DAY + 3600);
+    form.end_utc = Some(START + DAY + 5400);
+    form.summary = Some("Later".into());
+    let edited = caldav_event_revision(&saved, START + DAY, &form, EventEditScope::This)
+        .unwrap()
+        .master
+        .unwrap();
+    let saved = send(&edited);
+    // The day after the clocks went forward is an hour earlier in UTC.
+    let gone = START + 4 * DAY - 3600;
+    let saved = send(&caldav_event_removal(&saved, gone, EventEditScope::This).unwrap());
+
+    let pulled = client
+        .sync_calendar(&calendar, &CalendarCursor::default())
+        .unwrap();
+    let [EventChange::Upsert(pulled)] = &pulled.changes[..] else {
+        panic!("{:?}", pulled.changes)
+    };
+    assert_eq!(pulled.ical_uid, saved.ical_uid);
+    assert_eq!(pulled.description, event.description);
+    assert_eq!(pulled.attendees, event.attendees);
+    let raw = pulled.raw_ical.as_deref().unwrap();
+    assert_eq!(organizer(raw).unwrap().0, "me@example.test");
+    let days: Vec<_> = expand_event_between(pulled, START, START + 10 * DAY)
+        .unwrap()
+        .into_iter()
+        .map(|one| {
+            (
+                one.start_utc - START,
+                one.changed.and_then(|one| one.summary),
+            )
+        })
+        .collect();
+    assert_eq!(
+        days,
+        [
+            (0, None),
+            (DAY + 3600, Some("Later".into())),
+            (2 * DAY, None),
+            (3 * DAY - 3600, None),
+            (5 * DAY - 3600, None),
+        ]
+    );
+}
