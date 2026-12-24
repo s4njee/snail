@@ -320,7 +320,9 @@ and a way out.
       another server is uploaded on the next sync, and a moved original goes to the Trash only
       once the server has the copy. Tested against Dovecot; Gmail's upload has not run against
       Gmail.)*
-- [ ] **S7.6 — Finish drag-out (D3.2, D3.8)** on Windows and X11.
+- [x] **S7.6 — Finish drag-out (D3.2, D3.8)** on Windows and X11.
+      *(Done. X11 tried against a GTK window; the Windows side uses the shell's own drag and has
+      only been compiled.)*
 - [x] **S7.7 — Saved searches (P2, Adapt).** Pin a search to the sidebar. This is the narrow
       form of the smart folders `plan.md` declined.
       *(Save search above the results keeps the typed words and pressed filters in the sidebar.)*

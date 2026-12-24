@@ -107,9 +107,11 @@ The things people do without thinking in Apple Mail and Thunderbird, and stop at
 **Status.** See [Everyday mail actions](docs/MAIL_ACTIONS.md) for shortcuts and platform details.
 
 - [x] **D3.1 — All Inboxes and Flagged.** Built-in views combine the matching mail across accounts.
-- [ ] **D3.2 — Drag and drop.** Moving messages between folders of the same account and dropping
+- [x] **D3.2 — Drag and drop.** Moving messages between folders of the same account and dropping
       files into Compose are implemented. Native drag-out is wired on macOS and Wayland. Windows
       and X11 still need an outbound native drag backend. Explicit attachment saving works there.
+      *(Done. X11 tried against a GTK window; the Windows side uses the shell's own drag and has
+      only been compiled.)*
 - [x] **D3.3 — Select all and Mark all as read.** Select the displayed rows or mark all locally
       matching messages as read, including collapsed threads, with one undo.
 - [x] **D3.4 — Open a message in its own window.** Double-click a row to open Reply, Forward, and
@@ -120,8 +122,9 @@ The things people do without thinking in Apple Mail and Thunderbird, and stop at
       envelope and adds Resent headers. Gmail REST can forward a message as an attachment instead.
 - [x] **D3.7 — View source.** See raw headers and source, with text copy and the original bytes
       available through .eml export.
-- [ ] **D3.8 — Save as .eml.** Saving writes the original bytes. Native .eml drag-out uses the
+- [x] **D3.8 — Save as .eml.** Saving writes the original bytes. Native .eml drag-out uses the
       same backend as D3.2, so drag-out on X11 and Windows remains open.
+      *(Done with D3.2.)*
 - [x] **D3.9 — Manage folders on the server.** Create, rename, move and delete IMAP folders and
       Gmail labels. Verified the IMAP operations against Dovecot. Live Gmail still needs testing.
 - [x] **D3.10 — Quick filters and sort.** Unread, Flagged, and Has attachment combine with the

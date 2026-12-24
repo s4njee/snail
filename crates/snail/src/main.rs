@@ -34,6 +34,7 @@ mod compression_worker;
 mod crash;
 mod dev_overlay;
 mod dock;
+mod drag_out;
 mod feeds_model;
 mod feeds_view;
 mod frame_stats;

@@ -22,6 +22,14 @@ pub(super) struct AttachmentDrag {
     pub index: usize,
     pub name: String,
 }
+
+impl AttachmentDrag {
+    /// The attachment written out as a file of its own, for another app.
+    pub fn file(&self, cx: &mut App) -> Option<ExternalDragPayload> {
+        crate::message_actions::drag_attachment(self.raw.as_ref()?, self.index, &self.name, cx)
+    }
+}
+
 pub(super) struct DragLabel(pub String);
 
 impl Render for DragLabel {

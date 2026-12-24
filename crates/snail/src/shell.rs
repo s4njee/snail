@@ -5996,14 +5996,7 @@ impl Shell {
             .on_drag(drag, |item, _, _, cx| {
                 cx.new(|_| everyday::DragLabel(item.name.clone()))
             })
-            .external_drag_payload(|item: &everyday::AttachmentDrag, _, cx| {
-                crate::message_actions::drag_attachment(
-                    item.raw.as_ref()?,
-                    item.index,
-                    &item.name,
-                    cx,
-                )
-            })
+            .external_drag_payload(|item: &everyday::AttachmentDrag, _, cx| item.file(cx))
             .child(icon(attachment_icon).text_color(style::color(palette.colors.accent)))
             .child(
                 div()
@@ -7097,6 +7090,25 @@ impl Render for Shell {
             .bg(style::ground(palette, palette.colors.canvas))
             .text_color(style::color(palette.colors.ink))
             .key_context(root_context)
+            .on_drag_move(cx.listener(
+                |this, event: &DragMoveEvent<everyday::MailDrag>, window, cx| {
+                    if crate::drag_out::leaves(&event.event, window, cx) {
+                        let row = event.drag(cx).row;
+                        if let Some(files) = this.drag_message_file(row, cx) {
+                            crate::drag_out::start(files, window, cx);
+                        }
+                    }
+                },
+            ))
+            .on_drag_move(
+                |event: &DragMoveEvent<everyday::AttachmentDrag>, window, cx| {
+                    if crate::drag_out::leaves(&event.event, window, cx)
+                        && let Some(files) = event.drag(cx).clone().file(cx)
+                    {
+                        crate::drag_out::start(files, window, cx);
+                    }
+                },
+            )
             .track_focus(&self.focus)
             // gpui-base deliberately propagates its own Escape action when the input has
             // nothing internal to dismiss. Bridge that third-party action back into Snail's
