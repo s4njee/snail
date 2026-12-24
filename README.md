@@ -33,7 +33,7 @@ Snail is an offline-first desktop app for reading mail, planning your day, and f
 Download [Snail 0.1.0 Preview 2](https://github.com/s4njee/snail/releases/tag/v0.1.0-preview.2).
 The release includes ZIPs for Apple Silicon, Intel Macs and x86-64 Windows, a tar.gz for x86-64
 Linux, and a SHA-256 checksum file. The macOS bundle is ad-hoc signed and requires manual
-approval on some systems. The Windows ZIP is unsigned. Linux requires a working Vulkan driver.
+approval on some systems. The Windows ZIP is unsigned. Linux needs a Vulkan or OpenGL driver.
 
 ## Themes
 
@@ -99,7 +99,7 @@ Mail blocks remote images by default and removes known tracking pixels and link 
 
 Snail is in active development. If you don’t need a source build, use the [prebuilt downloads](#downloads).
 
-To build locally, install the [platform prerequisites](BUILDING.md) first. macOS requires full Xcode, Linux needs a working Vulkan driver, and Windows uses the MSVC toolchain.
+To build locally, install the [platform prerequisites](BUILDING.md) first. macOS requires full Xcode, Linux needs a Vulkan or OpenGL driver, and Windows uses the MSVC toolchain.
 
 ```sh
 git clone https://github.com/s4njee/snail.git

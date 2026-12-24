@@ -45,6 +45,7 @@ mod local_message;
 mod mail_model;
 mod mailboxes;
 mod message_actions;
+mod no_graphics;
 mod notices;
 mod notify;
 mod onboarding;
@@ -496,7 +497,7 @@ fn main() {
                     }
                 },
             )
-            .expect("the main window opens")
+            .unwrap_or_else(|error| no_graphics::end(&error))
             .into()
         };
         background::install(

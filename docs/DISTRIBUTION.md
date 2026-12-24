@@ -8,7 +8,7 @@ The [Release binaries workflow](../.github/workflows/release.yml) builds portabl
 
 To start a build, update the workspace version if needed, commit it, and push a tag that starts with that version. For example, `v0.1.0-preview.1` matches workspace version `0.1.0` and publishes as a prerelease. Check the workflow run before sharing the download link.
 
-These portable downloads do not use the signed updater feed. The macOS app is ad-hoc signed, not notarized, and the Windows ZIP is unsigned. The Linux archive is built on Ubuntu 24.04 and needs a compatible desktop and Vulkan driver. The signed distribution steps below are separate from this workflow.
+These portable downloads do not use the signed updater feed. The macOS app is ad-hoc signed, not notarized, and the Windows ZIP is unsigned. The Linux archive is built on Ubuntu 24.04 and needs a compatible desktop and a Vulkan or OpenGL driver. The signed distribution steps below are separate from this workflow.
 
 ## Release packages
 

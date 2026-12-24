@@ -140,9 +140,14 @@ benchmarks were left opt-in. See [test commands](BUILDING.md#tests) for prerequi
 - [ ] **S1.2 — Prove the updater on a real release.** Publish a signed feed, update a clean
       install from version N to N+1 on macOS, Windows and AppImage, and confirm the store
       migrates. Fixtures cover this today; a live release does not.
-- [ ] **S1.3 — Linux without Vulkan.** Today a machine with no Vulkan driver cannot start Snail.
+- [x] **S1.3 — Linux without Vulkan.** Today a machine with no Vulkan driver cannot start Snail.
       At minimum, detect it and show a native dialog that names the problem. Then test a
       software Vulkan driver (Mesa lavapipe) as a supported slow path for VMs and old hardware.
+      *(Without a Vulkan driver GPUI 0.3.5 now draws with OpenGL; with neither, a dialog of
+      zenity, kdialog or xmessage, or a notification, names the driver to install. Checked with
+      the drivers hidden one after the other, with zenity. Mesa's software Vulkan and OpenGL both
+      run Snail; the backlog's screenshots and checks since December 2026 were made that way. A
+      graphics card whose OpenGL is too old has not been tried.)*
 - [ ] **S1.4 — Flathub.** Thunderbird users on Linux install from Flathub or their distribution.
       Submit the existing Flatpak manifest; it also solves updates on Linux.
 - [ ] **S1.5 — Linux and Windows passes (E18.5, E18.6, E19.13).** The functional pass on GNOME

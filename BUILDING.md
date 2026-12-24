@@ -17,9 +17,11 @@ ones that fail in ways that look like something else.
 
 ## Linux
 
-The Vulkan **loader and a working driver** are required — GPUI ignores `WGPU_BACKEND`, and its GL
-path panics in the quads pipeline (zed#50996). A machine without a Vulkan driver cannot run Snail;
-this is a property of the framework, not something Snail can work around.
+Snail draws with Vulkan, or with OpenGL where there is no Vulkan driver. Mesa's software drivers
+(lavapipe and llvmpipe) are enough for a virtual machine or old hardware, only slower. With
+neither, Snail cannot open a window; it says so through `zenity`, `kdialog` or `xmessage`, or in a
+notification, and ends. To see that message:
+`VK_DRIVER_FILES=/nonexistent __EGL_VENDOR_LIBRARY_FILENAMES=/nonexistent snail`.
 
 Build dependencies (Debian/Ubuntu names; `apt-get install`):
 
@@ -38,8 +40,8 @@ pkg-config cmake clang libclang-dev
 
 Runtime:
 
-- A **Vulkan driver** (Mesa `v3d`/`radv`/`anv`, or proprietary). `vulkaninfo` should show a
-  non-`llvmpipe` adapter.
+- A **Vulkan driver** (Mesa `v3d`/`radv`/`anv`, or proprietary) for full speed: `vulkaninfo` should
+  show an adapter other than `llvmpipe`.
 - `xdg-desktop-portal` and a backend (`xdg-desktop-portal-gtk` or `-wlr`) for **file dialogs**;
   attachments depend on it. Without a portal, Snail shows a real error rather than failing silently.
 - A Secret Service daemon (`gnome-keyring`, KWallet) for the keychain. Without one, Snail reports a

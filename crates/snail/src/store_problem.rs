@@ -105,8 +105,7 @@ pub fn open(paths: Paths, error: &OpenError, cx: &mut App) {
         cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
     });
     if let Err(error) = opened {
-        log::error!("could not show the store problem: {error:#}");
-        cx.quit();
+        crate::no_graphics::end(&error);
     }
 }
 

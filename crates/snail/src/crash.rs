@@ -50,6 +50,9 @@ pub fn install(paths: &Paths) {
             }
             Err(error) => log::error!("panic at {location}; no report written: {error}"),
         }
+        if !GUARDED.get() {
+            crate::no_graphics::explain_panic(message, &location);
+        }
     }));
 }
 

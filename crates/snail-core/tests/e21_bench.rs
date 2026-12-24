@@ -64,7 +64,7 @@ fn month_queries_fit_the_budget_at_scale() {
         })
         .unwrap();
     let month = months::month_of(median, tz);
-    eprintln!("month: {}", month.date(1).format("%B %Y").to_string());
+    eprintln!("month: {}", month.date(1).format("%B %Y"));
     let (start, end) = months::month_range(month, tz);
     let all = CountScope::default();
     let inbox = CountScope {

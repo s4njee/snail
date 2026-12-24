@@ -9486,3 +9486,11 @@ msgstr "Sportschlagzeilen der BBC."
 #: directory.json
 msgid "Sport from the Guardian."
 msgstr "Sport vom Guardian."
+
+#: no_graphics.rs
+msgid "Snail found no graphics driver it can draw with. It needs Vulkan or OpenGL.\n\nInstall the Mesa drivers of your distribution, then start Snail again. On Debian, Ubuntu and Fedora the package is mesa-vulkan-drivers, on Arch Linux it is vulkan-swrast. They also work without a graphics card, only slower."
+msgstr "Snail hat keinen Grafiktreiber gefunden, mit dem es zeichnen kann. Nötig ist Vulkan oder OpenGL.\n\nInstallieren Sie die Mesa-Treiber Ihrer Distribution und starten Sie Snail neu. Unter Debian, Ubuntu und Fedora heißt das Paket mesa-vulkan-drivers, unter Arch Linux vulkan-swrast. Sie arbeiten auch ohne Grafikkarte, nur langsamer."
+
+#: no_graphics.rs
+msgid "Snail could not start drawing its window. Update the graphics driver of this computer, then start Snail again."
+msgstr "Snail konnte sein Fenster nicht zeichnen. Aktualisieren Sie den Grafiktreiber dieses Computers und starten Sie Snail neu."
