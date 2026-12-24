@@ -15,9 +15,34 @@ layout, and unsupported declarations are discarded instead of guessed.
 - `vertical-align: top | middle | bottom | baseline`
 - `list-style` / `list-style-type`: `none`, `disc`, and `decimal`
 - `visibility: hidden | collapse` as `display: none`, for hidden email preheaders
+- `float: left | right` and `clear`, with text wrapping beside the float. `overflow` other than
+  `visible` makes a box cover its floats, and so does the usual `:after { clear: both }` rule
+- `direction` and `unicode-bidi`
+- `@media` with `min-width`, `max-width` and `prefers-color-scheme`. The width is the reading
+  pane's, so a newsletter takes its narrow layout in a narrow pane
 
 Legacy email attributes are resolved before CSS: `bgcolor`, `align`, `valign`, `width`, `height`,
-`cellpadding`, `cellspacing`, `border`, `colspan`, `rowspan`, and `<font size color face>`.
+`cellpadding`, `cellspacing`, `border`, `colspan`, `rowspan`, `dir`, `<br clear>`,
+`<img align hspace vspace>`, and `<font size color face>`.
+
+## Right-to-left text
+
+Lines are ordered with the Unicode bidirectional algorithm, starting from `dir` or `direction`
+(also on `<html>` and `<body>`; `dir="auto"` looks at the first letter). Right-to-left tables run
+from the right, and list markers hang on the right. Plain-text mail has no direction to declare,
+so each of its lines takes the direction of its first letter.
+
+## Dark themes
+
+Mail is drawn on white paper, except when the theme is dark and the sender supplied dark colours:
+
+- `prefers-color-scheme: dark` rules apply, and a background they give `body` colours the page.
+- The page itself is dark only if the message declares `color-scheme` with `dark`, in a `<meta>` or
+  its stylesheet. Text and links with no colour of their own then use the theme's.
+- If any text would be hard to read, usually because the dark rules rely on CSS this renderer does
+  not have, the whole message goes back to its light colours on white.
+
+Colours are never inverted or guessed. Printing always uses the light ones.
 
 ## Defaults and units follow WebKit
 
@@ -37,9 +62,27 @@ Unstyled text matches Apple Mail rather than Snail's own UI:
 
 ## Intentionally unsupported
 
-`float`, `position`, flexbox, grid, transforms, media queries, pseudo-elements, animation, and web
-fonts are dropped. Selectors support the final tag/id/class compound used by common email templates;
+`position`, flexbox, grid, transforms, pseudo-elements and animation are dropped. Selectors support the final tag/id/class compound used by common email templates;
 Snail does not implement a general browser CSSOM.
 
 The executable fixture is
 [`crates/snail-ui/tests/fixtures/e6-css-subset.css`](../crates/snail-ui/tests/fixtures/e6-css-subset.css).
+
+## Measuring what is missing
+
+`snail render-report` reads the mail stored on this machine and reports how many messages use
+something the renderer lacks, and how many of those look different because of it. It changes
+nothing and prints only counts.
+
+```
+snail render-report                     # 20,000 messages, spread over all your mail
+snail render-report --all               # every stored message
+snail render-report --width 400         # as in a narrow reading pane
+snail render-report --examples 3        # also a few local message ids for each finding
+snail render-report --json report.json
+snail render-report --eml some/folder   # .eml files instead of the store
+```
+
+"Visible" is a judgement made from the CSS, not a comparison of pictures: two blocks in a flex row
+count, since they stack here, and a lone one does not. Text is measured with approximate widths,
+so the count of messages too slow to lay out is approximate too. Use a release build for that one.
