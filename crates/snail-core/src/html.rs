@@ -234,6 +234,11 @@ pub fn linked_plain_document(text: &str, quoted: Option<&str>) -> Option<Sanitiz
     (links > 0).then(|| sanitize_document(&html))
 }
 
+/// The words of some HTML, with its line breaks.
+pub fn to_text(html: &str) -> String {
+    mail_parser::decoders::html::html_to_text(html)
+}
+
 /// A no-link fallback for literal plain text, including characters that look like Markdown.
 pub fn literal_plain_html(text: &str) -> String {
     format!(

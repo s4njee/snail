@@ -13,6 +13,7 @@ use snail_services::imap_account::{
     self, Connected, Endpoint, MailServers, Preset, Settings, TlsMode,
 };
 use snail_services::pinned_tls::{self, TrustedCertificate, UntrustedCertificate};
+use snail_services::thunderbird;
 use snail_ui::text::TextRole;
 
 use crate::{certificate, style, sync_model::SyncHub};
@@ -86,6 +87,9 @@ pub struct AccountForm {
     untrusted: Option<UntrustedCertificate>,
     imap: ServerInputs,
     smtp: ServerInputs,
+    /// Accounts found in Thunderbird, and the one this form is filled in from.
+    thunderbird: Vec<thunderbird::Account>,
+    from_thunderbird: Option<thunderbird::Account>,
     expanded: bool,
     busy: bool,
     notice: Option<String>,
@@ -124,6 +128,8 @@ impl AccountForm {
             untrusted: None,
             imap: ServerInputs::new("993", TlsMode::Implicit, window, cx),
             smtp: ServerInputs::new("587", TlsMode::StartTls, window, cx),
+            thunderbird: Vec::new(),
+            from_thunderbird: None,
             expanded: false,
             busy: false,
             notice: None,
@@ -146,8 +152,53 @@ impl AccountForm {
                 }
                 Err(error) => this.error = Some(format!("{error:#}")),
             }
+        } else if onboarding {
+            this.find_thunderbird(cx);
         }
         this
+    }
+
+    /// Offer the accounts of a Thunderbird on this computer (backlogv2 S6.1).
+    fn find_thunderbird(&mut self, cx: &mut Context<Self>) {
+        let task = cx.background_executor().spawn_guarded(async move {
+            let accounts = thunderbird::default_profile()
+                .and_then(|folder| thunderbird::read(&folder).ok())
+                .map(|profile| profile.accounts)
+                .unwrap_or_default();
+            anyhow::Ok(accounts)
+        });
+        cx.spawn(async move |this, cx| {
+            let accounts = task.await.unwrap_or_default();
+            this.update(cx, |this, cx| {
+                this.thunderbird = accounts;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Fill the form in from a Thunderbird account. The password stays to be typed.
+    pub fn use_thunderbird(
+        &mut self,
+        account: &thunderbird::Account,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || self.reconnect.is_some() {
+            return;
+        }
+        fill(&self.address, account.address.clone(), window, cx);
+        self.choose(Preset::for_address(&account.address), window, cx);
+        if self.preset == Preset::Other
+            && let Some(servers) = account.servers.clone()
+        {
+            self.apply(servers, window, cx);
+            self.expanded = true;
+        }
+        self.notice = Some("Filled in from Thunderbird. Enter the password to connect.".into());
+        self.from_thunderbird = Some(account.clone());
+        cx.notify();
     }
 
     fn choose(&mut self, preset: Preset, window: &mut Window, cx: &mut Context<Self>) {
@@ -324,6 +375,19 @@ impl AccountForm {
                 match result {
                     Ok(connected) => {
                         fill(&this.password, String::new(), window, cx);
+                        // Its names and signatures come along; what is already here stays.
+                        if let Some(from) = this.from_thunderbird.take()
+                            && from.address.eq_ignore_ascii_case(&connected.address)
+                        {
+                            let accounts = this.hub.read(cx).reminder_accounts();
+                            if let Err(error) = thunderbird::import_identities(
+                                accounts.store(),
+                                connected.id,
+                                &from.identities,
+                            ) {
+                                log::warn!("could not import Thunderbird signatures: {error:#}");
+                            }
+                        }
                         cx.emit(MailConnected(connected));
                     }
                     Err(error) => match error.downcast_ref::<UntrustedCertificate>() {
@@ -437,6 +501,37 @@ impl Render for AccountForm {
                             ))
                         },
                     )))
+                })
+                .when(!self.thunderbird.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(style::text("From Thunderbird:", TextRole::ReadingMeta, cx))
+                            .children(self.thunderbird.iter().enumerate().map(
+                                |(index, account)| {
+                                    let account = account.clone();
+                                    div()
+                                        .id(("thunderbird-account", index))
+                                        .px_3()
+                                        .py_2()
+                                        .rounded(px(palette.radii.button))
+                                        .border_1()
+                                        .border_color(style::color(palette.colors.border_soft))
+                                        .cursor_pointer()
+                                        .child(style::text(
+                                            account.address.clone(),
+                                            TextRole::ButtonLabel,
+                                            cx,
+                                        ))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.use_thunderbird(&account, window, cx)
+                                        }))
+                                },
+                            )),
+                    )
                 })
                 .child(style::text(self.preset.hint(), TextRole::ReadingMeta, cx));
         content = if let Some((_, address)) = &self.reconnect {

@@ -36,3 +36,4 @@ pub mod sync;
 pub mod system_search;
 
 pub mod task_sync;
+pub mod thunderbird;

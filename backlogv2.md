@@ -255,9 +255,13 @@ and a way out.
 
 ## S6 — Switching from Thunderbird · **P1**
 
-- [ ] **S6.1 — Import accounts from a Thunderbird profile.** Find the default profile, read
+- [x] **S6.1 — Import accounts from a Thunderbird profile.** Find the default profile, read
       server settings, identities and signatures from `prefs.js`, and pre-fill Snail's account
       forms. Passwords are not imported: the user signs in again, which OAuth requires anyway.
+      *(Done. Settings → Accounts → Add account → From Thunderbird lists the profile's accounts;
+      Set up fills in the form, and names, reply-to addresses and signatures follow once it
+      connects. First run offers the same accounts. Address books are imported from there too.
+      Tried on a made-up profile, not on a real one.)*
 - [ ] **S6.2 — Local mail** *(decision 6)*. Add an **On This Computer** account that holds mail
       Snail does not sync anywhere, stored in the existing archive packs. Import mbox files and
       Thunderbird's Local Folders into it, and allow moving messages into it from any account.
@@ -266,8 +270,10 @@ and a way out.
       S8.2.
       *(Done. Settings → Contacts → Import a file reads vCard, CSV (Thunderbird, Google and
       Outlook headings) and Thunderbird's LDIF. Importing the same file again adds nothing.)*
-- [ ] **S6.4 — Filter import.** Read `msgFilterRules.dat` into S7.1's rules, and list what could
+- [x] **S6.4 — Filter import.** Read `msgFilterRules.dat` into S7.1's rules, and list what could
       not be translated.
+      *(Done, from the same place, for an account already connected. An any-of filter becomes one
+      filter for each condition. What cannot come along is listed with the reason.)*
 - [x] **S6.5 — Calendar import (C1.4).** `.ics` import and export.
 - [ ] **S6.6 — "Coming from Thunderbird" guide.** One page mapping concepts (tags, Local Folders,
       unified folders, quick filter, saved searches, the shortcuts that differ) and stating

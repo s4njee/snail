@@ -9,6 +9,7 @@ mod feed_service_pane;
 mod filters_pane;
 mod reminders_exchange;
 mod storage;
+mod thunderbird_pane;
 
 use std::collections::HashMap;
 use std::sync::{
@@ -141,6 +142,7 @@ pub struct SettingsWorkspace {
     /// The account whose Gmail addresses are being read.
     reading_addresses: Option<i64>,
     contacts: Entity<contacts_pane::ContactsPane>,
+    thunderbird: Option<(Entity<thunderbird_pane::ThunderbirdPane>, Subscription)>,
     filters: Entity<filters_pane::FiltersPane>,
     icloud_address: Entity<InputState>,
     icloud_password: Entity<InputState>,
@@ -325,6 +327,7 @@ impl SettingsWorkspace {
             new_address,
             reading_addresses: None,
             contacts,
+            thunderbird: None,
             filters,
             icloud_address: address,
             icloud_password: password,
@@ -1224,7 +1227,11 @@ impl SettingsWorkspace {
             &form,
             |this, _, event: &crate::account_form::MailConnected, cx| {
                 this.close_mail_form();
-                this.add_provider = false;
+                // The Thunderbird list goes on to the next account and its filters.
+                this.add_provider = this.thunderbird.is_some();
+                if let Some((pane, _)) = &this.thunderbird {
+                    pane.update(cx, |pane, cx| pane.refresh(cx));
+                }
                 this.reload();
                 this.notice = Some(if event.0.existing {
                     "Account reconnected. Snail will sync again now.".into()
@@ -1235,6 +1242,25 @@ impl SettingsWorkspace {
             },
         ));
         self.mail_form = Some(form);
+        cx.notify();
+    }
+
+    fn show_thunderbird(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_mail_form();
+        self.add_icloud = false;
+        let model = self.model.clone();
+        let pane = cx.new(|cx| thunderbird_pane::ThunderbirdPane::new(model, cx));
+        let subscription = cx.subscribe_in(
+            &pane,
+            window,
+            |this, _, thunderbird_pane::SetUp(account), window, cx| {
+                this.open_mail_form(None, window, cx);
+                if let Some(form) = &this.mail_form {
+                    form.update(cx, |form, cx| form.use_thunderbird(account, window, cx));
+                }
+            },
+        );
+        self.thunderbird = Some((pane, subscription));
         cx.notify();
     }
 
@@ -1959,6 +1985,7 @@ impl SettingsWorkspace {
             content = content.child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(
                         button("Google", palette, cx).on_click(
@@ -1972,6 +1999,9 @@ impl SettingsWorkspace {
                             cx.notify();
                         })),
                     )
+                    .child(button("From Thunderbird", palette, cx).on_click(
+                        cx.listener(|this, _, window, cx| this.show_thunderbird(window, cx)),
+                    ))
                     .child(button("Other mail provider", palette, cx).on_click(
                         cx.listener(|this, _, window, cx| this.open_mail_form(None, window, cx)),
                     ))
@@ -1981,6 +2011,11 @@ impl SettingsWorkspace {
                         ),
                     ),
             );
+        }
+        if self.add_provider
+            && let Some((pane, _)) = &self.thunderbird
+        {
+            content = content.child(pane.clone());
         }
         if let Some(form) = &self.mail_form
             && self.mail_form_account.is_none()

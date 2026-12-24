@@ -1,7 +1,9 @@
 //! Address-book records, kept separate from addresses harvested from mail.
 
 mod import;
+mod thunderbird;
 pub use import::{parse_address_book, read_file};
+pub use thunderbird::thunderbird_book;
 
 pub const MAX_PHOTO_BYTES: usize = 256 * 1024;
 

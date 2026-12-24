@@ -17,8 +17,18 @@ use snail_core::store::{
 use snail_services::auth::AccountStore;
 use snail_services::secrets::KeyringStore;
 use snail_services::sync::RepairReport;
+use snail_services::thunderbird::{self, Profile};
 
 use crate::mail_model::{BookContact, ContactAccess, ContactImport, ContactSyncState, MailModel};
+
+/// What importing Thunderbird's filters did.
+#[derive(Debug, Default)]
+pub struct ThunderbirdFilters {
+    pub added: usize,
+    pub known: usize,
+    /// A filter's name and why it could not come along.
+    pub skipped: Vec<(String, String)>,
+}
 
 #[derive(Clone)]
 pub struct SettingsModel {
@@ -290,6 +300,76 @@ impl SettingsModel {
         }
         self.store
             .import_local_contacts(people, chrono::Utc::now().timestamp())
+    }
+
+    /// The Thunderbird profile in `folder`, or the one Thunderbird itself opens.
+    pub fn thunderbird_profile(&self, folder: Option<PathBuf>) -> Result<Option<Profile>> {
+        folder
+            .or_else(thunderbird::default_profile)
+            .map(|folder| thunderbird::read(&folder))
+            .transpose()
+    }
+
+    /// The mail account with this address.
+    pub fn account_with_address(&self, address: &str) -> Option<i64> {
+        self.mail_accounts()
+            .into_iter()
+            .find(|account| account.address.eq_ignore_ascii_case(address))
+            .map(|account| account.id)
+    }
+
+    pub fn import_identities(&self, account: i64, from: &[thunderbird::Identity]) -> Result<usize> {
+        thunderbird::import_identities(&self.store, account, from)
+    }
+
+    pub fn import_thunderbird_contacts(&self, profile: &Path) -> Result<ContactImport> {
+        self.store.import_local_contacts(
+            thunderbird::contacts(profile)?,
+            chrono::Utc::now().timestamp(),
+        )
+    }
+
+    /// Add an account's Thunderbird filters after the ones here, leaving out any already here.
+    pub fn import_filters(
+        &self,
+        account: i64,
+        from: &thunderbird::Account,
+    ) -> Result<ThunderbirdFilters> {
+        let folders: Vec<_> = self
+            .folders()?
+            .into_iter()
+            .filter(|folder| folder.account_id == account)
+            .collect();
+        let rules = thunderbird::filters(from, account, &folders, &mut |keyword| {
+            self.store.ensure_tag(account, keyword)
+        })?;
+        let same = |filter: &MailFilter| MailFilter {
+            id: 0,
+            enabled: true,
+            gmail_filter: None,
+            ..filter.clone()
+        };
+        let mut known: Vec<MailFilter> = self.filters()?.iter().map(same).collect();
+        let mut done = ThunderbirdFilters::default();
+        for rule in rules {
+            let filters = match rule.result {
+                Ok(filters) => filters,
+                Err(why) => {
+                    done.skipped.push((rule.name, why));
+                    continue;
+                }
+            };
+            for filter in filters {
+                if known.contains(&same(&filter)) {
+                    done.known += 1;
+                    continue;
+                }
+                self.save_filter(&filter)?;
+                known.push(same(&filter));
+                done.added += 1;
+            }
+        }
+        Ok(done)
     }
 
     pub fn contact_states(&self) -> Result<Vec<(i64, ContactSyncState)>> {
