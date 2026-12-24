@@ -960,6 +960,11 @@ fn discarding_a_draft_from_a_replaced_folder_leaves_the_new_drafts() {
         .unwrap();
     sync(&account);
     assert_eq!(other.uids("Drafts").len(), 1);
+    // Snail is restarted in between. Its connection still has Drafts open, and Dovecot now and
+    // then corrupts its index when a folder is replaced under someone who has it open.
+    let store = account.store.clone();
+    drop(account);
+    let account = account_with_store(&user, store, None);
     replace_folder(
         &mut other,
         "Drafts",
