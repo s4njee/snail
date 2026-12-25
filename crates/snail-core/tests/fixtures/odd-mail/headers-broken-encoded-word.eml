@@ -1,0 +1,9 @@
+From: Maya Okonkwo <maya@example.com>
+To: Sam <sam@example.net>
+Date: Tue, 02 Dec 2025 10:00:00 +0000
+Message-ID: <badew@example.com>
+Subject: =?UTF-8?Q?half a =C3 word =?UTF-8?B?!!!?= =?nope?X?abc?=
+MIME-Version: 1.0
+Content-Type: text/plain
+
+Broken encoded words.

@@ -182,6 +182,12 @@ A mail client that loses or corrupts mail once is uninstalled and not forgiven.
       *Copy diagnostics* in Settings. Nothing is uploaded.
 - [ ] **S3.3 — Fuzz every untrusted parser (E17.5).** Only the pack reader and PGP parser are
       fuzzed. Add MIME, HTML and CSS, iCalendar, vCard and feeds, and run them in CI.
+      *(Done but for one: `scripts/fuzz.sh` runs MIME, iCalendar, vCard, feeds, PGP and packs, and
+      CI gives each two minutes. The HTML and CSS target is written but not in CI, because it
+      crashes at once on deep nesting and on a colour that is not ASCII. PR 11 fixes both; add
+      `html_css` to the script's list, and run the ignored `deeply_nested_html` test, once it is
+      merged. The stylesheet parser in
+      `html_view.rs` is in the app crate, out of its reach.)*
 - [ ] **S3.4 — Outbox guarantees.** A test for each provider that a message is sent exactly once
       across a crash, a network drop mid-send and a token expiry, and that the sent copy is
       filed. Settles the iCloud questions in D11.3.
@@ -241,9 +247,12 @@ and a way out.
       of its own stays on white. S5.2's numbers may add more.)*
 - [ ] **S5.4 — Attachments (P1).** Save all, open with the default app, and inline preview for
       images and PDFs. *(Save all and opening are done; inline preview is not.)*
-- [ ] **S5.5 — Odd mail (P1).** A fixture set for `multipart/related` nesting, TNEF
+- [x] **S5.5 — Odd mail (P1).** A fixture set for `multipart/related` nesting, TNEF
       (`winmail.dat`), `message/rfc822` attachments, calendar invitations from Outlook and
       Google, broken charsets, and very large messages.
+      *(Done: 43 messages in `snail-core/tests/fixtures/odd-mail`, checked by
+      `tests/parser_corpus`. `winmail.dat` is kept whole as an attachment; Snail does not unpack
+      it.)*
 
 ## S6 — Switching from Thunderbird · **P1**
 
@@ -259,9 +268,9 @@ and a way out.
 - [ ] **S6.4 — Filter import.** Read `msgFilterRules.dat` into S7.1's rules, and list what could
       not be translated.
 - [x] **S6.5 — Calendar import (C1.4).** `.ics` import and export.
-- [ ] **S6.6 — "Coming from Thunderbird" guide.** One page mapping concepts (tags, Local Folders,
+- [x] **S6.6 — "Coming from Thunderbird" guide.** One page mapping concepts (tags, Local Folders,
       unified folders, quick filter, saved searches, the shortcuts that differ) and stating
-      plainly what Snail does not do.
+      plainly what Snail does not do. *Done: `docs/FROM_THUNDERBIRD.md`. Update it as features land.*
 - [ ] **S6.7 — Thunderbird shortcut preset (P2).** The Keyboard pane already reads from one
       command catalogue; add a preset.
 
@@ -337,14 +346,18 @@ budgets in `plan.md` §4 have not been measured end to end.
 
 - [ ] **S10.1 — A website** with downloads, a privacy policy and a contact address. Google and
       Microsoft verification both require it.
-- [ ] **S10.2 — `SECURITY.md`** with a disclosure address and a response commitment, and a short
+- [x] **S10.2 — `SECURITY.md`** with a disclosure address and a response commitment, and a short
       threat model: what the sanitiser, the image policy and the keychain do and do not protect
-      against.
-- [ ] **S10.3 — User documentation in one place.** The `docs/` pages are good and scattered.
-      Give them an index and a "first hour" guide.
+      against. *Done. The report form needs private vulnerability reporting turned on in the
+      repository's settings; until then `SECURITY.md` gives a fallback.*
+- [x] **S10.3 — User documentation in one place.** The `docs/` pages are good and scattered.
+      Give them an index and a "first hour" guide. *Done: `docs/README.md`, `docs/FIRST_HOUR.md`.*
 - [ ] **S10.4 — Release rhythm.** A changelog, a stated cadence, and a stable and preview
-      channel (the update feed already supports a separate endpoint).
-- [ ] **S10.5 — Issue intake.** Templates that ask for *Copy diagnostics* output (S3.2).
+      channel (the update feed already supports a separate endpoint). *The changelog and the
+      cadence are written (`docs/DISTRIBUTION.md`). The channels wait for signed releases (S1.1,
+      S1.2).*
+- [x] **S10.5 — Issue intake.** Templates that ask for *Copy diagnostics* output (S3.2). *Done, with
+      the log as the fallback until S3.2 ships.*
 - [ ] **S10.6 — GPUI dependency watch.** Snail pins pre-release GPUI. Record the upgrade
       procedure and which upstream issues Snail is waiting on: accessibility, the OpenGL path,
       fractional scaling.

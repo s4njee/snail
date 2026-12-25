@@ -1,0 +1,5 @@
+﻿<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+<title>BOM</title><link>https://bom.example/</link><description>A byte order mark</description>
+<item><title>Naïve</title><guid>1</guid><link>https://bom.example/1</link><description>Marked</description></item>
+</channel></rss>

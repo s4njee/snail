@@ -1,0 +1,36 @@
+From: Maya Okonkwo <maya@example.com>
+To: Sam <sam@example.net>
+Date: Tue, 02 Dec 2025 10:00:00 +0000
+Message-ID: <fwd@example.com>
+Subject: Fwd: The original
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="out"
+
+--out
+Content-Type: text/plain; charset=utf-8
+
+See the attached message.
+--out
+Content-Type: message/rfc822
+Content-Disposition: attachment; filename="The original.eml"
+
+From: Original Sender <orig@example.org>
+To: maya@example.com
+Date: Mon, 01 Dec 2025 09:00:00 +0000
+Message-ID: <inner@example.org>
+Subject: The original
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="in"
+
+--in
+Content-Type: text/html; charset=utf-8
+
+<p>Inner body, which must not become the outer one.</p>
+--in
+Content-Type: text/csv; name="inner.csv"
+Content-Disposition: attachment; filename="inner.csv"
+
+a,b
+--in--
+
+--out--

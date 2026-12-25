@@ -16,6 +16,7 @@ use chrono_tz::Tz as ChronoTz;
 
 use crate::calendar::{CalendarAttendee, CalendarEvent, CalendarReminder};
 mod motion;
+mod zones;
 pub use motion::caldav_event_motion;
 
 pub const MAX_ICAL_BYTES: usize = 8 * 1024 * 1024;
@@ -60,8 +61,9 @@ pub fn expand_event_between(
         Some(raw) if raw.contains("RRULE") || raw.contains("RDATE") => raw.to_string(),
         _ => synthetic_calendar(event)?,
     };
-    let calendar = ICalendar::parse(&source)
+    let mut calendar = ICalendar::parse(&source)
         .map_err(|error| anyhow!("invalid recurring iCalendar: {error:?}"))?;
+    zones::name_custom_zones(&mut calendar);
     let utc = Tz::from_str("Etc/UTC").expect("calcard knows UTC");
     let mut bounded = calendar.clone();
     end_rules_after(&mut bounded, range_end_utc.max(base_start));
@@ -300,7 +302,7 @@ pub fn organizer_address(input: &str) -> Option<String> {
         if !upper.starts_with("ORGANIZER") {
             return None;
         }
-        let (_, value) = line.split_once(':')?;
+        let (_, value) = split_line(&line)?;
         Some(
             value
                 .strip_prefix("mailto:")
@@ -378,8 +380,9 @@ pub fn parse_event_resource(href: &str, etag: Option<&str>, input: &str) -> Resu
     if input.len() > MAX_ICAL_BYTES {
         bail!("iCalendar resource exceeds {MAX_ICAL_BYTES} bytes");
     }
-    let calendar =
+    let mut calendar =
         ICalendar::parse(input).map_err(|error| anyhow!("invalid iCalendar: {error:?}"))?;
+    zones::name_custom_zones(&mut calendar);
     let component_id = calendar
         .components
         .iter()
@@ -488,12 +491,27 @@ pub fn parse_event_resource(href: &str, etag: Option<&str>, input: &str) -> Resu
     })
 }
 
+/// A content line's name and parameters, and its value. A `:` inside a quoted parameter
+/// (`CN="Lee, Sam: Ops"`) is not the one between them.
+fn split_line(line: &str) -> Option<(&str, &str)> {
+    let head = split_unquoted(line, ':').next()?;
+    Some((head, line.get(head.len() + 1..)?))
+}
+
+fn split_unquoted(text: &str, separator: char) -> impl Iterator<Item = &str> {
+    let mut quoted = false;
+    text.split(move |ch| {
+        quoted ^= ch == '"';
+        !quoted && ch == separator
+    })
+}
+
 fn parse_attendees(input: &str) -> Vec<CalendarAttendee> {
     unfold(input)
         .into_iter()
         .filter(|line| line.to_ascii_uppercase().starts_with("ATTENDEE"))
         .filter_map(|line| {
-            let (head, value) = line.split_once(':')?;
+            let (head, value) = split_line(&line)?;
             let mut attendee = CalendarAttendee {
                 email: value
                     .strip_prefix("mailto:")
@@ -505,7 +523,7 @@ fn parse_attendees(input: &str) -> Vec<CalendarAttendee> {
                 status: "needs-action".into(),
                 is_self: false,
             };
-            for parameter in head.split(';').skip(1) {
+            for parameter in split_unquoted(head, ';').skip(1) {
                 let Some((key, value)) = parameter.split_once('=') else {
                     continue;
                 };

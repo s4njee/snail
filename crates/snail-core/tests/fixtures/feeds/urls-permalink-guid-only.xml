@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+<title>Guid is the link</title><link>https://perma.example/</link><description>x</description>
+<item><title>No link element</title><guid isPermaLink="true">https://perma.example/1</guid><description>x</description></item>
+<item><title>Default is a permalink</title><guid>https://perma.example/2</guid><description>x</description></item>
+</channel></rss>

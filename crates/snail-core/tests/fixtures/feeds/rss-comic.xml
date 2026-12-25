@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+<title>A Comic</title><link>https://comic.example/</link><description>Three panels.</description><language>en</language>
+<item><title>Snails</title><link>https://comic.example/3000/</link><description>&lt;img src="https://imgs.comic.example/snails.png" title="They &amp;quot;mail&amp;quot; it in." alt="They mail it in." /&gt;</description><pubDate>Mon, 01 Dec 2025 05:00:00 -0000</pubDate><guid>https://comic.example/3000/</guid></item>
+</channel></rss>

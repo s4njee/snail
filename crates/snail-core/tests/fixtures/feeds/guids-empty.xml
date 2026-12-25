@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+<title>Empty guids</title><link>https://eg.example/</link><description>x</description>
+<item><title>One</title><guid></guid><link>https://eg.example/1</link></item>
+<item><title>Two</title><guid></guid><link>https://eg.example/2</link></item>
+<item><title>Three</title><link>https://eg.example/3</link></item>
+</channel></rss>

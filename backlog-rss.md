@@ -175,8 +175,8 @@ inherits the titlebar and theme work (E22) and the Linux menu fixes for free.
       rather than by users. Ships with R11.1 fixture copies of the BBC and NYT feeds, so normal CI
       still never reaches the network.
       *(Partly: `cargo test -p snail-services --test feed_defaults -- --ignored` checks all 19 live
-      (they passed on 2026-12-04), and offline tests check the files' shape. The fixture copies wait
-      for R11.1.)*
+      (they passed on 2026-12-04), and offline tests check the files' shape. R11.1 has
+      hand-written fixtures but no copies of the BBC and NYT feeds yet.)*
 
 ## R3 — Fetching and refresh · **M1**
 
@@ -401,12 +401,15 @@ So read state matches the phone. Local feeds keep working; one service account a
 
 ## R11 — Quality, performance and safety · **ongoing**
 
-- [ ] **R11.1 — Fixture corpus.** About 50 real feeds saved as files (Atom, RSS 2.0, RSS 1.0/RDF,
+- [x] **R11.1 — Fixture corpus.** About 50 real feeds saved as files (Atom, RSS 2.0, RSS 1.0/RDF,
       JSON Feed, podcast, YouTube, broken encodings, relative URLs, missing dates, duplicate
       guids, HTML in titles), with snapshot tests of the parsed items. Fixtures never reach the
       network in CI.
-- [ ] **R11.2 — HTTP tests.** A local test server checks conditional GET, redirects (301 updates,
+      *(Done with 50 files in `snail-core/tests/fixtures/feeds`. They are written by hand in the
+      shapes real publishers and generators send, not copies of live feeds.)*
+- [x] **R11.2 — HTTP tests.** A local test server checks conditional GET, redirects (301 updates,
       302 does not), 410, 429 with `Retry-After`, gzip and the size cap.
+      *(Done: `snail-services/tests/feed_http.rs`.)*
 - [ ] **R11.3 — Budgets.** With 1,000 feeds and 200,000 items: the article list scrolls at the
       mail list's frame budget, switching feeds shows the list within 50 ms, and a full refresh
       of 1,000 feeds finishes within 5 minutes on a normal connection without UI stalls.
@@ -415,9 +418,10 @@ So read state matches the phone. Local feeds keep working; one service account a
       refresh takes 89 s, scrolling matches the mail list, and most lists are well within 50 ms.
       Still over: one feed's unread articles, a folder of 50 feeds, and the source list's unread
       counts.)*
-- [ ] **R11.4 — Hostile input.** Fuzz the parser (alongside the existing MIME, HTML and PGP fuzz
+- [x] **R11.4 — Hostile input.** Fuzz the parser (alongside the existing MIME, HTML and PGP fuzz
       targets). Prove that entity expansion ("billion laughs") and external entities are not
       processed, and that a 10 MB cap holds while streaming, not after.
+      *(Done: `fuzz_targets/feed_parse.rs`, `tests/parser_corpus/feeds.rs` and `feed_http.rs`.)*
 - [ ] **R11.5 — Retention.** Prune read, unstarred items past their feed's retention; cap any one
       feed at 5,000 items; show Feeds' share of the store in Settings → Advanced.
 - [ ] **R11.6 — Accessibility and themes.** Every Feeds view through the theme tokens (all four

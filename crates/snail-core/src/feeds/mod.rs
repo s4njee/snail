@@ -10,6 +10,7 @@ pub mod content;
 pub mod discover;
 pub mod extract;
 pub mod opml;
+mod repair;
 pub mod schedule;
 
 use anyhow::{Result, anyhow};
@@ -81,9 +82,15 @@ pub fn parse(bytes: &[u8], feed_url: &str, now: i64) -> Result<ParsedFeed> {
         .id_generator(stable_id)
         .sanitize_content(false)
         .build();
-    let feed = parser
-        .parse(bytes)
+    let bytes = &*repair::episode_lengths(bytes);
+    let feed = read(&parser, bytes)
+        .or_else(|error| match repair::rejected(bytes) {
+            Some(repaired) => read(&parser, &repaired).map_err(|_| error),
+            None => Err(error),
+        })
         .map_err(|error| anyhow!("not a feed: {error}"))?;
+    let is_json = feed.feed_type == feed_rs::model::FeedType::JSON;
+    let is_atom = feed.feed_type == feed_rs::model::FeedType::Atom;
     let hints = schedule::hints_from_xml(bytes, feed.ttl);
 
     let site_url = alternate(&feed.links, base.as_ref());
@@ -95,7 +102,10 @@ pub fn parse(bytes: &[u8], feed_url: &str, now: i64) -> Result<ParsedFeed> {
         .and_then(|uri| resolve(&uri, base.as_ref()));
     let mut seen = std::collections::HashSet::new();
     let mut items = Vec::with_capacity(feed.entries.len());
-    for entry in feed.entries {
+    for mut entry in feed.entries {
+        if entry.id.is_empty() {
+            entry.id = content_id(&entry);
+        }
         // A feed that repeats an item within one document keeps the first copy (R3.6).
         if !seen.insert(entry.id.clone()) {
             continue;
@@ -106,7 +116,12 @@ pub fn parse(bytes: &[u8], feed_url: &str, now: i64) -> Result<ParsedFeed> {
             .and_then(|value| resolve(value, base.as_ref()))
             .and_then(|value| Url::parse(&value).ok())
             .or_else(|| base.clone());
-        let link = alternate(&entry.links, entry_base.as_ref());
+        // An RSS item may give its address only as a permalink `guid`.
+        let link = alternate(&entry.links, entry_base.as_ref()).or_else(|| {
+            (!is_json && !is_atom)
+                .then(|| resolve(&entry.id, None))
+                .flatten()
+        });
         let published = entry.published.as_ref().map(epoch).and_then(plausible);
         let updated = entry.updated.as_ref().map(epoch).and_then(plausible);
         let clamp = |value: i64| {
@@ -117,10 +132,17 @@ pub fn parse(bytes: &[u8], feed_url: &str, now: i64) -> Result<ParsedFeed> {
             }
         };
         let summary_html = entry.summary.map(|text| text_as_html(&text));
-        let content_html = entry
-            .content
-            .and_then(|content| content.body)
-            .filter(|body| !body.trim().is_empty());
+        let content_html = entry.content.and_then(|content| {
+            let body = content.body.filter(|body| !body.trim().is_empty())?;
+            // JSON Feed's `content_text` is plain text. RSS and Atom bodies marked plain are
+            // so often HTML that they are read as it.
+            let plain = is_json && content.content_type.essence().to_string() == "text/plain";
+            Some(if plain {
+                content::escape_html(&body)
+            } else {
+                body
+            })
+        });
         let mut thumbnail_url = None;
         let mut enclosures = Vec::new();
         for media in &entry.media {
@@ -163,7 +185,11 @@ pub fn parse(bytes: &[u8], feed_url: &str, now: i64) -> Result<ParsedFeed> {
         for link in entry
             .links
             .iter()
-            .filter(|link| link.rel.as_deref() == Some("enclosure"))
+            // JSON Feed attachments arrive as links with a type and no `rel`.
+            .filter(|link| {
+                link.rel.as_deref() == Some("enclosure")
+                    || (is_json && link.rel.is_none() && link.media_type.is_some())
+            })
         {
             let mime = link.media_type.clone();
             let is_image = match mime.as_deref() {
@@ -205,6 +231,12 @@ pub fn parse(bytes: &[u8], feed_url: &str, now: i64) -> Result<ParsedFeed> {
                 })
                 .map(|duration| duration.as_secs());
         }
+        // A player or a download is only ever given a web address.
+        enclosures.retain_mut(|enclosure| {
+            resolve(&enclosure.url, entry_base.as_ref())
+                .map(|url| enclosure.url = url)
+                .is_some()
+        });
         items.push(ParsedItem {
             key: entry.id,
             title: entry
@@ -243,6 +275,15 @@ pub fn parse(bytes: &[u8], feed_url: &str, now: i64) -> Result<ParsedFeed> {
     })
 }
 
+/// Run feed-rs, with a panic inside it as an error. Its XML reader panics on a document that
+/// changes its declared encoding part-way through, and one such feed would otherwise stop the
+/// refresh of all the others.
+fn read(parser: &feed_rs::parser::Parser, bytes: &[u8]) -> Result<feed_rs::model::Feed> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parser.parse(bytes)))
+        .map_err(|_| anyhow!("the parser failed"))?
+        .map_err(Into::into)
+}
+
 /// Item identity when the feed gives none (R1.3). feed-rs's own fallback is a random UUID, which
 /// would make every fetch look like all-new items; this is a hash of what the item says instead.
 fn stable_id(
@@ -251,6 +292,10 @@ fn stable_id(
     uri: Option<&str>,
 ) -> String {
     use sha2::Digest as _;
+    if links.is_empty() && title.is_none() {
+        // Nothing here tells one item from the next: `content_id` names it.
+        return String::new();
+    }
     let mut hasher = sha2::Sha256::new();
     if let Some(link) = links.first() {
         hasher.update(b"link:");
@@ -262,6 +307,36 @@ fn stable_id(
     if let Some(title) = title {
         hasher.update(b"\0title:");
         hasher.update(title.content.as_bytes());
+    }
+    let digest = hasher.finalize();
+    format!("snail:{}", hex(&digest[..16]))
+}
+
+/// Identity for an item with no id, link or title, as RSS 0.92 allows: a hash of what it says.
+fn content_id(entry: &feed_rs::model::Entry) -> String {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    if let Some(summary) = &entry.summary {
+        hasher.update(b"summary:");
+        hasher.update(summary.content.as_bytes());
+    }
+    if let Some(body) = entry.content.as_ref().and_then(|c| c.body.as_ref()) {
+        hasher.update(b"\0content:");
+        hasher.update(body.as_bytes());
+    }
+    if let Some(date) = &entry.published {
+        hasher.update(b"\0date:");
+        hasher.update(epoch(date).to_be_bytes());
+    }
+    for media in &entry.media {
+        for url in media
+            .content
+            .iter()
+            .filter_map(|content| content.url.as_ref())
+        {
+            hasher.update(b"\0media:");
+            hasher.update(url.as_str().as_bytes());
+        }
     }
     let digest = hasher.finalize();
     format!("snail:{}", hex(&digest[..16]))
@@ -327,15 +402,23 @@ pub fn resolve(value: &str, base: Option<&Url>) -> Option<String> {
 pub fn clean_text(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     let mut in_tag = false;
-    for ch in value.chars() {
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
         match ch {
-            '<' => in_tag = true,
+            // "3 < 5" is not a tag: one starts with a name, `/`, `!` or `?`.
+            '<' if chars.peek().is_some_and(|next| {
+                next.is_ascii_alphabetic() || matches!(next, '/' | '!' | '?')
+            }) =>
+            {
+                in_tag = true
+            }
             '>' if in_tag => in_tag = false,
             _ if in_tag => {}
             _ => out.push(ch),
         }
     }
-    let decoded = content::decode_entities(&out);
+    let mut decoded = content::decode_entities(&out);
+    decoded.retain(|ch| ch.is_whitespace() || !ch.is_control());
     decoded.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 

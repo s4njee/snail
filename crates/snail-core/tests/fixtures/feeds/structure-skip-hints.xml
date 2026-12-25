@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+<title>Night owl</title><link>https://owl.example/</link><description>x</description><ttl>240</ttl><skipHours><hour>0</hour><hour>1</hour></skipHours><skipDays><day>Saturday</day><day>Sunday</day></skipDays>
+<item><title>Weekday</title><guid>1</guid><link>https://owl.example/1</link></item>
+</channel></rss>

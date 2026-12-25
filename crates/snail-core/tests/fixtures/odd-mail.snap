@@ -1,0 +1,448 @@
+=== body-hidden-html-attachment.eml
+subject: "HTML file attached"
+from: "Maya Okonkwo"
+address: "maya@example.com"
+to: "Sam" <sam@example.net>
+date: 1764669600
+message-id: htmlatt@example.com
+preview: "Open the attached page."
+body: text "Open the attached page."
+attachment: "page.html" text/html 21 bytes, Some(21) readable
+
+=== body-whitespace-html.eml
+subject: "Empty HTML"
+from: "Maya Okonkwo"
+address: "maya@example.com"
+to: "Sam" <sam@example.net>
+date: 1764669600
+message-id: ws@example.com
+preview: "Only the plain part says anything."
+body: html "<html><body> &nbsp; </body></html>"
+
+=== charset-gb2312-is-gbk.eml
+subject: "朱镕基"
+from: "Maya Okonkwo"
+address: "maya@example.com"
+to: "Sam" <sam@example.net>
+date: 1764669600
+message-id: charset-gb2312-is-gbk@example.com
+preview: "朱镕基，你好"
+body: text "朱镕基，你好"
+
+=== charset-html-meta-disagrees.eml
+subject: "Meta disagrees"
+from: "Maya Okonkwo"
+address: "maya@example.com"
+to: "Sam" <sam@example.net>
+date: 1764669600
+message-id: charset-html-meta-disagrees@example.com
+preview: "café"
+body: html "<html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=windows-1252\"></head><body><p>café</p></body></html>\r\n"
+
+=== charset-iso-2022-jp.eml
+subject: "かたつむり"
+from: "Maya Okonkwo"
+address: "maya@example.com"
+to: "Sam" <sam@example.net>
+date: 1764669600
+message-id: charset-iso-2022-jp@example.com
+preview: "こんにちは、かたつむり。"
+body: text "こんにちは、かたつむり。\r\n"
+
+=== charset-latin1-is-1252.eml
+subject: "Smart quotes"
+from: "Maya Okonkwo"
+address: "maya@example.com"
+to: "Sam" <sam@example.net>
+date: 1764669600
+message-id: charset-latin1-is-1252@example.com
+preview: "“It’s fine” – €5"
+body: html "<p>“It’s fine” – €5</p>\r\n"
+
+=== charset-missing.eml
+subject: "No charset"
+from: "Maya Okonkwo"
+address: "maya@example.com"
+to: "Sam" <sam@example.net>
+date: 1764669600
+message-id: charset-missing@example.com
+preview: "No charset, UTF-8 bytes: café “quoted”."
+body: text "No charset, UTF-8 bytes: café “quoted”.\r\n"
+
+=== charset-unknown.eml
+subject: "Unknown charset"
+from: "Maya Okonkwo"
+address: "maya@example.com"
+to: "Sam" <sam@example.net>
+date: 1764669600
+message-id: charset-unknown@example.com
+preview: "Plain ASCII, café in Latin-1."
+body: text "Plain ASCII, café in Latin-1.\r\n"
+
+=== charset-utf-16.eml
+subject: "UTF-16"
+from: "Maya Okonkwo"
+address: "maya@example.com"
+to: "Sam" <sam@example.net>
+date: 1764669600
+message-id: charset-utf-16@example.com
+preview: "Wide ✉ text"
+body: text "Wide ✉ text"
+
+=== charset-utf-7.eml
+subject: "UTF-7"
+from: "Maya Okonkwo"
+address: "maya@example.com"
+to: "Sam" <sam@example.net>
+date: 1764669600
+message-id: charset-utf-7@example.com
+preview: "Hi Mom ☺!"
+body: text "Hi Mom ☺!\r\n"
+
+=== charset-utf8-is-latin1.eml
+subject: "Says UTF-8"
+from: "Maya Okonkwo"
+address: "maya@example.com"
+to: "Sam" <sam@example.net>
+date: 1764669600
+message-id: charset-utf8-is-latin1@example.com
+preview: "Really Latin-1: café."
+body: text "Really Latin-1: café.\r\n"
+
+=== digest.eml
+subject: "List digest"
+from: "Maya Okonkwo"
+address: "maya@example.com"
+to: "Sam" <sam@example.net>
+date: 1764669600
+message-id: digest@example.com
+body: none
+attachment: "(no name)" (no type) 54 bytes, Some(54) readable
+attachment: "(no name)" (no type) 56 bytes, Some(56) readable
+
+=== filenames-odd.eml
+subject: "Awkward file names"
+from: "Maya Okonkwo"
+address: "maya@example.com"
+to: "Sam" <sam@example.net>
+date: 1764669600
+message-id: names@example.com
+preview: "Names."
+body: text "Names."
+attachment: "résumé final.pdf" application/octet-stream 1 bytes, Some(1) readable
+attachment: "履歴書.doc" application/octet-stream 1 bytes, Some(1) readable
+attachment: "../../.ssh/authorized_keys" application/octet-stream 1 bytes, Some(1) readable
+attachment: "(no name)" application/octet-stream 1 bytes, Some(1) readable
+attachment: "invoice.pdf\u{202e}gnp.exe" application/octet-stream 1 bytes, Some(1) readable
+
+=== headers-broken-encoded-word.eml
+subject: "=?UTF-8?Q?half a =C3 word =?UTF-8?B?!!!?= =?nope?X?abc?="
+from: "Maya Okonkwo"
+address: "maya@example.com"
+to: "Sam" <sam@example.net>
+date: 1764669600
+message-id: badew@example.com
+preview: "Broken encoded words."
+body: text "Broken encoded words.\r\n"
+
+=== headers-date-nonsense.eml
+subject: "Bad date"
+address: "maya@example.com"
+date: 1764982899
+preview: "Body."
+body: text "Body.\r\n"
+
+=== headers-duplicate.eml
+subject: "Two"
+address: "other@example.com"
+date: 1764669600
+preview: "Two of each."
+body: text "Two of each.\r\n"
+
+=== headers-none.eml
+preview: "No headers at all, only a body."
+body: text "No headers at all, only a body.\r\n"
+
+=== headers-odd-addresses.eml
+from: "Okonkwo, Maya (Ops)"
+address: "maya@example.com"
+reply-to: "" <maya+reply@example.com>
+cc: "" <a@example.com>, "B, C" <bc@example.com>, "x@y.example" <real@example.net>
+message-id: no-brackets@example.com
+in-reply-to: parent@example.com
+references: a@example.com b@example.com c@example.com
+preview: "Odd addresses."
+body: text "Odd addresses.\r\n"
+
+=== headers-only.eml
+subject: "Headers only"
+address: "maya@example.com"
+body: none
+
+=== headers-raw-8bit.eml
+subject: "Olá, café ✉"
+from: "José Ñandú"
+address: "jose@example.com"
+to: "" <sam@example.net>
+date: 1764669600
+preview: "Unencoded UTF-8 headers."
+body: text "Unencoded UTF-8 headers.\r\n"
+
+=== headers-raw-latin1.eml
+subject: "Olá"
+from: "José"
+address: "jose@example.com"
+to: "" <sam@example.net>
+date: 1764669600
+preview: "Unencoded Latin-1 headers."
+body: text "Unencoded Latin-1 headers.\r\n"
+
+=== headers-split-encoded-word.eml
+subject: "日本語の件名"
+from: "Maya Okonkwo"
+address: "maya@example.com"
+to: "Sam" <sam@example.net>
+date: 1764669600
+message-id: split@example.com
+preview: "A character split between two encoded words."
+body: text "A character split between two encoded words.\r\n"
+
+=== invite-google.eml
+subject: "Invitation: Café catch-up @ Tue Dec 9, 2025 2pm - 2:30pm (EST) (sam@example.net)"
+from: "Maya Okonkwo"
+address: "maya@example.com"
+to: "Sam" <sam@example.net>
+date: 1764669600
+message-id: goog@example.com
+preview: "You have been invited to Café catch-up."
+body: html "<p>You have been invited to <b>Café catch-up</b>.</p>"
+attachment: "(no name)" text/calendar 926 bytes, Some(926) readable
+attachment: "invite.ics" application/ics 899 bytes, Some(899) readable
+invite: "Café catch-up" Some(1765306800) to Some(1765308600), zone None, at "", status Some("CONFIRMED"), rule None
+attendee: CalendarAttendee { email: "sam@example.net", display_name: Some("sam@example.net"), role: "req-participant", status: "needs-action", is_self: false }
+attendee: CalendarAttendee { email: "maya@example.com", display_name: Some("Maya Okonkwo"), role: "req-participant", status: "accepted", is_self: false }
+join: https://meet.google.com/abc-defg-hij
+
+=== invite-outlook-cancel.eml
+subject: "Canceled: Budget review"
+from: "Maya Okonkwo"
+address: "maya@example.com"
+to: "Sam" <sam@example.net>
+date: 1764669600
+message-id: ol4@example.com
+preview: "You are invited."
+body: html "<p>You are invited.</p>"
+attachment: "(no name)" text/calendar 1319 bytes, Some(1319) readable
+invite: "Budget review" Some(1765306800) to Some(1765310400), zone Some("America/New_York"), at "Room 4; west wing", status Some("CANCELLED"), rule None
+attendee: CalendarAttendee { email: "sam@example.net", display_name: Some("Lee, Sam: Ops"), role: "req-participant", status: "needs-action", is_self: false }
+join: https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc/0
+
+=== invite-outlook-custom-zone.eml
+subject: "Budget review (custom zone)"
+from: "Maya Okonkwo"
+address: "maya@example.com"
+to: "Sam" <sam@example.net>
+date: 1764669600
+message-id: ol2@example.com
+preview: "You are invited."
+body: html "<p>You are invited.</p>"
+attachment: "(no name)" text/calendar 1317 bytes, Some(1317) readable
+invite: "Budget review" Some(1765306800) to Some(1765310400), zone Some("America/New_York"), at "Room 4; west wing", status Some("CONFIRMED"), rule None
+attendee: CalendarAttendee { email: "sam@example.net", display_name: Some("Lee, Sam: Ops"), role: "req-participant", status: "needs-action", is_self: false }
+join: https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc/0
+
+=== invite-outlook-series.eml
+subject: "Weekly sync"
+from: "Maya Okonkwo"
+address: "maya@example.com"
+to: "Sam" <sam@example.net>
+date: 1764669600
+message-id: ol3@example.com
+preview: "You are invited."
+body: html "<p>You are invited.</p>"
+attachment: "(no name)" text/calendar 1390 bytes, Some(1390) readable
+invite: "Budget review" Some(1765306800) to Some(1765310400), zone Some("America/New_York"), at "Room 4; west wing", status Some("CONFIRMED"), rule Some("FREQ=WEEKLY;UNTIL=20260331T130000Z;INTERVAL=1;BYDAY=TU;WKST=SU")
+attendee: CalendarAttendee { email: "sam@example.net", display_name: Some("Lee, Sam: Ops"), role: "req-participant", status: "needs-action", is_self: false }
+join: https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc/0
+
+=== invite-outlook.eml
+subject: "Budget review"
+from: "Maya Okonkwo"
+address: "maya@example.com"
+to: "Sam" <sam@example.net>
+date: 1764669600
+message-id: ol@example.com
+preview: "You are invited."
+body: html "<p>You are invited.</p>"
+attachment: "(no name)" text/calendar 1320 bytes, Some(1320) readable
+invite: "Budget review" Some(1765306800) to Some(1765310400), zone Some("America/New_York"), at "Room 4; west wing", status Some("CONFIRMED"), rule None
+attendee: CalendarAttendee { email: "sam@example.net", display_name: Some("Lee, Sam: Ops"), role: "req-participant", status: "needs-action", is_self: false }
+join: https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc/0
+
+=== lines-lf-only.eml
+subject: "LF only"
+address: "maya@example.com"
+preview: "Unix lines."
+body: text "Unix lines."
+attachment: "a.txt" text/plain 8 bytes, Some(8) readable
+
+=== mbox-from-line.eml
+subject: "Saved from mbox"
+address: "maya@example.com"
+preview: "The first line is not a header."
+body: text "The first line is not a header.\r\n"
+
+=== multipart-empty.eml
+subject: "No parts"
+from: "Maya Okonkwo"
+address: "maya@example.com"
+to: "Sam" <sam@example.net>
+date: 1764669600
+message-id: empty@example.com
+body: none
+
+=== multipart-never-closed.eml
+subject: "Cut off"
+from: "Maya Okonkwo"
+address: "maya@example.com"
+to: "Sam" <sam@example.net>
+date: 1764669600
+message-id: open@example.com
+preview: "The text survives."
+body: text "The text survives."
+attachment: "cut.pdf" application/pdf 11 bytes, Some(11) readable
+
+=== multipart-no-boundary.eml
+subject: "No boundary parameter"
+from: "Maya Okonkwo"
+address: "maya@example.com"
+to: "Sam" <sam@example.net>
+date: 1764669600
+message-id: nob@example.com
+body: none
+attachment: "(no name)" multipart/mixed 75 bytes, Some(75) readable
+
+=== multipart-preamble.eml
+subject: "Preamble"
+from: "Maya Okonkwo"
+address: "maya@example.com"
+to: "Sam" <sam@example.net>
+date: 1764669600
+message-id: pre@example.com
+preview: "Real text."
+body: text "Real text."
+
+=== related-html-last.eml
+subject: "Images first"
+from: "Maya Okonkwo"
+address: "maya@example.com"
+to: "Sam" <sam@example.net>
+date: 1764669600
+message-id: rel-last@example.com
+preview: "The root is the second part."
+body: html "<p>The root is the second part.</p><img src=\"cid:first@x\">"
+attachment: "(no name)" image/png 70 bytes, Some(70) readable
+attachment: "(no name)" text/html 58 bytes, Some(58) readable
+inline: first@x 70 bytes
+inline: body@x 58 bytes
+
+=== related-nested.eml
+subject: "Quarterly report"
+from: "Maya Okonkwo"
+address: "maya@example.com"
+to: "Sam" <sam@example.net>
+date: 1764669600
+message-id: nested@example.com
+preview: "The HTML report."
+body: html "<p>The <b>HTML</b> report.</p><img src=\"cid:chart@inner\"><img src=\"cid:logo@outer\">"
+attachment: "(no name)" image/png 70 bytes, Some(70) readable
+attachment: "logo.png" image/png 70 bytes, Some(70) readable
+attachment: "report.pdf" application/pdf 19 bytes, Some(19) readable
+inline: chart@inner 70 bytes
+inline: logo@outer 70 bytes
+
+=== rfc822-attached.eml
+subject: "Fwd: The original"
+from: "Maya Okonkwo"
+address: "maya@example.com"
+to: "Sam" <sam@example.net>
+date: 1764669600
+message-id: fwd@example.com
+preview: "See the attached message."
+body: text "See the attached message."
+attachment: "The original.eml" message/rfc822 449 bytes, Some(449) readable
+
+=== rfc822-base64.eml
+subject: "Fwd: encoded"
+from: "Maya Okonkwo"
+address: "maya@example.com"
+to: "Sam" <sam@example.net>
+date: 1764669600
+message-id: fwd64@example.com
+preview: "The attached message is base64, which RFC 2046 forbids and gateways send."
+body: text "The attached message is base64, which RFC 2046 forbids and gateways send."
+attachment: "original.eml" message/rfc822 431 bytes, Some(431) readable
+
+=== rfc822-bounce.eml
+subject: "Undelivered Mail Returned to Sender"
+from: "Mail Delivery System"
+address: "MAILER-DAEMON@mx.example.com"
+to: "Sam" <sam@example.net>
+date: 1764669600
+message-id: bounce@example.com
+preview: "I'm sorry to have to inform you that your message could not be delivered."
+body: text "I'm sorry to have to inform you that your message could not be delivered."
+attachment: "(no name)" message/delivery-status 112 bytes, Some(112) readable
+attachment: "(no name)" message/rfc822 449 bytes, Some(449) readable
+
+=== tnef-only.eml
+subject: "Only winmail.dat"
+from: "Maya Okonkwo"
+address: "maya@example.com"
+to: "Sam" <sam@example.net>
+date: 1764669600
+message-id: tnef-only@example.com
+body: none
+attachment: "winmail.dat" application/ms-tnef 156 bytes, Some(156) readable
+
+=== tnef-winmail.eml
+subject: "Minutes"
+from: "Maya Okonkwo"
+address: "maya@example.com"
+to: "Sam" <sam@example.net>
+date: 1764669600
+message-id: tnef@example.com
+preview: "The minutes are attached."
+body: text "The minutes are attached. \r\n"
+attachment: "winmail.dat" application/ms-tnef 156 bytes, Some(156) readable
+
+=== transfer-bad-base64.eml
+subject: "Bad base64"
+from: "Maya Okonkwo"
+address: "maya@example.com"
+to: "Sam" <sam@example.net>
+date: 1764669600
+message-id: b64@example.com
+preview: "SGVsbG8s*IHdvcmxk -- Added by a mailing list"
+body: text "SGVsbG8s*IHdvcmxk\r\n\r\n-- \r\nAdded by a mailing list\r\n"
+
+=== transfer-bad-quoted-printable.eml
+subject: "Bad quoted-printable"
+from: "Maya Okonkwo"
+address: "maya@example.com"
+to: "Sam" <sam@example.net>
+date: 1764669600
+message-id: qp@example.com
+preview: "100=% sure =ZZ and café"
+body: text "100=% sure =ZZ and café "
+
+=== transfer-unknown.eml
+subject: "Unknown transfer encoding"
+from: "Maya Okonkwo"
+address: "maya@example.com"
+to: "Sam" <sam@example.net>
+date: 1764669600
+message-id: uu@example.com
+preview: "Uryyb."
+body: text "Uryyb.\r\n"
+

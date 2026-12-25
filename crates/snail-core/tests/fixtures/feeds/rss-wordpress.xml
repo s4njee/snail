@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:atom="http://www.w3.org/2005/Atom" xmlns:wfw="http://wellformedweb.org/CommentAPI/" xmlns:sy="http://purl.org/rss/1.0/modules/syndication/" xmlns:slash="http://purl.org/rss/1.0/modules/slash/"><channel>
+<title>A WordPress Blog</title><atom:link href="https://wp.example/feed/" rel="self" type="application/rss+xml"/><link>https://wp.example</link><description>Just another site</description>
+<lastBuildDate>Mon, 01 Dec 2025 10:00:00 +0000</lastBuildDate><language>en-US</language><sy:updatePeriod>
+	hourly	</sy:updatePeriod><sy:updateFrequency>
+	1	</sy:updateFrequency><generator>https://wordpress.org/?v=6.8</generator>
+<item><title>Hello &#8220;world&#8221; &#8211; again</title><link>https://wp.example/2025/12/hello/</link><comments>https://wp.example/2025/12/hello/#comments</comments><dc:creator><![CDATA[admin]]></dc:creator><pubDate>Mon, 01 Dec 2025 09:59:59 +0000</pubDate><category><![CDATA[Uncategorized]]></category><guid isPermaLink="false">https://wp.example/?p=1</guid>
+<description><![CDATA[<p>The short form [&#8230;]</p>]]></description><content:encoded><![CDATA[<p>The long form, with an <img src="https://wp.example/wp-content/a.png" alt=""/>.</p>]]></content:encoded><wfw:commentRss>https://wp.example/2025/12/hello/feed/</wfw:commentRss><slash:comments>3</slash:comments></item>
+</channel></rss>

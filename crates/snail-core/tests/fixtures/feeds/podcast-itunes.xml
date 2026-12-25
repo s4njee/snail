@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:atom="http://www.w3.org/2005/Atom"><channel>
+<title>A Podcast</title><link>https://pod.example/</link><language>en</language><itunes:author>Pod People</itunes:author><itunes:image href="https://pod.example/cover.jpg"/><itunes:category text="Science"><itunes:category text="Nature"/></itunes:category><itunes:explicit>false</itunes:explicit><description>Talk.</description>
+<item><title>1: Shells</title><itunes:title>Shells</itunes:title><itunes:episode>1</itunes:episode><guid isPermaLink="false">pod-1</guid><pubDate>Mon, 01 Dec 2025 06:00:00 GMT</pubDate><enclosure url="https://media.pod.example/1.mp3?source=feed" length="34216300" type="audio/mpeg"/><itunes:duration>35:12</itunes:duration><itunes:summary>All about shells.</itunes:summary><description><![CDATA[<p>All about <i>shells</i>.</p>]]></description></item>
+<item><title>0: Trailer</title><guid isPermaLink="false">pod-0</guid><pubDate>Mon, 24 Nov 2025 06:00:00 GMT</pubDate><enclosure url="https://media.pod.example/0.mp3" length="" type="audio/mpeg"/><itunes:title>Trailer</itunes:title><itunes:duration>95</itunes:duration><description>Soon.</description></item>
+</channel></rss>

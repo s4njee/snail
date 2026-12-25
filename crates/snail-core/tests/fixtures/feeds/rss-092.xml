@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="0.92"><channel>
+<title>Weblog</title><link>http://weblog.example/</link><description>RSS 0.92 items need no title</description>
+<item><description>Only a description, no title or link.</description></item>
+<item><description>A second one, which must not share its key.</description></item>
+</channel></rss>

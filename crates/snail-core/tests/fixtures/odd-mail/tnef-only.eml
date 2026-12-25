@@ -1,0 +1,13 @@
+From: Maya Okonkwo <maya@example.com>
+To: Sam <sam@example.net>
+Date: Tue, 02 Dec 2025 10:00:00 +0000
+Message-ID: <tnef-only@example.com>
+Subject: Only winmail.dat
+MIME-Version: 1.0
+Content-Type: application/ms-tnef; name="winmail.dat"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="winmail.dat"
+
+eJ8+IgEAAQaQCAAEAAAAAAABAAEAAQiABwAYAAAASVBNLk1pY3Jvc29mdCBNYWlsLk5vdGUAMQgB
+BIABAAgAAABNaW51dGVzAOUCAgKQBgAOAAAAAQAAAAAAAAAAAAAAAAABAAIQgAEADAAAAG1pbnV0
+ZXMudHh0AJMEAg+ABgAWAAAAQXR0ZW5kZWVzOiBNYXlhLCBTYW0NCgMH
