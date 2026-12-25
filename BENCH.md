@@ -183,8 +183,19 @@ A compiler ran at low priority during part of the all-mail run.
 
 **Finding:** new mail is readable at once, and memory stays flat. The rate falls from 174 messages
 a second to 92 as the folder fills, because each pass lists every message on the server and in the
-store again before it picks the next ones. Remembering where the last pass stopped is separate
-work.
+store again before it picks the next ones.
+
+**After, 2026-12-25:** each pass now carries on from where the last one stopped, and skips
+comparing a folder that has not changed on the server. Same machine and folder:
+
+| All mail | Before | After |
+|---|---|---|
+| Newest screenful listed | 0.37 s | 0.43 s |
+| Everything downloaded | 952 s | **509 s** |
+| Messages a second, first 10,000 / last 10,000 | 174 / 92 | 201 / 184 |
+| Peak memory | 26 MB | 16 MB |
+
+What is left is work on each message: reading it, and writing it to disk and to the store.
 
 ## R11.3 — 1,000 feeds and 200,000 articles, 2026-12-24
 

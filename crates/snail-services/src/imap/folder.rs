@@ -36,7 +36,43 @@ const FETCH_BATCH: usize = 20;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Cursor {
     uidnext: Option<u32>,
+    /// What the server said when the folder was last brought fully in line with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settled: Option<Settled>,
 }
+
+/// A folder's `SELECT` answer after a full comparison. While it stays the same nothing has
+/// arrived (UIDNEXT), gone (the count, as nothing arrived) or changed its flags (HIGHESTMODSEQ),
+/// so comparing again would find nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Settled {
+    uidnext: u32,
+    exists: u32,
+    modseq: u64,
+    /// When, as epoch seconds: see `COMPARE_EVERY`.
+    at: i64,
+}
+
+impl Settled {
+    fn still_holds(&self, now: &Settled) -> bool {
+        (self.uidnext, self.exists, self.modseq) == (now.uidnext, now.exists, now.modseq)
+            && (0..COMPARE_EVERY).contains(&(now.at - self.at))
+    }
+}
+
+/// Compare a folder in full at least this often, in seconds, in case a server's numbers miss
+/// something.
+const COMPARE_EVERY: i64 = 3_600;
+
+/// How far a folder's complete-history walk has come.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Walk {
+    /// Every message with this UID or a higher one has been dealt with.
+    below: Option<u32>,
+}
+
+/// UIDs the history walk asks about at a time, at first. Gaps make it ask for more.
+const WALK_WINDOW: u32 = 2_000;
 
 /// One stored mailbox to sync.
 #[derive(Clone, Debug)]
@@ -98,6 +134,27 @@ pub async fn sync_folder(
         .map(|modseq| modseq as u64);
     report.first = fresh;
 
+    let current = match (selected.uid_next, selected.highest_modseq) {
+        (Some(uidnext), Some(modseq)) if conn.caps.condstore => Some(Settled {
+            uidnext,
+            exists: selected.exists,
+            modseq,
+            at: now(),
+        }),
+        _ => None,
+    };
+    if let (Some(settled), Some(current)) = (&cursor.settled, &current)
+        && settled.still_holds(current)
+        && let Some(state) = state
+    {
+        // Nothing to compare, but the folder was checked: the sidebar shows when.
+        store.set_sync_state(&SyncState {
+            last_sync: Some(now()),
+            ..state
+        })?;
+        return Ok(report);
+    }
+
     // E4.14: a new UIDVALIDITY means every UID we hold for this folder names nothing. Rows still
     // carrying an older epoch (from before a reset that was interrupted) go the same way. Rows
     // with a local change in flight are spared; the change resolves them.
@@ -111,6 +168,8 @@ pub async fn sync_folder(
         report.uidvalidity_reset = stale_epoch;
         report.deleted += store.delete_imap_rows(&stale)?;
     }
+    // A row with a local change in flight is skipped below, so it has to be looked at again.
+    let outstanding = rows.iter().any(|row| row.outstanding);
     let local: HashMap<u32, snail_core::store::ImapRow> = rows
         .into_iter()
         .filter(|row| row.uidvalidity == uidvalidity)
@@ -220,7 +279,10 @@ pub async fn sync_folder(
         account_id: folder.account_id,
         kind: STATE_KIND.into(),
         collection: folder.name.clone(),
-        cursor_json: Some(serde_json::to_string(&Cursor { uidnext })?),
+        cursor_json: Some(serde_json::to_string(&Cursor {
+            uidnext,
+            settled: current.filter(|_| complete && !outstanding),
+        })?),
         uidvalidity: Some(i64::from(uidvalidity)),
         highest_modseq: if fresh && !complete {
             // A first pull cut short has not seen every flag in the folder yet.
@@ -239,8 +301,9 @@ pub async fn sync_folder(
 
 /// One slice of a folder's complete history (E23.9): every message on the server that is not
 /// stored yet, newest first, up to `budget`. Runs only after the folder's live pull has finished,
-/// so new mail never waits behind old. Resumable: the set still to fetch is recomputed from the
-/// server and the store each time, and a new UIDVALIDITY starts the walk over.
+/// so new mail never waits behind old. Resumable: the walk goes down through the UIDs and records
+/// how far it has come, so a slice costs the same however large the folder is. A new UIDVALIDITY
+/// starts it over.
 pub async fn history_slice(
     conn: &mut Connection,
     store: &Store,
@@ -261,62 +324,89 @@ pub async fn history_slice(
     if !live_ready {
         return Ok(report);
     }
-    let walked = store
+    let state = store
         .get_sync_state(folder.account_id, HISTORY_KIND, &folder.name)?
-        .is_some_and(|state| !state.full_resync_needed && state.uidvalidity == Some(uidvalidity));
-    if walked {
+        .filter(|state| state.uidvalidity == Some(uidvalidity));
+    if state
+        .as_ref()
+        .is_some_and(|state| !state.full_resync_needed)
+    {
         return Ok(report);
     }
-    let held: HashSet<u32> = store
-        .imap_rows(folder.id)?
-        .into_iter()
-        .filter(|row| i64::from(row.uidvalidity) == uidvalidity)
-        .map(|row| row.uid)
-        .collect();
-    let mut older: Vec<u32> = conn
-        .uid_search("ALL")
-        .await?
-        .into_iter()
-        .filter(|uid| !held.contains(uid))
-        .collect();
-    older.sort_unstable_by(|left, right| right.cmp(left));
-    let total = older.len();
-    if older.len() > *budget {
-        older.truncate(*budget);
-        report.history_more = true;
-    }
-    *budget -= older.len();
+    let walk: Walk = state
+        .and_then(|state| state.cursor_json)
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
+    let mut below = match walk.below.or(selected.uid_next) {
+        Some(below) => below,
+        // A server that does not say UIDNEXT: `*` is its highest UID.
+        None => conn
+            .uid_search("UID *")
+            .await?
+            .into_iter()
+            .max()
+            .map_or(1, |highest| highest.saturating_add(1)),
+    };
+    let left = (selected.exists as usize)
+        .saturating_sub(store.imap_message_count(folder.id, uidvalidity as u32)?);
+    let mut window = WALK_WINDOW;
     let mut done = 0;
-    for chunk in older.chunks(FETCH_BATCH) {
-        let fetched = conn
-            .uid_fetch(&uid_set(chunk), "(UID FLAGS INTERNALDATE BODY.PEEK[])")
-            .await?;
-        for message in fetched {
-            let Some(raw) = message.body.as_deref() else {
-                continue;
-            };
-            if import(
-                store,
-                folder,
-                uidvalidity as u32,
-                message.uid,
-                raw,
-                !message.seen,
-                message.flagged,
-                message.internal_date,
-            )? {
-                report.history_inserted += 1;
+    while below > 1 && *budget > 0 {
+        let range = below.saturating_sub(window).max(1)..=below - 1;
+        let held = store.imap_uids_in(folder.id, uidvalidity as u32, range.clone())?;
+        let mut older: Vec<u32> = conn
+            .uid_search(&format!("UID {}:{}", range.start(), range.end()))
+            .await?
+            .into_iter()
+            .filter(|uid| range.contains(uid) && !held.contains(uid))
+            .collect();
+        older.sort_unstable_by(|left, right| right.cmp(left));
+        let whole = older.len() <= *budget;
+        older.truncate(*budget);
+        *budget -= older.len();
+        for chunk in older.chunks(FETCH_BATCH) {
+            let fetched = conn
+                .uid_fetch(&uid_set(chunk), "(UID FLAGS INTERNALDATE BODY.PEEK[])")
+                .await?;
+            for message in fetched {
+                let Some(raw) = message.body.as_deref() else {
+                    continue;
+                };
+                if import(
+                    store,
+                    folder,
+                    uidvalidity as u32,
+                    message.uid,
+                    raw,
+                    !message.seen,
+                    message.flagged,
+                    message.internal_date,
+                )? {
+                    report.history_inserted += 1;
+                }
             }
+            done += chunk.len();
+            progress(done, left.max(done));
         }
-        done += chunk.len();
-        store.recount_mailbox(folder.id)?;
-        progress(done, total);
+        below = match older.last() {
+            Some(lowest) if !whole => *lowest,
+            _ => *range.start(),
+        };
+        // Nothing much here: messages are far apart, or stored already. Look further at a time.
+        if older.len() < FETCH_BATCH {
+            window = window.saturating_mul(4);
+        }
     }
-    // Recorded after the slice is stored; finished only when nothing was left over.
+    report.history_more = below > 1;
+    if report.history_inserted > 0 {
+        store.recount_mailbox(folder.id)?;
+    }
+    // Recorded after the slice is stored; finished only once the walk reaches the first UID.
     store.set_sync_state(&SyncState {
         account_id: folder.account_id,
         kind: HISTORY_KIND.into(),
         collection: folder.name.clone(),
+        cursor_json: Some(serde_json::to_string(&Walk { below: Some(below) })?),
         uidvalidity: Some(uidvalidity),
         full_resync_needed: report.history_more,
         last_sync: Some(now()),

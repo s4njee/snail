@@ -1219,6 +1219,140 @@ fn all_mail_walks_older_messages_after_new_ones_and_resumes() {
     );
 }
 
+/// The live pass is skipped while the server's numbers stand still, and the walk trusts its saved
+/// position. Neither may hide a change made while the history is still coming in.
+#[test]
+#[ignore = "needs the Dovecot test server: scripts/imap-test/run.sh"]
+fn changes_made_during_the_history_walk_are_noticed() {
+    use snail_core::store::OfflineHistory;
+    let user = unique_user("walk");
+    let mut other = Other::new(&user);
+    for index in 0..12 {
+        other.append(
+            "INBOX",
+            &message(&format!("Old {index}"), &format!("walk{index}@x")),
+            "()",
+            Some(&days_ago(400 - index)),
+        );
+    }
+    let account = account(&user, None);
+    let all = SyncOptions {
+        history: OfflineHistory::All,
+        backfill_limit: 1,
+        ..eager()
+    };
+    let slice = || account.mail.sync(&all, &mut |_, _| {}).unwrap();
+    let first = slice();
+    assert_eq!(first.history_inserted, 4, "{first:?}");
+    let inbox = mailbox(&account, "inbox");
+    let stored = subjects(&account, inbox);
+    assert!(stored.contains(&"Old 11".to_string()), "{stored:?}");
+
+    // On the server: one stored message read, one deleted, and one not stored yet deleted.
+    let uids = other.uids("INBOX");
+    other.command(
+        Some("INBOX"),
+        &format!("UID STORE {} +FLAGS (\\Seen)", uids[11]),
+    );
+    other.command(
+        Some("INBOX"),
+        &format!("UID STORE {},{} +FLAGS (\\Deleted)", uids[10], uids[0]),
+    );
+    other.command(Some("INBOX"), "EXPUNGE");
+    // Here: one archived, which moves it on the server too.
+    let moved = message_by_subject(&account, "Old 9");
+    account
+        .store
+        .apply_triage(moved, &TriageAction::Archive, "walk-archive", now())
+        .unwrap();
+
+    let second = slice();
+    assert_eq!(second.deleted, 1, "{second:?}");
+    let read = message_by_subject(&account, "Old 11");
+    assert!(!account.store.message(read).unwrap().unwrap().unread);
+
+    // A flag changed on a message from the slice before, with nothing else going on.
+    other.command(
+        Some("INBOX"),
+        &format!("UID STORE {} +FLAGS (\\Seen)", uids[8]),
+    );
+    let mut last = slice();
+    let read = message_by_subject(&account, "Old 8");
+    assert!(!account.store.message(read).unwrap().unwrap().unread);
+    for _ in 0..5 {
+        if !last.history_more {
+            break;
+        }
+        last = slice();
+    }
+    assert!(!last.history_more, "{last:?}");
+    let mut stored = subjects(&account, inbox);
+    stored.sort();
+    let mut expected: Vec<String> = (1..12)
+        .filter(|index| ![9, 10].contains(index))
+        .map(|index| format!("Old {index}"))
+        .collect();
+    expected.sort();
+    assert_eq!(stored, expected);
+    assert_eq!(
+        subjects(&account, mailbox(&account, "archive")),
+        ["Old 9"],
+        "moved mail is not brought in again"
+    );
+
+    // A forced resync walks from the top again, and finds everything already here.
+    account.store.force_full_resync(account.id, now()).unwrap();
+    let again = slice();
+    assert_eq!(
+        (again.inserted, again.history_inserted),
+        (0, 0),
+        "{again:?}"
+    );
+    assert!(!again.history_more);
+}
+
+/// A new UIDVALIDITY part way through starts the walk over: the old position means nothing.
+#[test]
+#[ignore = "needs the Dovecot test server: scripts/imap-test/run.sh"]
+fn a_new_uidvalidity_restarts_the_history_walk() {
+    use snail_core::store::OfflineHistory;
+    let user = unique_user("walkreset");
+    let mut other = Other::new(&user);
+    let fill = |other: &mut Other| {
+        for index in 0..6 {
+            other.append(
+                "Archive",
+                &message(&format!("Old {index}"), &format!("reset{index}@x")),
+                "(\\Seen)",
+                Some(&days_ago(400)),
+            );
+        }
+    };
+    fill(&mut other);
+    let account = account(&user, None);
+    let all = SyncOptions {
+        history: OfflineHistory::All,
+        backfill_limit: 1,
+        ..eager()
+    };
+    let first = account.mail.sync(&all, &mut |_, _| {}).unwrap();
+    assert_eq!((first.history_inserted, first.history_more), (4, true));
+    let before = other.uidvalidity("Archive");
+    other.command(None, "SELECT INBOX");
+    other.command(None, "DELETE Archive");
+    other.command(None, "CREATE Archive");
+    fill(&mut other);
+    assert_ne!(other.uidvalidity("Archive"), before);
+    for _ in 0..6 {
+        account.mail.sync(&all, &mut |_, _| {}).unwrap();
+    }
+    assert_eq!(
+        subjects(&account, mailbox(&account, "archive")).len(),
+        6,
+        "every message, once"
+    );
+}
+
 #[test]
 #[ignore = "needs the Dovecot test server: scripts/imap-test/run.sh"]
 fn repair_refetches_damaged_mail_from_the_server_and_repacks_it() {

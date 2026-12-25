@@ -338,8 +338,8 @@ budgets in `plan.md` §4 have not been measured end to end.
       to first usable inbox, time to complete, memory, and the same numbers for Thunderbird on
       the same machine. Publish the comparison if it is favourable.
       *(Measured with `s9_first_sync.rs` in a cloud container: 0.4 s to a screenful of new mail,
-      16 minutes for all 100,000. Each pass lists the whole folder again, which is the next thing
-      to fix. Thunderbird was timed too; publishing that is for Sanjee to decide.)*
+      16 minutes for all 100,000, then 8.5 minutes once each pass carried on from where the last
+      one stopped. Thunderbird was timed too; publishing that is for Sanjee to decide.)*
 - [ ] **S9.4 — Idle cost.** CPU and battery with three accounts idle for an hour.
 
 ## S10 — Being a project people can rely on · **P1**
