@@ -1803,6 +1803,50 @@ impl Store {
         })
     }
 
+    /// The UIDs in `range` that `imap_rows` has for this folder and UIDVALIDITY, without reading
+    /// the rest of a large folder.
+    pub fn imap_uids_in(
+        &self,
+        mailbox_id: i64,
+        uidvalidity: u32,
+        range: std::ops::RangeInclusive<u32>,
+    ) -> Result<std::collections::HashSet<u32>> {
+        self.with_db(|conn| {
+            // Going through the account's folders lets the unique index on the folder and UID
+            // find the rows, wherever a local move has put them.
+            let mut statement = conn.prepare_cached(
+                "SELECT m.imap_uid
+                 FROM mailbox b JOIN mailbox f ON f.account_id = b.account_id
+                 JOIN message m ON m.mailbox_id = f.id AND m.provider = 'imap'
+                   AND m.imap_uidvalidity = ?2 AND m.imap_uid BETWEEN ?3 AND ?4
+                 WHERE b.id = ?1 AND coalesce(m.imap_mailbox, f.name) = b.name
+                 UNION
+                 SELECT m.imap_uid
+                 FROM mailbox b JOIN message m ON m.mailbox_id IS NULL AND m.provider = 'imap'
+                   AND m.imap_uidvalidity = ?2 AND m.imap_uid BETWEEN ?3 AND ?4
+                 WHERE b.id = ?1 AND m.account_id = b.account_id AND m.imap_mailbox = b.name",
+            )?;
+            let rows = statement.query_map(
+                params![mailbox_id, uidvalidity, range.start(), range.end()],
+                |row| row.get(0),
+            )?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// How many messages of a folder are stored, for showing progress.
+    pub fn imap_message_count(&self, mailbox_id: i64, uidvalidity: u32) -> Result<usize> {
+        self.with_db(|conn| {
+            let count: i64 = conn.query_row(
+                "SELECT count(*) FROM message
+                 WHERE mailbox_id = ?1 AND provider = 'imap' AND imap_uidvalidity = ?2",
+                params![mailbox_id, uidvalidity],
+                |row| row.get(0),
+            )?;
+            Ok(count as usize)
+        })
+    }
+
     /// Where an IMAP message is, both sides: the server folder its UID belongs to, the UID and
     /// UIDVALIDITY, and the folder the row is filed in locally. The two folders differ while a
     /// local move is on its way up.
@@ -5362,6 +5406,41 @@ mod tests {
         assert_eq!(states[0].last_sync, Some(42));
         assert_eq!(states[0].ops, store.op_counts_for_account(account).unwrap());
         assert_eq!(states[0].ops.outstanding(), 1);
+    }
+
+    #[test]
+    fn a_range_of_imap_uids_matches_the_folders_rows() {
+        let (store, account, inbox) = icloud_with_inbox();
+        let ids: Vec<i64> = (1..=6)
+            .map(|uid| {
+                let id = format!("<{uid}@x>");
+                store
+                    .insert_message(&imap_message(account, inbox, uid, &id))
+                    .unwrap()
+            })
+            .collect();
+        // Moved here first: its UID still belongs to the Inbox on the server.
+        store
+            .apply_triage(ids[2], &crate::triage::TriageAction::Archive, "k", 10)
+            .unwrap();
+        let (archive, _) = store.mailbox_by_kind(account, "archive").unwrap().unwrap();
+        store
+            .insert_message(&imap_message(account, archive, 4, "<other@x>"))
+            .unwrap();
+        for mailbox in [inbox, archive] {
+            let rows: std::collections::HashSet<u32> = store
+                .imap_rows(mailbox)
+                .unwrap()
+                .into_iter()
+                .map(|row| row.uid)
+                .collect();
+            let all = store.imap_uids_in(mailbox, 7, 1..=u32::MAX).unwrap();
+            assert_eq!(all, rows);
+        }
+        let some = store.imap_uids_in(inbox, 7, 2..=4).unwrap();
+        assert_eq!(some, [2, 3, 4].into());
+        assert!(store.imap_uids_in(inbox, 8, 1..=9).unwrap().is_empty());
+        assert_eq!(store.imap_message_count(inbox, 7).unwrap(), 5);
     }
 
     #[test]

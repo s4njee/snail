@@ -31,6 +31,8 @@ On `main`, and not in a download yet.
 
 - With a very large mailbox, the window took up to ten seconds to appear. It now opens at once and
   the mail follows.
+- Downloading all the mail in a large IMAP folder slowed down as it went. It now keeps its speed, and
+  100,000 messages take about half the time.
 - Long reminder lists and hundreds of feeds scroll smoothly, and repeating dates such as "every 1st"
   no longer stall quick add.
 - Arrow keys, Enter, Space and Delete did nothing in the reminder list.
