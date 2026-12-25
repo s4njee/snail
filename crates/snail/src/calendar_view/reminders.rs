@@ -48,6 +48,11 @@ pub(super) struct RemindersState {
     /// The list in the main pane; `None` shows the calendar.
     pub(super) list: Option<ReminderList>,
     pane: Option<Arc<Pane>>,
+    /// Scrolling and row heights of the open list: one item for each of `Pane::rows`, then one
+    /// for what follows them (`list_tail`).
+    rows: ListState,
+    /// The list that `rows` was last filled for.
+    rows_list: Option<ReminderList>,
     generation: u64,
     selected: Option<i64>,
     selected_section: Option<i64>,
@@ -73,6 +78,8 @@ impl RemindersState {
         Self {
             list: None,
             pane: None,
+            rows: ListState::new(0, ListAlignment::Top, px(ROW_HEIGHT * 4.0)),
+            rows_list: None,
             generation: 0,
             selected: None,
             selected_section: None,
@@ -91,6 +98,18 @@ impl RemindersState {
             subscriptions: Vec::new(),
             focus: cx.focus_handle(),
         }
+    }
+
+    /// Point `rows` at a freshly loaded list. The same list keeps its scroll position, so
+    /// completing a reminder halfway down does not jump to the top.
+    fn fill_rows(&mut self, count: usize, list: Option<ReminderList>) {
+        let top = (self.rows_list == list).then(|| self.rows.logical_scroll_top());
+        self.rows
+            .reset_with_uniform_height(count + 1, px(ROW_HEIGHT));
+        if let Some(top) = top {
+            self.rows.scroll_to(top);
+        }
+        self.rows_list = list;
     }
 }
 
@@ -462,6 +481,7 @@ impl CalendarWorkspace {
         let priority = self.reminders.filter_priority;
         let label = self.reminders.filter_label.clone();
         let list = self.reminders.list.clone();
+        let loaded_list = list.clone();
         let today = self.reminder_today();
         let since = self.reminder_since();
         let model = self.model.clone();
@@ -498,6 +518,7 @@ impl CalendarWorkspace {
                         {
                             this.reminders.selected = None;
                         }
+                        this.reminders.fill_rows(pane.rows.len(), loaded_list);
                         this.reminders.pane = Some(pane);
                     }
                     Err(error) => log::warn!("reminders load failed: {error:#}"),
@@ -828,7 +849,22 @@ impl CalendarWorkspace {
         };
         self.reminders.selected = Some(ids[next]);
         self.reminders.selected_section = None;
+        self.reveal_selected();
         cx.notify();
+    }
+
+    /// Scroll the open list so that the selected reminder is on screen.
+    fn reveal_selected(&self) {
+        let Some(pane) = &self.reminders.pane else {
+            return;
+        };
+        let row = pane.rows.iter().position(|row| {
+            matches!(row, Row::Item { index, .. }
+                if Some(pane.items[*index].id) == self.reminders.selected)
+        });
+        if let Some(row) = row {
+            self.reminders.rows.scroll_to_reveal_item(row);
+        }
     }
 
     /// `Tab`: under the nearest reminder above at the top level. `Shift+Tab`: back to the top.
@@ -2000,15 +2036,22 @@ impl CalendarWorkspace {
                     ),
             );
 
+        // Upcoming and a list with reminders in it scroll inside the body.
+        let scrolls_itself = match &list {
+            ReminderList::Upcoming(..) => true,
+            ReminderList::Completed => false,
+            _ => pane.as_ref().is_some_and(|pane| !pane.rows.is_empty()),
+        };
         let mut body = div()
             .id("reminder-list")
             .flex_1()
             .min_h_0()
-            .when(matches!(list, ReminderList::Upcoming(..)), |this| {
-                this.overflow_hidden()
-            })
-            .when(!matches!(list, ReminderList::Upcoming(..)), |this| {
-                this.overflow_y_scroll()
+            .map(|this| {
+                if scrolls_itself {
+                    this.overflow_hidden()
+                } else {
+                    this.overflow_y_scroll()
+                }
             })
             .flex()
             .flex_col()
@@ -2053,21 +2096,40 @@ impl CalendarWorkspace {
                             TextRole::EventNotes,
                             cx,
                         )));
+                        body = body.children(self.list_tail(pane, &list, cx));
                     } else {
-                        for row in &pane.rows {
-                            body = body.child(match row {
-                                Row::Header { label, section } => {
-                                    self.section_header(label.clone(), *section, project, cx)
-                                }
-                                Row::Item { index, depth } => {
-                                    self.reminder_row(pane, &pane.items[*index], *depth, &list, cx)
-                                }
-                            });
-                        }
-                    }
-                    if matches!(list, ReminderList::Today(_)) {
-                        body = body.child(self.done_today_body(&pane.history, cx));
-                        body = body.child(self.today_events(&pane.events, cx));
+                        let (pane, list) = (pane.clone(), list.clone());
+                        // Only the rows on screen are built: a project can hold thousands.
+                        body = body.child(
+                            gpui_kit::list(
+                                self.reminders.rows.clone(),
+                                cx.processor(move |this, index: usize, _window, cx| {
+                                    let row = match pane.rows.get(index) {
+                                        Some(Row::Header { label, section }) => {
+                                            Some(this.section_header(
+                                                label.clone(),
+                                                *section,
+                                                project,
+                                                cx,
+                                            ))
+                                        }
+                                        Some(Row::Item { index, depth }) => {
+                                            Some(this.reminder_row(
+                                                &pane,
+                                                &pane.items[*index],
+                                                *depth,
+                                                &list,
+                                                cx,
+                                            ))
+                                        }
+                                        None => this.list_tail(&pane, &list, cx),
+                                    };
+                                    div().w_full().children(row).into_any_element()
+                                }),
+                            )
+                            .flex_1()
+                            .min_h_0(),
+                        );
                     }
                 }
             }
@@ -2323,6 +2385,23 @@ impl CalendarWorkspace {
                     })),
             )
             .into_any_element()
+    }
+
+    /// What follows the reminders and scrolls with them: Today's finished reminders and events.
+    fn list_tail(
+        &self,
+        pane: &Pane,
+        list: &ReminderList,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        matches!(list, ReminderList::Today(_)).then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .child(self.done_today_body(&pane.history, cx))
+                .child(self.today_events(&pane.events, cx))
+                .into_any_element()
+        })
     }
 
     fn reminder_row(

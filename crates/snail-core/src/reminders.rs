@@ -234,16 +234,23 @@ fn first_after(rule: &str, anchor: NaiveDate, after: NaiveDate) -> Result<Option
         ..Default::default()
     };
     let start = midnight(after) + 86_400;
-    // Far enough for "every 4 years" (29 February) and then some.
-    let end = midnight(after) + 9 * 366 * 86_400;
-    let occurrences = crate::ical::expand_event_between(&event, start, end)?;
-    Ok(occurrences
-        .into_iter()
-        .filter_map(|occurrence| {
-            chrono::DateTime::<Utc>::from_timestamp(occurrence.start_utc, 0)
-                .map(|time| time.date_naive())
-        })
-        .find(|date| *date > after))
+    // Nearly every rule comes round within two months, and quick add asks at each keystroke.
+    // Nine years is far enough for "every 4 years" (29 February) and then some.
+    for days in [62, 9 * 366] {
+        let occurrences =
+            crate::ical::expand_event_between(&event, start, midnight(after) + days * 86_400)?;
+        let first = occurrences
+            .into_iter()
+            .filter_map(|occurrence| {
+                chrono::DateTime::<Utc>::from_timestamp(occurrence.start_utc, 0)
+                    .map(|time| time.date_naive())
+            })
+            .find(|date| *date > after);
+        if first.is_some() {
+            return Ok(first);
+        }
+    }
+    Ok(None)
 }
 
 /// The first date on or after `from` that the rule produces: where a new repeating reminder
@@ -293,6 +300,22 @@ mod tests {
             next_due_date(&weekdays, date(2026, 12, 4), date(2026, 12, 4)).unwrap(),
             Some(date(2026, 12, 7))
         );
+    }
+
+    #[test]
+    fn rare_rules_still_find_their_next_date() {
+        assert_eq!(
+            first_due_date("FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=29", date(2026, 12, 24)).unwrap(),
+            Some(date(2028, 2, 29))
+        );
+        // Both sides of the first, shorter look ahead.
+        for due in [date(2027, 2, 23), date(2027, 2, 24), date(2027, 2, 25)] {
+            let rule = format!("FREQ=YEARLY;BYMONTH=2;BYMONTHDAY={}", due.day());
+            assert_eq!(
+                first_due_date(&rule, date(2026, 12, 24)).unwrap(),
+                Some(due)
+            );
+        }
     }
 
     #[test]

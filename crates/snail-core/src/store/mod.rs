@@ -19,13 +19,16 @@ mod offline_history;
 mod reminders;
 mod safety;
 mod saved_searches;
-mod templates;
 mod search_support;
 mod tags;
+mod templates;
 mod threads;
-pub use tags::Tag;
+pub use notifications::{
+    AlertAction, AlertResponse, MailAlert, NotificationRange, notification_account_kind,
+    notification_mailbox_kind, valid_alert_token,
+};
 pub use search_support::{DesktopSearchRow, SuggestionPool};
-pub use notifications::{AlertAction, AlertResponse, MailAlert, NotificationRange, notification_account_kind, notification_mailbox_kind, valid_alert_token};
+pub use tags::Tag;
 pub mod schema;
 
 pub use archive::*;
@@ -43,9 +46,9 @@ pub use local_mail::{LocalMessage, Transfer};
 pub use newsletters::{MailFeedSync, Newsletter};
 pub use offline_history::*;
 pub use reminders::*;
+pub use safety::{OpenError, OpenOptions, StoreRepair, backups_dir, damage_seen, is_damage};
 pub use saved_searches::SavedSearch;
 pub use templates::Template;
-pub use safety::{OpenError, OpenOptions, StoreRepair, backups_dir, damage_seen, is_damage};
 
 #[cfg(test)]
 use std::path::Path;
@@ -185,6 +188,38 @@ impl OpCounts {
     pub fn outstanding(&self) -> i64 {
         self.pending + self.failed
     }
+}
+
+/// What the sync footer shows of one account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountState {
+    pub kind: String,
+    pub last_sync: Option<i64>,
+    pub ops: OpCounts,
+}
+
+fn read_account_states(conn: &Connection) -> Result<Vec<AccountState>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT a.kind,
+                coalesce((SELECT last_success FROM account_connection WHERE account_id = a.id),
+                         (SELECT max(last_sync) FROM sync_state WHERE account_id = a.id)),
+                (SELECT count(*) FROM pending_op WHERE account_id = a.id AND state = 'pending'),
+                (SELECT count(*) FROM pending_op WHERE account_id = a.id AND state = 'failed'),
+                (SELECT count(*) FROM pending_op WHERE account_id = a.id AND state = 'dead')
+         FROM account a ORDER BY a.id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok(AccountState {
+            kind: row.get(0)?,
+            last_sync: row.get(1)?,
+            ops: OpCounts {
+                pending: row.get(2)?,
+                failed: row.get(3)?,
+                dead: row.get(4)?,
+            },
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 /// A per (account, kind, collection) cursor, plus the first-class full-resync flag (E2.6).
@@ -906,97 +941,136 @@ impl Store {
     ) -> Result<i64> {
         use crate::triage::{Mailbox, TriageAction, TriagePayload};
         use rusqlite::OptionalExtension as _;
-            let (account_id, mailbox_name, kind, unread, flagged): (i64, Option<String>, Option<String>, bool, bool) = tx
-                .query_row(
-                    "SELECT m.account_id, b.name, b.kind, m.unread, m.starred
+        let (account_id, mailbox_name, kind, unread, flagged): (
+            i64,
+            Option<String>,
+            Option<String>,
+            bool,
+            bool,
+        ) = tx.query_row(
+            "SELECT m.account_id, b.name, b.kind, m.unread, m.starred
                      FROM message m LEFT JOIN mailbox b ON b.id = m.mailbox_id WHERE m.id = ?1",
-                    [message_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-                )?;
-            let mailbox_before = mailbox_of(tx, message_id)?;
-            let action = match action {
-                TriageAction::MoveTo { target, source } => TriageAction::MoveTo { target: *target, source: source.or(mailbox_before) },
-                action => action.clone(),
-            };
-            let payload = TriagePayload {
-                action: action.clone(),
-                previous_mailbox: mailbox_name,
-                previous_unread: unread,
-                previous_flagged: flagged,
-                previous_tagged: match &action {
-                    TriageAction::Tag { tag, .. } => Some(tags::has_tag(tx, message_id, *tag)?),
-                    _ => None,
-                },
-            };
+            [message_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )?;
+        let mailbox_before = mailbox_of(tx, message_id)?;
+        let action = match action {
+            TriageAction::MoveTo { target, source } => TriageAction::MoveTo {
+                target: *target,
+                source: source.or(mailbox_before),
+            },
+            action => action.clone(),
+        };
+        let payload = TriagePayload {
+            action: action.clone(),
+            previous_mailbox: mailbox_name,
+            previous_unread: unread,
+            previous_flagged: flagged,
+            previous_tagged: match &action {
+                TriageAction::Tag { tag, .. } => Some(tags::has_tag(tx, message_id, *tag)?),
+                _ => None,
+            },
+        };
 
-            let target = match &action {
-                TriageAction::Archive => Some(resolve_target_mailbox(tx, account_id, Mailbox::Archive.name())?),
-                TriageAction::Trash => Some(resolve_target_mailbox(tx, account_id, Mailbox::Trash.name())?),
-                TriageAction::Move { mailbox } => Some(resolve_target_mailbox(tx, account_id, mailbox)?),
-                TriageAction::NotJunk => {
-                    anyhow::ensure!(kind.as_deref() == Some("junk"), "The message isn’t in Junk.");
-                    Some(resolve_target_mailbox(tx, account_id, Mailbox::Inbox.name())?)
-                }
-                TriageAction::Junk => {
-                    let id = tx.query_row("SELECT id FROM mailbox WHERE account_id = ?1 AND kind = 'junk' ORDER BY id LIMIT 1",
+        let target = match &action {
+            TriageAction::Archive => Some(resolve_target_mailbox(
+                tx,
+                account_id,
+                Mailbox::Archive.name(),
+            )?),
+            TriageAction::Trash => Some(resolve_target_mailbox(
+                tx,
+                account_id,
+                Mailbox::Trash.name(),
+            )?),
+            TriageAction::Move { mailbox } => {
+                Some(resolve_target_mailbox(tx, account_id, mailbox)?)
+            }
+            TriageAction::NotJunk => {
+                anyhow::ensure!(
+                    kind.as_deref() == Some("junk"),
+                    "The message isn’t in Junk."
+                );
+                Some(resolve_target_mailbox(
+                    tx,
+                    account_id,
+                    Mailbox::Inbox.name(),
+                )?)
+            }
+            TriageAction::Junk => {
+                let id = tx.query_row("SELECT id FROM mailbox WHERE account_id = ?1 AND kind = 'junk' ORDER BY id LIMIT 1",
                         [account_id], |row| row.get::<_, i64>(0)).optional()?
                         .context("This account has no Junk folder. Create one under Manage folders.")?;
-                    Some(id)
-                }
-                TriageAction::MoveTo { target, .. } => {
-                    let owns: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM mailbox WHERE id = ?1 AND account_id = ?2)",
-                        params![target, account_id], |row| row.get(0))?;
-                    anyhow::ensure!(owns, "Messages can only move to a folder on the same account.");
-                    Some(*target)
-                }
-                _ => None,
-            };
-            if let Some(mailbox_id) = target {
+                Some(id)
+            }
+            TriageAction::MoveTo { target, .. } => {
+                let owns: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM mailbox WHERE id = ?1 AND account_id = ?2)",
+                    params![target, account_id],
+                    |row| row.get(0),
+                )?;
+                anyhow::ensure!(
+                    owns,
+                    "Messages can only move to a folder on the same account."
+                );
+                Some(*target)
+            }
+            _ => None,
+        };
+        if let Some(mailbox_id) = target {
+            tx.execute(
+                "UPDATE message SET mailbox_id = ?2 WHERE id = ?1",
+                params![message_id, mailbox_id],
+            )?;
+        }
+        match &action {
+            TriageAction::MarkRead(read) => {
                 tx.execute(
-                    "UPDATE message SET mailbox_id = ?2 WHERE id = ?1",
-                    params![message_id, mailbox_id],
+                    "UPDATE message SET unread = ?2, local_read_override = 0 WHERE id = ?1",
+                    params![message_id, if *read { 0 } else { 1 }],
                 )?;
             }
-            match &action {
-                TriageAction::MarkRead(read) => {
-                    tx.execute(
-                        "UPDATE message SET unread = ?2, local_read_override = 0 WHERE id = ?1",
-                        params![message_id, if *read { 0 } else { 1 }],
-                    )?;
-                }
-                TriageAction::MarkFlagged(flagged) => {
-                    tx.execute(
-                        "UPDATE message SET starred = ?2 WHERE id = ?1",
-                        params![message_id, *flagged as i64],
-                    )?;
-                }
-                TriageAction::Tag { tag, on } => {
-                    tags::set_tag(tx, message_id, *tag, *on)?;
-                }
-                _ => {}
+            TriageAction::MarkFlagged(flagged) => {
+                tx.execute(
+                    "UPDATE message SET starred = ?2 WHERE id = ?1",
+                    params![message_id, *flagged as i64],
+                )?;
             }
+            TriageAction::Tag { tag, on } => {
+                tags::set_tag(tx, message_id, *tag, *on)?;
+            }
+            _ => {}
+        }
 
-            recount_touched(tx, message_id, mailbox_before)?;
-            tx.execute(
-                "INSERT OR IGNORE INTO pending_op (
+        recount_touched(tx, message_id, mailbox_before)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO pending_op (
                     account_id, target_kind, target_id, operation, payload_json,
                     idempotency_key, attempts, state, created_at, updated_at
                  ) VALUES (?1, 'message', ?2, ?3, ?4, ?5, 0, 'pending', ?6, ?6)",
-                params![
-                    account_id,
-                    message_id,
-                    action.operation(),
-                    payload.to_json(),
-                    key,
-                    now
-                ],
-            )?;
-            local_mail::settle(tx, account_id)?;
-            Ok(tx.query_row(
-                "SELECT id FROM pending_op WHERE idempotency_key = ?1",
-                [key],
-                |row| row.get(0),
-            )?)
+            params![
+                account_id,
+                message_id,
+                action.operation(),
+                payload.to_json(),
+                key,
+                now
+            ],
+        )?;
+        local_mail::settle(tx, account_id)?;
+        Ok(tx.query_row(
+            "SELECT id FROM pending_op WHERE idempotency_key = ?1",
+            [key],
+            |row| row.get(0),
+        )?)
     }
 
     /// The fast, transactional Undo for a batch of read changes. Preserve later flags and moves.
@@ -2524,6 +2598,15 @@ impl Store {
         })
     }
 
+    /// Every account with its sync state in short, or `None` while something else is using the
+    /// store: for drawing, which must not wait for a long read.
+    pub fn account_states_if_free(&self) -> Option<Result<Vec<AccountState>>> {
+        self.conn
+            .try_lock()
+            .ok()
+            .map(|conn| read_account_states(&conn))
+    }
+
     pub fn account_by_address(&self, kind: &str, address: &str) -> Result<Option<AccountRow>> {
         self.with_db(|conn| {
             use rusqlite::OptionalExtension as _;
@@ -3641,21 +3724,21 @@ fn restore_triage_row(
             tags::set_tag(tx, message_id, *tag, payload.previous_tagged.unwrap_or(!on))?;
         }
         _ => {
-    if let Some(name) = &payload.previous_mailbox {
-        tx.execute(
-            "INSERT OR IGNORE INTO mailbox (account_id, name, kind) VALUES (?1, ?2, ?3)",
-            params![account_id, name, kind_for_name(name)],
-        )?;
-        let mailbox_id: i64 = tx.query_row(
-            "SELECT id FROM mailbox WHERE account_id = ?1 AND name = ?2",
-            params![account_id, name],
-            |row| row.get(0),
-        )?;
-        tx.execute(
-            "UPDATE message SET mailbox_id = ?2 WHERE id = ?1",
-            params![message_id, mailbox_id],
-        )?;
-    }
+            if let Some(name) = &payload.previous_mailbox {
+                tx.execute(
+                    "INSERT OR IGNORE INTO mailbox (account_id, name, kind) VALUES (?1, ?2, ?3)",
+                    params![account_id, name, kind_for_name(name)],
+                )?;
+                let mailbox_id: i64 = tx.query_row(
+                    "SELECT id FROM mailbox WHERE account_id = ?1 AND name = ?2",
+                    params![account_id, name],
+                    |row| row.get(0),
+                )?;
+                tx.execute(
+                    "UPDATE message SET mailbox_id = ?2 WHERE id = ?1",
+                    params![message_id, mailbox_id],
+                )?;
+            }
         }
     }
     recount_touched(tx, message_id, mailbox_before)?;
@@ -3770,7 +3853,9 @@ fn search_sql(query: &SearchQuery, select: &str, limit: Option<u32>) -> (String,
                               WHERE CASE WHEN recipient.type='object' THEN json_extract(recipient.value,'$.address') END = person.value COLLATE NOCASE)
               )",
         );
-        values.push(Value::Text(serde_json::json!(query.participants).to_string()));
+        values.push(Value::Text(
+            serde_json::json!(query.participants).to_string(),
+        ));
     }
     if query.smart == Some(SmartMailbox::Inboxes) {
         sql.push_str(" AND b.kind = 'inbox' AND b.sync_enabled = 1");
@@ -3779,7 +3864,11 @@ fn search_sql(query: &SearchQuery, select: &str, limit: Option<u32>) -> (String,
         sql.push_str(" AND m.starred = 1");
     }
     if let Some(starred) = query.starred {
-        sql.push_str(if starred { " AND m.starred = 1" } else { " AND m.starred = 0" });
+        sql.push_str(if starred {
+            " AND m.starred = 1"
+        } else {
+            " AND m.starred = 0"
+        });
     }
     if query.quick_unread {
         sql.push_str(" AND m.unread = 1");
@@ -5355,6 +5444,38 @@ mod tests {
     }
 
     #[test]
+    fn drawing_does_not_wait_for_a_long_read() {
+        let (store, account, inbox) = icloud_with_inbox();
+        let message = store
+            .insert_message(&imap_message(account, inbox, 1, "<a@x>"))
+            .unwrap();
+        store
+            .apply_triage(
+                message,
+                &crate::triage::TriageAction::MarkRead(true),
+                "k",
+                10,
+            )
+            .unwrap();
+        store
+            .record_account_connection(account, Some(42), None, false)
+            .unwrap();
+        store
+            .with_db(|_| {
+                assert!(store.account_states_if_free().is_none());
+                assert!(store.has_local_mail_if_free().is_none());
+                Ok(())
+            })
+            .unwrap();
+        assert!(!store.has_local_mail_if_free().unwrap().unwrap());
+        let states = store.account_states_if_free().unwrap().unwrap();
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0].last_sync, Some(42));
+        assert_eq!(states[0].ops, store.op_counts_for_account(account).unwrap());
+        assert_eq!(states[0].ops.outstanding(), 1);
+    }
+
+    #[test]
     fn imap_rows_mark_outstanding_changes_and_deletion_spares_them() {
         let (store, account, inbox) = icloud_with_inbox();
         let kept = store
@@ -5530,7 +5651,10 @@ mod tests {
             ("ana@x.com", "[]"),
             ("me@x.com", r#"[{"address":"bo@x.com"}]"#),
             ("cy@x.com", "[]"),
-            ("cy@x.com", r#"[{"address":"notbo@x.com"},{"name":"bo@x.com","address":"other@x.com"}]"#),
+            (
+                "cy@x.com",
+                r#"[{"address":"notbo@x.com"},{"name":"bo@x.com","address":"other@x.com"}]"#,
+            ),
         ] {
             n += 1;
             store

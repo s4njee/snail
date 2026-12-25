@@ -22,8 +22,9 @@ use snail_ui::commands::CommandId;
 use snail_ui::text::TextRole;
 
 use crate::feeds_model::{
-    Article, Candidate, DirectoryFeed, Enclosure, FeedItemQuery, FeedItemRow, FeedMute, FeedRow,
-    FeedScope, FeedSettings, FeedsModel, FullArticleState, MuteAction, Sources, now_epoch,
+    Article, Candidate, DirectoryFeed, Enclosure, FeedFolderRow, FeedItemQuery, FeedItemRow,
+    FeedMute, FeedRow, FeedScope, FeedSettings, FeedsModel, FullArticleState, MuteAction, Sources,
+    now_epoch,
 };
 use crate::icons::{Icon, icon};
 use crate::notify::NotificationBackend as _;
@@ -47,6 +48,20 @@ const THUMB_PX: u32 = 112;
 const ICON_SIZE: f32 = 14.0;
 /// Remote images fetched at once for an open article.
 const IMAGE_WORKERS: usize = 4;
+
+/// One item of the sources column. Numbers are indices into `Sources`.
+enum SourceRow {
+    /// Today, All Unread and Starred.
+    Views,
+    Folder(usize),
+    Feed(usize),
+    Label(&'static str),
+    /// Empty space under the last feed, to drop one on.
+    End,
+}
+
+/// About how tall a source is, for the scroll bar until each has been measured.
+const SOURCE_ROW_HEIGHT: f32 = 28.0;
 
 /// What the sources column can select.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -311,6 +326,8 @@ pub struct FeedsWorkspace {
     focus: FocusHandle,
     activated: bool,
     sources: Sources,
+    /// Scrolling and row heights of the sources column, one item for each `SourceRow`.
+    source_rows: ListState,
     selected: Source,
     collapsed: HashSet<i64>,
     items: Arc<Vec<FeedItemRow>>,
@@ -385,6 +402,7 @@ impl FeedsWorkspace {
             focus: cx.focus_handle(),
             activated: false,
             sources: Sources::default(),
+            source_rows: ListState::new(0, ListAlignment::Top, px(200.0)),
             selected: Source::Today,
             collapsed: HashSet::new(),
             items: Arc::new(Vec::new()),
@@ -2697,19 +2715,49 @@ impl FeedsWorkspace {
         .into_any_element()
     }
 
-    fn sources_column(&self, cx: &mut Context<Self>) -> AnyElement {
-        let palette = style::palette(cx);
+    fn source_row_list(&self, dragging: bool) -> Vec<SourceRow> {
+        let mut rows = vec![SourceRow::Views];
+        for (index, folder) in self.sources.folders.iter().enumerate() {
+            rows.push(SourceRow::Folder(index));
+            if !self.collapsed.contains(&folder.id) {
+                rows.extend(self.feeds_in(Some(folder.id)).map(SourceRow::Feed));
+            }
+        }
+        let loose: Vec<usize> = self.feeds_in(None).collect();
+        // The column header already says "Feeds": label this area only when it sits under
+        // folders, and while a feed is dragged with nowhere loose yet, say what dropping does.
+        if loose.is_empty() {
+            if dragging {
+                rows.push(SourceRow::Label(tr(
+                    "Drop here to take it out of its folder",
+                )));
+            }
+        } else if !self.sources.folders.is_empty() {
+            rows.push(SourceRow::Label(tr("Other feeds")));
+        }
+        rows.extend(loose.into_iter().map(SourceRow::Feed));
+        rows.push(SourceRow::End);
+        rows
+    }
+
+    /// Indices into `Sources::feeds` of a folder's feeds, or of the feeds in no folder.
+    fn feeds_in(&self, folder: Option<i64>) -> impl Iterator<Item = usize> + '_ {
+        self.sources
+            .feeds
+            .iter()
+            .enumerate()
+            .filter(move |(_, feed)| feed.folder_id == folder)
+            .map(|(index, _)| index)
+    }
+
+    /// The Today, All Unread and Starred rows.
+    fn view_rows(&self, cx: &mut Context<Self>) -> AnyElement {
         let counts = self.sources.counts;
-        let mut column = div()
-            .id("feeds-sources")
+        div()
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px_2()
-            .pb_2()
+            .pb(px(12.0))
             .child(self.source_row(
                 "feeds-today",
                 Source::Today,
@@ -2737,95 +2785,80 @@ impl FeedsWorkspace {
                 false,
                 cx,
             ))
-            .child(div().h(px(10.0)));
+            .into_any_element()
+    }
 
-        for folder in &self.sources.folders {
-            let folder_id = folder.id;
-            let collapsed = self.collapsed.contains(&folder_id);
-            let feeds: Vec<&FeedRow> = self
-                .sources
-                .feeds
-                .iter()
-                .filter(|feed| feed.folder_id == Some(folder_id))
-                .collect();
-            let unread: i64 = feeds.iter().map(|feed| feed.unread).sum();
-            let selected = self.selected == Source::Folder(folder_id);
-            column = column.child(
-                self.source_row(
-                    ("folder-source", folder_id as u64),
-                    Source::Folder(folder_id),
-                    if collapsed {
-                        Icon::ChevronRight
-                    } else {
-                        Icon::ChevronDown
-                    },
-                    folder.name.clone(),
-                    unread,
-                    false,
-                    cx,
-                )
-                .group("folder-row")
-                .drag_over::<DraggedFeed>(|this, _, _, cx| {
-                    let palette = style::palette(cx);
-                    this.bg(style::color(palette.colors.accent_tint))
-                })
-                .on_drop(cx.listener(move |this, dragged: &DraggedFeed, _, cx| {
-                    this.move_feed(dragged.id, Some(folder_id), cx);
-                }))
-                .child(
-                    self.icon_button(
-                        ("folder-toggle", folder_id as u64),
-                        Icon::List,
-                        "Show or hide this folder’s feeds",
-                        cx,
-                    )
-                    .size(px(20.0))
-                    .invisible()
-                    .group_hover("folder-row", |this| this.visible())
-                    .on_press(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        if !this.collapsed.remove(&folder_id) {
-                            this.collapsed.insert(folder_id);
-                        }
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    self.icon_button(
-                        ("folder-settings", folder_id as u64),
-                        Icon::Overflow,
-                        "Folder settings",
-                        cx,
-                    )
-                    .size(px(20.0))
-                    .when(!selected, |this| {
-                        this.invisible()
-                            .group_hover("folder-row", |this| this.visible())
-                    })
-                    .on_press(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.open_folder_sheet(folder_id, window, cx);
-                    })),
-                ),
-            );
-            if !collapsed {
-                for feed in feeds {
-                    column = column.child(self.feed_row(feed, true, cx));
+    fn folder_row(&self, folder: &FeedFolderRow, cx: &mut Context<Self>) -> AnyElement {
+        let folder_id = folder.id;
+        let unread: i64 = self
+            .feeds_in(Some(folder_id))
+            .map(|index| self.sources.feeds[index].unread)
+            .sum();
+        let selected = self.selected == Source::Folder(folder_id);
+        self.source_row(
+            ("folder-source", folder_id as u64),
+            Source::Folder(folder_id),
+            if self.collapsed.contains(&folder_id) {
+                Icon::ChevronRight
+            } else {
+                Icon::ChevronDown
+            },
+            folder.name.clone(),
+            unread,
+            false,
+            cx,
+        )
+        .group("folder-row")
+        .drag_over::<DraggedFeed>(|this, _, _, cx| {
+            let palette = style::palette(cx);
+            this.bg(style::color(palette.colors.accent_tint))
+        })
+        .on_drop(cx.listener(move |this, dragged: &DraggedFeed, _, cx| {
+            this.move_feed(dragged.id, Some(folder_id), cx);
+        }))
+        .child(
+            self.icon_button(
+                ("folder-toggle", folder_id as u64),
+                Icon::List,
+                "Show or hide this folder’s feeds",
+                cx,
+            )
+            .size(px(20.0))
+            .invisible()
+            .group_hover("folder-row", |this| this.visible())
+            .on_press(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                if !this.collapsed.remove(&folder_id) {
+                    this.collapsed.insert(folder_id);
                 }
-            }
-        }
-        let loose: Vec<&FeedRow> = self
-            .sources
-            .feeds
-            .iter()
-            .filter(|feed| feed.folder_id.is_none())
-            .collect();
-        let mut loose_area = div()
-            .id("feeds-no-folder")
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .min_h(px(32.0))
+                cx.notify();
+            })),
+        )
+        .child(
+            self.icon_button(
+                ("folder-settings", folder_id as u64),
+                Icon::Overflow,
+                "Folder settings",
+                cx,
+            )
+            .size(px(20.0))
+            .when(!selected, |this| {
+                this.invisible()
+                    .group_hover("folder-row", |this| this.visible())
+            })
+            .on_press(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.open_folder_sheet(folder_id, window, cx);
+            })),
+        )
+        .into_any_element()
+    }
+
+    /// A part of the area under the folders, where dropping a feed takes it out of its folder.
+    fn loose_area(&self, id: impl Into<ElementId>, cx: &mut Context<Self>) -> Stateful<Div> {
+        let palette = style::palette(cx);
+        div()
+            .id(id)
             .rounded(px(palette.radii.button))
             .drag_over::<DraggedFeed>(|this, _, _, cx| {
                 let palette = style::palette(cx);
@@ -2833,26 +2866,60 @@ impl FeedsWorkspace {
             })
             .on_drop(cx.listener(|this, dragged: &DraggedFeed, _, cx| {
                 this.move_feed(dragged.id, None, cx);
-            }));
-        // The column header already says "Feeds": label this area only when it sits under
-        // folders, and while a feed is dragged with nowhere loose yet, say what dropping does.
-        let label = if loose.is_empty() {
-            cx.has_active_drag()
-                .then_some(tr("Drop here to take it out of its folder"))
-        } else {
-            (!self.sources.folders.is_empty()).then_some(tr("Other feeds"))
-        };
-        if let Some(label) = label {
-            loose_area = loose_area.child(div().px_2().pt_2().child(style::text(
-                label,
-                TextRole::SectionLabel,
-                cx,
-            )));
+            }))
+    }
+
+    fn sources_item(&self, row: &SourceRow, cx: &mut Context<Self>) -> AnyElement {
+        match row {
+            SourceRow::Views => self.view_rows(cx),
+            SourceRow::Folder(index) => self.folder_row(&self.sources.folders[*index], cx),
+            SourceRow::Feed(index) => {
+                let feed = &self.sources.feeds[*index];
+                let row = self.feed_row(feed, feed.folder_id.is_some(), cx);
+                if feed.folder_id.is_some() {
+                    row
+                } else {
+                    self.loose_area(("feeds-no-folder", feed.id as u64), cx)
+                        .child(row)
+                        .into_any_element()
+                }
+            }
+            SourceRow::Label(label) => self
+                .loose_area("feeds-no-folder-label", cx)
+                .px_2()
+                .pt_2()
+                .child(style::text(*label, TextRole::SectionLabel, cx))
+                .into_any_element(),
+            SourceRow::End => self
+                .loose_area("feeds-no-folder-end", cx)
+                .h(px(32.0))
+                .into_any_element(),
         }
-        for feed in loose {
-            loose_area = loose_area.child(self.feed_row(feed, false, cx));
+    }
+
+    fn sources_column(&self, cx: &mut Context<Self>) -> AnyElement {
+        let palette = style::palette(cx);
+        let rows = self.source_row_list(cx.has_active_drag());
+        if self.source_rows.item_count() != rows.len() {
+            let top = self.source_rows.logical_scroll_top();
+            self.source_rows
+                .reset_with_uniform_height(rows.len(), px(SOURCE_ROW_HEIGHT));
+            self.source_rows.scroll_to(top);
         }
-        column = column.child(loose_area);
+        // Only the rows on screen are built: some people follow a thousand feeds.
+        let column = list(
+            self.source_rows.clone(),
+            cx.processor(move |this, index: usize, _window, cx| {
+                div()
+                    .w_full()
+                    .px_2()
+                    .pb(px(2.0))
+                    .children(rows.get(index).map(|row| this.sources_item(row, cx)))
+                    .into_any_element()
+            }),
+        )
+        .flex_1()
+        .min_h_0();
 
         let status = if self.refreshing {
             tr("Refreshing…").to_string()
@@ -4370,9 +4437,7 @@ impl FeedsWorkspace {
                                 this.reload(cx);
                                 if let Ok(id) = created {
                                     // Known before the reload lands, so the sheet can open now.
-                                    this.sources
-                                        .folders
-                                        .push(crate::feeds_model::FeedFolderRow { id, name });
+                                    this.sources.folders.push(FeedFolderRow { id, name });
                                     this.open_folder_sheet(id, window, cx);
                                 }
                             })

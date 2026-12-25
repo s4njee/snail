@@ -140,14 +140,15 @@ impl Store {
 
     /// Whether there are mail folders on this computer.
     pub fn has_local_mail(&self) -> Result<bool> {
-        self.with_db(|conn| {
-            Ok(conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM mailbox b JOIN account a ON a.id=b.account_id
-                 WHERE a.kind='local' AND b.kind<>'tag')",
-                [],
-                |row| row.get(0),
-            )?)
-        })
+        self.with_db(read_has_local_mail)
+    }
+
+    /// The same, or `None` while something else is using the store: for drawing.
+    pub fn has_local_mail_if_free(&self) -> Option<Result<bool>> {
+        self.conn
+            .try_lock()
+            .ok()
+            .map(|conn| read_has_local_mail(&conn))
     }
 
     /// Delete what is in the local Trash for good. Returns how many messages went.
@@ -517,6 +518,15 @@ pub(super) fn settle(tx: &rusqlite::Transaction<'_>, account: i64) -> Result<()>
         [account],
     )?;
     Ok(())
+}
+
+fn read_has_local_mail(conn: &rusqlite::Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM mailbox b JOIN account a ON a.id=b.account_id
+         WHERE a.kind='local' AND b.kind<>'tag')",
+        [],
+        |row| row.get(0),
+    )?)
 }
 
 #[cfg(test)]

@@ -445,31 +445,61 @@ impl Store {
     /// Original and on-disk bytes of one account's stored raw messages (E20.10). Reads only each
     /// object's header, so it is cheap enough for a settings pane, but runs off the UI thread.
     pub fn account_storage(&self, account_id: i64) -> Result<StorageTotals> {
-        let hashes = self.with_db(|conn| {
-            let mut statement = conn.prepare(
-                "SELECT DISTINCT raw_hash FROM message WHERE account_id = ?1 AND raw_hash IS NOT NULL",
-            )?;
-            Ok(statement
-                .query_map([account_id], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?)
-        })?;
+        // Both reads go a page at a time, so that nothing else waits long for the store.
+        const PAGE: i64 = 5_000;
+        let mut hashes = std::collections::HashSet::new();
+        let mut after = 0;
+        loop {
+            let page = self.with_db(|conn| {
+                let mut statement = conn.prepare_cached(
+                    "SELECT id, account_id, raw_hash FROM message WHERE id > ?1 ORDER BY id LIMIT ?2",
+                )?;
+                Ok(statement
+                    .query_map([after, PAGE], |row| {
+                        let owner: i64 = row.get(1)?;
+                        let hash = if owner == account_id { row.get(2)? } else { None };
+                        Ok((row.get::<_, i64>(0)?, hash))
+                    })?
+                    .collect::<rusqlite::Result<Vec<(i64, Option<String>)>>>()?)
+            })?;
+            let Some((last, _)) = page.last() else {
+                break;
+            };
+            after = *last;
+            hashes.extend(page.into_iter().filter_map(|(_, hash)| hash));
+        }
         // Packed copies (E23): each message's length, and its share of its pack's file.
-        let packed: std::collections::HashMap<String, (u64, u64)> = self.with_db(|conn| {
-            let mut statement = conn.prepare(
-                "SELECT e.raw_hash, e.length,
-                        CAST(e.length * p.bytes_physical / max(p.bytes_logical, 1) AS INTEGER)
-                 FROM archive_entry e JOIN archive_pack p ON p.id = e.pack_id
-                 WHERE e.raw_hash IN (SELECT raw_hash FROM message WHERE account_id = ?1)",
-            )?;
-            Ok(statement
-                .query_map([account_id], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        (row.get::<_, i64>(1)? as u64, row.get::<_, i64>(2)? as u64),
-                    ))
-                })?
-                .collect::<rusqlite::Result<_>>()?)
-        })?;
+        let mut packed = std::collections::HashMap::new();
+        let mut after = (String::new(), 0);
+        loop {
+            let page = self.with_db(|conn| {
+                let mut statement = conn.prepare_cached(
+                    "SELECT e.raw_hash, e.pack_id, e.length,
+                            CAST(e.length * p.bytes_physical / max(p.bytes_logical, 1) AS INTEGER)
+                     FROM archive_entry e JOIN archive_pack p ON p.id = e.pack_id
+                     WHERE (e.raw_hash, e.pack_id) > (?1, ?2)
+                     ORDER BY e.raw_hash, e.pack_id LIMIT ?3",
+                )?;
+                Ok(statement
+                    .query_map(params![after.0, after.1, PAGE], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?,
+                            (row.get::<_, i64>(2)? as u64, row.get::<_, i64>(3)? as u64),
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
+            })?;
+            let Some((hash, pack, _)) = page.last() else {
+                break;
+            };
+            after = (hash.clone(), *pack);
+            packed.extend(
+                page.into_iter()
+                    .filter(|(hash, ..)| hashes.contains(hash))
+                    .map(|(hash, _, sizes)| (hash, sizes)),
+            );
+        }
         let mut totals = StorageTotals::default();
         for hash in hashes {
             match object_stat(&self.cache().path(&hash)) {

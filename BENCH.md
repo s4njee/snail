@@ -314,3 +314,21 @@ program.
 This is inside §4's floor of 1 % and over its target of 0.5 %. Most of it (0.49 %, 72 wake-ups) is
 GPUI's X11 loop, which ticks while a window is showing. Memory was 206 MB after 38 minutes. Battery
 use needs a laptop, and was not measured.
+
+## After the first fixes, 2026-12-24
+
+Machine: cloud container, with the same stores and commands as the S9.2, R11.3 and C8.2 runs above.
+
+| Metric | Before | After | Budget |
+|---|---|---|---|
+| 500,000 messages, start to first frame | 3.6 to 12.5 s | **0.16 s** | 800 ms |
+| 500,000 messages, memory after opening | 387 MB | 338 MB | 300 MB |
+| 1,000 feeds, main-thread time for a scroll step | 110 ms | **4 to 6 ms** | as mail, 7.4 ms |
+| 10,000 reminders, a scroll step to a new picture | 2.2 s | **0.13 s** | as mail, 0.14 s |
+| 10,000 reminders, memory | 909 MB | 201 MB | 300 MB |
+| Quick add, slowest keystroke | 71 ms | **0.021 ms** | 1 ms |
+| A year of an endless event, slowest p50 | 60 ms | **0.08 ms** | 3 ms (ours) |
+
+The picture times include about 0.1 s of taking and comparing screenshots, so mail's figure is the
+floor. With 500,000 messages, the message list itself still follows the first frame by several
+seconds.
