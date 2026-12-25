@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:atom="http://www.w3.org/2005/Atom" xmlns:media="http://search.yahoo.com/mrss/"><channel>
+<title><![CDATA[Example World News]]></title><description><![CDATA[Example World News]]></description>
+<link>https://www.bbc.example/news</link><image><url>https://news.bbcimg.example/nol/shared/img/bbc_news_120x60.gif</url><title>Example World News</title><link>https://www.bbc.example/news</link></image>
+<generator>RSS for Node</generator><lastBuildDate>Tue, 02 Dec 2025 12:01:02 GMT</lastBuildDate><atom:link href="https://feeds.bbci.example/news/rss.xml" rel="self" type="application/rss+xml"/>
+<copyright><![CDATA[Copyright: example]]></copyright><language><![CDATA[en-gb]]></language><ttl>15</ttl>
+<item><title><![CDATA[Harbour bridge reopens after two years of repairs]]></title><description><![CDATA[Traffic is expected to be heavy on the first morning.]]></description><link>https://www.bbc.example/news/articles/c0001?at_medium=RSS&amp;at_campaign=rss</link><guid isPermaLink="false">https://www.bbc.example/news/articles/c0001#0</guid><pubDate>Tue, 02 Dec 2025 11:30:15 GMT</pubDate><media:thumbnail width="240" height="135" url="https://ichef.bbci.example/ace/standard/240/a.jpg"/></item>
+<item><title><![CDATA['It was here all along': lost painting found in library]]></title><description><![CDATA[Staff moved a bookcase & found it.]]></description><link>https://www.bbc.example/news/videos/c0002</link><guid isPermaLink="false">https://www.bbc.example/news/videos/c0002#1</guid><pubDate>Tue, 02 Dec 2025 09:00:00 GMT</pubDate><media:thumbnail width="240" height="135" url="https://ichef.bbci.example/ace/standard/240/b.jpg"/></item>
+</channel></rss>

@@ -10,6 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 snail-core = { path = "../crates/snail-core" }
+snail-ui = { path = "../crates/snail-ui" }
 
 [[bin]]
 name = "pgp_parse"
@@ -24,3 +25,47 @@ path = "fuzz_targets/pack_read.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "mime_parse"
+path = "fuzz_targets/mime_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "html_css"
+path = "fuzz_targets/html_css.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ical_parse"
+path = "fuzz_targets/ical_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vcard_parse"
+path = "fuzz_targets/vcard_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "feed_parse"
+path = "fuzz_targets/feed_parse.rs"
+test = false
+doc = false
+bench = false
+
+# scripts/fuzz.sh builds as the app ships, but with Snail's own checks on.
+[profile.release.package.snail-core]
+debug-assertions = true
+overflow-checks = true
+
+[profile.release.package.snail-ui]
+debug-assertions = true
+overflow-checks = true

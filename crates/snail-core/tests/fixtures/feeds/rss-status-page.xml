@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+<title>Status page</title><link>https://status.example</link><description>Incidents</description><pubDate>Tue, 02 Dec 2025 03:00:00 +0000</pubDate>
+<item><title>Elevated error rates</title><description>&lt;p&gt;&lt;small&gt;Dec &lt;var data-var='date'&gt; 2&lt;/var&gt;&lt;/small&gt;&lt;br&gt;&lt;strong&gt;Resolved&lt;/strong&gt; - Fixed.&lt;/p&gt;</description><pubDate>Tue, 02 Dec 2025 03:00:00 +0000</pubDate><link>https://status.example/incidents/abc</link><guid>https://status.example/incidents/abc</guid></item>
+</channel></rss>

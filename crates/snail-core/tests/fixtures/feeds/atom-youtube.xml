@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns:media="http://search.yahoo.com/mrss/">
+<link rel="self" href="http://www.youtube.example/feeds/videos.xml?channel_id=UC1"/><id>yt:channel:1</id><yt:channelId>1</yt:channelId><title>A Channel</title><link rel="alternate" href="https://www.youtube.example/channel/UC1"/><author><name>A Channel</name><uri>https://www.youtube.example/channel/UC1</uri></author><published>2015-01-01T00:00:00+00:00</published>
+<entry><id>yt:video:abcdefghijk</id><yt:videoId>abcdefghijk</yt:videoId><yt:channelId>UC1</yt:channelId><title>How snails move</title><link rel="alternate" href="https://www.youtube.example/watch?v=abcdefghijk"/><author><name>A Channel</name><uri>https://www.youtube.example/channel/UC1</uri></author><published>2025-12-01T16:00:06+00:00</published><updated>2025-12-02T02:03:04+00:00</updated>
+<media:group><media:title>How snails move</media:title><media:content url="https://www.youtube.example/v/abcdefghijk?version=3" type="application/x-shockwave-flash" width="640" height="390"/><media:thumbnail url="https://i1.ytimg.example/vi/abcdefghijk/hqdefault.jpg" width="480" height="360"/><media:description>Slowly.
+
+Links below.</media:description><media:community><media:starRating count="10" average="5.00" min="1" max="5"/><media:statistics views="100"/></media:community></media:group></entry>
+</feed>

@@ -1,0 +1,76 @@
+From: Maya Okonkwo <maya@example.com>
+To: Sam <sam@example.net>
+Date: Tue, 02 Dec 2025 10:00:00 +0000
+Message-ID: <goog@example.com>
+Subject: Invitation: =?UTF-8?Q?Caf=C3=A9_catch=2Dup?= @ Tue Dec 9, 2025 2pm - 2:30pm (EST) (sam@example.net)
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="gmix"
+
+--gmix
+Content-Type: multipart/alternative; boundary="galt"
+
+--galt
+Content-Type: text/plain; charset="UTF-8"; format=flowed; delsp=yes
+Content-Transfer-Encoding: base64
+
+WW91IGhhdmUgYmVlbiBpbnZpdGVkIHRvIHRoZSBmb2xsb3dpbmcgZXZlbnQu
+--galt
+Content-Type: text/html; charset="UTF-8"
+Content-Transfer-Encoding: quoted-printable
+
+<p>You have been invited to <b>Caf=C3=A9 catch-up</b>.</p>
+--galt
+Content-Type: text/calendar; charset="UTF-8"; method=REQUEST
+Content-Transfer-Encoding: 8bit
+
+BEGIN:VCALENDAR
+PRODID:-//Google Inc//Google Calendar 70.9054//EN
+VERSION:2.0
+CALSCALE:GREGORIAN
+METHOD:REQUEST
+BEGIN:VEVENT
+DTSTART:20251209T190000Z
+DTEND:20251209T193000Z
+DTSTAMP:20251202T100000Z
+ORGANIZER;CN=Maya Okonkwo:mailto:maya@example.com
+UID:7kukuqrfedlm2f9t0vr9q8qvu0@google.com
+ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=
+ TRUE;CN=sam@example.net;X-NUM-GUESTS=0:mailto:sam@example.net
+ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=REQ-PARTICIPANT;PARTSTAT=ACCEPTED;RSVP=TRUE
+ ;CN=Maya Okonkwo;X-NUM-GUESTS=0:mailto:maya@example.com
+X-GOOGLE-CONFERENCE:https://meet.google.com/abc-defg-hij
+CREATED:20251202T095900Z
+DESCRIPTION:-::~:~::~:~:~:~::~:~::-\nJoin with Google Meet: https://meet.goo
+ gle.com/abc-defg-hij\n-::~:~::~:~:~:~::~:~::-
+LAST-MODIFIED:20251202T095900Z
+LOCATION:
+SEQUENCE:0
+STATUS:CONFIRMED
+SUMMARY:Café catch-up
+TRANSP:OPAQUE
+END:VEVENT
+END:VCALENDAR
+
+--galt--
+--gmix
+Content-Type: application/ics; name="invite.ics"
+Content-Disposition: attachment; filename="invite.ics"
+Content-Transfer-Encoding: base64
+
+QkVHSU46VkNBTEVOREFSClBST0RJRDotLy9Hb29nbGUgSW5jLy9Hb29nbGUgQ2FsZW5kYXIgNzAu
+OTA1NC8vRU4KVkVSU0lPTjoyLjAKQ0FMU0NBTEU6R1JFR09SSUFOCk1FVEhPRDpSRVFVRVNUCkJF
+R0lOOlZFVkVOVApEVFNUQVJUOjIwMjUxMjA5VDE5MDAwMFoKRFRFTkQ6MjAyNTEyMDlUMTkzMDAw
+WgpEVFNUQU1QOjIwMjUxMjAyVDEwMDAwMFoKT1JHQU5JWkVSO0NOPU1heWEgT2tvbmt3bzptYWls
+dG86bWF5YUBleGFtcGxlLmNvbQpVSUQ6N2t1a3VxcmZlZGxtMmY5dDB2cjlxOHF2dTBAZ29vZ2xl
+LmNvbQpBVFRFTkRFRTtDVVRZUEU9SU5ESVZJRFVBTDtST0xFPVJFUS1QQVJUSUNJUEFOVDtQQVJU
+U1RBVD1ORUVEUy1BQ1RJT047UlNWUD0KIFRSVUU7Q049c2FtQGV4YW1wbGUubmV0O1gtTlVNLUdV
+RVNUUz0wOm1haWx0bzpzYW1AZXhhbXBsZS5uZXQKQVRURU5ERUU7Q1VUWVBFPUlORElWSURVQUw7
+Uk9MRT1SRVEtUEFSVElDSVBBTlQ7UEFSVFNUQVQ9QUNDRVBURUQ7UlNWUD1UUlVFCiA7Q049TWF5
+YSBPa29ua3dvO1gtTlVNLUdVRVNUUz0wOm1haWx0bzptYXlhQGV4YW1wbGUuY29tClgtR09PR0xF
+LUNPTkZFUkVOQ0U6aHR0cHM6Ly9tZWV0Lmdvb2dsZS5jb20vYWJjLWRlZmctaGlqCkNSRUFURUQ6
+MjAyNTEyMDJUMDk1OTAwWgpERVNDUklQVElPTjotOjp+On46On46fjp+On46On46fjo6LVxuSm9p
+biB3aXRoIEdvb2dsZSBNZWV0OiBodHRwczovL21lZXQuZ29vCiBnbGUuY29tL2FiYy1kZWZnLWhp
+alxuLTo6fjp+Ojp+On46fjp+Ojp+On46Oi0KTEFTVC1NT0RJRklFRDoyMDI1MTIwMlQwOTU5MDBa
+CkxPQ0FUSU9OOgpTRVFVRU5DRTowClNUQVRVUzpDT05GSVJNRUQKU1VNTUFSWTpDYWbDqSBjYXRj
+aC11cApUUkFOU1A6T1BBUVVFCkVORDpWRVZFTlQKRU5EOlZDQUxFTkRBUgo=
+--gmix--

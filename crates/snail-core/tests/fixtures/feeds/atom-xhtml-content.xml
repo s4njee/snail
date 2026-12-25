@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+<title type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml">A <em>blog</em></div></title><id>urn:uuid:60a76c80-d399-11d9-b93c-0003939e0af6</id><updated>2025-12-01T00:00:00Z</updated><link href="https://xhtml.example/"/>
+<entry><title>XHTML body</title><id>urn:uuid:1225c695-cfb8-4ebb-aaaa-80da344efa6a</id><link href="https://xhtml.example/1"/><updated>2025-12-01T00:00:00Z</updated><content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><p>Some <strong>bold</strong> text &amp; an <img src="/a.png" alt="a"/></p></div></content></entry>
+</feed>

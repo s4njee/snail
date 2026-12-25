@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+<title>Q&amp;amp;A</title><link>https://dbl.example/</link><description>Escaped twice</description>
+<item><title>Tom &amp;amp; Jerry &amp;#8217;s</title><guid>1</guid><link>https://dbl.example/1</link><description>&amp;lt;b&amp;gt;not bold&amp;lt;/b&amp;gt;</description></item>
+</channel></rss>

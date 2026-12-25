@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xml:base="https://based.example/blog/">
+<title>Based</title><id>urn:based</id><updated>2025-12-01T00:00:00Z</updated><link rel="alternate" href="/"/>
+<entry xml:base="2025/12/"><title>Nested base</title><id>urn:based:1</id><link href="post.html"/><updated>2025-12-01T00:00:00Z</updated><summary>Relative to the entry's base.</summary></entry>
+<entry><title>Feed base</title><id>urn:based:2</id><link href="other.html"/><updated>2025-11-30T00:00:00Z</updated><summary>Relative to the feed's base.</summary></entry>
+</feed>

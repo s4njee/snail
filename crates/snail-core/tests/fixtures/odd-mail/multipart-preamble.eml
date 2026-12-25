@@ -1,0 +1,16 @@
+From: Maya Okonkwo <maya@example.com>
+To: Sam <sam@example.net>
+Date: Tue, 02 Dec 2025 10:00:00 +0000
+Message-ID: <pre@example.com>
+Subject: Preamble
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="a b"
+
+This is a multi-part message in MIME format.
+
+--a b
+Content-Type: text/plain
+
+Real text.
+--a b--
+An epilogue.

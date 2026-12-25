@@ -1,0 +1,3 @@
+# Parser fixtures are exact bytes: mail needs its CRLF and some files are not UTF-8.
+crates/snail-core/tests/fixtures/odd-mail/** -text
+crates/snail-core/tests/fixtures/feeds/** -text

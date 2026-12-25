@@ -1,0 +1,23 @@
+{
+ "version": "https://jsonfeed.org/version/1",
+ "title": "JSON One",
+ "home_page_url": "https://j1.example/",
+ "feed_url": "https://j1.example/feed.json",
+ "author": {
+  "name": "Jay",
+  "url": "https://j1.example/about"
+ },
+ "items": [
+  {
+   "id": "https://j1.example/1",
+   "url": "https://j1.example/1",
+   "title": "First",
+   "content_html": "<p>Hello <b>there</b></p>",
+   "date_published": "2025-12-01T10:00:00-05:00",
+   "date_modified": "2025-12-01T11:00:00-05:00",
+   "author": {
+    "name": "Jay"
+   }
+  }
+ ]
+}

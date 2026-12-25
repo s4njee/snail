@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:discourse="http://www.discourse.org/" xmlns:atom="http://www.w3.org/2005/Atom"><channel>
+<title>Forum - Latest topics</title><link>https://forum.example/latest</link><description>Latest topics</description><lastBuildDate>Mon, 01 Dec 2025 23:00:00 +0000</lastBuildDate>
+<item><title>How do I export?</title><dc:creator><![CDATA[newbie]]></dc:creator><category>Help</category><description><![CDATA[
+            <p>I can’t find the button.</p>
+            <p><small>3 posts - 2 participants</small></p>
+            <p><a href="https://forum.example/t/export/42">Read full topic</a></p>
+          ]]></description><link>https://forum.example/t/export/42</link><pubDate>Mon, 01 Dec 2025 22:59:00 +0000</pubDate><discourse:topicPinned>No</discourse:topicPinned><guid isPermaLink="false">forum.example-topic-42</guid><source url="https://forum.example/t/export/42.rss">How do I export?</source></item>
+</channel></rss>

@@ -16,8 +16,8 @@
 //! - **Deadline:** `{friday}` or `{dec 31}`, any date in braces.
 //! - **Recurrence:** daily, weekly, monthly, yearly, every day, every weekday, every weekend,
 //!   every 2 weeks on mon, thu, every mon and thu, every 1st, every last day, every last fri,
-//!   every 3 months on the 15th, every year, every dec 25, every other week, then "until
-//!   <date>" or "5 times". `every!` counts from completion.
+//!   every 3 months on the 15th, every year, every dec 25, every other week, every other tue,
+//!   then "until <date>" or "5 times". `every!` counts from completion.
 //! - **Project, labels, priority:** `#Work`, `@admin` (any number), `p1` to `p4`.
 //! - **Events only:** "at Dishoom" (not a time) is the location, to the end or the next part.
 
@@ -532,6 +532,25 @@ impl<'a> Parser<'a> {
             }
             return Some((end - index, rule, None));
         }
+        // "every other tuesday"
+        if word == "other"
+            && let Some((len, days)) = self.weekday_list(at)
+        {
+            return Some((
+                1 + len,
+                format!("FREQ=WEEKLY;INTERVAL=2;BYDAY={days}"),
+                None,
+            ));
+        }
+        // every dec 25 / every 25 dec
+        if let Some((len, month, day)) = self.month_and_day(index) {
+            let date = self.next_month_day(month, day);
+            return Some((
+                len,
+                format!("FREQ=YEARLY;BYMONTH={month};BYMONTHDAY={day}"),
+                date,
+            ));
+        }
         if interval.is_some() {
             return None;
         }
@@ -547,15 +566,6 @@ impl<'a> Parser<'a> {
         }
         if let Some((len, by)) = self.month_on(index) {
             return Some((len, format!("FREQ=MONTHLY{by}"), None));
-        }
-        // every dec 25 / every 25 dec
-        if let Some((len, month, day)) = self.month_and_day(index) {
-            let date = self.next_month_day(month, day);
-            return Some((
-                len,
-                format!("FREQ=YEARLY;BYMONTH={month};BYMONTHDAY={day}"),
-                date,
-            ));
         }
         None
     }
@@ -698,12 +708,18 @@ impl<'a> Parser<'a> {
                 "day" | "days" => today.checked_add_days(Days::new(count.into()))?,
                 "week" | "weeks" => today.checked_add_days(Days::new(7 * u64::from(count)))?,
                 "month" | "months" => today.checked_add_months(Months::new(count))?,
-                "year" | "years" => today.checked_add_months(Months::new(12 * count))?,
+                "year" | "years" => {
+                    today.checked_add_months(Months::new(count.checked_mul(12)?))?
+                }
                 _ => return None,
             };
             return Some((3, Found::Date(date)));
         }
-        if let Some(date) = numeric_date(word, today) {
+        // "24/7 support" means always, not 24 July, unless "on" says it is a date.
+        if let Some(date) = (prefixed || word != "24/7")
+            .then(|| numeric_date(word, today))
+            .flatten()
+        {
             return one(date);
         }
         if let Some((len, month, day)) = self.month_and_day(index) {

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:media="http://search.yahoo.com/mrss/" xmlns:atom="http://www.w3.org/2005/Atom"><channel>
+<title>NYT-shaped &gt; Top Stories</title><link>https://www.nytimes.example</link>
+<atom:link href="https://rss.nytimes.example/services/xml/rss/nyt/HomePage.xml" rel="self" type="application/rss+xml"></atom:link><description></description><language>en-us</language><copyright>Copyright 2025</copyright>
+<lastBuildDate>Tue, 02 Dec 2025 12:00:00 +0000</lastBuildDate><pubDate>Tue, 02 Dec 2025 11:58:00 +0000</pubDate>
+<image><title>NYT-shaped &gt; Top Stories</title><url>https://static01.nyt.example/images/misc/NYT_logo_rss_250x40.png</url><link>https://www.nytimes.example</link></image>
+<item><title>Senate’s Late Vote Leaves Budget Unsettled</title><link>https://www.nytimes.example/2025/12/02/us/budget.html</link><guid isPermaLink="true">https://www.nytimes.example/2025/12/02/us/budget.html</guid>
+<atom:link href="https://www.nytimes.example/2025/12/02/us/budget.html" rel="standout"></atom:link><description>Negotiators left without a deal — and without a plan.</description><dc:creator>Ada Writer and Ben Reporter</dc:creator><pubDate>Tue, 02 Dec 2025 11:45:10 +0000</pubDate>
+<category domain="http://www.nytimes.com/namespaces/keywords/des">Budgets</category><media:content height="1800" medium="image" url="https://static01.nyt.example/images/budget-mediumSquareAt3X.jpg" width="1800"></media:content><media:credit>Photographer</media:credit><media:description>The chamber.</media:description></item>
+</channel></rss>

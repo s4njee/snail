@@ -26,7 +26,8 @@ zstd = { version = "0.13", default-features = false, features = ["zdict_builder"
 # pinned; `optimization` (its only unsafe code) and the xz/lzip containers stay off, so the crate
 # builds with `forbid(unsafe_code)`. deny.toml bans the feature and the C bindings.
 lzma-rust2 = { version = "=0.26.0", default-features = false, features = ["std", "encoder"] }
-mail-parser = "0.11"
+# `full_encoding`: without it, subjects and names in Japanese, Chinese and Korean charsets are garbled.
+mail-parser = { version = "0.11", features = ["full_encoding"] }
 mail-builder = "1.0.0"
 reqwest = { version = "0.12", default-features = false, features = [
     "blocking",

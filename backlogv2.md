@@ -182,6 +182,12 @@ A mail client that loses or corrupts mail once is uninstalled and not forgiven.
       *Copy diagnostics* in Settings. Nothing is uploaded.
 - [ ] **S3.3 — Fuzz every untrusted parser (E17.5).** Only the pack reader and PGP parser are
       fuzzed. Add MIME, HTML and CSS, iCalendar, vCard and feeds, and run them in CI.
+      *(Done but for one: `scripts/fuzz.sh` runs MIME, iCalendar, vCard, feeds, PGP and packs, and
+      CI gives each two minutes. The HTML and CSS target is written but not in CI, because it
+      crashes at once on deep nesting and on a colour that is not ASCII. PR 11 fixes both; add
+      `html_css` to the script's list, and run the ignored `deeply_nested_html` test, once it is
+      merged. The stylesheet parser in
+      `html_view.rs` is in the app crate, out of its reach.)*
 - [ ] **S3.4 — Outbox guarantees.** A test for each provider that a message is sent exactly once
       across a crash, a network drop mid-send and a token expiry, and that the sent copy is
       filed. Settles the iCloud questions in D11.3.
@@ -241,9 +247,12 @@ and a way out.
       of its own stays on white. S5.2's numbers may add more.)*
 - [ ] **S5.4 — Attachments (P1).** Save all, open with the default app, and inline preview for
       images and PDFs. *(Save all and opening are done; inline preview is not.)*
-- [ ] **S5.5 — Odd mail (P1).** A fixture set for `multipart/related` nesting, TNEF
+- [x] **S5.5 — Odd mail (P1).** A fixture set for `multipart/related` nesting, TNEF
       (`winmail.dat`), `message/rfc822` attachments, calendar invitations from Outlook and
       Google, broken charsets, and very large messages.
+      *(Done: 43 messages in `snail-core/tests/fixtures/odd-mail`, checked by
+      `tests/parser_corpus`. `winmail.dat` is kept whole as an attachment; Snail does not unpack
+      it.)*
 
 ## S6 — Switching from Thunderbird · **P1**
 
