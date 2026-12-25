@@ -1,8 +1,9 @@
 //! The tray icon. Linux speaks StatusNotifierItem over D-Bus; Windows has its notification area.
 //! macOS has none: a closed Snail stays in the Dock.
 
-use super::TrayCommand;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
+use super::TrayCommand;
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
 use snail_ui::tr;
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
