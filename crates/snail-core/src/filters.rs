@@ -2,6 +2,7 @@
 //! conditions that must all hold; no scripting, no patterns, and the first filter to match wins.
 //! Pure: the store finds the messages and applies the result.
 
+use anyhow::Context as _;
 use serde_json::{Value, json};
 
 /// Where a matching message goes.
@@ -32,6 +33,8 @@ pub struct MailFilter {
     pub place: FilterPlace,
     pub mark_read: bool,
     pub flag: bool,
+    /// A tag or Gmail label to add, leaving the message where it is.
+    pub tag: Option<i64>,
     /// No new-mail notification.
     pub quiet: bool,
     /// The matching rule Snail made in Gmail, when there is one.
@@ -116,7 +119,11 @@ impl MailFilter {
             "Choose another folder. The one this filter used is gone."
         );
         anyhow::ensure!(
-            self.place != FilterPlace::Stay || self.mark_read || self.flag || self.quiet,
+            self.place != FilterPlace::Stay
+                || self.mark_read
+                || self.flag
+                || self.tag.is_some()
+                || self.quiet,
             "Choose at least one thing for the filter to do."
         );
         Ok(self)
@@ -165,7 +172,7 @@ impl MailFilter {
 
     /// This filter as a Gmail one. `label` is the Gmail label ID of the folder it files into.
     /// Gmail matches whole words where Snail matches any part of the text.
-    pub fn gmail_rule(&self, label: Option<&str>) -> anyhow::Result<Value> {
+    pub fn gmail_rule(&self, label: Option<&str>, tag: Option<&str>) -> anyhow::Result<Value> {
         let mut criteria = serde_json::Map::new();
         let quoted = |text: &str| -> anyhow::Result<String> {
             anyhow::ensure!(
@@ -209,6 +216,9 @@ impl MailFilter {
             FilterPlace::Archive => remove.push("INBOX"),
             FilterPlace::Trash => add.push("TRASH"),
             FilterPlace::MissingFolder => anyhow::bail!("This filter’s folder is gone."),
+        }
+        if self.tag.is_some() {
+            add.push(tag.context("This filter’s label is gone.")?);
         }
         if self.mark_read {
             remove.push("UNREAD");
@@ -355,7 +365,7 @@ mod tests {
             ..filter()
         };
         assert_eq!(
-            rule.gmail_rule(Some("Label_7")).unwrap(),
+            rule.gmail_rule(Some("Label_7"), None).unwrap(),
             json!({
                 "criteria": {
                     "from": "shop@example.com",
@@ -369,18 +379,18 @@ mod tests {
                 }
             })
         );
-        assert!(rule.gmail_rule(None).is_err());
+        assert!(rule.gmail_rule(None, None).is_err());
         let injected = MailFilter {
             from: "a\") OR (b".into(),
             ..filter()
         };
-        assert!(injected.gmail_rule(None).is_err());
+        assert!(injected.gmail_rule(None, None).is_err());
         let quiet = MailFilter {
             from: "a".into(),
             mark_read: false,
             quiet: true,
             ..filter()
         };
-        assert!(quiet.gmail_rule(None).is_err());
+        assert!(quiet.gmail_rule(None, None).is_err());
     }
 }

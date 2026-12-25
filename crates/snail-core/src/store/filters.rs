@@ -20,7 +20,7 @@ const REMEMBER_SECS: i64 = 90 * 86_400;
 const BATCH: usize = 200;
 
 const COLUMNS: &str = "id,account_id,enabled,from_text,to_text,subject_text,list_text,
-    has_attachment,place,folder_id,mark_read,flag,quiet,gmail_filter";
+    has_attachment,place,folder_id,mark_read,flag,quiet,gmail_filter,tag_id";
 
 fn read_filter(row: &Row<'_>) -> rusqlite::Result<MailFilter> {
     let place: String = row.get(8)?;
@@ -45,6 +45,7 @@ fn read_filter(row: &Row<'_>) -> rusqlite::Result<MailFilter> {
         flag: row.get(11)?,
         quiet: row.get(12)?,
         gmail_filter: row.get(13)?,
+        tag: row.get(14)?,
     })
 }
 
@@ -97,6 +98,9 @@ impl Candidate {
         if filter.flag && !self.flagged {
             actions.push(TriageAction::MarkFlagged(true));
         }
+        if let Some(tag) = filter.tag {
+            actions.push(TriageAction::Tag { tag, on: true });
+        }
         match filter.place {
             FilterPlace::Folder(target)
                 if source != Some(target) && self.mailbox != Some(target) =>
@@ -112,6 +116,30 @@ impl Candidate {
 }
 
 impl Store {
+    /// What was last put on the account's server as its filters (S7.10), as the service wrote it.
+    pub fn sieve_state(&self, account: i64) -> Result<Option<String>> {
+        self.with_db(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT sieve_state FROM account WHERE id=?1",
+                    [account],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten())
+        })
+    }
+
+    pub fn set_sieve_state(&self, account: i64, state: Option<&str>) -> Result<()> {
+        self.with_db(|conn| {
+            conn.execute(
+                "UPDATE account SET sieve_state=?2 WHERE id=?1",
+                params![account, state],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Every filter, in the order they are tried within each account.
     pub fn mail_filters(&self) -> Result<Vec<MailFilter>> {
         self.with_db(|conn| {
@@ -141,11 +169,20 @@ impl Store {
                 )?;
                 ensure!(owns, "Choose a folder on the same account.");
             }
+            if let Some(tag) = filter.tag {
+                let owns: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM mailbox WHERE id=?1 AND account_id=?2
+                        AND kind IN ('tag','label'))",
+                    params![tag, filter.account],
+                    |row| row.get(0),
+                )?;
+                ensure!(owns, "Choose a tag on the same account.");
+            }
             if filter.id != 0 {
                 let changed = tx.execute(
                     "UPDATE mail_filter SET enabled=?3,from_text=?4,to_text=?5,subject_text=?6,
                         list_text=?7,has_attachment=?8,place=?9,folder_id=?10,mark_read=?11,
-                        flag=?12,quiet=?13
+                        flag=?12,quiet=?13,tag_id=?14
                      WHERE id=?1 AND account_id=?2 AND gmail_filter IS NULL",
                     params![
                         filter.id,
@@ -160,7 +197,8 @@ impl Store {
                         folder,
                         filter.mark_read,
                         filter.flag,
-                        filter.quiet
+                        filter.quiet,
+                        filter.tag
                     ],
                 )?;
                 ensure!(
@@ -179,8 +217,8 @@ impl Store {
             tx.execute(
                 "INSERT INTO mail_filter(account_id,enabled,from_text,to_text,subject_text,
                     list_text,has_attachment,place,folder_id,mark_read,flag,quiet,created_at,
-                    position)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,
+                    tag_id,position)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,
                     (SELECT COALESCE(max(position),0)+1 FROM mail_filter WHERE account_id=?1))",
                 params![
                     filter.account,
@@ -195,7 +233,8 @@ impl Store {
                     filter.mark_read,
                     filter.flag,
                     filter.quiet,
-                    now
+                    now,
+                    filter.tag
                 ],
             )?;
             Ok(tx.last_insert_rowid())
@@ -418,7 +457,12 @@ impl Store {
             let mut handled = 0;
             let mut operations = Vec::new();
             for (message, filter) in &matched {
-                let actions = message.actions(filter, folder.or(message.mailbox));
+                let mut actions = message.actions(filter, folder.or(message.mailbox));
+                if let Some(tag) = filter.tag
+                    && super::tags::has_tag(tx, message.id, tag)?
+                {
+                    actions.retain(|action| !matches!(action, TriageAction::Tag { .. }));
+                }
                 for action in &actions {
                     let key: String =
                         tx.query_row("SELECT 'filter:'||lower(hex(randomblob(16)))", [], |row| {
@@ -716,5 +760,47 @@ mod tests {
         assert_eq!(f.state(message), (f.inbox, true));
         f.store.delete_mail_filter(id).unwrap();
         assert!(f.store.mail_filters().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_filter_tags_mail_and_a_refused_tag_comes_off_again() {
+        let f = fixture();
+        let tag = f.store.ensure_tag(f.account, "$label2").unwrap();
+        f.store
+            .save_mail_filter(
+                &MailFilter {
+                    tag: Some(tag),
+                    place: FilterPlace::Stay,
+                    mark_read: false,
+                    ..f.filter()
+                },
+                NOW,
+            )
+            .unwrap();
+        let message = f.arrive("shop@example.net", "a@x", NOW);
+        let names = || -> Vec<String> {
+            let mut tags = f.store.message_tags(&[message]).unwrap();
+            let tags = tags.remove(&message).unwrap_or_default();
+            tags.into_iter().map(|tag| tag.name).collect()
+        };
+        assert_eq!(f.store.filter_new_mail(f.account, NOW).unwrap(), 1);
+        assert_eq!(names(), ["Work"]);
+        assert_eq!(f.state(message), (f.inbox, true));
+        // Running it again finds nothing to do.
+        assert_eq!(f.store.filter_folder(f.inbox, NOW).unwrap().0, 0);
+
+        let op = f.store.settled_ops(f.account, NOW, 10).unwrap().remove(0);
+        f.store
+            .set_op_state(op.id, "dead", Some("no tags here"), NOW)
+            .unwrap();
+        assert_eq!(f.store.rollback_failed_triage(NOW).unwrap(), 1);
+        assert!(names().is_empty());
+
+        // A server folder with the tag's name keeps the name.
+        f.store
+            .register_imap_folder(f.account, "Work", "other")
+            .unwrap();
+        let names: Vec<_> = f.store.tags(f.account).unwrap();
+        assert!(names.iter().any(|tag| tag.name == "Work (tag)"));
     }
 }

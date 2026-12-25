@@ -16,7 +16,7 @@ pub fn notification_account_kind(kind: &str) -> bool {
 pub fn notification_mailbox_kind(kind: &str) -> bool {
     !matches!(
         kind,
-        "sent" | "trash" | "junk" | "spam" | "drafts" | "outbox"
+        "sent" | "trash" | "junk" | "spam" | "drafts" | "outbox" | "tag"
     )
 }
 

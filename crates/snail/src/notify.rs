@@ -4,7 +4,10 @@
 //! logs "not running from an app bundle" and drops them. The first one asks for permission;
 //! Do Not Disturb and Focus are the system's to apply.
 
+use crate::crash::SpawnGuarded as _;
 use gpui_kit::{SharedString, SystemNotification};
+use snail_ui::words::tr;
+use snail_ui::{tr, trn, words};
 
 use crate::feeds_model::FeedItemRow;
 use crate::mail_model::MessageRow;
@@ -179,13 +182,16 @@ fn mail_toast_xml(token: &str, note: &Note) -> String {
     }
     let title = escape(&note.title);
     let body = escape(&note.body);
+    let archive = escape(tr("Archive"));
+    let mark = escape(tr("Mark as read"));
+    let reply = escape(tr("Reply"));
     format!(
         r#"<toast activationType="protocol" launch="{MAIL_ACTION_URL}open/{token}">
       <visual><binding template="ToastGeneric"><text>{title}</text><text>{body}</text></binding></visual>
       <actions>
-        <action activationType="protocol" content="Archive" arguments="{MAIL_ACTION_URL}archive/{token}"/>
-        <action activationType="protocol" content="Mark as read" arguments="{MAIL_ACTION_URL}read/{token}"/>
-        <action activationType="protocol" content="Reply" arguments="{MAIL_ACTION_URL}reply/{token}"/>
+        <action activationType="protocol" content="{archive}" arguments="{MAIL_ACTION_URL}archive/{token}"/>
+        <action activationType="protocol" content="{mark}" arguments="{MAIL_ACTION_URL}read/{token}"/>
+        <action activationType="protocol" content="{reply}" arguments="{MAIL_ACTION_URL}reply/{token}"/>
       </actions>
       <audio silent="true"/>
     </toast>"#
@@ -204,7 +210,7 @@ pub fn respond_mail_alert(
     };
     let tag = mail_alert_tag(&token);
     let model = mail.clone();
-    let job = cx.background_executor().spawn(async move {
+    let job = cx.background_executor().spawn_guarded(async move {
         let found = model.respond_mail_alert(&token, action)?;
         let mut draft = None;
         if let Some(AlertResponse::Reply { sender, raw_hash }) = &found {
@@ -218,7 +224,7 @@ pub fn respond_mail_alert(
             dismiss_mail_alert(&tag, cx);
             match response {
                 Ok((Some(AlertResponse::Open(id)), _)) => {
-                    cx.activate(true);
+                    crate::background::show(cx);
                     if let Some(hub) = crate::sync_model::SyncHub::global(cx) {
                         hub.update(cx, |hub, cx| hub.open_message(id, cx));
                     }
@@ -245,12 +251,12 @@ pub fn respond_mail_alert(
                     log::warn!("A mail notification action could not finish: {error}");
                     if matches!(action, AlertAction::Open | AlertAction::Reply) {
                         cx.activate(true);
-                        crate::local_message::show_error(error.to_string(), cx);
+                        crate::local_message::show_error(words::error_text(&error), cx);
                     } else {
                         cx.post_notification(Note {
                             tag: "mail-action-failed".into(),
-                            title: "Mail action didn’t finish".into(),
-                            body: "Open Snail to try again.".into(),
+                            title: tr("Mail action didn’t finish").into(),
+                            body: tr("Open Snail to try again.").into(),
                             join: None,
                         });
                     }
@@ -382,34 +388,34 @@ impl From<Note> for SystemNotification {
             .into_iter()
             .map(|(id, label)| gpui_kit::SystemNotificationAction {
                 id: id.into(),
-                label: label.into(),
+                label: tr(label).into(),
             })
             .collect()
         } else if day_plan_from_tag(&note.tag).is_some() {
             vec![gpui_kit::SystemNotificationAction {
                 id: "plan-day".into(),
-                label: "Plan my day".into(),
+                label: tr("Plan my day").into(),
             }]
         } else if morning_summary_from_tag(&note.tag).is_some() {
             vec![gpui_kit::SystemNotificationAction {
                 id: OPEN_TIMELINE.into(),
-                label: "Open Timeline".into(),
+                label: tr("Open Timeline").into(),
             }]
         } else if let Some((_, until_start)) = event_alert_from_tag(&note.tag) {
             let mut actions = vec![
                 gpui_kit::SystemNotificationAction {
                     id: EVENT_SNOOZE_5.into(),
-                    label: "Snooze 5 min".into(),
+                    label: tr("Snooze 5 min").into(),
                 },
                 gpui_kit::SystemNotificationAction {
                     id: EVENT_SNOOZE_10.into(),
-                    label: "Snooze 10 min".into(),
+                    label: tr("Snooze 10 min").into(),
                 },
             ];
             if until_start {
                 actions.push(gpui_kit::SystemNotificationAction {
                     id: EVENT_SNOOZE_START.into(),
-                    label: "Snooze until start".into(),
+                    label: tr("Snooze until start").into(),
                 });
             }
             if let Some(service) = note.join {
@@ -417,7 +423,7 @@ impl From<Note> for SystemNotification {
                     0,
                     gpui_kit::SystemNotificationAction {
                         id: JOIN_ACTION.into(),
-                        label: format!("Join {service}").into(),
+                        label: tr!("Join {service}", service = service).into(),
                     },
                 );
             }
@@ -425,7 +431,7 @@ impl From<Note> for SystemNotification {
         } else if let Some(service) = note.join {
             vec![gpui_kit::SystemNotificationAction {
                 id: SharedString::from(JOIN_ACTION),
-                label: SharedString::from(format!("Join {service}")),
+                label: tr!("Join {service}", service = service).into(),
             }]
         } else if mail_alert_from_tag(&note.tag).is_some() {
             [
@@ -436,18 +442,18 @@ impl From<Note> for SystemNotification {
             .into_iter()
             .map(|(id, label)| gpui_kit::SystemNotificationAction {
                 id: id.into(),
-                label: label.into(),
+                label: tr(label).into(),
             })
             .collect()
         } else if feed_item_from_tag(&note.tag).is_some() {
             vec![
                 gpui_kit::SystemNotificationAction {
                     id: SharedString::from("open"),
-                    label: SharedString::from("Open"),
+                    label: SharedString::from(tr("Open")),
                 },
                 gpui_kit::SystemNotificationAction {
                     id: SharedString::from(MARK_READ_ACTION),
-                    label: SharedString::from("Mark as read"),
+                    label: SharedString::from(tr("Mark as read")),
                 },
             ]
         } else {
@@ -489,18 +495,20 @@ pub fn new_articles(fresh: &[FeedItemRow]) -> Vec<Note> {
             }
         }
         let body = match feeds.as_slice() {
-            [one] => format!("From {one}"),
-            [one, two] => format!("From {one} and {two}"),
-            [one, two, rest @ ..] => format!(
-                "From {one}, {two} and {} other feed{}",
+            [one] => tr!("From {one}", one = one),
+            [one, two] => tr!("From {one} and {two}", one = one, two = two),
+            [one, two, rest @ ..] => trn!(
                 rest.len(),
-                if rest.len() == 1 { "" } else { "s" }
+                "From {one}, {two} and {count} other feed",
+                "From {one}, {two} and {count} other feeds",
+                one = one,
+                two = two
             ),
             [] => String::new(),
         };
         return vec![Note {
             tag: FEEDS_SUMMARY_TAG.into(),
-            title: format!("{} new articles", fresh.len()),
+            title: trn!(fresh.len(), "{count} new article", "{count} new articles"),
             body,
             join: None,
         }];
@@ -510,7 +518,7 @@ pub fn new_articles(fresh: &[FeedItemRow]) -> Vec<Note> {
         .map(|row| Note {
             tag: feed_item_tag(row.id),
             title: snail_ui::preview::single_line(&row.feed_title),
-            body: snail_ui::preview::single_line(row.title.as_deref().unwrap_or("New article")),
+            body: snail_ui::preview::single_line(row.title.as_deref().unwrap_or(tr("New article"))),
             join: None,
         })
         .collect()
@@ -522,7 +530,7 @@ fn sender(row: &MessageRow) -> String {
             .as_deref()
             .filter(|name| !name.trim().is_empty())
             .or(row.from_addr.as_deref())
-            .unwrap_or("Unknown sender"),
+            .unwrap_or(tr("Unknown sender")),
     )
 }
 
@@ -536,18 +544,20 @@ pub fn notes(fresh: &[MessageRow]) -> Vec<Note> {
             }
         }
         let body = match senders.as_slice() {
-            [one] => format!("From {one}"),
-            [one, two] => format!("From {one} and {two}"),
-            [one, two, rest @ ..] => format!(
-                "From {one}, {two} and {} other{}",
+            [one] => tr!("From {one}", one = one),
+            [one, two] => tr!("From {one} and {two}", one = one, two = two),
+            [one, two, rest @ ..] => trn!(
                 rest.len(),
-                if rest.len() == 1 { "" } else { "s" }
+                "From {one}, {two} and {count} other",
+                "From {one}, {two} and {count} others",
+                one = one,
+                two = two
             ),
             [] => String::new(),
         };
         return vec![Note {
             tag: SUMMARY_TAG.into(),
-            title: format!("{} new messages", fresh.len()),
+            title: trn!(fresh.len(), "{count} new message", "{count} new messages"),
             body,
             join: None,
         }];
@@ -555,8 +565,9 @@ pub fn notes(fresh: &[MessageRow]) -> Vec<Note> {
     fresh
         .iter()
         .map(|row| {
-            let subject =
-                snail_ui::preview::single_line(row.subject.as_deref().unwrap_or("(no subject)"));
+            let subject = snail_ui::preview::single_line(
+                row.subject.as_deref().unwrap_or(tr("(no subject)")),
+            );
             let preview = snail_ui::preview::single_line(row.preview.as_deref().unwrap_or(""));
             let body = if preview.is_empty() {
                 subject

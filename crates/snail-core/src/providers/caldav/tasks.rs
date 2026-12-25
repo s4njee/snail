@@ -315,4 +315,58 @@ mod tests {
         assert_eq!(result.downcast_ref::<CalDavError>().unwrap().status, 412);
         server.join().unwrap();
     }
+
+    /// backlogv2 S3.5: with no ETag to go by, an address that holds another event is left alone,
+    /// and one that holds the right event is deleted only as it was just seen.
+    #[test]
+    fn deleting_without_an_etag_looks_at_the_address_first() {
+        use crate::calendar::{CalendarEvent, CalendarInfo, CalendarProvider, CalendarWrite};
+        let (listener, base) = bind();
+        let root = Url::parse(&format!("{base}/work/")).unwrap();
+        let client = CalDavClient {
+            http: Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap(),
+            username: "test".into(),
+            password: "fixture".into(),
+            shard_root: Mutex::new(root.clone()),
+            discovery_root: root.clone(),
+        };
+        let server = std::thread::spawn(move || {
+            for uid in ["other", "mine"] {
+                let req = Request::next(&listener);
+                assert_eq!(req.first, "GET /work/1.ics HTTP/1.1");
+                req.respond(
+                    "200 OK",
+                    "ETag: \"now\"\r\n",
+                    &format!(
+                        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:{uid}\r\n\
+                         DTSTART:20261204T070000Z\r\nSUMMARY:Plan\r\nEND:VEVENT\r\n\
+                         END:VCALENDAR\r\n"
+                    ),
+                );
+            }
+            let req = Request::next(&listener);
+            assert_eq!(req.first, "DELETE /work/1.ics HTTP/1.1");
+            assert!(req.headers.iter().any(|h| h == "if-match: \"now\""));
+            req.respond("204 No Content", "", "");
+        });
+        let write = CalendarWrite::Delete {
+            calendar: CalendarInfo {
+                href: Some(root.to_string()),
+                ..Default::default()
+            },
+            event: CalendarEvent {
+                href: Some(format!("{root}1.ics")),
+                ical_uid: Some("mine".into()),
+                ..Default::default()
+            },
+            base_etag: None,
+        };
+        let refused = client.apply(std::slice::from_ref(&write)).unwrap_err();
+        assert!(refused.to_string().contains("another event"), "{refused}");
+        assert_eq!(client.apply(&[write]).unwrap().len(), 1);
+        server.join().unwrap();
+    }
 }

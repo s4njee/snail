@@ -535,9 +535,9 @@ pub fn inline_images(raw: &[u8]) -> Vec<InlineImage> {
     images
 }
 
-/// Extract the first iMIP `text/calendar` VEVENT from a mail message (E13.8). The event is parsed
-/// through the same iCalendar boundary as CalDAV, so RSVP UI never trusts ad-hoc header scraping.
-pub fn calendar_invite(raw: &[u8]) -> Option<crate::calendar::CalendarEvent> {
+/// The first calendar part of a message (E13.8), an invitation or an answer to one. It is read
+/// through the same iCalendar boundary as CalDAV, never from the headers.
+pub fn calendar_invite(raw: &[u8]) -> Option<crate::ical::Invitation> {
     let message = MessageParser::default().parse(raw)?;
     message.parts.iter().find_map(|part| {
         let content_type = part.content_type()?;
@@ -552,7 +552,7 @@ pub fn calendar_invite(raw: &[u8]) -> Option<crate::calendar::CalendarEvent> {
             PartType::Text(text) | PartType::Html(text) => text.to_string(),
             _ => String::from_utf8(part.contents().to_vec()).ok()?,
         };
-        crate::ical::parse_event_resource("imip:invite", None, &text).ok()
+        crate::ical::parse_invitation(&text, content_type.attribute("method"))
     })
 }
 
@@ -871,8 +871,9 @@ Content-Disposition: attachment; filename=\"report.pdf\"\r\n\r\nPDFBYTES\r\n--BB
     fn imip_calendar_invite_is_extracted_from_multipart_mail() {
         let raw = b"From: host@example.com\r\nTo: guest@example.com\r\nSubject: Invitation\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=X\r\n\r\n--X\r\nContent-Type: text/plain\r\n\r\nPlease join.\r\n--X\r\nContent-Type: text/calendar; method=REQUEST\r\n\r\nBEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:invite@example.com\r\nDTSTART:20260921T150000Z\r\nDTEND:20260921T160000Z\r\nSUMMARY:Project review\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:guest@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n--X--\r\n";
         let event = calendar_invite(raw).unwrap();
-        assert_eq!(event.summary.as_deref(), Some("Project review"));
-        assert_eq!(event.attendees[0].email, "guest@example.com");
+        assert_eq!(event.method, crate::ical::InvitationMethod::Request);
+        assert_eq!(event.event.summary.as_deref(), Some("Project review"));
+        assert_eq!(event.event.attendees[0].email, "guest@example.com");
     }
 
     // Regression (Doctors Without Borders, and 66 others): an HTML-only message's preview began

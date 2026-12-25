@@ -1,12 +1,15 @@
 //! Background-capable model for Settings. Views never reach SQLite, the keychain, or disk paths
 //! directly; every destructive or potentially blocking operation comes through this boundary.
 
+use snail_ui::words::tr;
+use snail_ui::{tr, words};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
 use snail_core::archive::pack::PackCodec;
+use snail_core::contacts::Contact;
 use snail_core::filters::MailFilter;
 use snail_core::paths::Paths;
 use snail_core::store::{
@@ -14,10 +17,21 @@ use snail_core::store::{
     OfflineHistory, RemovedHistory, StorageTotals, Store, VerifyReport, YearStorage,
 };
 use snail_services::auth::AccountStore;
+pub use snail_services::managesieve::{Sent as FiltersSent, State as ServerFilters};
 use snail_services::secrets::KeyringStore;
 use snail_services::sync::RepairReport;
+use snail_services::thunderbird::{self, Profile};
 
-use crate::mail_model::{ContactAccess, ContactSyncState, MailModel};
+use crate::mail_model::{BookContact, ContactAccess, ContactImport, ContactSyncState, MailModel};
+
+/// What importing Thunderbird's filters did.
+#[derive(Debug, Default)]
+pub struct ThunderbirdFilters {
+    pub added: usize,
+    pub known: usize,
+    /// A filter's name and why it could not come along.
+    pub skipped: Vec<(String, String)>,
+}
 
 #[derive(Clone)]
 pub struct SettingsModel {
@@ -115,6 +129,8 @@ pub struct ArchiveSnapshot {
     /// say (`dbstat`).
     pub database_bytes: u64,
     pub database_parts: Option<(u64, u64)>,
+    /// Feed articles kept, and the original and on-disk bytes of their text (R11.5).
+    pub feeds: (u64, u64, u64),
 }
 
 impl SettingsModel {
@@ -162,11 +178,14 @@ impl SettingsModel {
                 for mailbox in mailboxes
                     .iter()
                     .filter(|mailbox| mailbox.account_id == account.id)
+                    .filter(|mailbox| {
+                        snail_services::mailboxes::synced(&account.kind, &mailbox.kind)
+                    })
                 {
                     collections.push(SettingsCollection {
                         id: mailbox.id,
                         kind: CollectionKind::Mailbox,
-                        name: mailbox.name.clone(),
+                        name: words::mailbox(&mailbox.name),
                         color: None,
                         enabled: self.store.mailbox_sync_enabled(mailbox.id)?,
                         mail_notifications: (mail_notifications.is_some()
@@ -183,7 +202,7 @@ impl SettingsModel {
                             .info
                             .name
                             .clone()
-                            .unwrap_or_else(|| "Calendar".into()),
+                            .unwrap_or_else(|| tr("Calendar").into()),
                         color: calendar.info.color.clone(),
                         enabled: calendar.visible,
                         mail_notifications: None,
@@ -259,11 +278,131 @@ impl SettingsModel {
         .map(|_| ())
     }
 
+    pub fn address_book(&self, query: &str, limit: u32) -> Result<(Vec<BookContact>, usize)> {
+        self.store.address_book(query, limit)
+    }
+
+    pub fn save_contact(&self, contact: Contact) -> Result<()> {
+        self.store
+            .save_local_contact(contact, chrono::Utc::now().timestamp())
+            .map(|_| ())
+    }
+
+    pub fn delete_contact(&self, id: &str) -> Result<()> {
+        self.store.delete_local_contact(id)
+    }
+
+    /// Import exported address books. Every file is read before anything is kept.
+    pub fn import_contacts(&self, paths: &[std::path::PathBuf]) -> Result<ContactImport> {
+        let mut people = Vec::new();
+        for path in paths {
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let read = || {
+                snail_core::contacts::parse_address_book(&snail_core::contacts::read_file(path)?)
+            };
+            people.extend(read().with_context(|| tr!("Could not import {name}", name = name))?);
+        }
+        self.store
+            .import_local_contacts(people, chrono::Utc::now().timestamp())
+    }
+
+    /// The Thunderbird profile in `folder`, or the one Thunderbird itself opens.
+    pub fn thunderbird_profile(&self, folder: Option<PathBuf>) -> Result<Option<Profile>> {
+        folder
+            .or_else(thunderbird::default_profile)
+            .map(|folder| thunderbird::read(&folder))
+            .transpose()
+    }
+
+    /// The mail account with this address.
+    pub fn account_with_address(&self, address: &str) -> Option<i64> {
+        self.mail_accounts()
+            .into_iter()
+            .find(|account| account.address.eq_ignore_ascii_case(address))
+            .map(|account| account.id)
+    }
+
+    pub fn import_identities(&self, account: i64, from: &[thunderbird::Identity]) -> Result<usize> {
+        thunderbird::import_identities(&self.store, account, from)
+    }
+
+    pub fn import_mail(
+        &self,
+        sources: &[snail_services::mail_import::Source],
+        cancel: &std::sync::atomic::AtomicBool,
+        progress: &mut dyn FnMut(&str, usize),
+    ) -> Result<snail_services::mail_import::Report> {
+        let now = chrono::Utc::now().timestamp();
+        snail_services::mail_import::import(&self.store, sources, now, cancel, progress)
+    }
+
+    pub fn local_trash_count(&self) -> usize {
+        self.store.local_trash_count().unwrap_or(0)
+    }
+
+    pub fn empty_local_trash(&self) -> Result<usize> {
+        self.store.empty_local_trash()
+    }
+
+    pub fn import_thunderbird_contacts(&self, profile: &Path) -> Result<ContactImport> {
+        self.store.import_local_contacts(
+            thunderbird::contacts(profile)?,
+            chrono::Utc::now().timestamp(),
+        )
+    }
+
+    /// Add an account's Thunderbird filters after the ones here, leaving out any already here.
+    pub fn import_filters(
+        &self,
+        account: i64,
+        from: &thunderbird::Account,
+    ) -> Result<ThunderbirdFilters> {
+        let folders: Vec<_> = self
+            .folders()?
+            .into_iter()
+            .filter(|folder| folder.account_id == account)
+            .collect();
+        let rules = thunderbird::filters(from, account, &folders, &mut |keyword| {
+            self.store.ensure_tag(account, keyword)
+        })?;
+        let same = |filter: &MailFilter| MailFilter {
+            id: 0,
+            enabled: true,
+            gmail_filter: None,
+            ..filter.clone()
+        };
+        let mut known: Vec<MailFilter> = self.filters()?.iter().map(same).collect();
+        let mut done = ThunderbirdFilters::default();
+        for rule in rules {
+            let filters = match rule.result {
+                Ok(filters) => filters,
+                Err(why) => {
+                    done.skipped.push((rule.name, why));
+                    continue;
+                }
+            };
+            for filter in filters {
+                if known.contains(&same(&filter)) {
+                    done.known += 1;
+                    continue;
+                }
+                self.save_filter(&filter)?;
+                known.push(same(&filter));
+                done.added += 1;
+            }
+        }
+        Ok(done)
+    }
+
     pub fn contact_states(&self) -> Result<Vec<(i64, ContactSyncState)>> {
         self.store
             .accounts()?
             .into_iter()
-            .filter(|row| matches!(row.kind.as_str(), "gmail" | "icloud"))
+            .filter(|row| snail_services::contacts::has_contacts(&row.kind))
             .map(|row| {
                 self.store
                     .contact_sync_state(row.id)
@@ -324,6 +463,19 @@ impl SettingsModel {
         self.mail.senders()
     }
 
+    /// The tags a filter can put on mail in this account.
+    pub fn tags(&self, account: i64) -> Vec<snail_core::store::Tag> {
+        self.store.tags(account).unwrap_or_default()
+    }
+
+    /// A tag's id, made now if no message had the tag yet.
+    pub fn tag_id(&self, tag: &snail_core::store::Tag) -> Result<i64> {
+        if tag.id != 0 {
+            return Ok(tag.id);
+        }
+        self.store.ensure_tag(tag.account_id, &tag.key)
+    }
+
     pub fn folders(&self) -> Result<Vec<crate::mail_model::MailboxRow>> {
         self.store.mailboxes()
     }
@@ -359,6 +511,19 @@ impl SettingsModel {
         self.mail.undo_ops(operations)
     }
 
+    /// Whether an account's filters are on its mail server too (S7.10).
+    pub fn server_filters(&self, account: i64) -> ServerFilters {
+        snail_services::managesieve::state(&self.store, account)
+    }
+
+    pub fn send_filters(&self, account: i64, replace: bool) -> Result<FiltersSent> {
+        snail_services::managesieve::send(&self.store, &self.accounts, account, replace)
+    }
+
+    pub fn take_filters_off_server(&self, account: i64) -> Result<()> {
+        snail_services::managesieve::remove(&self.store, &self.accounts, account)
+    }
+
     pub fn edit_gmail_rule(
         &self,
         filter: i64,
@@ -384,6 +549,88 @@ impl SettingsModel {
             cache_path: self.paths.cache.clone(),
             log_path: self.paths.log_file(),
         })
+    }
+
+    /// The text of *Copy diagnostics* (S3.2): counts and sizes, never names, then the latest
+    /// crash report and the end of the log, with addresses and links taken out.
+    pub fn diagnostics(&self) -> String {
+        let mut facts = vec![tr!(
+            "Database schema {what} of {latest_version}",
+            what = self
+                .store
+                .schema_version()
+                .map_or_else(|_| "unreadable".into(), |version| version.to_string()),
+            latest_version = snail_core::store::schema::latest_version()
+        )];
+        match self.store.accounts() {
+            Ok(accounts) => {
+                let mut kinds = std::collections::BTreeMap::<String, usize>::new();
+                for account in accounts {
+                    *kinds.entry(account.kind).or_default() += 1;
+                }
+                let kinds: Vec<_> = kinds
+                    .iter()
+                    .map(|(kind, count)| format!("{count} {kind}"))
+                    .collect();
+                facts.push(tr!(
+                    "Accounts: {what}",
+                    what = if kinds.is_empty() {
+                        "none".into()
+                    } else {
+                        kinds.join(", ")
+                    }
+                ));
+            }
+            Err(error) => facts.push(tr!(
+                "Accounts could not be read: {error}",
+                error = words::error_text(&error)
+            )),
+        }
+        match self.storage() {
+            Ok(storage) => facts.push(tr!(
+                "{messages} messages, {events} events, {tasks} tasks, database {database_bytes} MB",
+                messages = storage.messages,
+                events = storage.events,
+                tasks = storage.tasks,
+                database_bytes = storage.database_bytes / (1024 * 1024)
+            )),
+            Err(error) => facts.push(tr!(
+                "Storage could not be read: {error}",
+                error = words::error_text(&error)
+            )),
+        }
+        snail_core::diagnostics::report(&self.paths, env!("CARGO_PKG_VERSION"), &facts)
+    }
+
+    /// Mail and changes that only exist here because they have not reached a server yet.
+    pub fn unsent(&self) -> i64 {
+        self.store
+            .with_db(|conn| {
+                Ok(conn.query_row(
+                    "SELECT count(*) FROM pending_op WHERE state IN ('pending', 'failed')",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap_or(0)
+    }
+
+    /// The part of *Remove all data* that needs the running app: saved passwords and the files
+    /// written for the system's own search. The folders go after Snail quits (S3.6).
+    pub fn forget_everything(&self) -> Vec<String> {
+        let keys: Vec<String> = self
+            .pgp_keys()
+            .into_iter()
+            .map(|key| key.fingerprint)
+            .collect();
+        let mut left = self.accounts.forget_everything(&keys);
+        if let Err(error) = self.disable_system_search() {
+            left.push(tr!(
+                "The system search files could not be deleted: {error}",
+                error = words::error_text(&error)
+            ));
+        }
+        left
     }
 
     /// Clear cache (E20.8): remote images and other objects nothing refers to. Stored mail,
@@ -458,7 +705,9 @@ impl SettingsModel {
                 std::fs::metadata(path).map_or(0, |metadata| metadata.len())
             })
             .sum();
+        let (articles, text) = self.store.feed_storage()?;
         Ok(ArchiveSnapshot {
+            feeds: (articles, text.logical, text.physical),
             status: self.store.archive_status(now)?,
             accounts,
             other_level: self.store.packs_not_at(codec)?,
@@ -577,7 +826,9 @@ fn directory_size(path: &Path) -> Result<u64> {
         return Ok(path.metadata()?.len());
     }
     let mut size = 0u64;
-    for entry in std::fs::read_dir(path).with_context(|| format!("read {}", path.display()))? {
+    for entry in
+        std::fs::read_dir(path).with_context(|| tr!("read {path}", path = path.display()))?
+    {
         size = size.saturating_add(directory_size(&entry?.path())?);
     }
     Ok(size)

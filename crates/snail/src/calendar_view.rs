@@ -3,13 +3,19 @@
 //! Date math and packing live in `snail-ui`; this module only coordinates background loads and
 //! paints the shared focused date into month, time-grid and agenda presentations.
 
+use crate::crash::SpawnGuarded as _;
+use crate::reach;
+use crate::reach::Press as _;
+use crate::style::px;
+use snail_ui::words::tr;
+use snail_ui::{tr, trn, words};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -20,16 +26,18 @@ use snail_ui::calendar::{
     CalendarView, CivilDate, EventDrag, GridPitch, Interval, MINI_MONTH_CELL_PX, apply_drag,
     month_grid, now_line, pack_overlaps, range_plan, time_rect,
 };
+use snail_ui::commands::{CommandId, ShortcutPlatform, command, display_binding};
 use snail_ui::text::{Family, TextRole};
 
 use crate::calendar_model::{
-    CalendarLoad, CalendarModel, CalendarOccurrence, EventDetails, EventDraft,
+    CalendarLoad, CalendarModel, CalendarOccurrence, EventDetails, EventDraft, GuestMail,
 };
 use crate::icons::{Icon, icon};
 use crate::style;
 
 mod keys;
 mod manage;
+mod read_out;
 mod reminder_grid;
 mod reminders;
 use reminder_grid::{ReminderDays, reminder_end_minute};
@@ -55,15 +63,21 @@ pub struct ShowMailFor {
 impl EventEmitter<ShowMailFor> for CalendarWorkspace {}
 
 /// Things the calendar asks the shell for: quick add over the whole window (C3.3), or a message
-/// a reminder links to (C3.9).
+/// a reminder links to (C3.9), or a sync because something changed that others wait for.
 pub enum CalendarRequest {
+    Sync,
     QuickAdd(crate::quick_add::QuickAddContext),
     OpenMessage(i64),
 }
 
 impl EventEmitter<CalendarRequest> for CalendarWorkspace {}
 
+/// Below this window width a day's title is written short, to leave room for the buttons.
+const SHORT_TITLE_BELOW: f32 = 1260.0;
+
 pub struct CalendarWorkspace {
+    /// The window is too narrow for "Wednesday, September 23" beside the header's buttons.
+    short_title: bool,
     focus: FocusHandle,
     model: CalendarModel,
     view: CalendarView,
@@ -152,6 +166,8 @@ struct EventEditor {
     all_day_span: u64,
     frequency: RepeatFrequency,
     repeat_days: [bool; 7],
+    /// The rule as it was. The form shows only part of what a rule can say.
+    kept_rule: Option<KeptRule>,
     reminders: Vec<ReminderKind>,
     attendees: Vec<AttendeeRow>,
     /// People on the event this one was copied from (C2.7), invited only when asked.
@@ -167,6 +183,14 @@ struct EventEditor {
     conflict_probe: Option<(RangePlanForConflicts, Vec<CalendarOccurrence>)>,
     error: Option<String>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// A repetition, and what the form showed of it.
+struct KeptRule {
+    rule: Option<String>,
+    frequency: RepeatFrequency,
+    days: [bool; 7],
+    end: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,6 +260,7 @@ impl CalendarWorkspace {
             initial_scroll_pending: true,
             minute_scheduled: false,
             now_minute,
+            short_title: false,
             show_tasks: false,
             drag_preview: None,
             drag_preview_day: None,
@@ -443,7 +468,7 @@ impl CalendarWorkspace {
             let plan = range_plan(self.view, self.focused);
             let timezone = self.local_timezone.clone();
             let show_declined = crate::settings::calendar(cx).show_declined;
-            let task = cx.background_executor().spawn(async move {
+            let task = cx.background_executor().spawn_guarded(async move {
                 model.ensure_standalone_calendar(Utc::now().timestamp())?;
                 model.load(plan, &timezone, show_declined)
             });
@@ -455,11 +480,12 @@ impl CalendarWorkspace {
                         this.open_new_editor(date, start_minute, window, cx);
                     }
                     Ok(_) => {
-                        this.notice = Some("Make a calendar first: + next to Calendars.".into());
+                        this.notice =
+                            Some(tr("Make a calendar first: + next to Calendars.").into());
                         cx.notify();
                     }
                     Err(error) => {
-                        this.notice = Some(format!("{error:#}"));
+                        this.notice = Some(words::error_text(&error));
                         cx.notify();
                     }
                 })
@@ -527,7 +553,7 @@ impl CalendarWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.event_details(event_id, occurrence_start_utc) });
+            .spawn_guarded(async move { model.event_details(event_id, occurrence_start_utc) });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             this.update_in(cx, |this, window, cx| match result {
@@ -574,7 +600,7 @@ impl CalendarWorkspace {
             .with_timezone(&zone);
         let title = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Event title")
+                .placeholder(tr("Event title"))
                 .default_value(details.draft.title.clone())
         });
         let date = cx.new(|cx| {
@@ -599,17 +625,17 @@ impl CalendarWorkspace {
         };
         let zone_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Europe/London")
+                .placeholder(tr("Europe/London"))
                 .default_value(zone_name)
         });
         let location = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Location")
+                .placeholder(tr("Location"))
                 .default_value(details.draft.location.clone())
         });
         let notes = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Notes")
+                .placeholder(tr("Notes"))
                 .default_value(details.draft.notes.clone())
         });
         let repeat_end = cx.new(|cx| {
@@ -626,7 +652,8 @@ impl CalendarWorkspace {
                     }),
                 )
         });
-        let attendee = cx.new(|cx| InputState::new(window, cx).placeholder("person@example.com"));
+        let attendee =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("person@example.com")));
         let mut subscriptions = Vec::new();
         for input in [
             &title,
@@ -652,6 +679,12 @@ impl CalendarWorkspace {
         }));
         let (frequency, repeat_days) =
             parse_repeat(details.draft.rrule.as_deref(), start.weekday());
+        let kept_rule = details.draft.event_id.map(|_| KeptRule {
+            rule: details.draft.rrule.clone(),
+            frequency,
+            days: repeat_days,
+            end: repeat_end.read(cx).value().to_string(),
+        });
         title.update(cx, |input, cx| input.focus(window, cx));
         self.editor = Some(EventEditor {
             event_id: details.draft.event_id,
@@ -679,13 +712,14 @@ impl CalendarWorkspace {
             },
             frequency,
             repeat_days,
+            kept_rule,
             reminders: details.draft.reminders,
             attendees: details.draft.attendees,
             held_attendees: Vec::new(),
             color: details.color,
             color_changed: details.draft.event_id.is_none() && details.color.is_some(),
             meeting: details.conference,
-            scope: EventEditScope::All,
+            scope: details.draft.scope,
             recurring: details.is_recurring,
             saving: false,
             conflict_probe: None,
@@ -798,7 +832,7 @@ impl CalendarWorkspace {
         let show_declined = crate::settings::calendar(cx).show_declined;
         let task = cx
             .background_executor()
-            .spawn(async move { model.load(plan, &timezone, show_declined) });
+            .spawn_guarded(async move { model.load(plan, &timezone, show_declined) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -844,7 +878,7 @@ impl CalendarWorkspace {
         let timezone = self.local_timezone.clone();
         let plan = range_plan(self.view, self.focused);
         let show_declined = crate::settings::calendar(cx).show_declined;
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             model.set_visible(id, visible)?;
             model.load(plan, &timezone, show_declined)
         });
@@ -883,16 +917,16 @@ impl CalendarWorkspace {
         cx: &App,
         require_title: bool,
     ) -> Result<EventDraft, String> {
-        let editor = self.editor.as_ref().ok_or("The editor is closed")?;
+        let editor = self.editor.as_ref().ok_or(tr("The editor is closed"))?;
         let title = editor.title.read(cx).value().trim().to_string();
         if require_title && title.is_empty() {
-            return Err("Add a title before saving.".into());
+            return Err(tr("Add a title before saving.").into());
         }
         let date = NaiveDate::parse_from_str(editor.date.read(cx).value().trim(), "%Y-%m-%d")
-            .map_err(|_| "Use YYYY-MM-DD for the date.".to_string())?;
+            .map_err(|_| tr("Use YYYY-MM-DD for the date.").to_string())?;
         let parse_time = |value: &str| {
             chrono::NaiveTime::parse_from_str(value.trim(), "%H:%M")
-                .map_err(|_| "Use HH:MM for event times.".to_string())
+                .map_err(|_| tr("Use HH:MM for event times.").to_string())
         };
         let start_time = if editor.all_day {
             chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap()
@@ -911,26 +945,29 @@ impl CalendarWorkspace {
         let zone: Tz = if editor.all_day {
             chrono_tz::UTC
         } else {
-            zone_name
-                .parse()
-                .map_err(|_| format!("“{zone_name}” is not a time zone Snail knows."))?
+            zone_name.parse().map_err(|_| {
+                tr!(
+                    "“{zone_name}” is not a time zone Snail knows.",
+                    zone_name = zone_name
+                )
+            })?
         };
         let start = zone
             .from_local_datetime(&date.and_time(start_time))
             .earliest()
-            .ok_or_else(|| "That start time does not exist in this timezone.".to_string())?;
+            .ok_or_else(|| tr("That start time does not exist in this timezone.").to_string())?;
         let mut end_date = date;
         if editor.all_day {
             end_date = date
                 .checked_add_days(chrono::Days::new(editor.all_day_span))
-                .ok_or("The date is out of range")?;
+                .ok_or(tr("The date is out of range"))?;
         } else if end_time <= start_time {
-            end_date = date.succ_opt().ok_or("The date is out of range")?;
+            end_date = date.succ_opt().ok_or(tr("The date is out of range"))?;
         }
         let end = zone
             .from_local_datetime(&end_date.and_time(end_time))
             .earliest()
-            .ok_or_else(|| "That end time does not exist in this timezone.".to_string())?;
+            .ok_or_else(|| tr("That end time does not exist in this timezone.").to_string())?;
         let rrule = build_rrule(editor, date, cx)?;
         Ok(EventDraft {
             event_id: editor.event_id,
@@ -982,7 +1019,7 @@ impl CalendarWorkspace {
         let now = Utc::now().timestamp();
         let task = cx
             .background_executor()
-            .spawn(async move { model.save_event_with_color(&draft, color_change, now) });
+            .spawn_guarded(async move { model.save_event_with_color(&draft, color_change, now) });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             this.update_in(cx, |this, window, cx| match result {
@@ -990,11 +1027,15 @@ impl CalendarWorkspace {
                     this.editor = None;
                     window.focus(&this.focus, cx);
                     this.request_load(cx);
+                    cx.emit(CalendarRequest::Sync);
                 }
                 Err(error) => {
                     if let Some(editor) = &mut this.editor {
                         editor.saving = false;
-                        editor.error = Some(format!("Could not save: {error:#}"));
+                        editor.error = Some(tr!(
+                            "Could not save: {error}",
+                            error = words::error_text(&error)
+                        ));
                     }
                     cx.notify();
                 }
@@ -1019,7 +1060,7 @@ impl CalendarWorkspace {
         };
         let model = self.model.clone();
         let zone = self.local_timezone.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             model.capture_event_reminder(event_id, occurrence, &zone, Utc::now().timestamp())
         });
         self.editor = None;
@@ -1036,13 +1077,13 @@ impl CalendarWorkspace {
                             due,
                             event_id: Some(event_id),
                             event_occurrence_start: Some(occurrence),
-                            link_label: Some("Follow-up · saved to Inbox".into()),
+                            link_label: Some(tr("Follow-up · saved to Inbox").into()),
                             ..Default::default()
                         },
                     ));
                 }
                 Err(error) => {
-                    this.notice = Some(format!("{error:#}"));
+                    this.notice = Some(words::error_text(&error));
                     cx.notify();
                 }
             })
@@ -1142,7 +1183,7 @@ impl CalendarWorkspace {
     fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = style::palette(cx);
         let grid = month_grid(self.focused);
-        let month_name = self.focused.to_naive().format("%B %Y").to_string();
+        let month_name = words::date(&self.focused.to_naive(), "%B %Y");
         let mut mini = div().grid().grid_cols(7).grid_rows(6).w_full();
         for cell in grid {
             let selected = cell.date == self.focused;
@@ -1151,6 +1192,8 @@ impl CalendarWorkspace {
             mini = mini.child(
                 div()
                     .id(("mini-day", date_key(cell.date)))
+                    .named(day_name(date))
+                    .chosen(selected)
                     .h(px(MINI_MONTH_CELL_PX))
                     .flex()
                     .items_center()
@@ -1166,7 +1209,9 @@ impl CalendarWorkspace {
                     .when(!cell.in_month && !today, |this| {
                         this.text_color(style::color(palette.colors.faint))
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| this.select_date(date, cx)))
+                    .on_press(cx.listener(move |this, _, _, cx| this.select_date(date, cx)))
+                    // Every day is in the main part as well.
+                    .tab_stop(false)
                     .child(style::text(
                         cell.date.day.to_string(),
                         if today {
@@ -1214,7 +1259,7 @@ impl CalendarWorkspace {
                     .grid()
                     .grid_cols(7)
                     .children(snail_ui::calendar::week_days().map(|day| {
-                        let day = &weekday_name(day)[..1];
+                        let day = words::weekday_letter(day);
                         div()
                             .h(px(20.0))
                             .flex()
@@ -1231,7 +1276,7 @@ impl CalendarWorkspace {
                         .id("calendar-notice")
                         .px_1()
                         .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_press(cx.listener(|this, _, _, cx| {
                             this.notice = None;
                             cx.notify();
                         }))
@@ -1272,6 +1317,11 @@ impl CalendarWorkspace {
         let palette = style::palette(cx);
         div()
             .id(id)
+            .named(if direction < 0 {
+                "Previous month"
+            } else {
+                "Next month"
+            })
             .size(px(24.0))
             .flex()
             .items_center()
@@ -1279,7 +1329,7 @@ impl CalendarWorkspace {
             .rounded(px(palette.radii.button))
             .cursor_pointer()
             .hover(|this| this.bg(style::color(palette.colors.accent_tint)))
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_press(cx.listener(move |this, _, _, cx| {
                 this.focused = this.focused.add_months(direction);
                 this.request_load(cx);
                 cx.notify();
@@ -1290,13 +1340,18 @@ impl CalendarWorkspace {
 
     fn header(&self, height: f32, cx: &mut Context<Self>) -> AnyElement {
         let palette = style::palette(cx);
+        let short =
+            self.short_title && matches!(self.view, CalendarView::Day | CalendarView::Timeline);
         let title = match self.view {
-            CalendarView::Month => self.focused.to_naive().format("%B").to_string(),
-            CalendarView::Week => format!("Week {}", self.focused.iso_week()),
-            CalendarView::ThreeDay => self.focused.to_naive().format("%b %-d").to_string(),
-            CalendarView::Day => self.focused.to_naive().format("%A, %B %-d").to_string(),
-            CalendarView::Agenda => "Agenda".into(),
-            CalendarView::Timeline => self.focused.to_naive().format("%A, %B %-d").to_string(),
+            CalendarView::Month => words::date(&self.focused.to_naive(), "%B"),
+            CalendarView::Week => tr!("Week {number}", number = self.focused.iso_week()),
+            CalendarView::ThreeDay => words::date(&self.focused.to_naive(), "%b %-d"),
+            CalendarView::Day | CalendarView::Timeline if short => {
+                words::date(&self.focused.to_naive(), "%a, %b %-d")
+            }
+            CalendarView::Day => words::date(&self.focused.to_naive(), "%A, %B %-d"),
+            CalendarView::Agenda => tr("Agenda").into(),
+            CalendarView::Timeline => words::date(&self.focused.to_naive(), "%A, %B %-d"),
         };
         div()
             .h(px(height))
@@ -1308,33 +1363,45 @@ impl CalendarWorkspace {
             .border_b_1()
             .border_color(style::color(palette.colors.border_soft))
             .child(
+                // A long date gives way to the buttons in a narrow window.
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .items_baseline()
                     .gap_3()
-                    .child(style::text(
-                        title,
-                        if self.view == CalendarView::Month {
-                            TextRole::CalendarMonthTitle
-                        } else {
-                            TextRole::CalendarTitle
-                        },
-                        cx,
-                    ))
-                    .child(style::text(
-                        self.focused.year.to_string(),
-                        TextRole::CalendarYear,
-                        cx,
-                    ))
+                    .child(
+                        style::text(
+                            title,
+                            if self.view == CalendarView::Month {
+                                TextRole::CalendarMonthTitle
+                            } else if short {
+                                TextRole::CalendarTitleShort
+                            } else {
+                                TextRole::CalendarTitle
+                            },
+                            cx,
+                        )
+                        .min_w_0()
+                        .truncate(),
+                    )
+                    // The month beside it says the year when there is no room here.
+                    .when(!short, |this| {
+                        this.child(style::text(
+                            self.focused.year.to_string(),
+                            TextRole::CalendarYear,
+                            cx,
+                        ))
+                    })
                     .when(self.view == CalendarView::Month, |this| {
                         this.child(style::text(
-                            format!("W{}", self.focused.iso_week()),
+                            tr!("W{number}", number = self.focused.iso_week()),
                             TextRole::CalendarYear,
                             cx,
                         ))
                         .child(style::text(
-                            format!(
-                                "{} calendars",
+                            trn!(
                                 self.load
                                     .as_ref()
                                     .map(|load| load
@@ -1342,7 +1409,9 @@ impl CalendarWorkspace {
                                         .iter()
                                         .filter(|calendar| calendar.visible)
                                         .count())
-                                    .unwrap_or(0)
+                                    .unwrap_or(0),
+                                "{count} calendar",
+                                "{count} calendars"
                             ),
                             TextRole::CalendarYear,
                             cx,
@@ -1351,6 +1420,7 @@ impl CalendarWorkspace {
             )
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap_1()
@@ -1365,7 +1435,7 @@ impl CalendarWorkspace {
                             .rounded(px(palette.radii.button))
                             .cursor_pointer()
                             .bg(style::color(palette.colors.accent_fill))
-                            .on_click(cx.listener(|this, _, window, cx| {
+                            .on_press(cx.listener(|this, _, window, cx| {
                                 this.open_new_editor(this.focused, 9 * 60, window, cx)
                             }))
                             .child(style::text(
@@ -1395,6 +1465,7 @@ impl CalendarWorkspace {
         let palette = style::palette(cx);
         div()
             .id(id)
+            .named(if direction < 0 { "Previous" } else { "Next" })
             .size(px(30.0))
             .flex()
             .items_center()
@@ -1404,7 +1475,7 @@ impl CalendarWorkspace {
             .border_color(style::color(palette.colors.border_soft))
             .cursor_pointer()
             .hover(|this| this.bg(style::color(palette.colors.sunken)))
-            .on_click(cx.listener(move |this, _, _, cx| this.step(direction, cx)))
+            .on_press(cx.listener(move |this, _, _, cx| this.step(direction, cx)))
             .child(label)
             .into_any_element()
     }
@@ -1426,7 +1497,7 @@ impl CalendarWorkspace {
             .border_color(style::color(palette.colors.border_soft))
             .cursor_pointer()
             .hover(|this| this.bg(style::color(palette.colors.sunken)))
-            .on_click(cx.listener(move |_this, _, _, cx| {
+            .on_press(cx.listener(move |_this, _, _, cx| {
                 cx.emit(ShowMailFor {
                     year: focused.year,
                     month: focused.month,
@@ -1451,7 +1522,7 @@ impl CalendarWorkspace {
             .border_color(style::color(palette.colors.border_soft))
             .cursor_pointer()
             .hover(|this| this.bg(style::color(palette.colors.sunken)))
-            .on_click(cx.listener(|this, _, window, cx| {
+            .on_press(cx.listener(|this, _, window, cx| {
                 this.go_today(cx);
                 if this.prefs.plan_my_day {
                     this.open_day_plan(window, cx);
@@ -1493,6 +1564,8 @@ impl CalendarWorkspace {
             cells = cells.child(
                 div()
                     .id(("month-cell", date_key(cell.date)))
+                    .named(day_name(date))
+                    .chosen(date == self.focused)
                     .min_h_0()
                     .p_2()
                     .overflow_hidden()
@@ -1503,24 +1576,27 @@ impl CalendarWorkspace {
                     .when(cell.date == self.today, |this| {
                         this.bg(style::color(palette.colors.accent_tint))
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| this.select_date(date, cx)))
+                    .on_press(cx.listener(move |this, _, _, cx| this.select_date(date, cx)))
+                    // The arrows go from day to day, so Tab stops at one of them only.
+                    .tab_stop(date == self.focused)
                     .group("month-cell")
                     .relative()
                     // C2.4: the ISO week number, in the first cell of each row.
                     .when_some(week_number, |this, week| {
-                        this.child(
-                            div()
-                                .absolute()
-                                .bottom(px(4.0))
-                                .right(px(6.0))
-                                .child(style::text(format!("W{week}"), TextRole::SidebarCount, cx)),
-                        )
+                        this.child(div().absolute().bottom(px(4.0)).right(px(6.0)).child(
+                            style::text(
+                                tr!("W{number}", number = week),
+                                TextRole::SidebarCount,
+                                cx,
+                            ),
+                        ))
                     })
                     // E21.7: this day's mail, from a small envelope that appears on hover.
                     .when(crate::settings::mail_by_month(cx), |this| {
                         this.child(
                             div()
                                 .id(("month-cell-mail", date_key(date)))
+                                .named("Mail from this day")
                                 .absolute()
                                 .top(px(6.0))
                                 .right(px(6.0))
@@ -1532,7 +1608,7 @@ impl CalendarWorkspace {
                                 .invisible()
                                 .group_hover("month-cell", |this| this.visible())
                                 .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                                .on_click(cx.listener(move |_this, _, _, cx| {
+                                .on_press(cx.listener(move |_this, _, _, cx| {
                                     cx.stop_propagation();
                                     cx.emit(ShowMailFor {
                                         year: date.year,
@@ -1540,6 +1616,8 @@ impl CalendarWorkspace {
                                         day: Some(date.day),
                                     })
                                 }))
+                                // The Day view has the same button in plain sight.
+                                .tab_stop(false)
                                 .child(
                                     icon(Icon::Envelope)
                                         .text_color(style::color(palette.colors.soft)),
@@ -1582,13 +1660,13 @@ impl CalendarWorkspace {
                                 .left(px(40.0))
                                 .top(px(12.0))
                                 .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_press(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.set_view(CalendarView::Day, cx);
                                     this.go_to_date(date, cx);
                                 }))
                                 .child(style::text(
-                                    format!("+{overflow} more"),
+                                    tr!("+{overflow} more", overflow = overflow),
                                     TextRole::SidebarCount,
                                     cx,
                                 )),
@@ -1640,6 +1718,7 @@ impl CalendarWorkspace {
         let occurrence_start = event.occurrence_start_utc;
         div()
             .id(("month-event", occurrence_start as u64))
+            .named(read_out::event(event))
             .mt_1()
             .h(px(20.0))
             .px_2()
@@ -1654,7 +1733,7 @@ impl CalendarWorkspace {
             })
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_press(cx.listener(move |this, _, window, cx| {
                 this.open_existing_editor(event_id, occurrence_start, window, cx)
             }))
             .child(
@@ -1816,7 +1895,7 @@ impl CalendarWorkspace {
                             move |this, event: &DragMoveEvent<CalendarDrag>, _, cx| {
                                 let payload = event.drag(cx).0.clone();
                                 let relative_y =
-                                    f32::from(event.event.position.y - event.bounds.top());
+                                    style::units(event.event.position.y - event.bounds.top());
                                 let target = payload.start_minute
                                     + (relative_y / pitch.pixels() * 60.0) as i32;
                                 this.drag_preview =
@@ -1933,12 +2012,12 @@ impl CalendarWorkspace {
             .on_drag_move(
                 cx.listener(move |this, event: &DragMoveEvent<CalendarDrag>, _, cx| {
                     let payload = event.drag(cx).0.clone();
-                    let scroll_y = -f32::from(time_scroll.offset().y);
+                    let scroll_y = -style::units(time_scroll.offset().y);
                     let relative_y =
-                        f32::from(event.event.position.y - event.bounds.top()) + scroll_y;
+                        style::units(event.event.position.y - event.bounds.top()) + scroll_y;
                     let target = (relative_y / drag_pitch.pixels() * 60.0) as i32;
-                    let available_width = (f32::from(event.bounds.size.width) - gutter).max(1.0);
-                    let relative_x = (f32::from(event.event.position.x - event.bounds.left())
+                    let available_width = (style::units(event.bounds.size.width) - gutter).max(1.0);
+                    let relative_x = (style::units(event.event.position.x - event.bounds.left())
                         - gutter)
                         .clamp(0.0, available_width - 1.0);
                     this.drag_preview_day = Some(
@@ -2103,7 +2182,7 @@ impl CalendarWorkspace {
                         this.text_color(style::color(palette.colors.accent))
                     })
                     .child(style::text(
-                        date.to_naive().format("%a").to_string(),
+                        words::date(&date.to_naive(), "%a"),
                         TextRole::WeekdayLabel,
                         cx,
                     ))
@@ -2168,7 +2247,7 @@ impl CalendarWorkspace {
                                     .id(("all-day-more-reminders", date_key(date)))
                                     .cursor_pointer()
                                     .px_1()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                    .on_press(cx.listener(move |this, _, window, cx| {
                                         this.show_day_reminders(date, window, cx)
                                     }))
                                     .child(style::text(
@@ -2222,6 +2301,7 @@ impl CalendarWorkspace {
         );
         div()
             .id(("timed-event", event.event_id as u64))
+            .named(read_out::event(&event))
             .absolute()
             .top(px(top))
             .left(relative(left))
@@ -2256,7 +2336,7 @@ impl CalendarWorkspace {
                         .border_color(style::color(palette.colors.accent)),
                 )
             })
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_press(cx.listener(move |this, _, window, cx| {
                 this.open_existing_editor(event_id, occurrence_start, window, cx)
             }))
             .on_drag(payload, |payload, _, _, cx| {
@@ -2265,7 +2345,7 @@ impl CalendarWorkspace {
             .on_drag_move(
                 cx.listener(move |this, event: &DragMoveEvent<CalendarDrag>, _, cx| {
                     let payload = event.drag(cx).0.clone();
-                    let relative_y = f32::from(event.event.position.y - event.bounds.top());
+                    let relative_y = style::units(event.event.position.y - event.bounds.top());
                     let delta = (relative_y / pitch.pixels() * 60.0) as i32;
                     this.drag_preview = Some(apply_drag(&payload, delta));
                     this.drag_preview_day = Some(day_index);
@@ -2296,7 +2376,8 @@ impl CalendarWorkspace {
                     .on_drag_move(cx.listener(
                         move |this, event: &DragMoveEvent<CalendarDrag>, _, cx| {
                             let payload = event.drag(cx).0.clone();
-                            let relative_y = f32::from(event.event.position.y - event.bounds.top());
+                            let relative_y =
+                                style::units(event.event.position.y - event.bounds.top());
                             let delta = (relative_y / pitch.pixels() * 60.0) as i32;
                             this.drag_preview = Some(apply_drag(&payload, delta));
                             this.drag_preview_day = Some(day_index);
@@ -2319,7 +2400,8 @@ impl CalendarWorkspace {
                     .on_drag_move(cx.listener(
                         move |this, event: &DragMoveEvent<CalendarDrag>, _, cx| {
                             let payload = event.drag(cx).0.clone();
-                            let relative_y = f32::from(event.event.position.y - event.bounds.top());
+                            let relative_y =
+                                style::units(event.event.position.y - event.bounds.top());
                             let delta = (relative_y / pitch.pixels() * 60.0) as i32;
                             this.drag_preview = Some(apply_drag(&payload, delta));
                             this.drag_preview_day = Some(day_index);
@@ -2336,7 +2418,6 @@ impl CalendarWorkspace {
             .occurrences()
             .iter()
             .filter(|event| event.rendered.local_date == self.focused)
-            .take(4)
             .cloned()
             .collect();
         let tasks = self.grid_reminders(self.prefs.reminders_in_day);
@@ -2385,7 +2466,7 @@ impl CalendarWorkspace {
                     .border_color(style::color(palette.colors.border_strong))
                     .rounded(px(palette.radii.button))
                     .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
+                    .on_press(cx.listener(|this, _, window, cx| {
                         this.open_new_editor(this.focused, 9 * 60, window, cx)
                     }))
                     .child(style::text("+ Add to this day", TextRole::ButtonLabel, cx)),
@@ -2442,7 +2523,7 @@ impl CalendarWorkspace {
                     .flex()
                     .gap_2()
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_reminder(id, cx)))
+                    .on_press(cx.listener(move |this, _, _, cx| this.toggle_reminder(id, cx)))
                     .child(if done { "✓" } else { "○" })
                     .when_some(due.minute, |this, minute| {
                         this.child(style::text(
@@ -2551,10 +2632,19 @@ impl CalendarWorkspace {
                         }
                         _ => false,
                     };
+                    let name = match item {
+                        AgendaRowItem::Event(event) => read_out::event(event),
+                        AgendaRowItem::Task(reminder) => read_out::reminder(
+                            reminder,
+                            reminder.due.as_ref().and_then(|due| due.minute),
+                            None,
+                        ),
+                    };
+                    let name = format!("{}: {name}", day_name(*date));
                     let (time, color, title, location, done) = match item {
                         AgendaRowItem::Event(event) => (
                             if event.rendered.all_day {
-                                "All day".into()
+                                tr("All day").into()
                             } else {
                                 event.rendered.local_label.clone()
                             },
@@ -2566,7 +2656,7 @@ impl CalendarWorkspace {
                         AgendaRowItem::Task(reminder) => (
                             match reminder.due.as_ref().and_then(|due| due.minute) {
                                 Some(minute) => format!("{:02}:{:02}", minute / 60, minute % 60),
-                                None => "Reminder".into(),
+                                None => tr("Reminder").into(),
                             },
                             style::color(palette.colors.personal),
                             reminder.title.clone(),
@@ -2576,6 +2666,7 @@ impl CalendarWorkspace {
                     };
                     div()
                         .id(("agenda-row", index))
+                        .named(name)
                         .h(px(AGENDA_ROW_HEIGHT))
                         .w_full()
                         .flex()
@@ -2588,7 +2679,7 @@ impl CalendarWorkspace {
                         })
                         .when_some(event_key, |this, (id, start)| {
                             let workspace = workspace.clone();
-                            this.cursor_pointer().on_click(move |_, window, cx| {
+                            this.cursor_pointer().on_press(move |_, window, cx| {
                                 workspace
                                     .update(cx, |this, cx| {
                                         this.open_existing_editor(id, start, window, cx)
@@ -2622,12 +2713,12 @@ impl CalendarWorkspace {
                                                 .flex()
                                                 .flex_col()
                                                 .child(style::text(
-                                                    date.to_naive().format("%A").to_string(),
+                                                    words::date(&date.to_naive(), "%A"),
                                                     TextRole::EventTitle,
                                                     cx,
                                                 ))
                                                 .child(style::text(
-                                                    date.to_naive().format("%b").to_string(),
+                                                    words::date(&date.to_naive(), "%b"),
                                                     TextRole::WeekdayLabel,
                                                     cx,
                                                 )),
@@ -2682,12 +2773,12 @@ impl CalendarWorkspace {
                                         .rounded(px(palette.radii.button))
                                         .bg(style::color(palette.colors.accent_fill))
                                         .cursor_pointer()
-                                        .on_click(move |_, _, cx| {
+                                        .on_press(move |_, _, cx| {
                                             cx.stop_propagation();
                                             cx.open_url(&url);
                                         })
                                         .child(style::text(
-                                            format!("Join {}", meeting.service),
+                                            tr!("Join {service}", service = meeting.service),
                                             TextRole::CalendarButtonLabelFilled,
                                             cx,
                                         )),
@@ -2759,6 +2850,7 @@ impl CalendarWorkspace {
         let palette = style::palette(cx);
         div()
             .id(id)
+            .chosen(selected)
             .h(px(28.0))
             .px_3()
             .flex()
@@ -2766,7 +2858,7 @@ impl CalendarWorkspace {
             .rounded(px(palette.radii.button))
             .cursor_pointer()
             .when(selected, |this| this.bg(style::color(palette.colors.card)))
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_press(cx.listener(move |this, _, _, cx| {
                 this.show_tasks = show_tasks;
                 cx.notify();
             }))
@@ -2789,8 +2881,8 @@ impl CalendarWorkspace {
         });
         let calendar_name = calendar
             .map(|calendar| calendar.name.clone())
-            .unwrap_or_else(|| "Calendar".into());
-        let supports_scheduling = calendar.is_some_and(|calendar| calendar.supports_scheduling);
+            .unwrap_or_else(|| tr("Calendar").into());
+        let guest_mail = calendar.map_or(GuestMail::Nobody, |calendar| calendar.guest_mail.clone());
         let count = self
             .editor_preview_draft(cx)
             .ok()
@@ -2830,7 +2922,8 @@ impl CalendarWorkspace {
         let scope = editor.scope;
         let recurring =
             editor.event_id.is_some() && (editor.recurring || frequency != RepeatFrequency::Never);
-        let labels = ["S", "M", "T", "W", "T", "F", "S"];
+        let labels =
+            snail_ui::calendar::week_days_from(chrono::Weekday::Sun).map(words::weekday_letter);
         let repeat_days = editor.repeat_days;
         let reminders = editor.reminders.clone();
         let attendees = editor.attendees.clone();
@@ -2906,7 +2999,7 @@ impl CalendarWorkspace {
                 .border_1()
                 .border_color(style::color(palette.colors.border_soft))
                 .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_press(cx.listener(|this, _, _, cx| {
                     let Some(editor) = &mut this.editor else {
                         return;
                     };
@@ -2945,19 +3038,19 @@ impl CalendarWorkspace {
                 .items_center()
                 .gap_2()
                 .child(
-                    control(Input::new(&date).into_any_element())
+                    control(reach::field(&date).named("Date").into_any_element())
                         .w(px(150.0))
                         .flex_none(),
                 )
                 .when(!all_day, |this| {
                     this.child(
-                        control(Input::new(&start).into_any_element())
+                        control(reach::field(&start).named("Starts at").into_any_element())
                             .w(px(72.0))
                             .flex_none(),
                     )
                     .child(style::text("→", prose, cx))
                     .child(
-                        control(Input::new(&end).into_any_element())
+                        control(reach::field(&end).named("Ends at").into_any_element())
                             .w(px(72.0))
                             .flex_none(),
                     )
@@ -3000,7 +3093,7 @@ impl CalendarWorkspace {
                             .items_center()
                             .gap_2()
                             .child(
-                                control(Input::new(&zone).into_any_element())
+                                control(reach::field(&zone).named("Time zone").into_any_element())
                                     .w(px(220.0))
                                     .flex_none(),
                             )
@@ -3018,7 +3111,7 @@ impl CalendarWorkspace {
                                         .border_color(style::color(palette.colors.border_soft))
                                         .cursor_pointer()
                                         .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                                        .on_click(cx.listener({
+                                        .on_press(cx.listener({
                                             let other = other.clone();
                                             move |_this, _, window, cx| {
                                                 zone.update(cx, |input, cx| {
@@ -3046,9 +3139,13 @@ impl CalendarWorkspace {
 
         let overlap_row = (!overlaps.is_empty()).then(|| {
             let note = match overlaps.as_slice() {
-                [one] => format!("Overlaps {one}"),
-                [one, two] => format!("Overlaps {one} and {two}"),
-                [one, rest @ ..] => format!("Overlaps {one} and {} more", rest.len()),
+                [one] => tr!("Overlaps {one}", one = one),
+                [one, two] => tr!("Overlaps {one} and {two}", one = one, two = two),
+                [one, rest @ ..] => tr!(
+                    "Overlaps {one} and {count} more",
+                    one = one,
+                    count = rest.len()
+                ),
                 [] => String::new(),
             };
             row(
@@ -3084,6 +3181,8 @@ impl CalendarWorkspace {
                                 choice.unwrap_or_else(|| self.swatch_of(editor.calendar_id));
                             div()
                                 .id(("event-color", choice.map_or(9, usize::from)))
+                                .named(color_name(choice))
+                                .chosen(selected)
                                 .h(px(26.0))
                                 .px_2()
                                 .flex()
@@ -3097,7 +3196,7 @@ impl CalendarWorkspace {
                                     palette.colors.border_soft
                                 }))
                                 .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_press(cx.listener(move |this, _, _, cx| {
                                     if let Some(editor) = &mut this.editor {
                                         editor.color = choice;
                                         editor.color_changed = true;
@@ -3139,7 +3238,7 @@ impl CalendarWorkspace {
                             .border_1()
                             .border_color(style::color(palette.colors.border_soft))
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_press(cx.listener(|this, _, _, cx| {
                                 if let Some(editor) = &mut this.editor {
                                     editor.frequency = editor.frequency.next();
                                     cx.notify();
@@ -3171,7 +3270,7 @@ impl CalendarWorkspace {
                                         this.bg(style::color(palette.colors.accent_fill))
                                     })
                                     .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_press(cx.listener(move |this, _, _, cx| {
                                         if let Some(editor) = &mut this.editor {
                                             editor.repeat_days[index] = !editor.repeat_days[index];
                                             cx.notify();
@@ -3197,12 +3296,16 @@ impl CalendarWorkspace {
                                 .gap_2()
                                 .child(style::text("Ends", prose, cx))
                                 .child(
-                                    control(Input::new(&repeat_end).into_any_element())
-                                        .w(px(130.0))
-                                        .flex_none(),
+                                    control(
+                                        reach::field(&repeat_end)
+                                            .named("Repeats until")
+                                            .into_any_element(),
+                                    )
+                                    .w(px(130.0))
+                                    .flex_none(),
                                 )
                                 .child(style::text(
-                                    format!("{count} occurrences"),
+                                    trn!(count, "{count} occurrence", "{count} occurrences"),
                                     TextRole::EventTime,
                                     cx,
                                 )),
@@ -3227,6 +3330,10 @@ impl CalendarWorkspace {
                         .map(|(index, reminder)| {
                             div()
                                 .id(("remove-reminder", index))
+                                .named(tr!(
+                                    "Remove alert: {when}",
+                                    when = reminder_label(&reminder)
+                                ))
                                 .h(px(30.0))
                                 .px_3()
                                 .flex()
@@ -3235,7 +3342,7 @@ impl CalendarWorkspace {
                                 .rounded(px(15.0))
                                 .bg(style::color(palette.colors.accent_tint))
                                 .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_press(cx.listener(move |this, _, _, cx| {
                                     if let Some(editor) = &mut this.editor
                                         && index < editor.reminders.len()
                                     {
@@ -3254,6 +3361,7 @@ impl CalendarWorkspace {
                 .child(
                     div()
                         .id("add-reminder")
+                        .named("Add an alert")
                         .size(px(30.0))
                         .flex()
                         .items_center()
@@ -3263,7 +3371,7 @@ impl CalendarWorkspace {
                         .border_dashed()
                         .border_color(style::color(palette.colors.border_strong))
                         .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_press(cx.listener(|this, _, _, cx| {
                             if let Some(editor) = &mut this.editor {
                                 let presets = [
                                     ReminderKind::MinutesBefore(10),
@@ -3305,9 +3413,13 @@ impl CalendarWorkspace {
                                 prose,
                                 cx,
                             ))
-                            .child(style::text(item.status.clone(), TextRole::EventTime, cx))
+                            .child(style::text(
+                                answer_label(&item.status),
+                                TextRole::EventTime,
+                                cx,
+                            ))
                             .child(div().flex_1());
-                        if item.is_self && supports_scheduling {
+                        if item.is_self && guest_mail != GuestMail::Nobody {
                             for (choice, (status, text)) in [
                                 ("accepted", "Accept"),
                                 ("tentative", "Maybe"),
@@ -3327,7 +3439,7 @@ impl CalendarWorkspace {
                                         .border_1()
                                         .border_color(style::color(palette.colors.border_soft))
                                         .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                        .on_press(cx.listener(move |this, _, _, cx| {
                                             if let Some(editor) = &mut this.editor
                                                 && let Some(attendee) =
                                                     editor.attendees.get_mut(index)
@@ -3343,8 +3455,9 @@ impl CalendarWorkspace {
                         attendee_row.child(
                             div()
                                 .id(("remove-attendee", index))
+                                .named("Remove guest")
                                 .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_press(cx.listener(move |this, _, _, cx| {
                                     if let Some(editor) = &mut this.editor
                                         && index < editor.attendees.len()
                                     {
@@ -3363,9 +3476,9 @@ impl CalendarWorkspace {
                             .items_center()
                             .gap_2()
                             .child(style::text(
-                                format!(
-                                    "{} from the original not invited yet",
-                                    people_count(held_attendees.len())
+                                tr!(
+                                    "{people} from the original not invited yet",
+                                    people = people_count(held_attendees.len())
                                 ),
                                 TextRole::EventTime,
                                 cx,
@@ -3381,7 +3494,7 @@ impl CalendarWorkspace {
                                     .border_1()
                                     .border_color(style::color(palette.colors.border_soft))
                                     .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_press(cx.listener(|this, _, _, cx| {
                                         if let Some(editor) = &mut this.editor {
                                             let held = std::mem::take(&mut editor.held_attendees);
                                             editor.attendees.extend(held);
@@ -3400,7 +3513,9 @@ impl CalendarWorkspace {
                     div()
                         .flex()
                         .gap_2()
-                        .child(control(Input::new(&attendee).into_any_element()))
+                        .child(control(
+                            reach::field(&attendee).named("Invite").into_any_element(),
+                        ))
                         .child(
                             div()
                                 .id("add-attendee")
@@ -3412,7 +3527,7 @@ impl CalendarWorkspace {
                                 .border_1()
                                 .border_color(style::color(palette.colors.border_soft))
                                 .cursor_pointer()
-                                .on_click(
+                                .on_press(
                                     cx.listener(|this, _, window, cx| {
                                         this.add_attendee(window, cx)
                                     }),
@@ -3420,12 +3535,25 @@ impl CalendarWorkspace {
                                 .child(style::text("Add", TextRole::ButtonLabel, cx)),
                         ),
                 )
+                .when(attendees.iter().any(|guest| !guest.is_self), |this| {
+                    let note = match &guest_mail {
+                        GuestMail::Server => return this,
+                        GuestMail::From(address) => tr!(
+                            "Guests hear about this event by mail from {address}.",
+                            address = address
+                        ),
+                        GuestMail::Nobody => {
+                            tr("Guests hear nothing until you add a mail account.").into()
+                        }
+                    };
+                    this.child(style::text(note, TextRole::EventTime, cx))
+                })
                 .into_any_element(),
         );
 
         let location_row = row(
             label("Where", cx).into_any_element(),
-            control(Input::new(&location).into_any_element()).into_any_element(),
+            control(reach::field(&location).into_any_element()).into_any_element(),
         );
         let notes_row = row(
             label("Notes", cx).into_any_element(),
@@ -3438,7 +3566,7 @@ impl CalendarWorkspace {
                 .border_color(style::color(palette.colors.border_soft))
                 .bg(style::color(palette.colors.card))
                 .child(
-                    Textarea::new(&notes)
+                    reach::text_area(&notes)
                         .size_full()
                         .font_family(style::family_name(snail_ui::text::spec(prose).family, cx))
                         .text_size(px(15.0))
@@ -3466,6 +3594,7 @@ impl CalendarWorkspace {
                             let selected = scope == value;
                             div()
                                 .id(("event-scope", value as usize))
+                                .chosen(selected)
                                 .h(px(30.0))
                                 .px_3()
                                 .flex()
@@ -3475,7 +3604,7 @@ impl CalendarWorkspace {
                                 .when(selected, |this| {
                                     this.bg(style::color(palette.colors.accent_tint))
                                 })
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_press(cx.listener(move |this, _, _, cx| {
                                     if let Some(editor) = &mut this.editor {
                                         editor.scope = value;
                                         cx.notify();
@@ -3489,199 +3618,207 @@ impl CalendarWorkspace {
         });
 
         Some(
-            div()
-                .absolute()
-                .inset_0()
-                .bg(hsla(0.0, 0.0, 0.0, 0.34))
-                .flex()
-                .justify_center()
-                .items_start()
-                .pt(px(44.0))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    div()
-                        .id("event-editor-sheet")
-                        .w(px(576.0))
-                        .max_h(relative(0.94))
-                        .overflow_y_scroll()
-                        .rounded(px(palette.radii.modal))
-                        .shadow_2xl()
-                        .bg(style::color(palette.colors.card))
-                        .child(
-                            div()
-                                .px(px(26.0))
-                                .pt(px(22.0))
-                                .pb(px(18.0))
-                                .border_b_1()
-                                .border_color(style::color(palette.colors.border_soft))
-                                .child(style::text(
-                                    if editor.event_id.is_some() {
-                                        "Edit event"
-                                    } else {
-                                        "New event"
-                                    },
-                                    TextRole::WeekdayLabel,
-                                    cx,
-                                ))
-                                .child(
+            reach::dialog(
+                "event-dialog",
+                if editor.event_id.is_some() {
+                    "Edit event"
+                } else {
+                    "New event"
+                },
+            )
+            .bg(hsla(0.0, 0.0, 0.0, 0.34))
+            .flex()
+            .justify_center()
+            .items_start()
+            .pt(px(44.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .id("event-editor-sheet")
+                    .w(px(576.0))
+                    .max_h(relative(0.94))
+                    .overflow_y_scroll()
+                    .rounded(px(palette.radii.modal))
+                    .shadow_2xl()
+                    .bg(style::color(palette.colors.card))
+                    .child(
+                        div()
+                            .px(px(26.0))
+                            .pt(px(22.0))
+                            .pb(px(18.0))
+                            .border_b_1()
+                            .border_color(style::color(palette.colors.border_soft))
+                            .child(style::text(
+                                if editor.event_id.is_some() {
+                                    "Edit event"
+                                } else {
+                                    "New event"
+                                },
+                                TextRole::WeekdayLabel,
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .mt_3()
+                                    .pb_2()
+                                    .border_b_2()
+                                    .border_color(style::color(palette.colors.accent))
+                                    .child(
+                                        reach::field(&title)
+                                            .font_family(style::family_name(Family::Ui, cx))
+                                            .text_size(px(26.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .line_height(px(31.0)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(26.0))
+                            .py_4()
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .child(calendar_row)
+                            .child(color_row)
+                            .child(when_row)
+                            .when_some(overlap_row, |this, row| this.child(row))
+                            .when_some(zone_row, |this, row| this.child(row))
+                            .child(repeats)
+                            .child(reminder_row)
+                            .child(attendee_row)
+                            .child(location_row)
+                            .child(notes_row)
+                            .when_some(scope_row, |this, row| this.child(row))
+                            .when_some(error, |this, error| {
+                                this.child(
                                     div()
-                                        .mt_3()
-                                        .pb_2()
-                                        .border_b_2()
-                                        .border_color(style::color(palette.colors.accent))
-                                        .child(
-                                            Input::new(&title)
-                                                .font_family(style::family_name(Family::Ui, cx))
-                                                .text_size(px(26.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .line_height(px(31.0)),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .px(px(26.0))
-                                .py_4()
-                                .flex()
-                                .flex_col()
-                                .gap_4()
-                                .child(calendar_row)
-                                .child(color_row)
-                                .child(when_row)
-                                .when_some(overlap_row, |this, row| this.child(row))
-                                .when_some(zone_row, |this, row| this.child(row))
-                                .child(repeats)
-                                .child(reminder_row)
-                                .child(attendee_row)
-                                .child(location_row)
-                                .child(notes_row)
-                                .when_some(scope_row, |this, row| this.child(row))
-                                .when_some(error, |this, error| {
-                                    this.child(
-                                        div()
-                                            .text_color(style::color(palette.colors.danger))
-                                            .child(style::text(error, prose, cx)),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .px(px(26.0))
-                                .py_4()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .border_t_1()
-                                .border_color(style::color(palette.colors.border_soft))
-                                .bg(style::color(palette.colors.chrome))
-                                .when(editor.event_id.is_some() && !read_only, |this| {
-                                    this.child(
-                                        div()
-                                            .id("event-delete")
-                                            .cursor_pointer()
-                                            .text_color(style::color(palette.colors.danger))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.delete_editor(window, cx)
-                                            }))
-                                            .child(style::text(
-                                                "Delete",
-                                                TextRole::ButtonLabel,
-                                                cx,
-                                            )),
-                                    )
-                                })
-                                .when(editor.event_id.is_some(), |this| {
-                                    this.child(
-                                        div()
-                                            .id("event-follow-up")
-                                            .ml_3()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.follow_up_event(cx)
-                                            }))
-                                            .child(style::text(
-                                                "Add a follow-up",
-                                                TextRole::ButtonLabel,
-                                                cx,
-                                            )),
-                                    )
-                                })
-                                .when_some(meeting, |this, meeting| {
-                                    let url = meeting.url.clone();
-                                    this.child(
-                                        div()
-                                            .id("event-join")
-                                            .ml_3()
-                                            .h(px(30.0))
-                                            .px_3()
-                                            .flex()
-                                            .items_center()
-                                            .rounded(px(palette.radii.button))
-                                            .bg(style::color(palette.colors.accent_fill))
-                                            .cursor_pointer()
-                                            .on_click(move |_, _, cx| cx.open_url(&url))
-                                            .child(style::text(
-                                                format!("Join {}", meeting.service),
-                                                TextRole::CalendarButtonLabelFilled,
-                                                cx,
-                                            )),
-                                    )
-                                })
-                                .child(div().flex_1())
-                                .child(
+                                        .text_color(style::color(palette.colors.danger))
+                                        .child(style::text(error, prose, cx)),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .px(px(26.0))
+                            .py_4()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .border_t_1()
+                            .border_color(style::color(palette.colors.border_soft))
+                            .bg(style::color(palette.colors.chrome))
+                            .when(editor.event_id.is_some() && !read_only, |this| {
+                                this.child(
                                     div()
-                                        .id("event-cancel")
-                                        .h(px(34.0))
-                                        .px_4()
-                                        .flex()
-                                        .items_center()
-                                        .rounded(px(palette.radii.button))
-                                        .border_1()
-                                        .border_color(style::color(palette.colors.border_soft))
+                                        .id("event-delete")
                                         .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.editor = None;
-                                            window.focus(&this.focus, cx);
-                                            cx.notify();
+                                        .text_color(style::color(palette.colors.danger))
+                                        .on_press(cx.listener(|this, _, window, cx| {
+                                            this.delete_editor(window, cx)
                                         }))
+                                        .child(style::text("Delete", TextRole::ButtonLabel, cx)),
+                                )
+                            })
+                            .when(editor.event_id.is_some(), |this| {
+                                this.child(
+                                    div()
+                                        .id("event-follow-up")
+                                        .ml_3()
+                                        .cursor_pointer()
+                                        .on_press(
+                                            cx.listener(|this, _, _, cx| this.follow_up_event(cx)),
+                                        )
                                         .child(style::text(
-                                            if read_only { "Close" } else { "Cancel" },
+                                            "Add a follow-up",
                                             TextRole::ButtonLabel,
                                             cx,
                                         )),
                                 )
-                                .when(!read_only, |this| {
-                                    this.child(
-                                        div()
-                                            .id("event-save")
-                                            .h(px(34.0))
-                                            .px_4()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .rounded(px(palette.radii.button))
-                                            .bg(style::color(palette.colors.accent_fill))
-                                            .cursor_pointer()
-                                            .when(!saving, |this| {
-                                                this.on_click(cx.listener(|this, _, window, cx| {
-                                                    this.save_editor(window, cx)
-                                                }))
-                                            })
-                                            .child(style::text(
-                                                if saving { "Saving…" } else { "Save event" },
-                                                TextRole::CalendarButtonLabelFilled,
-                                                cx,
-                                            ))
-                                            .child(style::text(
-                                                "⌘↵",
-                                                TextRole::CalendarButtonLabelFilled,
-                                                cx,
-                                            )),
-                                    )
-                                }),
-                        ),
-                )
-                .into_any_element(),
+                            })
+                            .when_some(meeting, |this, meeting| {
+                                let url = meeting.url.clone();
+                                this.child(
+                                    div()
+                                        .id("event-join")
+                                        .ml_3()
+                                        .h(px(30.0))
+                                        .px_3()
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(palette.radii.button))
+                                        .bg(style::color(palette.colors.accent_fill))
+                                        .cursor_pointer()
+                                        .on_press(move |_, _, cx| cx.open_url(&url))
+                                        .child(style::text(
+                                            tr!("Join {service}", service = meeting.service),
+                                            TextRole::CalendarButtonLabelFilled,
+                                            cx,
+                                        )),
+                                )
+                            })
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .id("event-cancel")
+                                    .h(px(34.0))
+                                    .px_4()
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(palette.radii.button))
+                                    .border_1()
+                                    .border_color(style::color(palette.colors.border_soft))
+                                    .cursor_pointer()
+                                    .on_press(cx.listener(|this, _, window, cx| {
+                                        this.editor = None;
+                                        window.focus(&this.focus, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(style::text(
+                                        if read_only { "Close" } else { "Cancel" },
+                                        TextRole::ButtonLabel,
+                                        cx,
+                                    )),
+                            )
+                            .when(!read_only, |this| {
+                                this.child(
+                                    div()
+                                        .id("event-save")
+                                        .h(px(34.0))
+                                        .px_4()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .rounded(px(palette.radii.button))
+                                        .bg(style::color(palette.colors.accent_fill))
+                                        .cursor_pointer()
+                                        .when(!saving, |this| {
+                                            this.on_press(cx.listener(|this, _, window, cx| {
+                                                this.save_editor(window, cx)
+                                            }))
+                                        })
+                                        .child(style::text(
+                                            if saving { "Saving…" } else { "Save event" },
+                                            TextRole::CalendarButtonLabelFilled,
+                                            cx,
+                                        ))
+                                        .child(style::text(
+                                            display_binding(
+                                                command(CommandId::SaveEvent).default_binding,
+                                                if cfg!(target_os = "macos") {
+                                                    ShortcutPlatform::Mac
+                                                } else {
+                                                    ShortcutPlatform::Other
+                                                },
+                                            ),
+                                            TextRole::CalendarButtonLabelFilled,
+                                            cx,
+                                        )),
+                                )
+                            }),
+                    ),
+            )
+            .into_any_element(),
         )
     }
 
@@ -3695,6 +3832,8 @@ impl CalendarWorkspace {
         let palette = style::palette(cx);
         div()
             .id(id)
+            .named("All day")
+            .aria_toggled(on.into())
             .w(px(32.0))
             .h(px(19.0))
             .p(px(2.0))
@@ -3708,13 +3847,16 @@ impl CalendarWorkspace {
                 palette.colors.border_soft
             }))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(editor) = &mut this.editor {
-                    change(editor);
-                    this.refresh_editor_conflicts(cx);
-                    cx.notify();
-                }
-            }))
+            .on_press_as(
+                Role::Switch,
+                cx.listener(move |this, _, _, cx| {
+                    if let Some(editor) = &mut this.editor {
+                        change(editor);
+                        this.refresh_editor_conflicts(cx);
+                        cx.notify();
+                    }
+                }),
+            )
             .child(
                 div()
                     .size(px(15.0))
@@ -3761,6 +3903,7 @@ impl CalendarWorkspace {
 impl Render for CalendarWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.schedule_minute_tick(window, cx);
+        self.short_title = style::units(window.viewport_size().width) < SHORT_TITLE_BELOW;
         let palette = style::palette(cx);
         let main = match self.view {
             _ if self.reminders_open() => self.reminders_main(cx),
@@ -3789,6 +3932,9 @@ impl Render for CalendarWorkspace {
             } else {
                 "Calendar"
             })
+            .id("calendar")
+            .role(Role::Group)
+            .aria_label(tr("Calendar"))
             .track_focus(&self.focus)
             .child(self.sidebar(cx))
             .child(
@@ -3832,6 +3978,13 @@ fn build_rrule(
     start_date: NaiveDate,
     cx: &App,
 ) -> Result<Option<String>, String> {
+    if let Some(kept) = &editor.kept_rule
+        && kept.frequency == editor.frequency
+        && kept.days == editor.repeat_days
+        && kept.end == editor.repeat_end.read(cx).value()
+    {
+        return Ok(kept.rule.clone());
+    }
     if editor.frequency == RepeatFrequency::Never {
         return Ok(None);
     }
@@ -3851,14 +4004,14 @@ fn build_rrule(
             .filter_map(|(name, selected)| selected.then_some(name))
             .collect();
         if selected.is_empty() {
-            return Err("Choose at least one repeat day.".into());
+            return Err(tr("Choose at least one repeat day.").into());
         }
         parts.push(format!("BYDAY={}", selected.join(",")));
     }
     let end = NaiveDate::parse_from_str(editor.repeat_end.read(cx).value().trim(), "%Y-%m-%d")
-        .map_err(|_| "Use YYYY-MM-DD for the repeat end date.".to_string())?;
+        .map_err(|_| tr("Use YYYY-MM-DD for the repeat end date.").to_string())?;
     if end < start_date {
-        return Err("The repeat end must be on or after the event date.".into());
+        return Err(tr("The repeat end must be on or after the event date.").into());
     }
     parts.push(format!("UNTIL={}T235959Z", end.format("%Y%m%d")));
     Ok(Some(parts.join(";")))
@@ -3896,6 +4049,16 @@ fn parse_repeat(rule: Option<&str>, start_day: chrono::Weekday) -> (RepeatFreque
         }
     }
     (frequency, days)
+}
+
+/// A guest's answer in words.
+fn answer_label(status: &str) -> &'static str {
+    match status {
+        "accepted" => "Accepted",
+        "tentative" => "Maybe",
+        "declined" => "Declined",
+        _ => "No answer yet",
+    }
 }
 
 fn rrule_until(rule: Option<&str>) -> Option<String> {
@@ -3937,13 +4100,20 @@ fn occurrence_count(draft: &EventDraft) -> anyhow::Result<usize> {
 
 fn reminder_label(reminder: &ReminderKind) -> String {
     match reminder {
-        ReminderKind::MinutesBefore(minutes) => format!("{minutes} min before"),
+        ReminderKind::MinutesBefore(minutes) => tr!("{minutes} min before", minutes = minutes),
         ReminderKind::SameDayMinute(minute) => {
-            format!("at {:02}:{:02} same day", minute / 60, minute % 60)
+            tr!(
+                "at {time} same day",
+                time = format_args!(
+                    "{:02}:{:02}",
+                    format_args!("{:02}", minute / 60),
+                    format_args!("{:02}", minute % 60)
+                )
+            )
         }
         ReminderKind::Absolute(timestamp) => DateTime::<Utc>::from_timestamp(*timestamp, 0)
-            .map(|date| format!("at {}", date.format("%Y-%m-%d %H:%MZ")))
-            .unwrap_or_else(|| "at a fixed time".into()),
+            .map(|date| tr!("at {time}", time = date.format("%Y-%m-%d %H:%MZ")))
+            .unwrap_or_else(|| tr("at a fixed time").into()),
     }
 }
 
@@ -3982,6 +4152,38 @@ fn provider_color(choice: u8) -> Option<Hsla> {
     COLORS
         .get(usize::from(index))
         .map(|&rgb_value| rgb(rgb_value).into())
+}
+
+/// What a screen reader calls a colour choice. The theme's own five have no fixed colours.
+fn color_name(choice: Option<u8>) -> SharedString {
+    const GOOGLE: [&str; 11] = [
+        "Lavender",
+        "Sage",
+        "Grape",
+        "Flamingo",
+        "Banana",
+        "Tangerine",
+        "Peacock",
+        "Graphite",
+        "Blueberry",
+        "Basil",
+        "Tomato",
+    ];
+    match choice {
+        None => tr("The calendar’s colour").into(),
+        Some(choice) => match usize::from(choice)
+            .checked_sub(usize::from(crate::calendar_model::GOOGLE_COLOR_BASE) + 1)
+            .and_then(|at| GOOGLE.get(at))
+        {
+            Some(name) => (*name).into(),
+            None => tr!("Colour {number}", number = choice + 1).into(),
+        },
+    }
+}
+
+/// A day in full, for a control that shows only its number.
+fn day_name(date: CivilDate) -> SharedString {
+    words::date(&date.to_naive(), "%A %-d %B").into()
 }
 
 fn swatch_color(choice: u8, palette: &snail_ui::theme::Theme) -> Hsla {
@@ -4077,11 +4279,7 @@ fn overlapping(
 }
 
 fn people_count(count: usize) -> String {
-    if count == 1 {
-        "1 person".into()
-    } else {
-        format!("{count} people")
-    }
+    trn!(count, "{count} person", "{count} people")
 }
 
 /// The last part of a zone name, readable: `America/New_York` → `New York`.
@@ -4110,8 +4308,8 @@ fn times_elsewhere(start_utc: i64, end_utc: i64, zones: &[String]) -> Vec<String
             };
             format!(
                 "{} → {} {} · {}",
-                start.format("%a %-d %b %H:%M"),
-                end.format(end_format),
+                words::date(&start, "%a %-d %b %H:%M"),
+                words::date(&end, end_format),
                 start.format("%Z"),
                 zone_city(zone),
             )

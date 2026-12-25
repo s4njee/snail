@@ -69,13 +69,14 @@ pub struct Fetcher {
 
 /// Remote resources in email never use cookies, Referer, embedded credentials or the system's
 /// HTTP proxy. DNS and each redirect are checked by the same public-address policy as articles.
+/// Through a SOCKS proxy the person chose, the proxy looks names up instead, so there only
+/// addresses written out in the link are checked.
 pub struct MailResourceFetcher(reqwest::blocking::Client);
 
 impl MailResourceFetcher {
     pub fn new() -> Result<Self> {
         Ok(Self(
-            client_builder()
-                .no_proxy()
+            with_limits(snail_core::proxy::http_for_mail_content())
                 .timeout(Duration::from_secs(15))
                 .user_agent("Snail (desktop mail client)")
                 .dns_resolver(Arc::new(PublicOnly))
@@ -118,7 +119,11 @@ impl std::fmt::Display for PrivateAddress {
 impl std::error::Error for PrivateAddress {}
 
 pub(crate) fn client_builder() -> reqwest::blocking::ClientBuilder {
-    reqwest::blocking::Client::builder()
+    with_limits(snail_core::proxy::http())
+}
+
+fn with_limits(client: reqwest::blocking::ClientBuilder) -> reqwest::blocking::ClientBuilder {
+    client
         .user_agent(user_agent())
         .redirect(reqwest::redirect::Policy::none())
         .referer(false)
@@ -589,11 +594,48 @@ const FEED_ACCEPT: &str = "application/rss+xml, application/atom+xml, applicatio
 const PAGE_ACCEPT: &str = "text/html, application/xhtml+xml, application/rss+xml, \
     application/atom+xml, */*;q=0.5";
 
+/// No answer came at all. The site may be down, or this computer may be offline.
+#[derive(Debug)]
+pub(crate) struct Unreachable(pub(crate) &'static str);
+
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Unreachable {}
+
+/// What a pass finds out about the network, asked at most once and only after a feed could not be
+/// reached (R3.3). While offline a feed is left as it was: still due, with no error counted.
+pub struct Connection<'a> {
+    probe: &'a (dyn Fn() -> bool + Sync),
+    online: std::sync::OnceLock<bool>,
+}
+
+impl<'a> Connection<'a> {
+    pub fn new(probe: &'a (dyn Fn() -> bool + Sync)) -> Self {
+        Self {
+            probe,
+            online: Default::default(),
+        }
+    }
+
+    fn known_offline(&self) -> bool {
+        self.online.get() == Some(&false)
+    }
+
+    /// Whether `error` is only this computer being offline.
+    pub(crate) fn explains(&self, error: &anyhow::Error) -> bool {
+        error.is::<Unreachable>() && !*self.online.get_or_init(|| (self.probe)())
+    }
+}
+
 fn describe_transport(error: reqwest::Error) -> anyhow::Error {
     if error.is_timeout() {
-        anyhow!("The site took too long to answer")
+        Unreachable("The site took too long to answer").into()
     } else if error.is_connect() {
-        anyhow!("Couldn't reach the site")
+        Unreachable("Couldn't reach the site").into()
     } else {
         anyhow!("Couldn't download the feed: {error}")
     }
@@ -630,15 +672,32 @@ fn hash(bytes: &[u8]) -> String {
 }
 
 /// How one feed's refresh went.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RefreshReport {
     pub feed_id: i64,
     pub new_items: usize,
     pub error: Option<String>,
+    /// Nothing was fetched or recorded because this computer is offline.
+    pub offline: bool,
 }
 
 /// Fetch one feed, store what is new and schedule the next fetch.
-pub fn refresh_feed(store: &Store, fetcher: &Fetcher, due: &DueFeed, now: i64) -> RefreshReport {
+pub fn refresh_feed(
+    store: &Store,
+    fetcher: &Fetcher,
+    due: &DueFeed,
+    connection: &Connection,
+    now: i64,
+) -> RefreshReport {
+    let offline = RefreshReport {
+        feed_id: due.id,
+        offline: true,
+        ..Default::default()
+    };
+    // A feed on the user's own network may answer all the same.
+    if connection.known_offline() && !is_private_feed(&due.url) {
+        return offline;
+    }
     let response = fetcher.get(
         &due.url,
         due.etag.as_deref(),
@@ -651,6 +710,7 @@ pub fn refresh_feed(store: &Store, fetcher: &Fetcher, due: &DueFeed, now: i64) -
     };
     let mut new_items = 0;
     let outcome = match response {
+        Err(error) if connection.explains(&error) => return offline,
         Err(error) => {
             record.error = Some(error.to_string());
             Outcome::Failed
@@ -739,6 +799,7 @@ pub fn refresh_feed(store: &Store, fetcher: &Fetcher, due: &DueFeed, now: i64) -
         feed_id: due.id,
         new_items,
         error: record.error,
+        offline: false,
     }
 }
 
@@ -765,16 +826,23 @@ fn to_new_item(item: &feeds::ParsedItem, feed_url: &str) -> NewFeedItem {
 }
 
 /// Fetch every due feed: at most [`PER_HOST`] at a time to one host and [`OVERALL`] in all.
-/// Blocks until done; run it on a background thread.
-pub fn refresh_due(store: &Arc<Store>, fetcher: &Fetcher, now: i64) -> Vec<RefreshReport> {
-    let due = match store.due_feeds(now, 5_000) {
+/// On battery, feeds wait twice as long between fetches. Blocks until done; run it on a
+/// background thread.
+pub fn refresh_due(
+    store: &Arc<Store>,
+    fetcher: &Fetcher,
+    connection: &Connection,
+    on_battery: bool,
+    now: i64,
+) -> Vec<RefreshReport> {
+    let due = match store.due_feeds(now, on_battery, 5_000) {
         Ok(due) => due,
         Err(error) => {
             log::warn!("feeds: could not list due feeds: {error}");
             return Vec::new();
         }
     };
-    refresh_all(store, fetcher, due, now)
+    refresh_all(store, fetcher, due, connection, now)
 }
 
 /// Fetch the given feeds under the same limits as [`refresh_due`].
@@ -782,6 +850,7 @@ pub fn refresh_all(
     store: &Arc<Store>,
     fetcher: &Fetcher,
     feeds: Vec<DueFeed>,
+    connection: &Connection,
     now: i64,
 ) -> Vec<RefreshReport> {
     if feeds.is_empty() {
@@ -820,7 +889,7 @@ pub fn refresh_all(
                         }
                     };
                     let Some(feed) = job else { break };
-                    let report = refresh_feed(store, fetcher, &feed, now);
+                    let report = refresh_feed(store, fetcher, &feed, connection, now);
                     let (lock, ready) = &*hosts;
                     if let Some(count) = lock
                         .lock()
@@ -1044,6 +1113,89 @@ pub fn fetch_image(store: &Store, fetcher: &Fetcher, url: &str) -> Option<Vec<u8
     Some(response.body)
 }
 
+/// How long to wait before looking for an icon again where none was found.
+const ICON_RETRY: i64 = 14 * 86_400;
+const NO_ICON: &str = "none:";
+const ICON_ACCEPT: &str = "image/png,image/x-icon,image/*;q=0.8";
+
+/// A site's icon for its feed (R4.1): one the site's page names, then `/favicon.ico`, then the
+/// picture in the feed itself, which is often a wide logo. Kept in the cache by site, as is not
+/// finding one. The same rules hold as for a full article: no cookies, no referrer, and a public
+/// feed never sends Snail to a private address.
+pub fn site_icon(
+    store: &Store,
+    fetcher: &Fetcher,
+    feed: &snail_core::store::FeedRow,
+    now: i64,
+) -> Option<Vec<u8>> {
+    // Asking a newsletter's site would tell its sender someone is reading.
+    if feed.mail_list.is_some() {
+        return None;
+    }
+    let page = match &feed.site_url {
+        Some(site) => url::Url::parse(site).ok()?,
+        None => url::Url::parse(&feed.url).ok()?.join("/").ok()?,
+    };
+    let site = page.origin().ascii_serialization();
+    let key = format!("feed-icon:{site}");
+    if let Ok(Some(kept)) = store.cache().get_alias(&key) {
+        let missing = std::str::from_utf8(&kept)
+            .ok()
+            .and_then(|text| text.strip_prefix(NO_ICON))
+            .and_then(|at| at.parse::<i64>().ok());
+        match missing {
+            None => return Some(kept),
+            Some(at) if now < at + ICON_RETRY => return None,
+            Some(_) => {}
+        }
+    }
+    let private = is_private_feed(&feed.url);
+    let get = |url: &str, accept: &str| {
+        if private {
+            fetcher.get(url, None, None, accept)
+        } else {
+            fetcher.get_public(url, accept)
+        }
+    };
+    let mut candidates = match get(page.as_str(), PAGE_ACCEPT) {
+        // The network or the site is down: look again next time.
+        Err(error) if error.is::<Unreachable>() => return None,
+        Ok(response) if (200..300).contains(&response.status) => {
+            let html =
+                feeds::extract::decode_page(&response.body, response.content_type.as_deref());
+            discover::icon_links(&html, &response.final_url)
+        }
+        _ => Vec::new(),
+    };
+    candidates.truncate(3);
+    candidates.push(format!("{site}/favicon.ico"));
+    candidates.extend(feed.icon_url.clone());
+    let icon = candidates.iter().find_map(|url| {
+        let response = get(url, ICON_ACCEPT).ok()?;
+        ((200..300).contains(&response.status) && is_picture(&response.body))
+            .then_some(response.body)
+    });
+    let kept = icon
+        .clone()
+        .unwrap_or_else(|| format!("{NO_ICON}{now}").into_bytes());
+    if let Err(error) = store.cache().put_alias(&key, &kept) {
+        log::warn!("feeds: could not keep the icon of {site}: {error}");
+    }
+    icon
+}
+
+/// Whether the bytes start like a picture Snail can decode; many sites answer a missing icon
+/// with a web page.
+fn is_picture(bytes: &[u8]) -> bool {
+    let starts = |magic: &[u8]| bytes.starts_with(magic);
+    starts(b"\x89PNG")
+        || starts(b"\xff\xd8\xff")
+        || starts(b"GIF8")
+        || starts(&[0, 0, 1, 0])
+        || starts(b"BM")
+        || (starts(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"))
+}
+
 /// A brand-new feed's first fetch, so it shows items straight away.
 pub fn refresh_one(
     store: &Store,
@@ -1052,7 +1204,8 @@ pub fn refresh_one(
     now: i64,
 ) -> Option<RefreshReport> {
     let due = store.due_feed(feed_id).ok().flatten()?;
-    Some(refresh_feed(store, fetcher, &due, now))
+    let connection = Connection::new(&crate::network::is_online);
+    Some(refresh_feed(store, fetcher, &due, &connection, now))
 }
 
 /// The bundled directory of well-known feeds, by topic (R2.8).
@@ -1244,6 +1397,89 @@ mod tests {
     }
 
     #[test]
+    fn a_feed_out_of_reach_waits_when_offline_and_counts_an_error_when_online() {
+        // Nothing listens on a port that was just given up.
+        let port = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let store = store();
+        let fetcher = Fetcher::new().unwrap();
+        for path in ["a", "b", "c"] {
+            store
+                .insert_feed(
+                    &NewFeed {
+                        url: format!("http://127.0.0.1:{port}/{path}"),
+                        ..Default::default()
+                    },
+                    NOW,
+                )
+                .unwrap();
+        }
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let probe = || {
+            asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            false
+        };
+        let reports = refresh_due(&store, &fetcher, &Connection::new(&probe), false, NOW);
+        assert_eq!(reports.len(), 3);
+        assert!(reports.iter().all(|report| report.offline));
+        assert_eq!(asked.into_inner(), 1, "one probe for the whole pass");
+        for feed in store.feeds().unwrap() {
+            assert_eq!((feed.error_count, feed.last_error), (0, None));
+        }
+        assert_eq!(store.due_feeds(NOW, false, 10).unwrap().len(), 3);
+
+        // The network is there, so it is the site that is down.
+        let reports = refresh_due(&store, &fetcher, &Connection::new(&|| true), false, NOW);
+        assert!(reports.iter().all(|report| report.error.is_some()));
+        for feed in store.feeds().unwrap() {
+            assert_eq!(feed.error_count, 1);
+        }
+        assert!(store.due_feeds(NOW, false, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_feed_gets_the_icon_its_site_names_and_a_site_without_one_is_left_alone() {
+        let page = "<html><head><link rel=\"icon\" href=\"/missing.png\" sizes=\"32x32\">\
+                    <link rel=\"shortcut icon\" href=\"/small.gif\"></head></html>";
+        let (base, seen) = serve(vec![
+            ok(page, ""),
+            ok("<html>Not here</html>", ""),
+            ok("GIF89a", ""),
+            // The second site has neither a page nor an icon.
+        ]);
+        let store = store();
+        let fetcher = Fetcher::new().unwrap();
+        let add = |url: String| {
+            let (id, _) = store
+                .insert_feed(
+                    &NewFeed {
+                        url,
+                        ..Default::default()
+                    },
+                    NOW,
+                )
+                .unwrap();
+            store.feed(id).unwrap().unwrap()
+        };
+        let feed = add(format!("{base}/rss"));
+        for _ in 0..2 {
+            assert_eq!(
+                site_icon(&store, &fetcher, &feed, NOW).as_deref(),
+                Some(&b"GIF89a"[..])
+            );
+        }
+        assert_eq!(seen.lock().unwrap().len(), 3, "the second time is kept");
+
+        let (base, seen) = serve(vec![status(404, ""), status(404, "")]);
+        let feed = add(format!("{base}/rss"));
+        assert_eq!(site_icon(&store, &fetcher, &feed, NOW), None);
+        assert_eq!(site_icon(&store, &fetcher, &feed, NOW + 60), None);
+        assert_eq!(seen.lock().unwrap().len(), 2, "not asked again so soon");
+    }
+
+    #[test]
     fn permanent_redirects_move_the_feed_and_temporary_ones_do_not() {
         let (base, _) = serve(vec![
             status(301, "Location: /new\r\n"),
@@ -1291,7 +1527,7 @@ mod tests {
         assert!(store.feed(gone).unwrap().unwrap().dead);
         assert!(
             store
-                .due_feeds(i64::MAX - 1, 10)
+                .due_feeds(i64::MAX / 4, false, 10)
                 .unwrap()
                 .iter()
                 .all(|feed| feed.id != gone)

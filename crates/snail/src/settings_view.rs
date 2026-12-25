@@ -1,11 +1,21 @@
 //! In-window Settings workspace (plan.md E14): a 236px navigation rail and card-and-row panes.
 
+use crate::crash::SpawnGuarded as _;
+use crate::reach;
+use crate::reach::Press as _;
+use crate::style::px;
+use snail_ui::words::{Language, tr};
+use snail_ui::{tr, trn, words};
 mod addresses_pane;
 mod calendar_pane;
+pub mod contacts_pane;
 mod feed_service_pane;
-pub mod filters_pane;
+mod filters_pane;
+mod local_mail_pane;
+mod network_pane;
 mod reminders_exchange;
 mod storage;
+mod thunderbird_pane;
 
 use std::collections::HashMap;
 use std::sync::{
@@ -13,15 +23,17 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use snail_ui::commands::{CommandId, ShortcutPlatform, commands, display_binding};
+use snail_services::pinned_tls::{TrustedCertificate, UntrustedCertificate};
+use snail_ui::commands::{CommandId, ShortcutPlatform, ShortcutPreset, commands, display_binding};
 use snail_ui::text::TextRole;
 use snail_ui::theme::{self, Tint};
 
+use crate::background::login;
 use crate::feeds_model::{FeedMute, FeedsModel, MuteAction};
 use crate::mail_model::ContactAccess;
 use crate::settings::{self, FeedsSettings, GeneralSettings, PassphrasePolicy, PgpSettings};
@@ -40,6 +52,7 @@ enum Pane {
     Accounts,
     General,
     Addresses,
+    Contacts,
     Filters,
     Pgp,
     Appearance,
@@ -51,10 +64,11 @@ enum Pane {
 }
 
 impl Pane {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Accounts,
         Self::General,
         Self::Addresses,
+        Self::Contacts,
         Self::Filters,
         Self::Pgp,
         Self::Appearance,
@@ -70,6 +84,7 @@ impl Pane {
             Self::Accounts => "Accounts",
             Self::General => "General",
             Self::Addresses => "From addresses",
+            Self::Contacts => "Contacts",
             Self::Filters => "Filters",
             Self::Pgp => "PGP",
             Self::Appearance => "Appearance",
@@ -87,6 +102,9 @@ impl Pane {
             Self::General => "Shared mail and calendar behaviour.",
             Self::Addresses => {
                 "The addresses you send from, each with its own name, reply-to and signature."
+            }
+            Self::Contacts => {
+                "Your address book on this computer, and the contacts from your accounts."
             }
             Self::Filters => {
                 "File, flag or quieten mail as it arrives. The first filter that matches is the one used."
@@ -120,6 +138,7 @@ pub struct SettingsWorkspace {
     accounts: Arc<Vec<SettingsAccount>>,
     storage: StorageSnapshot,
     general: GeneralSettings,
+    starts_at_login: bool,
     system_search_folder: Option<std::path::PathBuf>,
     system_search_busy: bool,
     pgp: PgpSettings,
@@ -130,12 +149,18 @@ pub struct SettingsWorkspace {
     new_address: Entity<InputState>,
     /// The account whose Gmail addresses are being read.
     reading_addresses: Option<i64>,
+    contacts: Entity<contacts_pane::ContactsPane>,
+    local_mail: Entity<local_mail_pane::LocalMailPane>,
+    network: Entity<network_pane::NetworkPane>,
+    thunderbird: Option<(Entity<thunderbird_pane::ThunderbirdPane>, Subscription)>,
     filters: Entity<filters_pane::FiltersPane>,
     icloud_address: Entity<InputState>,
     icloud_password: Entity<InputState>,
     icloud_username: Entity<InputState>,
     fallback_passphrase: Entity<InputState>,
     fallback_unlocked: bool,
+    diagnostics_copied: bool,
+    wipe: WipeStep,
     feeds_model: FeedsModel,
     feed_service: Entity<feed_service_pane::FeedServicePane>,
     /// Muted phrases for every feed (R6.2), with the titles of the feeds that have their own.
@@ -155,6 +180,8 @@ pub struct SettingsWorkspace {
     mail_form_account: Option<i64>,
     reconnect_password: Entity<InputState>,
     password_account: Option<SettingsAccount>,
+    /// Presented by that account's server and waiting for the user to look at it.
+    untrusted: Option<UntrustedCertificate>,
     reconnect_cancel: Option<Arc<AtomicBool>>,
     contact_job: Option<(i64, Arc<AtomicBool>, bool)>,
     notification_mailboxes: Option<i64>,
@@ -203,7 +230,7 @@ impl SettingsWorkspace {
             .cloned();
         let signature = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Your signature")
+                .placeholder(tr("Your signature"))
                 .default_value(
                     first_identity
                         .as_ref()
@@ -213,7 +240,7 @@ impl SettingsWorkspace {
         });
         let identity_name = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Name people see")
+                .placeholder(tr("Name people see"))
                 .default_value(
                     first_identity
                         .as_ref()
@@ -223,7 +250,7 @@ impl SettingsWorkspace {
         });
         let identity_reply_to = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Same as the From address")
+                .placeholder(tr("Same as the From address"))
                 .default_value(
                     first_identity
                         .as_ref()
@@ -233,31 +260,38 @@ impl SettingsWorkspace {
         });
         let new_address = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("name@example.com")
+                .placeholder(tr("name@example.com"))
                 .clean_on_escape()
         });
         let filters =
             cx.new(|cx| filters_pane::FiltersPane::new(model.clone(), sync.clone(), window, cx));
-        let address = cx.new(|cx| InputState::new(window, cx).placeholder("name@icloud.com"));
+        let contacts = cx.new(|cx| contacts_pane::ContactsPane::new(model.clone(), window, cx));
+        let network = cx.new(|cx| network_pane::NetworkPane::new(window, cx));
+        let local_mail = cx.new(|_| local_mail_pane::LocalMailPane::new(model.clone()));
+        let address = cx.new(|cx| InputState::new(window, cx).placeholder(tr("name@icloud.com")));
         let password = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("xxxx-xxxx-xxxx-xxxx")
+                .placeholder(tr("xxxx-xxxx-xxxx-xxxx"))
                 .masked(true)
         });
-        let username = cx
-            .new(|cx| InputState::new(window, cx).placeholder("IMAP username (optional override)"));
+        let username = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr("IMAP username (optional override)"))
+        });
         let fallback_passphrase = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Encrypted-file passphrase")
+                .placeholder(tr("Encrypted-file passphrase"))
                 .masked(true)
         });
         let fallback_unlocked = model.encrypted_secret_fallback_unlocked();
         let mute_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("A word or phrase")
+                .placeholder(tr("A word or phrase"))
                 .clean_on_escape()
         });
         let subscriptions = vec![
+            cx.subscribe(&local_mail, |this, _, _: &local_mail_pane::Changed, cx| {
+                this.sync.update(cx, |hub, cx| hub.local_mail_changed(cx));
+            }),
             cx.subscribe(&signature, |this, _, event, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.notice = None;
@@ -297,6 +331,7 @@ impl SettingsWorkspace {
         Self {
             storage: model.storage().unwrap_or_default(),
             general: settings::general(cx),
+            starts_at_login: login::supported() && login::enabled(),
             system_search_folder: model.system_search_folder().ok().flatten(),
             system_search_busy: false,
             pgp: settings::pgp(cx),
@@ -310,12 +345,18 @@ impl SettingsWorkspace {
             identity_reply_to,
             new_address,
             reading_addresses: None,
+            contacts,
+            local_mail,
+            network,
+            thunderbird: None,
             filters,
             icloud_address: address,
             icloud_password: password,
             icloud_username: username,
             fallback_passphrase,
             fallback_unlocked,
+            diagnostics_copied: false,
+            wipe: WipeStep::Closed,
             feeds_model,
             feed_service,
             mutes: Vec::new(),
@@ -332,10 +373,11 @@ impl SettingsWorkspace {
             mail_form_account: None,
             reconnect_password: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("New password")
+                    .placeholder(tr("New password"))
                     .masked(true)
             }),
             password_account: None,
+            untrusted: None,
             reconnect_cancel: None,
             contact_job: None,
             notification_mailboxes: None,
@@ -377,7 +419,7 @@ impl SettingsWorkspace {
         }
         self.offline_loading = true;
         let model = self.model.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             ids.into_iter()
                 .filter_map(
                     |(id, imap)| match model.offline_snapshot(id, imap, storage) {
@@ -411,7 +453,7 @@ impl SettingsWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.object_snapshot() });
+            .spawn_guarded(async move { model.object_snapshot() });
         cx.spawn(async move |this, cx| {
             let objects = task.await;
             this.update(cx, |this, cx| {
@@ -442,7 +484,7 @@ impl SettingsWorkspace {
             }
             settings::set_offline_history(&account.address, OfflineHistory::default(), cx);
             self.notice =
-                Some("The older-mail download stopped. Mail already downloaded stays.".into());
+                Some(tr("The older-mail download stopped. Mail already downloaded stays.").into());
         }
         cx.notify();
     }
@@ -455,7 +497,7 @@ impl SettingsWorkspace {
             hub.history_changed(account_id);
             hub.sync_account_now(account_id, cx);
         });
-        self.notice = Some("Downloading all mail in the background.".into());
+        self.notice = Some(tr("Downloading all mail in the background.").into());
         self.refresh_offline(false, cx);
         cx.notify();
     }
@@ -465,7 +507,7 @@ impl SettingsWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.set_history_paused(account_id, paused) });
+            .spawn_guarded(async move { model.set_history_paused(account_id, paused) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -478,7 +520,10 @@ impl SettingsWorkspace {
                         this.refresh_offline(false, cx);
                     }
                     Err(error) => {
-                        this.error = Some(format!("Could not change the download: {error:#}"))
+                        this.error = Some(tr!(
+                            "Could not change the download: {error}",
+                            error = words::error_text(&error)
+                        ))
                     }
                 }
                 cx.notify();
@@ -507,22 +552,19 @@ impl SettingsWorkspace {
         let account_id = account.id;
         let task = cx
             .background_executor()
-            .spawn(async move { model.remove_downloaded_history(account_id) });
+            .spawn_guarded(async move { model.remove_downloaded_history(account_id) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.busy = false;
                 match result {
                     Ok(removed) => {
-                        this.notice = Some(format!(
-                            "Removed {} older messages from this computer. Gmail still has them.",
-                            count_label(removed.messages)
-                        ));
+                        this.notice = Some(trn!(removed.messages, "Removed {count} older message from this computer. Gmail still has it.", "Removed {count} older messages from this computer. Gmail still has them.", count = count_label(removed.messages)));
                         this.reload();
                         this.refresh_offline(true, cx);
                     }
                     Err(error) => {
-                        this.error = Some(format!("Could not remove downloaded history: {error:#}"))
+                        this.error = Some(tr!("Could not remove downloaded history: {error}", error = words::error_text(&error)))
                     }
                 }
                 cx.notify();
@@ -554,32 +596,35 @@ impl SettingsWorkspace {
         match &self.objects {
             Some(objects) => {
                 card = card.child(style::text(
-                    format!(
-                        "All stored objects: {}, {}",
-                        count_label(objects.totals.objects),
-                        sizes_text(objects.totals.logical, objects.totals.physical)
+                    tr!(
+                        "All stored objects: {count}, {size}",
+                        count = count_label(objects.totals.objects),
+                        size = sizes_text(objects.totals.logical, objects.totals.physical)
                     ),
                     TextRole::ReadingMeta,
                     cx,
                 ));
                 let migration = &objects.migration;
                 let line = if migration.complete && migration.rewritten > 0 {
-                    Some(format!(
-                        "Older objects compressed: {} rewritten, {} → {}{}",
-                        count_label(migration.rewritten),
-                        bytes_label(migration.bytes_before),
-                        bytes_label(migration.bytes_after),
-                        if migration.corrupt > 0 {
-                            format!(", {} damaged and left as they were", migration.corrupt)
+                    Some(tr!(
+                        "Older objects compressed: {count} rewritten, {before} → {after}{damaged}",
+                        count = count_label(migration.rewritten),
+                        before = bytes_label(migration.bytes_before),
+                        after = bytes_label(migration.bytes_after),
+                        damaged = if migration.corrupt > 0 {
+                            tr!(
+                                ", {corrupt} damaged and left as they were",
+                                corrupt = migration.corrupt
+                            )
                         } else {
                             String::new()
                         }
                     ))
                 } else if !migration.complete && objects.totals.legacy > 0 {
-                    Some(format!(
-                        "Compressing older objects in the background: {} done, {} to go",
-                        count_label(migration.rewritten),
-                        count_label(objects.totals.legacy)
+                    Some(tr!(
+                        "Compressing older objects in the background: {done} done, {left} to go",
+                        done = count_label(migration.rewritten),
+                        left = count_label(objects.totals.legacy)
                     ))
                 } else {
                     None
@@ -608,6 +653,7 @@ impl SettingsWorkspace {
                     "offline-{}-{label}",
                     account.id
                 )))
+                .chosen(selected)
                 .px_3()
                 .h(px(28.0))
                 .flex()
@@ -617,7 +663,7 @@ impl SettingsWorkspace {
                 .when(selected, |this| {
                     this.bg(style::color(palette.colors.accent_tint))
                 })
-                .on_click(cx.listener(move |this, _, _, cx| this.choose_history(&account, all, cx)))
+                .on_press(cx.listener(move |this, _, _, cx| this.choose_history(&account, all, cx)))
                 .child(style::text(label, TextRole::SidebarCount, cx))
         };
         let mut controls = div()
@@ -641,7 +687,7 @@ impl SettingsWorkspace {
             if let Some((label, pause)) = action {
                 controls = controls.child(
                     labelled_button(format!("history-{label}-{account_id}"), label, palette, cx)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_press(cx.listener(move |this, _, _, cx| {
                             this.pause_history(account_id, pause, cx)
                         })),
                 );
@@ -686,11 +732,11 @@ impl SettingsWorkspace {
                          several gigabytes of disk even compressed. Choose Last 30 days to stop."
                     },
                     labelled_button(format!("history-confirm-{account_id}"), "Download all mail", palette, cx)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_press(cx.listener(move |this, _, _, cx| {
                             this.confirm_all_mail(&confirm, cx)
                         })),
                     labelled_button(format!("history-cancel-{account_id}"), "Cancel", palette, cx)
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_press(cx.listener(|this, _, _, cx| {
                             this.history_confirm = None;
                             cx.notify();
                         })),
@@ -703,16 +749,12 @@ impl SettingsWorkspace {
             if self.remove_history_confirm == Some(account.id) {
                 let remove = account.clone();
                 section = section.child(confirm_block(
-                    format!(
-                        "Delete {} messages older than 30 days from this computer? Gmail keeps \
-                         them and nothing changes there. {}",
-                        count_label(snapshot.older),
-                        if policy.is_all() {
+                    tr!("Delete {count} messages older than 30 days from this computer? Gmail keeps \
+                         them and nothing changes there. {what}", count = count_label(snapshot.older), what = if policy.is_all() {
                             "This account goes back to keeping the last 30 days."
                         } else {
                             ""
-                        }
-                    ),
+                        }),
                     labelled_button(
                         format!("history-remove-yes-{account_id}"),
                         "Remove from this computer",
@@ -720,14 +762,14 @@ impl SettingsWorkspace {
                         cx,
                     )
                     .text_color(style::color(palette.colors.danger))
-                    .on_click(cx.listener(move |this, _, _, cx| this.remove_history(&remove, cx))),
+                    .on_press(cx.listener(move |this, _, _, cx| this.remove_history(&remove, cx))),
                     labelled_button(
                         format!("history-remove-no-{account_id}"),
                         "Cancel",
                         palette,
                         cx,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_press(cx.listener(|this, _, _, cx| {
                         this.remove_history_confirm = None;
                         cx.notify();
                     })),
@@ -744,7 +786,7 @@ impl SettingsWorkspace {
                             palette,
                             cx,
                         )
-                        .on_click(
+                        .on_press(
                             cx.listener(move |this, _, _, cx| this.remove_history(&remove, cx)),
                         ),
                     ),
@@ -757,7 +799,12 @@ impl SettingsWorkspace {
     fn reload(&mut self) {
         match self.model.accounts() {
             Ok(accounts) => self.accounts = Arc::new(accounts),
-            Err(error) => self.error = Some(format!("Could not load accounts: {error:#}")),
+            Err(error) => {
+                self.error = Some(tr!(
+                    "Could not load accounts: {error}",
+                    error = words::error_text(&error)
+                ))
+            }
         }
         if let Ok(storage) = self.model.storage() {
             self.storage = storage;
@@ -766,19 +813,20 @@ impl SettingsWorkspace {
 
     fn save_general(&mut self, cx: &mut Context<Self>) {
         settings::set_general(self.general.clone(), cx);
+        crate::background::settings_changed(cx);
         for account in self.accounts.iter() {
             let minutes = settings::account_sync_minutes(&account.address, cx);
             self.sync.update(cx, |hub, cx| {
                 hub.set_account_cadence(account.id, minutes, cx)
             });
         }
-        self.notice = Some("General settings saved".into());
+        self.notice = Some(tr("General settings saved").into());
         cx.notify();
     }
 
     fn save_pgp(&mut self, cx: &mut Context<Self>) {
         settings::set_pgp(self.pgp.clone(), cx);
-        self.notice = Some("PGP defaults saved".into());
+        self.notice = Some(tr("PGP defaults saved").into());
         cx.notify();
     }
 
@@ -792,7 +840,12 @@ impl SettingsWorkspace {
                 self.sync.update(cx, |hub, cx| hub.sync_now(cx));
                 self.error = None;
             }
-            Err(error) => self.error = Some(format!("Could not update collection: {error:#}")),
+            Err(error) => {
+                self.error = Some(tr!(
+                    "Could not update collection: {error}",
+                    error = words::error_text(&error)
+                ))
+            }
         }
         cx.notify();
     }
@@ -836,15 +889,15 @@ impl SettingsWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.refresh_contacts(id, access, &cancel) });
+            .spawn_guarded(async move { model.refresh_contacts(id, access, &cancel) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.contact_job = None;
                 this.reload();
                 match result {
-                    Ok(()) => this.notice = Some("Contacts synced.".into()),
-                    Err(error) => this.error = Some(format!("Contacts: {error}")),
+                    Ok(()) => this.notice = Some(tr("Contacts synced.").into()),
+                    Err(error) => this.error = Some(tr!("Contacts: {error}", error = error)),
                 }
                 cx.notify();
             })
@@ -858,7 +911,7 @@ impl SettingsWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.contact_states() });
+            .spawn_guarded(async move { model.contact_states() });
         cx.spawn(async move |this, cx| {
             if let Ok(states) = task.await {
                 this.update(cx, |this, cx| {
@@ -890,7 +943,7 @@ impl SettingsWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.set_mail_notifications(account, mailbox, enabled) });
+            .spawn_guarded(async move { model.set_mail_notifications(account, mailbox, enabled) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -917,7 +970,10 @@ impl SettingsWorkspace {
                         }
                     }
                     Err(error) => {
-                        this.error = Some(format!("Couldn’t change mail notifications. {error}"))
+                        this.error = Some(tr!(
+                            "Couldn’t change mail notifications. {error}",
+                            error = error
+                        ))
                     }
                 }
                 cx.notify();
@@ -968,16 +1024,9 @@ impl SettingsWorkspace {
                             ))
                             .child(style::text(
                                 if !enabled {
-                                    "Off for this account".into()
+                                    tr("Off for this account").into()
                                 } else {
-                                    format!(
-                                        "{watching} {} selected · quiet hours follow your system",
-                                        if watching == 1 {
-                                            "mailbox"
-                                        } else {
-                                            "mailboxes"
-                                        }
-                                    )
+                                    trn!(watching, "{count} mailbox selected · quiet hours follow your system", "{count} mailboxes selected · quiet hours follow your system")
                                 },
                                 TextRole::ReadingMeta,
                                 cx,
@@ -986,6 +1035,7 @@ impl SettingsWorkspace {
                     .child(clickable_toggle(
                         ("account-mail-notifications", id as u64),
                         enabled,
+                        "Notify about new mail",
                         cx.listener(move |this, _, _, cx| {
                             this.change_mail_notifications(id, None, !enabled, cx)
                         }),
@@ -1003,7 +1053,7 @@ impl SettingsWorkspace {
                     cx,
                 )
                 .id(("show-mail-notification-folders", id as u64))
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_press(cx.listener(move |this, _, _, cx| {
                     this.notification_mailboxes = if expanded { None } else { Some(id) };
                     cx.notify();
                 })),
@@ -1043,7 +1093,7 @@ impl SettingsWorkspace {
                                             .min_w_0()
                                             .child(
                                                 style::text(
-                                                    folder.name.clone(),
+                                                    words::mailbox(&folder.name),
                                                     TextRole::ReadingMeta,
                                                     cx,
                                                 )
@@ -1061,6 +1111,7 @@ impl SettingsWorkspace {
                                         row.child(clickable_toggle(
                                             ("mailbox-notifications", mailbox as u64),
                                             notify,
+                                            "Notify about new mail",
                                             cx.listener(move |this, _, _, cx| {
                                                 this.change_mail_notifications(
                                                     id,
@@ -1092,18 +1143,18 @@ impl SettingsWorkspace {
         let selected_job = self.contact_job.as_ref().filter(|job| job.0 == id);
         let status = if let Some((_, _, grants)) = selected_job {
             if *grants {
-                "Waiting for Google permission…".into()
+                tr("Waiting for Google permission…").into()
             } else {
-                "Syncing contacts…".into()
+                tr("Syncing contacts…").into()
             }
         } else if google && state.google_access.is_none() {
-            "Off until you grant Google Contacts access.".into()
+            tr("Off until you grant Google Contacts access.").into()
         } else if let Some(error) = &state.last_error {
-            error.clone()
+            words::kept_error_text(error)
         } else if let Some(last) = state.last_success {
-            format!("Last synced {}", relative_time(last))
+            tr!("Last synced {when}", when = relative_time(last))
         } else {
-            "Not synced yet".into()
+            tr("Not synced yet").into()
         };
         div()
             .px_4()
@@ -1123,7 +1174,7 @@ impl SettingsWorkspace {
                     .when(
                         self.contact_job.is_none() && google && state.google_access.is_none(),
                         |row| {
-                            row.child(button("Enable read-only contacts", palette, cx).on_click(
+                            row.child(button("Enable read-only contacts", palette, cx).on_press(
                                 cx.listener(move |this, _, _, cx| {
                                     this.refresh_account_contacts(id, Some(ContactAccess::Read), cx)
                                 }),
@@ -1135,7 +1186,7 @@ impl SettingsWorkspace {
                             && google
                             && state.google_access != Some(ContactAccess::Create),
                         |row| {
-                            row.child(button("Allow adding contacts", palette, cx).on_click(
+                            row.child(button("Allow adding contacts", palette, cx).on_press(
                                 cx.listener(move |this, _, _, cx| {
                                     this.refresh_account_contacts(
                                         id,
@@ -1151,7 +1202,7 @@ impl SettingsWorkspace {
                             self.contact_job.is_none() && google && state.last_error.is_some()
                         }),
                         |row, access| {
-                            row.child(button("Reconnect Contacts", palette, cx).on_click(
+                            row.child(button("Reconnect Contacts", palette, cx).on_press(
                                 cx.listener(move |this, _, _, cx| {
                                     this.refresh_account_contacts(id, Some(access), cx)
                                 }),
@@ -1161,7 +1212,7 @@ impl SettingsWorkspace {
                     .when(
                         self.contact_job.is_none() && (!google || state.google_access.is_some()),
                         |row| {
-                            row.child(button("Sync contacts now", palette, cx).on_click(
+                            row.child(button("Sync contacts now", palette, cx).on_press(
                                 cx.listener(move |this, _, _, cx| {
                                     this.refresh_account_contacts(id, None, cx)
                                 }),
@@ -1171,7 +1222,7 @@ impl SettingsWorkspace {
                     .when_some(selected_job.filter(|job| job.2), |row, (_, cancel, _)| {
                         let cancel = cancel.clone();
                         row.child(
-                            button("Cancel sign-in", palette, cx).on_click(move |_, _, _| {
+                            button("Cancel sign-in", palette, cx).on_press(move |_, _, _| {
                                 cancel.store(true, Ordering::Relaxed);
                             }),
                         )
@@ -1205,17 +1256,45 @@ impl SettingsWorkspace {
             &form,
             |this, _, event: &crate::account_form::MailConnected, cx| {
                 this.close_mail_form();
-                this.add_provider = false;
+                // The Thunderbird list goes on to the next account and its filters.
+                this.add_provider = this.thunderbird.is_some();
+                if let Some((pane, _)) = &this.thunderbird {
+                    pane.update(cx, |pane, cx| pane.refresh(cx));
+                }
                 this.reload();
                 this.notice = Some(if event.0.existing {
-                    "Account reconnected. Snail will sync again now.".into()
+                    tr("Account reconnected. Snail will sync again now.").into()
                 } else {
-                    "Mail connected. Choose mailboxes, then press Sync now.".into()
+                    tr("Mail connected. Choose mailboxes, then press Sync now.").into()
                 });
                 cx.notify();
             },
         ));
         self.mail_form = Some(form);
+        cx.notify();
+    }
+
+    fn show_thunderbird(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_mail_form();
+        self.add_icloud = false;
+        let model = self.model.clone();
+        let pane = cx.new(|cx| thunderbird_pane::ThunderbirdPane::new(model, cx));
+        let subscription = cx.subscribe_in(&pane, window, |this, _, event, window, cx| {
+            let account = match event {
+                thunderbird_pane::Wanted::SetUp(account) => account,
+                thunderbird_pane::Wanted::Mail { folder, under } => {
+                    this.local_mail.update(cx, |pane, cx| {
+                        pane.import_thunderbird(folder.clone(), under.clone(), cx)
+                    });
+                    return;
+                }
+            };
+            this.open_mail_form(None, window, cx);
+            if let Some(form) = &this.mail_form {
+                form.update(cx, |form, cx| form.use_thunderbird(account, window, cx));
+            }
+        });
+        self.thunderbird = Some((pane, subscription));
         cx.notify();
     }
 
@@ -1236,6 +1315,7 @@ impl SettingsWorkspace {
                 self.close_mail_form();
                 self.add_icloud = false;
                 self.password_account = Some(account);
+                self.untrusted = None;
                 self.reconnect_password
                     .update(cx, |state, cx| state.set_value("", window, cx));
                 cx.notify();
@@ -1245,7 +1325,7 @@ impl SettingsWorkspace {
                 self.reconnect_cancel = Some(cancel.clone());
                 self.busy = true;
                 self.notice =
-                    Some("Finish signing in to this Gmail account in your browser.".into());
+                    Some(tr("Finish signing in to this Gmail account in your browser.").into());
                 let task = self.sync.update(cx, |hub, cx| {
                     hub.reconnect_google(account.id, account.address, cancel, cx)
                 });
@@ -1258,10 +1338,11 @@ impl SettingsWorkspace {
                         match result {
                             Ok(()) => {
                                 this.reload();
-                                this.notice =
-                                    Some("Gmail reconnected. Snail will sync again now.".into());
+                                this.notice = Some(
+                                    tr("Gmail reconnected. Snail will sync again now.").into(),
+                                );
                             }
-                            Err(error) if error != "Sign-in was cancelled." => {
+                            Err(error) if error != tr("Sign-in was cancelled.") => {
                                 this.error = Some(error)
                             }
                             Err(_) => {}
@@ -1277,7 +1358,12 @@ impl SettingsWorkspace {
         }
     }
 
-    fn save_reconnect_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn save_reconnect_password(
+        &mut self,
+        trust: Option<TrustedCertificate>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(account) = self.password_account.clone() else {
             return;
         };
@@ -1288,7 +1374,8 @@ impl SettingsWorkspace {
         let password = self.reconnect_password.read(cx).value().to_string();
         self.busy = true;
         self.error = None;
-        let task = cx.background_executor().spawn(async move {
+        self.untrusted = None;
+        let task = cx.background_executor().spawn_guarded(async move {
             let now = chrono::Utc::now().timestamp();
             if account.kind == "icloud" {
                 let username = accounts.icloud_imap_username(&account.address)?;
@@ -1304,7 +1391,7 @@ impl SettingsWorkspace {
                 let (server, username) =
                     snail_services::caldav_account::split_address(&account.address)?;
                 let connected = snail_services::caldav_account::connect(
-                    &accounts, &server, &username, &password, now,
+                    &accounts, &server, &username, &password, trust, now,
                 )?;
                 anyhow::Ok(connected.account_id)
             }
@@ -1322,9 +1409,17 @@ impl SettingsWorkspace {
                             .update(cx, |hub, cx| hub.replace_connection(id, cx));
                         this.reload();
                         this.notice =
-                            Some("Account reconnected. Snail will sync again now.".into());
+                            Some(tr("Account reconnected. Snail will sync again now.").into());
                     }
-                    Err(error) => this.error = Some(format!("Could not reconnect: {error:#}")),
+                    Err(error) => match error.downcast_ref::<UntrustedCertificate>() {
+                        Some(untrusted) => this.untrusted = Some(untrusted.clone()),
+                        None => {
+                            this.error = Some(tr!(
+                                "Could not reconnect: {error}",
+                                error = words::error_text(&error)
+                            ))
+                        }
+                    },
                 }
                 cx.notify();
             })
@@ -1344,7 +1439,7 @@ impl SettingsWorkspace {
         let model = self.model.clone();
         self.busy = true;
         self.error = None;
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             model.connect_icloud(
                 &address,
                 &password,
@@ -1364,11 +1459,10 @@ impl SettingsWorkspace {
                         this.sync
                             .update(cx, |hub, cx| hub.stage_account_setup(account_id, cx));
                         this.notice = Some(
-                            "iCloud connected. Choose mailboxes and calendars, then press Sync now."
-                                .into(),
+                            tr("iCloud connected. Choose mailboxes and calendars, then press Sync now.").into(),
                         );
                     }
-                    Err(error) => this.error = Some(format!("Could not connect iCloud: {error:#}")),
+                    Err(error) => this.error = Some(tr!("Could not connect iCloud: {error}", error = words::error_text(&error))),
                 }
                 cx.notify();
             })
@@ -1388,7 +1482,7 @@ impl SettingsWorkspace {
         self.error = None;
         let task = cx
             .background_executor()
-            .spawn(async move { model.unlock_encrypted_secret_fallback(&passphrase) });
+            .spawn_guarded(async move { model.unlock_encrypted_secret_fallback(&passphrase) });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             this.update_in(cx, |this, window, cx| {
@@ -1398,11 +1492,15 @@ impl SettingsWorkspace {
                         this.fallback_unlocked = true;
                         this.fallback_passphrase
                             .update(cx, |state, cx| state.set_value("", window, cx));
-                        this.notice =
-                            Some("Encrypted secret storage is unlocked for this session.".into());
+                        this.notice = Some(
+                            tr("Encrypted secret storage is unlocked for this session.").into(),
+                        );
                     }
                     Err(error) => {
-                        this.error = Some(format!("Could not unlock encrypted storage: {error:#}"))
+                        this.error = Some(tr!(
+                            "Could not unlock encrypted storage: {error}",
+                            error = words::error_text(&error)
+                        ))
                     }
                 }
                 cx.notify();
@@ -1416,9 +1514,9 @@ impl SettingsWorkspace {
     fn remove_account(&mut self, account: SettingsAccount, cx: &mut Context<Self>) {
         if self.remove_confirm != Some(account.id) {
             self.remove_confirm = Some(account.id);
-            self.notice = Some(format!(
-                "Press Remove again to revoke access and delete {} locally.",
-                account.address
+            self.notice = Some(tr!(
+                "Press Remove again to revoke access and delete {address} locally.",
+                address = account.address
             ));
             cx.notify();
             return;
@@ -1432,7 +1530,7 @@ impl SettingsWorkspace {
         self.error = None;
         let task = cx
             .background_executor()
-            .spawn(async move { model.remove_account(&account) });
+            .spawn_guarded(async move { model.remove_account(&account) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -1443,9 +1541,14 @@ impl SettingsWorkspace {
                         this.sync
                             .update(cx, |hub, cx| hub.forget_account(account_id, cx));
                         this.reload();
-                        this.notice = Some("Account removed and credentials wiped".into());
+                        this.notice = Some(tr("Account removed and credentials wiped").into());
                     }
-                    Err(error) => this.error = Some(format!("Could not remove account: {error:#}")),
+                    Err(error) => {
+                        this.error = Some(tr!(
+                            "Could not remove account: {error}",
+                            error = words::error_text(&error)
+                        ))
+                    }
                 }
                 cx.notify();
             })
@@ -1466,7 +1569,9 @@ impl SettingsWorkspace {
         self.busy = true;
         self.error = None;
         let model = self.model.clone();
-        let task = cx.background_executor().spawn(async move { job(model) });
+        let task = cx
+            .background_executor()
+            .spawn_guarded(async move { job(model) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -1478,9 +1583,15 @@ impl SettingsWorkspace {
                             this.load_objects(cx);
                             this.load_archive(cx);
                         }
-                        this.notice = Some(label.into());
+                        this.notice = Some(tr(label).into());
                     }
-                    Err(error) => this.error = Some(format!("{label} failed: {error:#}")),
+                    Err(error) => {
+                        this.error = Some(tr!(
+                            "{label} failed: {error}",
+                            label = label,
+                            error = words::error_text(&error)
+                        ))
+                    }
                 }
                 cx.notify();
             })
@@ -1513,6 +1624,7 @@ impl SettingsWorkspace {
                 let selected = pane == self.pane;
                 div()
                     .id(("settings-pane", pane as usize))
+                    .chosen(selected)
                     .h(px(34.0))
                     .px_3()
                     .flex()
@@ -1520,10 +1632,13 @@ impl SettingsWorkspace {
                     .rounded(px(palette.radii.button))
                     .cursor_pointer()
                     .when(selected, |this| this.bg(style::color(palette.colors.card)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_press(cx.listener(move |this, _, window, cx| {
                         this.pane = pane;
                         this.notice = None;
                         this.error = None;
+                        if pane == Pane::Contacts {
+                            this.contacts.update(cx, |contacts, cx| contacts.reload(cx));
+                        }
                         if pane == Pane::Filters {
                             this.filters.update(cx, |filters, cx| filters.reload(cx));
                         }
@@ -1558,7 +1673,7 @@ impl SettingsWorkspace {
             }))
             .child(div().flex_1())
             .child(style::text(
-                format!("Snail {}", env!("CARGO_PKG_VERSION")),
+                tr!("Snail {version}", version = env!("CARGO_PKG_VERSION")),
                 TextRole::SidebarCount,
                 cx,
             ))
@@ -1587,8 +1702,12 @@ impl SettingsWorkspace {
     fn pane_body(&self, cx: &mut Context<Self>) -> AnyElement {
         let content = match self.pane {
             Pane::Accounts => self.accounts_pane(cx),
-            Pane::General => self.general_pane(cx),
+            Pane::General => div()
+                .child(self.general_pane(cx))
+                .child(self.network.clone())
+                .into_any_element(),
             Pane::Addresses => self.addresses_pane(cx),
+            Pane::Contacts => self.contacts.clone().into_any_element(),
             Pane::Filters => self.filters.clone().into_any_element(),
             Pane::Pgp => self.pgp_pane(cx),
             Pane::Appearance => self.appearance_pane(cx),
@@ -1617,13 +1736,13 @@ impl SettingsWorkspace {
                     .display_name
                     .clone()
                     .unwrap_or_else(|| match account.kind.as_str() {
-                        "gmail" | "google" => "Google".into(),
+                        "gmail" | "google" => tr("Google").into(),
                         "icloud" => "iCloud".into(),
-                        "caldav" => "Calendar server".into(),
+                        "caldav" => tr("Calendar server").into(),
                         "imap" | "microsoft" => {
                             self.sync.read(cx).mail_provider_name(account.id).into()
                         }
-                        _ => "Account".into(),
+                        _ => tr("Account").into(),
                     });
             let initial = match account.kind.as_str() {
                 "icloud" => "iC",
@@ -1655,6 +1774,7 @@ impl SettingsWorkspace {
                             "settings-collection",
                             ((collection.kind as u64) << 32) | collection.id as u64,
                         ))
+                        .aria_toggled(enabled.into())
                         .h(px(30.0))
                         .px_3()
                         .flex()
@@ -1665,7 +1785,7 @@ impl SettingsWorkspace {
                         .border_color(style::color(palette.colors.border_soft))
                         .cursor_pointer()
                         .opacity(if enabled { 1.0 } else { 0.55 })
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_toggle(cx.listener(move |this, _, _, cx| {
                             this.toggle_collection(item.clone(), cx)
                         }))
                         .child(
@@ -1684,6 +1804,8 @@ impl SettingsWorkspace {
             let card_account = account.clone();
             content = content.child(
                 div()
+                    // Each account has the same buttons, so their ids are kept apart by this one.
+                    .id(("account-card", account.id as u64))
                     .rounded(px(palette.radii.panel))
                     .border_1()
                     .border_color(style::color(palette.colors.border_soft))
@@ -1726,7 +1848,7 @@ impl SettingsWorkspace {
                                     .child(div().size(px(7.0)).rounded_full().bg(status_color))
                                     .child(style::text(status_text, TextRole::SidebarCount, cx)),
                             )
-                            .child(button("Sync now", palette, cx).on_click(move |_, _, cx| {
+                            .child(button("Sync now", palette, cx).on_press(move |_, _, cx| {
                                 sync.update(cx, |hub, cx| {
                                     hub.sync_account_now(sync_account_id, cx)
                                 });
@@ -1747,15 +1869,17 @@ impl SettingsWorkspace {
                                     .gap_3()
                                     .child(style::text(
                                         last_sync
-                                            .map(|at| format!("Last sync {}", relative_time(at)))
-                                            .unwrap_or_else(|| "Not synced yet".into()),
+                                            .map(|at| {
+                                                tr!("Last sync {when}", when = relative_time(at))
+                                            })
+                                            .unwrap_or_else(|| tr("Not synced yet").into()),
                                         TextRole::ReadingMeta,
                                         cx,
                                     ))
                                     .when(
                                         reconnect_form.is_none() && password_form.is_none(),
                                         |row| {
-                                            row.child(button("Reconnect", palette, cx).on_click(
+                                            row.child(button("Reconnect", palette, cx).on_press(
                                                 cx.listener(move |this, _, window, cx| {
                                                     this.reconnect_account(
                                                         reconnect_account.clone(),
@@ -1768,7 +1892,11 @@ impl SettingsWorkspace {
                                     ),
                             )
                             .when_some(last_error, |this, error| {
-                                this.child(style::text(error, TextRole::ReadingMeta, cx))
+                                this.child(style::text(
+                                    words::kept_error_text(&error),
+                                    TextRole::ReadingMeta,
+                                    cx,
+                                ))
                             }),
                     )
                     .when_some(account.mail_notifications, |this, enabled| {
@@ -1778,7 +1906,7 @@ impl SettingsWorkspace {
                         this.child(self.mail_form_panel(form, cx))
                     })
                     .when(
-                        matches!(account.kind.as_str(), "gmail" | "icloud"),
+                        snail_services::contacts::has_contacts(&account.kind),
                         |this| this.child(self.contacts_settings(&account, cx)),
                     )
                     .when_some(password_form, |this, row| {
@@ -1798,17 +1926,31 @@ impl SettingsWorkspace {
                                     TextRole::ReadingMeta,
                                     cx,
                                 ))
-                                .child(Input::new(&self.reconnect_password))
+                                .child(reach::field(&self.reconnect_password))
+                                .when_some(self.untrusted.as_ref(), |this, untrusted| {
+                                    let accepted = untrusted.certificate.clone();
+                                    this.child(crate::certificate::question(
+                                        untrusted,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.save_reconnect_password(
+                                                Some(accepted.clone()),
+                                                window,
+                                                cx,
+                                            )
+                                        }),
+                                        cx,
+                                    ))
+                                })
                                 .child(
                                     div()
                                         .flex()
                                         .gap_2()
-                                        .child(button("Save and reconnect", palette, cx).on_click(
+                                        .child(button("Save and reconnect", palette, cx).on_press(
                                             cx.listener(|this, _, window, cx| {
-                                                this.save_reconnect_password(window, cx)
+                                                this.save_reconnect_password(None, window, cx)
                                             }),
                                         ))
-                                        .child(button("Cancel", palette, cx).on_click(
+                                        .child(button("Cancel", palette, cx).on_press(
                                             cx.listener(|this, _, _, cx| {
                                                 if !this.busy {
                                                     this.password_account = None;
@@ -1834,15 +1976,16 @@ impl SettingsWorkspace {
                                 let account_id = account.id;
                                 let selected = cadence == minutes;
                                 let label = match minutes {
-                                    0 => "manual".into(),
-                                    60 => "1 hour".into(),
-                                    value => format!("{value} min"),
+                                    0 => tr("manual").into(),
+                                    60 => tr("1 hour").into(),
+                                    value => tr!("{value} min", value = value),
                                 };
                                 div()
                                     .id((
                                         "sync-cadence",
                                         ((account.id as u64) << 32) | minutes as u64,
                                     ))
+                                    .chosen(selected)
                                     .px_3()
                                     .h(px(28.0))
                                     .flex()
@@ -1852,7 +1995,7 @@ impl SettingsWorkspace {
                                     .when(selected, |this| {
                                         this.bg(style::color(palette.colors.accent_tint))
                                     })
-                                    .on_click(cx.listener(move |_this, _, _, cx| {
+                                    .on_press(cx.listener(move |_this, _, _, cx| {
                                         settings::set_account_sync_minutes(&address, minutes, cx);
                                         sync.update(cx, |hub, cx| {
                                             hub.set_account_cadence(account_id, minutes, cx)
@@ -1873,7 +2016,7 @@ impl SettingsWorkspace {
                                     cx,
                                 )
                                 .text_color(style::color(palette.colors.danger))
-                                .on_click(cx.listener(
+                                .on_press(cx.listener(
                                     move |this, _, _, cx| {
                                         this.remove_account(card_account.clone(), cx)
                                     },
@@ -1898,7 +2041,7 @@ impl SettingsWorkspace {
                 .border_dashed()
                 .border_color(style::color(palette.colors.border_strong))
                 .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_press(cx.listener(|this, _, _, cx| {
                     this.add_provider = !this.add_provider;
                     this.add_icloud = false;
                     this.close_mail_form();
@@ -1910,28 +2053,37 @@ impl SettingsWorkspace {
             content = content.child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(
-                        button("Google", palette, cx).on_click(
+                        button("Google", palette, cx).on_press(
                             cx.listener(|_this, _, _, cx| cx.emit(SettingsEvent::AddGoogle)),
                         ),
                     )
                     .child(
-                        button("iCloud", palette, cx).on_click(cx.listener(|this, _, _, cx| {
+                        button("iCloud", palette, cx).on_press(cx.listener(|this, _, _, cx| {
                             this.close_mail_form();
                             this.add_icloud = true;
                             cx.notify();
                         })),
                     )
-                    .child(button("Other mail provider", palette, cx).on_click(
+                    .child(button("From Thunderbird", palette, cx).on_press(
+                        cx.listener(|this, _, window, cx| this.show_thunderbird(window, cx)),
+                    ))
+                    .child(button("Other mail provider", palette, cx).on_press(
                         cx.listener(|this, _, window, cx| this.open_mail_form(None, window, cx)),
                     ))
                     .child(
-                        button("Other calendar server (CalDAV)", palette, cx).on_click(
+                        button("Other calendar server (CalDAV)", palette, cx).on_press(
                             cx.listener(|_this, _, _, cx| cx.emit(SettingsEvent::AddCalDav)),
                         ),
                     ),
             );
+        }
+        if self.add_provider
+            && let Some((pane, _)) = &self.thunderbird
+        {
+            content = content.child(pane.clone());
         }
         if let Some(form) = &self.mail_form
             && self.mail_form_account.is_none()
@@ -1939,7 +2091,7 @@ impl SettingsWorkspace {
             content = content.child(self.mail_form_panel(form.clone(), cx));
         }
         if self.reconnect_cancel.is_some() {
-            content = content.child(button("Cancel Gmail sign-in", palette, cx).on_click(
+            content = content.child(button("Cancel Gmail sign-in", palette, cx).on_press(
                 cx.listener(|this, _, _, _| {
                     if let Some(cancel) = &this.reconnect_cancel {
                         cancel.store(true, Ordering::Relaxed);
@@ -1950,7 +2102,7 @@ impl SettingsWorkspace {
         if self.add_icloud {
             content = content.child(self.icloud_form(cx));
         }
-        content.into_any_element()
+        content.child(self.local_mail.clone()).into_any_element()
     }
 
     fn mail_form_panel(
@@ -1969,7 +2121,7 @@ impl SettingsWorkspace {
             .border_color(style::color(palette.colors.border_soft))
             .child(form)
             .child(
-                button("Close form", palette, cx).on_click(cx.listener(|this, _, _, cx| {
+                button("Close form", palette, cx).on_press(cx.listener(|this, _, _, cx| {
                     this.close_mail_form();
                     cx.notify();
                 })),
@@ -1993,9 +2145,9 @@ impl SettingsWorkspace {
                 TextRole::ReadingMeta,
                 cx,
             ))
-            .child(Input::new(&self.icloud_address))
-            .child(Input::new(&self.icloud_password))
-            .child(Input::new(&self.icloud_username))
+            .child(reach::field(&self.icloud_address).named("iCloud address"))
+            .child(reach::field(&self.icloud_password).named("App-specific password"))
+            .child(reach::field(&self.icloud_username))
             .child(style::text(
                 "Usually Snail tries the full address, then its name part. Legacy @me.com, @mac.com, and custom-domain accounts can override the IMAP username here.",
                 TextRole::SidebarCount,
@@ -2005,7 +2157,7 @@ impl SettingsWorkspace {
                 div()
                     .flex()
                     .justify_end()
-                    .child(primary_button(if self.busy { "Connecting…" } else { "Connect iCloud" }, palette, cx).on_click(
+                    .child(primary_button(if self.busy { "Connecting…" } else { "Connect iCloud" }, palette, cx).on_press(
                         cx.listener(|this, _, _, cx| this.connect_icloud(cx)),
                     )),
             )
@@ -2014,6 +2166,7 @@ impl SettingsWorkspace {
 
     fn general_pane(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = style::palette(cx);
+        let language = settings::language(cx);
         let row = |title: &'static str, helper: Option<&'static str>, control: AnyElement| {
             div()
                 .min_h(px(54.0))
@@ -2041,6 +2194,27 @@ impl SettingsWorkspace {
             .border_color(style::color(palette.colors.border_soft))
             .overflow_hidden()
             .child(row(
+                "Language",
+                Some("Text fields that are already open change when they next open."),
+                cycle_button(
+                    language.map_or("Same as this computer", Language::name),
+                    "general-language",
+                    cx.listener(move |_, _, _, cx| {
+                        let next = match language {
+                            None => Language::ALL.first(),
+                            Some(current) => Language::ALL
+                                .iter()
+                                .skip_while(|language| **language != current)
+                                .nth(1),
+                        };
+                        settings::set_language(next.copied(), cx);
+                    }),
+                    palette,
+                    cx,
+                )
+                .into_any_element(),
+            ))
+            .child(row(
                 "Check for new mail and events",
                 None,
                 cycle_button(
@@ -2067,6 +2241,7 @@ impl SettingsWorkspace {
                 clickable_toggle(
                     "general-remote-images",
                     self.general.load_remote_images,
+"Load remote images",
                     cx.listener(|this, _, _, cx| {
                         this.general.load_remote_images = !this.general.load_remote_images;
                         this.save_general(cx);
@@ -2081,6 +2256,7 @@ impl SettingsWorkspace {
                 clickable_toggle(
                     "general-threading",
                     self.general.group_by_thread,
+"Group messages by thread",
                     cx.listener(|this, _, _, cx| {
                         this.general.group_by_thread = !this.general.group_by_thread;
                         this.save_general(cx);
@@ -2089,6 +2265,50 @@ impl SettingsWorkspace {
                 )
                 .into_any_element(),
             ))
+            .when(!cfg!(target_os = "macos"), |this| {
+                this.child(row(
+                    "Keep running when the window is closed",
+                    Some(
+                        "Mail, reminders and Send Later carry on. Open Snail again, or use its tray icon, to bring the window back.",
+                    ),
+                    clickable_toggle(
+                        "general-keep-running",
+                        self.general.keep_running,
+"Keep running when the window is closed",
+                        cx.listener(|this, _, _, cx| {
+                            this.general.keep_running = !this.general.keep_running;
+                            this.save_general(cx);
+                        }),
+                        palette,
+                    )
+                    .into_any_element(),
+                ))
+            })
+            .when(login::supported(), |this| {
+                this.child(row(
+                    "Start at login",
+                    Some(if cfg!(target_os = "macos") || self.general.keep_running {
+                        "Starts without opening a window."
+                    } else {
+                        "Opens the window when you sign in to this computer."
+                    }),
+                    clickable_toggle(
+                        "general-start-at-login",
+                        self.starts_at_login,
+"Start at login",
+                        cx.listener(|this, _, _, cx| {
+                            if let Err(error) = login::set(!this.starts_at_login) {
+                                this.notice =
+                                    Some(tr!("Couldn’t change what starts at login: {error}", error = error));
+                            }
+                            this.starts_at_login = login::enabled();
+                            cx.notify();
+                        }),
+                        palette,
+                    )
+                    .into_any_element(),
+                ))
+            })
             .child(
                 div()
                     .min_h(px(54.0))
@@ -2099,7 +2319,7 @@ impl SettingsWorkspace {
                     .child(style::text("Undo send window", TextRole::EventTitle, cx))
                     .child(div().flex_1())
                     .child(cycle_button(
-                        format!("{} seconds", self.general.undo_send_seconds),
+                        tr!("{count} seconds", count = self.general.undo_send_seconds),
                         "general-undo",
                         cx.listener(|this, _, _, cx| {
                             this.general.undo_send_seconds = match this.general.undo_send_seconds {
@@ -2129,7 +2349,7 @@ impl SettingsWorkspace {
         };
         div().px_4().py_3().flex().flex_col().gap_2()
             .border_t_1().border_color(style::color(palette.colors.border_soft))
-            .child(style::text(format!("Search with {platform}"), TextRole::EventTitle, cx))
+            .child(style::text(tr!("Search with {platform}", platform = platform), TextRole::EventTitle, cx))
             .child(style::text(
                 "Opt in to make subjects and senders searchable in a local folder. Bodies and attachments stay in Snail.",
                 TextRole::ReadingMeta,cx,
@@ -2141,16 +2361,16 @@ impl SettingsWorkspace {
             .when(!self.system_search_busy, |view| {
                 if self.system_search_folder.is_some() {
                     view.child(div().flex().flex_wrap().gap_2()
-                        .child(button("Refresh search cards",palette,cx).on_click(cx.listener(|this,_,_,cx| {
+                        .child(button("Refresh search cards",palette,cx).on_press(cx.listener(|this,_,_,cx| {
                             this.run_system_search(None,false,cx);
                         })))
-                        .child(button("Turn off and remove cards",palette,cx).on_click(cx.listener(|this,_,_,cx| {
+                        .child(button("Turn off and remove cards",palette,cx).on_press(cx.listener(|this,_,_,cx| {
                             this.run_system_search(None,true,cx);
                         }))))
                 } else {
-                    view.child(button("Choose local index folder…",palette,cx).on_click(cx.listener(|this,_,_,cx|{
+                    view.child(button("Choose local index folder…",palette,cx).on_press(cx.listener(|this,_,_,cx|{
                         if let Some(path)=rfd::FileDialog::new()
-                            .set_title("Choose a local, indexed folder for subject and sender cards").pick_folder() {
+                            .set_title(tr("Choose a local, indexed folder for subject and sender cards")).pick_folder() {
                             this.run_system_search(Some(path),false,cx);
                         }
                     })))
@@ -2168,16 +2388,24 @@ impl SettingsWorkspace {
         self.system_search_busy = true;
         self.error = None;
         self.notice = None;
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let status = if disable {
                 model.disable_system_search()?;
-                "System search is off. Snail removed its search cards.".to_owned()
+                tr("System search is off. Snail removed its search cards.").to_owned()
             } else if let Some(folder) = folder {
                 let (_, count) = model.enable_system_search(&folder)?;
-                format!("{count} search cards ready for the system index.")
+                trn!(
+                    count,
+                    "{count} search card ready for the system index.",
+                    "{count} search cards ready for the system index."
+                )
             } else {
                 let count = model.refresh_system_search()?.unwrap_or_default();
-                format!("{count} search cards ready for the system index.")
+                trn!(
+                    count,
+                    "{count} search card ready for the system index.",
+                    "{count} search cards ready for the system index."
+                )
             };
             anyhow::Ok((model.system_search_folder()?, status))
         });
@@ -2191,7 +2419,8 @@ impl SettingsWorkspace {
                         this.notice = Some(status);
                     }
                     Err(error) => {
-                        this.error = Some(format!("System search couldn’t finish. {error}"))
+                        this.error =
+                            Some(tr!("System search couldn’t finish. {error}", error = error))
                     }
                 }
                 cx.notify();
@@ -2228,7 +2457,7 @@ impl SettingsWorkspace {
                             key.user_ids
                                 .first()
                                 .cloned()
-                                .unwrap_or_else(|| "Unnamed key".into()),
+                                .unwrap_or_else(|| tr("Unnamed key").into()),
                             TextRole::EventTitle,
                             cx,
                         ))
@@ -2239,7 +2468,7 @@ impl SettingsWorkspace {
         content =
             content
                 .child(key_card)
-                .child(button("Manage keys…", palette, cx).on_click(
+                .child(button("Manage keys…", palette, cx).on_press(
                     cx.listener(|_this, _, _, cx| cx.emit(SettingsEvent::OpenPgpManager)),
                 ))
                 .child(settings_row(
@@ -2269,6 +2498,7 @@ impl SettingsWorkspace {
                     clickable_toggle(
                         "pgp-default-sign",
                         self.pgp.sign_by_default,
+                        "Sign messages by default",
                         cx.listener(|this, _, _, cx| {
                             this.pgp.sign_by_default = !this.pgp.sign_by_default;
                             this.save_pgp(cx);
@@ -2284,6 +2514,7 @@ impl SettingsWorkspace {
                     clickable_toggle(
                         "pgp-default-encrypt",
                         self.pgp.encrypt_by_default,
+                        "Encrypt when every recipient has a key",
                         cx.listener(|this, _, _, cx| {
                             this.pgp.encrypt_by_default = !this.pgp.encrypt_by_default;
                             this.save_pgp(cx);
@@ -2299,6 +2530,7 @@ impl SettingsWorkspace {
                     clickable_toggle(
                         "pgp-wkd",
                         self.pgp.wkd_discovery,
+                        "Discover keys through WKD",
                         cx.listener(|this, _, _, cx| {
                             this.pgp.wkd_discovery = !this.pgp.wkd_discovery;
                             this.save_pgp(cx);
@@ -2323,6 +2555,7 @@ impl SettingsWorkspace {
                 let selected = settings::pref(cx) == preference;
                 div()
                     .id(("appearance", preference as usize))
+                    .chosen(selected)
                     .w(px(150.0))
                     .h(px(92.0))
                     .p_4()
@@ -2334,7 +2567,7 @@ impl SettingsWorkspace {
                         palette.colors.border_soft
                     }))
                     .cursor_pointer()
-                    .on_click(cx.listener(move |_this, _, _, cx| {
+                    .on_press(cx.listener(move |_this, _, _, cx| {
                         settings::set(preference, cx);
                         cx.notify();
                     }))
@@ -2350,11 +2583,96 @@ impl SettingsWorkspace {
             .flex_col()
             .gap_6()
             .child(themes)
+            .child(self.text_size_card(cx))
             .when(settings::pref(cx) == ThemePref::Xcalibur, |pane| {
                 pane.child(self.xcalibur_accents(cx))
                     .child(self.xcalibur_tints(cx))
             })
             .into_any_element()
+    }
+
+    /// Interface and message text size (backlogv2 S4.2).
+    fn text_size_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let palette = style::palette(cx);
+        let size = settings::text_size(cx);
+        let interface = self.text_size_row(
+            "interface-size",
+            "Interface size",
+            "Everything in the window: lists, buttons, menus and messages.",
+            size.interface,
+            |size, interface| settings::TextSize { interface, ..size },
+            cx,
+        );
+        let message = self.text_size_row(
+            "message-size",
+            "Message text size",
+            if cfg!(target_os = "macos") {
+                "Messages and articles only, on top of the interface size. Also ⌘+, ⌘− and ⌘0."
+            } else {
+                "Messages and articles only, on top of the interface size. Also Ctrl +, Ctrl − and Ctrl 0."
+            },
+            size.message,
+            |size, message| settings::TextSize { message, ..size },
+            cx,
+        );
+        div()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .rounded(px(palette.radii.card))
+            .border_1()
+            .border_color(style::color(palette.colors.border_soft))
+            .child(interface)
+            .child(message)
+            .into_any_element()
+    }
+
+    fn text_size_row(
+        &self,
+        id: &'static str,
+        title: &'static str,
+        helper: &'static str,
+        current: u32,
+        with: fn(settings::TextSize, u32) -> settings::TextSize,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let palette = style::palette(cx);
+        let choices = style::TEXT_SIZES.map(|percent| {
+            let selected = percent == current;
+            div()
+                .id((id, percent as usize))
+                .chosen(selected)
+                .px_3()
+                .py(px(6.0))
+                .rounded(px(palette.radii.button))
+                .border_1()
+                .border_color(style::color(if selected {
+                    palette.colors.accent
+                } else {
+                    palette.colors.border_soft
+                }))
+                .when(selected, |this| {
+                    this.bg(style::color(palette.colors.accent_tint))
+                })
+                .cursor_pointer()
+                .on_press(cx.listener(move |_, _, _, cx| {
+                    settings::set_text_size(with(settings::text_size(cx), percent), cx);
+                    cx.notify();
+                }))
+                .child(style::text(
+                    format!("{percent}%"),
+                    TextRole::ButtonLabel,
+                    cx,
+                ))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(style::text(title, TextRole::EventTitle, cx))
+            .child(style::text(helper, TextRole::ReadingMeta, cx))
+            .child(div().flex().flex_wrap().gap_2().children(choices))
     }
 
     /// Xcalibur's accent (E27): its own blue, then the suite's swatches, as xxplorer offers them.
@@ -2373,6 +2691,7 @@ impl SettingsWorkspace {
                 .unwrap_or(theme::XCALIBUR.accent_fill);
             div()
                 .id(("xcalibur-accent", index))
+                .named(name)
                 .debug_selector(move || format!("xcalibur-accent-{index}"))
                 .size(px(24.0))
                 .flex_none()
@@ -2386,9 +2705,9 @@ impl SettingsWorkspace {
                     palette.colors.canvas
                 }))
                 .tooltip(move |window, cx| {
-                    gpui_kit::component::tooltip::Tooltip::new(name).build(window, cx)
+                    gpui_kit::component::tooltip::Tooltip::new(tr(name)).build(window, cx)
                 })
-                .on_click(cx.listener(move |_this, _, _, cx| {
+                .on_press(cx.listener(move |_this, _, _, cx| {
                     settings::set_xcalibur_look(style::XcaliburLook { accent, ..look }, cx);
                     cx.notify();
                 }))
@@ -2396,7 +2715,7 @@ impl SettingsWorkspace {
         let chosen = theme::ACCENT_PRESETS
             .iter()
             .find(|(_, colour)| look.accent == Some(*colour))
-            .map_or("Xcalibur blue", |(name, _)| name);
+            .map_or(tr("Xcalibur blue"), |(name, _)| name);
         appearance_section(
             "Accent",
             "Links, buttons and focus take the suite's accent colours.",
@@ -2446,7 +2765,7 @@ impl SettingsWorkspace {
                     chip.bg(style::color(palette.colors.accent_tint))
                 })
                 .cursor_pointer()
-                .on_click(cx.listener(move |_this, _, _, cx| {
+                .on_press(cx.listener(move |_this, _, _, cx| {
                     settings::set_xcalibur_look(style::XcaliburLook { tint, ..look }, cx);
                     cx.notify();
                 }))
@@ -2508,7 +2827,7 @@ impl SettingsWorkspace {
     fn load_feed_mutes(&mut self, cx: &mut Context<Self>) {
         self.feed_service.update(cx, |pane, cx| pane.reload(cx));
         let model = self.feeds_model.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let titles = model
                 .sources()
                 .feeds
@@ -2534,7 +2853,7 @@ impl SettingsWorkspace {
         let model = self.feeds_model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.episode_usage() });
+            .spawn_guarded(async move { model.episode_usage() });
         cx.spawn(async move |this, cx| {
             let usage = task.await;
             this.update(cx, |this, cx| {
@@ -2553,7 +2872,7 @@ impl SettingsWorkspace {
             return;
         };
         let model = self.feeds_model.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             // The episode playing may be among them; the player keeps its open file.
             let removed = model.enforce_episode_limit(limit, &[]);
             (removed, model.episode_usage())
@@ -2563,9 +2882,10 @@ impl SettingsWorkspace {
             this.update(cx, |this, cx| {
                 this.episode_usage = usage;
                 if removed > 0 {
-                    this.notice = Some(format!(
-                        "Removed {removed} episode{} to fit the new limit",
-                        if removed == 1 { "" } else { "s" }
+                    this.notice = Some(trn!(
+                        removed,
+                        "Removed {count} episode to fit the new limit",
+                        "Removed {count} episodes to fit the new limit"
                     ));
                 }
                 cx.notify();
@@ -2578,13 +2898,14 @@ impl SettingsWorkspace {
     fn remove_all_episodes(&mut self, cx: &mut Context<Self>) {
         if !self.remove_episodes_confirm {
             self.remove_episodes_confirm = true;
-            self.notice = Some("Press Confirm remove to delete every downloaded episode.".into());
+            self.notice =
+                Some(tr("Press Confirm remove to delete every downloaded episode.").into());
             cx.notify();
             return;
         }
         self.remove_episodes_confirm = false;
         let model = self.feeds_model.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let removed = model.remove_all_episode_downloads();
             (removed, model.episode_usage())
         });
@@ -2592,9 +2913,10 @@ impl SettingsWorkspace {
             let (removed, usage) = task.await;
             this.update(cx, |this, cx| {
                 this.episode_usage = usage;
-                this.notice = Some(format!(
-                    "Removed {removed} downloaded episode{}",
-                    if removed == 1 { "" } else { "s" }
+                this.notice = Some(trn!(
+                    removed,
+                    "Removed {count} downloaded episode",
+                    "Removed {count} downloaded episodes"
                 ));
                 cx.emit(SettingsEvent::FeedsChanged);
                 cx.notify();
@@ -2629,7 +2951,7 @@ impl SettingsWorkspace {
                 .update(cx, |state, cx| state.set_value("", window, cx));
         }
         let model = self.feeds_model.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let mut error = None;
             if let Some(action) = add
                 && let Err(failed) = model.add_mute(None, &phrase, action)
@@ -2660,6 +2982,7 @@ impl SettingsWorkspace {
         let row = |id: &'static str, title: &'static str, helper: &'static str, on: bool| {
             div()
                 .id(id)
+                .aria_toggled(on.into())
                 .p_4()
                 .flex()
                 .items_center()
@@ -2679,6 +3002,45 @@ impl SettingsWorkspace {
                 )
                 .child(toggle(on, palette))
         };
+        let widths = div()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .rounded(px(palette.radii.card))
+            .border_1()
+            .border_color(style::color(palette.colors.border_soft))
+            .child(style::text("Article width", TextRole::EventTitle, cx))
+            .child(style::text(
+                "Shorter lines are easier to follow in a wide window. The size of the text is under Appearance.",
+                TextRole::ReadingMeta,
+                cx,
+            ))
+            .child(div().flex().flex_wrap().gap_2().children(
+                settings::ArticleWidth::ALL.map(|(width, label)| {
+                    let selected = feeds.article_width == width;
+                    div()
+                        .id(("article-width", width as usize))
+                        .chosen(selected)
+                        .px_3()
+                        .py(px(6.0))
+                        .rounded(px(palette.radii.button))
+                        .border_1()
+                        .border_color(style::color(if selected {
+                            palette.colors.accent
+                        } else {
+                            palette.colors.border_soft
+                        }))
+                        .when(selected, |this| {
+                            this.bg(style::color(palette.colors.accent_tint))
+                        })
+                        .cursor_pointer()
+                        .on_press(cx.listener(move |this, _, _, cx| {
+                            this.set_feeds(|feeds| feeds.article_width = width, cx)
+                        }))
+                        .child(style::text(label, TextRole::ButtonLabel, cx))
+                }),
+            ));
         let mutes = div()
             .p_4()
             .flex()
@@ -2707,11 +3069,11 @@ impl SettingsWorkspace {
                                 .iter()
                                 .find(|(id, _)| *id == feed_id)
                                 .map(|(_, title)| title.as_str())
-                                .unwrap_or("one feed");
+                                .unwrap_or(tr("one feed"));
                             text.push_str(&format!(" · {title}"));
                         }
                         if mute.action == MuteAction::MarkRead {
-                            text.push_str(" · mark read");
+                            text.push_str(tr(" · mark read"));
                         }
                         text.push_str("  ×");
                         div()
@@ -2725,7 +3087,7 @@ impl SettingsWorkspace {
                             .border_color(style::color(palette.colors.border_soft))
                             .cursor_pointer()
                             .child(style::text(text, TextRole::ReadingMeta, cx))
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                            .on_press(cx.listener(move |this, _, window, cx| {
                                 this.change_feed_mute(None, Some(id), window, cx)
                             }))
                     },
@@ -2736,13 +3098,13 @@ impl SettingsWorkspace {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().child(Input::new(&self.mute_input)))
-                    .child(button("Hide", palette, cx).on_click(cx.listener(
+                    .child(div().flex_1().child(reach::field(&self.mute_input)))
+                    .child(button("Hide", palette, cx).on_press(cx.listener(
                         |this, _, window, cx| {
                             this.change_feed_mute(Some(MuteAction::Hide), None, window, cx)
                         },
                     )))
-                    .child(button("Mark read", palette, cx).on_click(cx.listener(
+                    .child(button("Mark read", palette, cx).on_press(cx.listener(
                         |this, _, window, cx| {
                             this.change_feed_mute(Some(MuteAction::MarkRead), None, window, cx)
                         },
@@ -2759,7 +3121,7 @@ impl SettingsWorkspace {
                     "The Feeds workspace and its titlebar button. Nothing is fetched until you open it.",
                     feeds.show,
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_toggle(cx.listener(|this, _, _, cx| {
                     this.set_feeds(|feeds| feeds.show = !feeds.show, cx)
                 })),
             )
@@ -2770,7 +3132,7 @@ impl SettingsWorkspace {
                     "Unread articles join unread mail in the Dock or taskbar badge.",
                     feeds.in_badge,
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_toggle(cx.listener(|this, _, _, cx| {
                     this.set_feeds(|feeds| feeds.in_badge = !feeds.in_badge, cx)
                 })),
             )
@@ -2781,10 +3143,22 @@ impl SettingsWorkspace {
                     "Off: articles show text only, and pictures load when you ask. Each feed can also turn its own off.",
                     feeds.load_images,
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_toggle(cx.listener(|this, _, _, cx| {
                     this.set_feeds(|feeds| feeds.load_images = !feeds.load_images, cx)
                 })),
             )
+            .child(
+                row(
+                    "feeds-read-on-scroll",
+                    "Mark articles read as they scroll by",
+                    "An article counts as read once it has left the top of the list. One you set back to unread stays unread.",
+                    feeds.read_on_scroll,
+                )
+                .on_toggle(cx.listener(|this, _, _, cx| {
+                    this.set_feeds(|feeds| feeds.read_on_scroll = !feeds.read_on_scroll, cx)
+                })),
+            )
+            .child(widths)
             .child(self.feed_service.clone())
             .child(mutes)
             .into_any_element()
@@ -2849,7 +3223,7 @@ impl SettingsWorkspace {
                                         } else {
                                             palette.colors.sunken
                                         }))
-                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                        .on_press(cx.listener(move |_, _, _, cx| {
                                             settings::set_quick_add_shortcut(choice, cx);
                                             cx.notify();
                                         }))
@@ -2864,7 +3238,62 @@ impl SettingsWorkspace {
                     }),
             );
         }
-        table.into_any_element()
+        let chosen = settings::shortcut_preset(cx);
+        let choice = |label: &'static str, id: &'static str, value: ShortcutPreset| {
+            div()
+                .id(id)
+                .h(px(28.0))
+                .px_3()
+                .flex()
+                .items_center()
+                .rounded(px(palette.radii.button))
+                .cursor_pointer()
+                .bg(style::color(if chosen == value {
+                    palette.colors.accent_tint
+                } else {
+                    palette.colors.sunken
+                }))
+                .child(style::text(label, TextRole::ButtonLabel, cx))
+                .on_press(cx.listener(move |_, _, _, cx| {
+                    settings::set_shortcut_preset(value, cx);
+                    cx.notify();
+                }))
+        };
+        let keys = div()
+            .p_4()
+            .rounded(px(palette.radii.card))
+            .border_1()
+            .border_color(style::color(palette.colors.border_soft))
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(style::text("Shortcuts", TextRole::EventTitle, cx))
+                    .child(style::text(
+                        "Choose Thunderbird to use its keys wherever both programs do the same thing.",
+                        TextRole::ReadingMeta,
+                        cx,
+                    )),
+            )
+            .child(choice("Snail", "keys-snail", ShortcutPreset::Snail))
+            .child(choice(
+                "Thunderbird",
+                "keys-thunderbird",
+                ShortcutPreset::Thunderbird,
+            ));
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(keys)
+            .child(table)
+            .into_any_element()
     }
 
     /// Downloaded podcast episodes (R8.3): how much they take, the limit, and clean-up.
@@ -2873,14 +3302,19 @@ impl SettingsWorkspace {
         let feeds = settings::feeds(cx);
         let (count, bytes) = self.episode_usage;
         let summary = match count {
-            0 => "No episodes downloaded".to_string(),
-            1 => format!("1 episode · {}", bytes_label(bytes)),
-            count => format!("{count} episodes · {}", bytes_label(bytes)),
+            0 => tr("No episodes downloaded").to_string(),
+            1 => tr!("1 episode · {size}", size = bytes_label(bytes)),
+            count => tr!(
+                "{count} episodes · {size}",
+                count = count,
+                size = bytes_label(bytes)
+            ),
         };
         let limit_chip = |gigabytes: u32, label: &'static str| {
             let selected = feeds.episode_limit_gb == gigabytes;
             div()
                 .id(("episode-limit", gigabytes as usize))
+                .chosen(selected)
                 .h(px(28.0))
                 .px_3()
                 .flex()
@@ -2897,7 +3331,7 @@ impl SettingsWorkspace {
                 })
                 .cursor_pointer()
                 .child(style::text(label, TextRole::ButtonLabel, cx))
-                .on_click(cx.listener(move |this, _, _, cx| this.set_episode_limit(gigabytes, cx)))
+                .on_press(cx.listener(move |this, _, _, cx| this.set_episode_limit(gigabytes, cx)))
         };
         let remove_played = feeds.remove_played;
         div()
@@ -2933,7 +3367,7 @@ impl SettingsWorkspace {
                                 palette,
                                 cx,
                             )
-                            .on_click(cx.listener(|this, _, _, cx| this.remove_all_episodes(cx))),
+                            .on_press(cx.listener(|this, _, _, cx| this.remove_all_episodes(cx))),
                         )
                     }),
             )
@@ -2955,11 +3389,12 @@ impl SettingsWorkspace {
             .child(
                 div()
                     .id("episodes-remove-played")
+.aria_toggled(remove_played.into())
                     .flex()
                     .items_center()
                     .gap_4()
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_toggle(cx.listener(move |this, _, _, cx| {
                         this.set_feeds(|feeds| feeds.remove_played = !remove_played, cx)
                     }))
                     .child(
@@ -2992,22 +3427,28 @@ impl SettingsWorkspace {
         let info = updates.read(cx);
         let message = match &info.state {
             State::Disabled => {
-                "This build does not have automatic release checks configured.".into()
+                tr("This build does not have automatic release checks configured.").into()
             }
-            State::Checking => "Checking the signed release feed…".into(),
-            State::Current => format!(
-                "Snail {} · no newer verified release",
-                env!("CARGO_PKG_VERSION")
+            State::Checking => tr("Checking the signed release feed…").into(),
+            State::Current => tr!(
+                "Snail {version} · no newer verified release",
+                version = env!("CARGO_PKG_VERSION")
             ),
             State::Available(release) => {
-                format!("Snail {} is available", release.manifest().version)
+                tr!(
+                    "Snail {version} is available",
+                    version = release.manifest().version
+                )
             }
-            State::Downloading => "Downloading and verifying the installer…".into(),
-            State::Ready(staged) => format!(
-                "Snail {} is verified and will install when you quit.",
-                staged.version
+            State::Downloading => tr("Downloading and verifying the installer…").into(),
+            State::Ready(staged) => tr!(
+                "Snail {version} is verified and will install when you quit.",
+                version = staged.version
             ),
-            State::Failed(error) => format!("Couldn’t check or prepare an update. {error}"),
+            State::Failed(error) => tr!(
+                "Couldn’t check or prepare an update. {error}",
+                error = error
+            ),
         };
         let mut card = div()
             .p_4()
@@ -3048,14 +3489,14 @@ impl SettingsWorkspace {
                             .gap_2()
                             .when(can_install, |row| {
                                 row.child(
-                                    primary_button("Install on next quit", palette, cx).on_click(
+                                    primary_button("Install on next quit", palette, cx).on_press(
                                         move |_, _, cx| hub.update(cx, |hub, cx| hub.stage(cx)),
                                     ),
                                 )
                             })
                             .child(
                                 button("Release page", palette, cx)
-                                    .on_click(move |_, _, cx| cx.open_url(&url)),
+                                    .on_press(move |_, _, cx| cx.open_url(&url)),
                             ),
                     );
             }
@@ -3063,7 +3504,7 @@ impl SettingsWorkspace {
                 card = card.child(
                     div()
                         .flex()
-                        .child(button("Cancel scheduled update", palette, cx).on_click(
+                        .child(button("Cancel scheduled update", palette, cx).on_press(
                             move |_, _, cx| updates.update(cx, |hub, cx| hub.cancel(cx)),
                         )),
                 );
@@ -3072,13 +3513,123 @@ impl SettingsWorkspace {
                 card = card.child(
                     div().flex().child(
                         button("Check for updates", palette, cx)
-                            .on_click(move |_, _, cx| updates.update(cx, |hub, cx| hub.check(cx))),
+                            .on_press(move |_, _, cx| updates.update(cx, |hub, cx| hub.check(cx))),
                     ),
                 );
             }
             _ => {}
         }
         card.into_any_element()
+    }
+
+    fn wipe_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let palette = style::palette(cx);
+        let mut card = div()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .rounded(px(palette.radii.card))
+            .border_1()
+            .border_color(style::color(palette.colors.border_soft))
+            .child(style::text("Remove all data", TextRole::EventTitle, cx))
+            .child(style::text(
+                "Deletes everything Snail keeps on this computer: accounts and saved passwords, stored mail, calendars, reminders, feeds and settings. Mail, calendars and contacts on your servers are not touched.",
+                TextRole::ReadingMeta,
+                cx,
+            ));
+        let buttons = div().flex().gap_2();
+        card = match &self.wipe {
+            WipeStep::Closed => card.child(
+                buttons.child(
+                    labelled_button("wipe-open".into(), "Remove all data…", palette, cx).on_press(
+                        cx.listener(|this, _, _, cx| {
+                            this.wipe = WipeStep::Asking {
+                                unsent: this.model.unsent(),
+                            };
+                            cx.notify();
+                        }),
+                    ),
+                ),
+            ),
+            WipeStep::Asking { unsent } => card
+                .child(style::text(
+                    "This cannot be undone. Reminders, calendars and feeds that are only in Snail are lost, so export them first if you want them.",
+                    TextRole::SettingsRowTitle,
+                    cx,
+                ))
+                .when(*unsent > 0, |this| {
+                    this.child(style::text(
+                        trn!(*unsent, "{count} change has not reached your server yet and will be lost.", "{count} changes have not reached your server yet and will be lost."),
+                        TextRole::SettingsRowTitle,
+                        cx,
+                    ))
+                })
+                .child(
+                    buttons
+                        .child(
+                            labelled_button(
+                                "wipe-confirm".into(),
+                                "Delete everything and quit",
+                                palette,
+                                cx,
+                            )
+                            .on_press(cx.listener(|this, _, _, cx| this.start_wipe(cx))),
+                        )
+                        .child(
+                            labelled_button("wipe-cancel".into(), "Cancel", palette, cx).on_press(
+                                cx.listener(|this, _, _, cx| {
+                                    this.wipe = WipeStep::Closed;
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                ),
+            WipeStep::Working => card.child(style::text(
+                "Deleting saved passwords…",
+                TextRole::SettingsRowTitle,
+                cx,
+            )),
+            WipeStep::Left(left) => card
+                .children(
+                    left.iter()
+                        .map(|line| style::text(line.clone(), TextRole::SettingsRowTitle, cx)),
+                )
+                .child(
+                    buttons.child(
+                        labelled_button("wipe-finish".into(), "Delete the rest and quit", palette, cx)
+                            .on_press(cx.listener(|_, _, _, cx| crate::store_problem::wipe_and_quit(cx))),
+                    ),
+                ),
+        };
+        card.into_any_element()
+    }
+
+    fn start_wipe(&mut self, cx: &mut Context<Self>) {
+        self.wipe = WipeStep::Working;
+        cx.notify();
+        let model = self.model.clone();
+        let task = cx
+            .background_executor()
+            .spawn_guarded(async move { Some(model.forget_everything()) });
+        cx.spawn(async move |this, cx| {
+            let left = task.await.unwrap_or_else(|| {
+                vec![
+                    tr("Some saved passwords may be left in your keychain, under dev.snail.app.")
+                        .into(),
+                ]
+            });
+            this.update(cx, |this, cx| {
+                if left.is_empty() {
+                    crate::store_problem::wipe_and_quit(cx);
+                } else {
+                    this.wipe = WipeStep::Left(left);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn advanced_pane(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -3091,16 +3642,9 @@ impl SettingsWorkspace {
                 .border_1()
                 .border_color(style::color(palette.colors.border_soft))
                 .child(style::text(
-                    format!(
-                        "{} database · {} cache · {} messages · {} events · {} tasks",
-                        bytes_label(self.storage.database_bytes),
-                        self.objects
+                    tr!("{size} database · {cache} cache · {messages} messages · {events} events · {reminders} tasks", size = bytes_label(self.storage.database_bytes), cache = self.objects
                             .as_ref()
-                            .map_or_else(|| "…".into(), |objects| bytes_label(objects.cache_bytes)),
-                        self.storage.messages,
-                        self.storage.events,
-                        self.storage.tasks,
-                    ),
+                            .map_or_else(|| "…".into(), |objects| bytes_label(objects.cache_bytes)), messages = self.storage.messages, events = self.storage.events, reminders = self.storage.tasks),
                     TextRole::EventTitle,
                     cx,
                 ))
@@ -3136,14 +3680,14 @@ impl SettingsWorkspace {
                     cx,
                 ))
                 .when(!self.fallback_unlocked, |this| {
-                    this.child(Input::new(&self.fallback_passphrase)).child(
+                    this.child(reach::field(&self.fallback_passphrase)).child(
                         div().flex().justify_end().child(
                             primary_button(
                                 if self.busy { "Unlocking…" } else { "Unlock or create" },
                                 palette,
                                 cx,
                             )
-                            .on_click(cx.listener(|this, _, window, cx| {
+                            .on_press(cx.listener(|this, _, window, cx| {
                                 this.unlock_secret_fallback(window, cx)
                             })),
                         ),
@@ -3156,6 +3700,55 @@ impl SettingsWorkspace {
                         cx,
                     ))
                 }),
+        );
+        content = content.child(
+            div()
+                .p_4()
+                .flex()
+                .items_center()
+                .gap_4()
+                .rounded(px(palette.radii.card))
+                .border_1()
+                .border_color(style::color(palette.colors.border_soft))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(style::text("Diagnostics", TextRole::EventTitle, cx))
+                        .child(style::wrapping_text(
+                            "For a bug report: the version, how many accounts and messages \
+                             there are, the last crash if there was one, and the end of the log. \
+                             Email addresses and links are taken out, server names are not. Read \
+                             it before you paste it. Nothing is uploaded.",
+                            TextRole::ReadingMeta,
+                            cx,
+                        ))
+                        .child(style::text(
+                            self.storage.log_path.display().to_string(),
+                            TextRole::SidebarCount,
+                            cx,
+                        )),
+                )
+                .child(
+                    primary_button(
+                        if self.diagnostics_copied {
+                            "Copied"
+                        } else {
+                            "Copy diagnostics"
+                        },
+                        palette,
+                        cx,
+                    )
+                    .on_press(cx.listener(|this, _, _, cx| {
+                        let text = this.model.diagnostics();
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        this.diagnostics_copied = true;
+                        cx.notify();
+                    })),
+                ),
         );
         content = content.child(
             div()
@@ -3184,7 +3777,7 @@ impl SettingsWorkspace {
                             cx,
                         )),
                 )
-                .child(primary_button("Export…", palette, cx).on_click(
+                .child(primary_button("Export…", palette, cx).on_press(
                     cx.listener(|_this, _, _, cx| cx.emit(SettingsEvent::ExportCalendars)),
                 )),
         );
@@ -3193,6 +3786,7 @@ impl SettingsWorkspace {
         content = content.child(
             div()
                 .id("experimental-mail-by-month")
+.aria_toggled(mail_by_month.into())
                 .p_4()
                 .flex()
                 .items_center()
@@ -3201,7 +3795,7 @@ impl SettingsWorkspace {
                 .border_1()
                 .border_color(style::color(palette.colors.border_soft))
                 .cursor_pointer()
-                .on_click(cx.listener(move |_this, _, _, cx| {
+                .on_toggle(cx.listener(move |_this, _, _, cx| {
                     settings::set_mail_by_month(!mail_by_month, cx);
                     cx.notify();
                 }))
@@ -3236,7 +3830,7 @@ impl SettingsWorkspace {
                 cx.listener(|this, _, _, cx| {
                     if !this.clear_confirm {
                         this.clear_confirm = true;
-                        this.notice = Some("Press Confirm clear to remove cached images and extras.".into());
+                        this.notice = Some(tr("Press Confirm clear to remove cached images and extras.").into());
                         cx.notify();
                     } else {
                         this.clear_confirm = false;
@@ -3260,9 +3854,9 @@ impl SettingsWorkspace {
             let id = account.id;
             content = content.child(advanced_action(
                 "Force full resync",
-                &format!(
-                    "Discard cursors and rebuild {} from its providers.",
-                    account.address
+                tr!(
+                    "Discard cursors and rebuild {address} from its providers.",
+                    address = account.address
                 ),
                 "Force resync",
                 cx.listener(move |this, _, _, cx| {
@@ -3277,6 +3871,7 @@ impl SettingsWorkspace {
                 cx,
             ));
         }
+        content = content.child(self.wipe_card(cx));
         let log = self.storage.log_path.clone();
         content
             .child(advanced_action(
@@ -3403,23 +3998,26 @@ fn toggle(on: bool, palette: &snail_ui::theme::Theme) -> Div {
 fn clickable_toggle(
     id: impl Into<ElementId>,
     on: bool,
-    listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    name: impl crate::style::Words,
+    listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     palette: &snail_ui::theme::Theme,
 ) -> Stateful<Div> {
     toggle(on, palette)
         .id(id)
         .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, listener)
+        .named(name)
+        .aria_toggled(on.into())
+        .on_press_as(Role::Switch, listener)
 }
 
 fn cycle_button(
-    label: impl Into<SharedString>,
+    label: impl crate::style::Words,
     id: &'static str,
     listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     palette: &snail_ui::theme::Theme,
     cx: &App,
 ) -> Stateful<Div> {
-    let label = label.into();
+    let label = label.words();
     div()
         .id(id)
         .h(px(30.0))
@@ -3430,7 +4028,7 @@ fn cycle_button(
         .border_1()
         .border_color(style::color(palette.colors.border_soft))
         .cursor_pointer()
-        .on_click(listener)
+        .on_press(listener)
         .child(style::text(label, TextRole::ButtonLabel, cx))
 }
 
@@ -3473,7 +4071,7 @@ fn settings_row(
 
 fn advanced_action(
     title: &'static str,
-    helper: &str,
+    helper: impl style::Words,
     action: &'static str,
     listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     palette: &snail_ui::theme::Theme,
@@ -3482,6 +4080,8 @@ fn advanced_action(
     div()
         .min_h(px(62.0))
         .px_4()
+        .py_2()
+        .gap_4()
         .flex()
         .items_center()
         .rounded(px(palette.radii.card))
@@ -3489,30 +4089,31 @@ fn advanced_action(
         .border_color(style::color(palette.colors.border_soft))
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .child(style::text(title, TextRole::EventTitle, cx))
-                .child(style::text(helper.to_string(), TextRole::ReadingMeta, cx)),
+                .child(style::wrapping_text(helper, TextRole::ReadingMeta, cx)),
         )
-        .child(div().flex_1())
-        .child(button(action, palette, cx).on_click(listener))
+        .child(button(action, palette, cx).on_press(listener))
         .into_any_element()
 }
 
 fn account_status(status: &SyncStatus, last_sync: Option<i64>) -> (String, Hsla) {
     match status {
-        SyncStatus::Syncing { .. } => ("syncing".into(), rgb(0xa16207).into()),
-        SyncStatus::Offline(_) => ("offline".into(), rgb(0x8a837b).into()),
-        SyncStatus::Retrying(_) => ("retrying".into(), rgb(0xa16207).into()),
-        SyncStatus::NeedsSignIn { .. } => ("sign-in needed".into(), rgb(0xc2410c).into()),
+        SyncStatus::Syncing { .. } => (tr("syncing").into(), rgb(0xa16207).into()),
+        SyncStatus::Offline(_) => (tr("offline").into(), rgb(0x8a837b).into()),
+        SyncStatus::Retrying(_) => (tr("retrying").into(), rgb(0xa16207).into()),
+        SyncStatus::NeedsSignIn { .. } => (tr("sign-in needed").into(), rgb(0xc2410c).into()),
         SyncStatus::Attention(_) | SyncStatus::NoClient => {
-            ("needs attention".into(), rgb(0xc2410c).into())
+            (tr("needs attention").into(), rgb(0xc2410c).into())
         }
         _ => {
             let text = if last_sync.is_some() {
-                "connected"
+                tr("connected")
             } else {
-                "ready"
+                tr("ready")
             }
             .into();
             (text, rgb(0x0f766e).into())
@@ -3523,11 +4124,11 @@ fn account_status(status: &SyncStatus, last_sync: Option<i64>) -> (String, Hsla)
 fn relative_time(timestamp: i64) -> String {
     let elapsed = chrono::Utc::now().timestamp().saturating_sub(timestamp);
     if elapsed < 60 {
-        "just now".into()
+        tr("just now").into()
     } else if elapsed < 3600 {
-        format!("{} min ago", elapsed / 60)
+        tr!("{count} min ago", count = elapsed / 60)
     } else {
-        format!("{} hr ago", elapsed / 3600)
+        tr!("{count} hr ago", count = elapsed / 3600)
     }
 }
 
@@ -3552,25 +4153,47 @@ fn hex_color(value: &str) -> Option<Hsla> {
 
 fn interval_label(minutes: u32) -> String {
     match minutes {
-        0 => "Manual".into(),
-        60 => "Every hour".into(),
-        value => format!("Every {value} minutes"),
+        0 => tr("Manual").into(),
+        60 => tr("Every hour").into(),
+        value => tr!("Every {value} minutes", value = value),
     }
 }
 
 pub(crate) fn bytes_label(bytes: u64) -> String {
     if bytes >= 1024 * 1024 * 1024 {
-        format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+        tr!(
+            "{number} GB",
+            number = words::decimal(bytes as f64 / (1024.0 * 1024.0 * 1024.0), 1)
+        )
     } else if bytes >= 1024 * 1024 {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+        tr!(
+            "{number} MB",
+            number = words::decimal(bytes as f64 / (1024.0 * 1024.0), 1)
+        )
     } else if bytes >= 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
+        tr!(
+            "{number} KB",
+            number = words::decimal(bytes as f64 / 1024.0, 1)
+        )
     } else {
         format!("{bytes} B")
     }
 }
 
 /// A button whose element id is its own, for buttons repeated per account.
+/// Where *Remove all data* has got to (S3.6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WipeStep {
+    Closed,
+    /// Asking, with how much has not reached a server.
+    Asking {
+        unsent: i64,
+    },
+    Working,
+    /// Secrets are gone but some of it needs the person. The folders go when they agree.
+    Left(Vec<String>),
+}
+
 fn labelled_button(
     id: String,
     label: &'static str,
@@ -3593,7 +4216,7 @@ fn labelled_button(
 
 /// A question with its two answers, inside a card.
 fn confirm_block(
-    question: impl Into<SharedString>,
+    question: impl crate::style::Words,
     yes: Stateful<Div>,
     no: Stateful<Div>,
     palette: &snail_ui::theme::Theme,
@@ -3606,7 +4229,7 @@ fn confirm_block(
         .gap_2()
         .rounded(px(palette.radii.card))
         .bg(style::color(palette.colors.chrome))
-        .child(style::text(question.into(), TextRole::ReadingMeta, cx))
+        .child(style::text(question, TextRole::ReadingMeta, cx))
         .child(div().flex().gap_2().child(yes).child(no))
         .into_any_element()
 }
@@ -3620,17 +4243,22 @@ fn has_offline_history(kind: &str) -> bool {
 fn imap_history_text(policy: OfflineHistory, walked: u64, total: u64) -> String {
     match (policy.is_all(), walked) {
         (false, 0) => {
-            "Snail keeps the last 30 days of this account’s mail on this computer.".into()
+            tr("Snail keeps the last 30 days of this account’s mail on this computer.").into()
         }
         (false, _) => {
-            "Keeping the last 30 days for new downloads; older mail downloaded earlier stays."
+            tr("Keeping the last 30 days for new downloads; older mail downloaded earlier stays.")
                 .into()
         }
         (true, walked) if walked >= total => {
-            format!("All mail is on this computer, in all {total} synced folders.")
+            tr!(
+                "All mail is on this computer, in all {total} synced folders.",
+                total = total
+            )
         }
-        (true, walked) => format!(
-            "Downloading older mail, folder by folder: {walked} of {total} folders complete."
+        (true, walked) => tr!(
+            "Downloading older mail, folder by folder: {walked} of {total} folders complete.",
+            walked = walked,
+            total = total
         ),
     }
 }
@@ -3638,63 +4266,71 @@ fn imap_history_text(policy: OfflineHistory, walked: u64, total: u64) -> String 
 /// What an account's offline history is doing, in words (E20.2).
 fn history_status_text(policy: OfflineHistory, job: Option<&HistoryBackfill>) -> String {
     let progress = |job: &HistoryBackfill| {
-        format!(
-            "{} of {}",
-            count_label(job.processed),
-            count_label(job.total())
+        tr!(
+            "{done} of {total}",
+            done = count_label(job.processed),
+            total = count_label(job.total())
         )
     };
     let Some(job) = job else {
         return if policy.is_all() {
-            "All mail: the download starts after this account’s next sync.".into()
+            tr("All mail: the download starts after this account’s next sync.").into()
         } else {
-            "Snail keeps the last 30 days of this account’s mail on this computer.".into()
+            tr("Snail keeps the last 30 days of this account’s mail on this computer.").into()
         };
     };
     if !policy.is_all() {
         return match job.status {
-            HistoryStatus::Complete => {
-                "Keeping the last 30 days for new downloads; older mail downloaded earlier stays."
-                    .into()
-            }
-            _ => format!(
-                "Older-mail download stopped at {}. Choose All mail to continue.",
-                progress(job)
+            HistoryStatus::Complete => tr(
+                "Keeping the last 30 days for new downloads; older mail downloaded earlier stays.",
+            )
+            .into(),
+            _ => tr!(
+                "Older-mail download stopped at {progress}. Choose All mail to continue.",
+                progress = progress(job)
             ),
         };
     }
     let mut text = match job.status {
-        HistoryStatus::Running if !job.listed => "Discovering messages…".into(),
-        HistoryStatus::Running => format!("Downloading older mail: {}", progress(job)),
-        HistoryStatus::Paused if job.pause_reason == Some(PauseReason::LowDisk) => format!(
-            "{}. Free some space, then Resume.",
-            job.last_error
-                .as_deref()
-                .unwrap_or("Paused: low disk space")
+        HistoryStatus::Running if !job.listed => tr("Discovering messages…").into(),
+        HistoryStatus::Running => tr!(
+            "Downloading older mail: {progress}",
+            progress = progress(job)
         ),
-        HistoryStatus::Paused => format!("Paused at {}.", progress(job)),
-        HistoryStatus::Complete => format!(
-            "All mail is on this computer: {} messages checked, {} downloaded.",
-            count_label(job.processed),
-            count_label(job.downloaded)
-        ),
-        HistoryStatus::Failed => format!(
-            "Stopped: {}. Retry to try again.",
-            job.last_error
+        HistoryStatus::Paused if job.pause_reason == Some(PauseReason::LowDisk) => tr!(
+            "{reason}. Free some space, then Resume.",
+            reason = job
+                .last_error
                 .as_deref()
-                .unwrap_or("Gmail refused the download")
+                .unwrap_or(tr("Paused: low disk space"))
+        ),
+        HistoryStatus::Paused => tr!("Paused at {progress}.", progress = progress(job)),
+        HistoryStatus::Complete => tr!(
+            "All mail is on this computer: {count} messages checked, {downloaded} downloaded.",
+            count = count_label(job.processed),
+            downloaded = count_label(job.downloaded)
+        ),
+        HistoryStatus::Failed => tr!(
+            "Stopped: {reason}. Retry to try again.",
+            reason = job
+                .last_error
+                .as_deref()
+                .unwrap_or(tr("Gmail refused the download"))
         ),
     };
     if job.status == HistoryStatus::Running
         && let Some(error) = &job.last_error
     {
-        text.push_str(&format!(" Retrying after: {error}"));
+        text.push_str(&tr!(
+            " Retrying after: {error}",
+            error = words::kept_error_text(error)
+        ));
     }
     if job.downloaded > 0 && job.status != HistoryStatus::Complete {
-        text.push_str(&format!(
-            " · {} downloaded: {}",
-            count_label(job.downloaded),
-            sizes_text(job.logical_bytes, job.physical_bytes)
+        text.push_str(&tr!(
+            " · {count} downloaded: {size}",
+            count = count_label(job.downloaded),
+            size = sizes_text(job.logical_bytes, job.physical_bytes)
         ));
     }
     text
@@ -3709,31 +4345,32 @@ fn sizes_text(logical: u64, physical: u64) -> String {
     }
     .ratio();
     match ratio {
-        Some(ratio) => format!(
-            "{}, {} on disk ({ratio:.1}×)",
-            bytes_label(logical),
-            bytes_label(physical)
+        Some(ratio) => tr!(
+            "{size}, {disk} on disk ({ratio}×)",
+            size = bytes_label(logical),
+            disk = bytes_label(physical),
+            ratio = words::decimal(ratio, 1)
         ),
         None => bytes_label(logical),
     }
 }
 
 fn storage_text(storage: &StorageTotals) -> String {
-    let mut text = format!(
-        "Stored originals: {} messages, {}",
-        count_label(storage.objects),
-        sizes_text(storage.logical, storage.physical)
+    let mut text = tr!(
+        "Stored originals: {count} messages, {size}",
+        count = count_label(storage.objects),
+        size = sizes_text(storage.logical, storage.physical)
     );
     if storage.legacy > 0 {
-        text.push_str(&format!(
-            " · {} not compressed yet",
-            count_label(storage.legacy)
+        text.push_str(&tr!(
+            " · {count} not compressed yet",
+            count = count_label(storage.legacy)
         ));
     }
     if storage.missing > 0 {
-        text.push_str(&format!(
-            " · {} fetched again when opened",
-            count_label(storage.missing)
+        text.push_str(&tr!(
+            " · {count} fetched again when opened",
+            count = count_label(storage.missing)
         ));
     }
     text

@@ -591,7 +591,7 @@ mod tests {
             feed
         );
         // Never fetched over HTTP.
-        assert!(store.due_feeds(NOW + 1, 10).unwrap().is_empty());
+        assert!(store.due_feeds(NOW + 1, false, 10).unwrap().is_empty());
         let sync = store.sync_mail_feeds(NOW).unwrap();
         assert_eq!(
             sync,

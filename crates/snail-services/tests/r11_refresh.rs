@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use snail_core::paths::Paths;
 use snail_core::store::{FeedItemQuery, FeedScope, NewFeed, Store};
-use snail_services::feeds::{Fetcher, refresh_due};
+use snail_services::feeds::{Connection, Fetcher, refresh_due};
 
 const FEEDS: usize = 1_000;
 /// With 200 articles a feed, the store ends up with R11.3's 200,000.
@@ -150,7 +150,7 @@ fn a_thousand_feeds_refresh_within_budget_and_without_stalls() {
 
     let fetcher = Fetcher::new().unwrap();
     let started = Instant::now();
-    let reports = refresh_due(&store, &fetcher, NOW);
+    let reports = refresh_due(&store, &fetcher, &Connection::new(&|| true), false, NOW);
     let elapsed = started.elapsed();
     done.store(true, Ordering::Relaxed);
     let times = reader.join().unwrap();

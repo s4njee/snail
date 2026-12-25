@@ -1,5 +1,8 @@
 use super::*;
+use crate::style::px;
 use snail_services::remote_search::{Hit, Listing, Target, unsupported};
+use snail_ui::words::tr;
+use snail_ui::{tr, words};
 
 #[derive(Default)]
 pub(super) struct RemoteSearch {
@@ -97,9 +100,12 @@ impl Shell {
             return div().into_any_element();
         }
         let title = if let Some(target) = &state.target {
-            format!("{} · Server results", target.provider.label())
+            tr!(
+                "{account} · Server results",
+                account = target.provider.label()
+            )
         } else {
-            "Look beyond locally stored mail".into()
+            tr("Look beyond locally stored mail").into()
         };
         let note = if state.loading {
             "Searching the server…"
@@ -160,9 +166,13 @@ impl Shell {
                                 .count()
                                 > 1
                             {
-                                format!("Search {} · {}", target.provider.label(), target.address)
+                                tr!(
+                                    "Search {account} · {address}",
+                                    account = target.provider.label(),
+                                    address = target.address
+                                )
                             } else {
-                                format!("Search {}", target.provider.label())
+                                tr!("Search {account}", account = target.provider.label())
                             };
                             let target = target.clone();
                             Some(
@@ -171,7 +181,7 @@ impl Shell {
                                     label,
                                     cx,
                                 )
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_press(cx.listener(move |this, _, _, cx| {
                                     this.request_server_search(target.clone(), false, cx)
                                 }))
                                 .into_any_element(),
@@ -193,18 +203,19 @@ impl Shell {
                             let date = hit
                                 .epoch
                                 .map(|date| {
-                                    snail_core::months::date_of(
-                                        date,
-                                        crate::mail_model::local_zone(),
+                                    words::date(
+                                        &snail_core::months::date_of(
+                                            date,
+                                            crate::mail_model::local_zone(),
+                                        ),
+                                        "%b %-d, %Y",
                                     )
-                                    .format("%b %-d, %Y")
-                                    .to_string()
                                 })
                                 .unwrap_or_default();
                             let mut detail = hit
                                 .from
                                 .clone()
-                                .unwrap_or_else(|| "(Unknown sender)".into());
+                                .unwrap_or_else(|| tr("(Unknown sender)").into());
                             for part in [hit.folder.as_deref(), Some(date.as_str())]
                                 .into_iter()
                                 .flatten()
@@ -227,14 +238,14 @@ impl Shell {
                                     style::text(
                                         hit.subject
                                             .clone()
-                                            .unwrap_or_else(|| "(No subject)".into()),
+                                            .unwrap_or_else(|| tr("(No subject)").into()),
                                         TextRole::RowSubjectRead,
                                         cx,
                                     )
                                     .truncate(),
                                 )
                                 .child(style::text(detail, TextRole::ReadingMeta, cx).truncate())
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_press(cx.listener(move |this, _, _, cx| {
                                     let task = this.sync.read(cx).open_remote(
                                         target.clone(),
                                         key.clone(),
@@ -258,7 +269,7 @@ impl Shell {
                             "More server results",
                             cx,
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_press(cx.listener(move |this, _, _, cx| {
                             this.request_server_search(target.clone(), true, cx)
                         })),
                     )
@@ -352,7 +363,7 @@ impl Shell {
                             .child(style::text(text, TextRole::ButtonLabel, cx).truncate()),
                     )
                     .child(style::text(hit.kind, TextRole::ReadingMeta, cx))
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_press(cx.listener(move |this, _, window, cx| {
                         this.dismiss_search_suggestions(cx);
                         this.person_narrow = None;
                         this.search_input.update(cx, |state, cx| {

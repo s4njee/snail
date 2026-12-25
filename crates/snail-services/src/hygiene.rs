@@ -77,7 +77,13 @@ pub fn edit_gmail_rule(
                 .and_then(|(_, label)| label),
             _ => None,
         };
-        Some(filter.gmail_rule(label.as_deref())?)
+        let tag = match filter.tag {
+            Some(id) => store
+                .gmail_folder_target(account.id, id)?
+                .and_then(|(_, label)| label),
+            None => None,
+        };
+        Some(filter.gmail_rule(label.as_deref(), tag.as_deref())?)
     } else {
         None
     };
@@ -103,7 +109,7 @@ fn filter_client(
         .google_client()?
         .context("Connect this Gmail account first.")?;
     let tokens = oauth.authorize_scoped_loopback(cancel, LOOPBACK_TIMEOUT, FILTER_SCOPES)?;
-    let identity: serde_json::Value = reqwest::blocking::Client::builder()
+    let identity: serde_json::Value = snail_core::proxy::http()
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
         .build()?

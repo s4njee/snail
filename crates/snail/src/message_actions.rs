@@ -1,13 +1,16 @@
+use crate::crash::SpawnGuarded as _;
+use crate::reach;
+use crate::reach::Press as _;
+use crate::style::px;
+use snail_ui::words::tr;
+use snail_ui::{tr, words};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use anyhow::{Context as _, Result};
-use gpui_kit::component::{
-    Root, TitleBar,
-    input::{Input, InputState},
-};
+use gpui_kit::component::{Root, TitleBar, input::InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use snail_core::compose;
@@ -31,7 +34,7 @@ fn temporary_file(name: &str, bytes: &[u8], cx: &mut App) -> Result<PathBuf> {
 }
 
 pub fn subject_filename(subject: Option<&str>, ext: &str) -> String {
-    let subject = subject.unwrap_or("Message").trim();
+    let subject = subject.unwrap_or(tr("Message")).trim();
     let mut end = subject.len().min(180);
     while !subject.is_char_boundary(end) {
         end -= 1;
@@ -89,10 +92,10 @@ pub fn is_calendar(attachment: &snail_core::mime::Attachment) -> bool {
 pub fn save_attachments(raw: &[u8], names: &[String], folder: &Path) -> Result<usize> {
     for (index, name) in names.iter().enumerate() {
         let bytes = snail_core::mime::attachment_bytes(raw, index)
-            .with_context(|| format!("{name} is unavailable"))?;
+            .with_context(|| tr!("{name} is unavailable", name = name))?;
         let path = free_path(folder, &crate::shell::safe_attachment_name(name));
         snail_core::atomic_file::atomic_write(&path, &bytes)
-            .with_context(|| format!("{name} could not be written"))?;
+            .with_context(|| tr!("{name} could not be written", name = name))?;
     }
     Ok(names.len())
 }
@@ -125,11 +128,11 @@ fn save_file(name: &str, bytes: Vec<u8>, cx: &mut App) {
         Ok(Ok(Some(path))) => {
             let task = cx
                 .background_executor()
-                .spawn(async move { snail_core::atomic_file::atomic_write(&path, &bytes) });
+                .spawn_guarded(async move { snail_core::atomic_file::atomic_write(&path, &bytes) });
             if let Err(error) = task.await {
                 cx.update(|cx| {
                     crate::local_message::show_error(
-                        format!("Couldn’t save that file: {error}"),
+                        tr!("Couldn’t save that file: {error}", error = error),
                         cx,
                     )
                 });
@@ -138,7 +141,7 @@ fn save_file(name: &str, bytes: Vec<u8>, cx: &mut App) {
         Ok(Err(error)) => {
             cx.update(|cx| {
                 crate::local_message::show_error(
-                    format!("Couldn’t open the save dialog: {error}"),
+                    tr!("Couldn’t open the save dialog: {error}", error = error),
                     cx,
                 )
             });
@@ -151,7 +154,7 @@ fn save_file(name: &str, bytes: Vec<u8>, cx: &mut App) {
 pub fn run(action: CommandId, mail: MailModel, id: i64, window: &mut Window, cx: &mut App) {
     let Some(raw) = mail.raw(id) else {
         crate::local_message::show_error(
-            "The original message is not available on this computer.".into(),
+            tr("The original message is not available on this computer.").into(),
             cx,
         );
         return;
@@ -171,13 +174,19 @@ pub fn run(action: CommandId, mail: MailModel, id: i64, window: &mut Window, cx:
                     match temporary_file(&name, &bytes, cx) {
                         Ok(path) => crate::pdf_message::print(&path, cx),
                         Err(error) => crate::local_message::show_error(
-                            format!("Couldn’t prepare the print file: {error:#}"),
+                            tr!(
+                                "Couldn’t prepare the print file: {error}",
+                                error = words::error_text(&error)
+                            ),
                             cx,
                         ),
                     }
                 }
                 Err(error) => crate::local_message::show_error(
-                    format!("Couldn’t render the message for print: {error:#}"),
+                    tr!(
+                        "Couldn’t render the message for print: {error}",
+                        error = words::error_text(&error)
+                    ),
                     cx,
                 ),
             }
@@ -193,7 +202,7 @@ pub fn run(action: CommandId, mail: MailModel, id: i64, window: &mut Window, cx:
                     draft.from_addr = mail.from_for_message(mail.account_of(id), &original);
                     crate::compose::open(mail, draft, cx);
                 }
-                Err(error) => crate::local_message::show_error(error.to_string(), cx),
+                Err(error) => crate::local_message::show_error(words::error_text(&error), cx),
             }
         }
         CommandId::RedirectMessage => {
@@ -203,7 +212,7 @@ pub fn run(action: CommandId, mail: MailModel, id: i64, window: &mut Window, cx:
                 .filter(|a| a.kind != "gmail")
                 .collect::<Vec<_>>();
             if accounts.is_empty() {
-                crate::local_message::show_error("Redirect requires an SMTP account so only the Resent-To recipients receive the message. Gmail can forward it as an attachment instead.".into(), cx);
+                crate::local_message::show_error(tr("Redirect requires an SMTP account so only the Resent-To recipients receive the message. Gmail can forward it as an attachment instead.").into(), cx);
             } else {
                 let preferred = mail.account_of(id);
                 redirect_window(
@@ -211,7 +220,7 @@ pub fn run(action: CommandId, mail: MailModel, id: i64, window: &mut Window, cx:
                     accounts,
                     preferred,
                     raw,
-                    subject.unwrap_or_else(|| "(No subject)".into()),
+                    subject.unwrap_or_else(|| tr("(No subject)").into()),
                     cx,
                 );
             }
@@ -235,7 +244,7 @@ fn open_source(raw: Vec<u8>, filename: String, cx: &mut App) {
     let source = Arc::new(String::from_utf8_lossy(&raw).into_owned());
     let lines = Arc::new(source.lines().map(str::to_string).collect());
     cx.open_window(options(810., 600., cx), move |window, cx| {
-        window.set_window_title("Raw message source");
+        window.set_window_title(tr("Raw message source"));
         let view = cx.new(|_| Source {
             filename,
             source,
@@ -262,7 +271,7 @@ impl Render for Source {
             .flex_col()
             .bg(style::color(palette.colors.card))
             .child(TitleBar::new().child(style::text(
-                format!("Raw source · {}", self.filename),
+                tr!("Raw source · {file}", file = self.filename),
                 TextRole::ButtonLabel,
                 cx,
             )))
@@ -272,7 +281,7 @@ impl Render for Source {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(button("source-copy", "Copy source text", cx).on_click(
+                    .child(button("source-copy", "Copy source text", cx).on_press(
                         move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string((*source).clone()))
                         },
@@ -332,6 +341,7 @@ fn redirect_window(
         .position(|a| Some(a.id) == preferred)
         .unwrap_or(0);
     cx.open_window(options(570., 390., cx), move |window, cx| {
+        window.set_window_title(tr("Redirect message"));
         let view = cx.new(|cx| Redirect {
             mail,
             accounts,
@@ -339,7 +349,7 @@ fn redirect_window(
             original,
             subject,
             error: None,
-            to: cx.new(|cx| InputState::new(window, cx).placeholder("name@example.com")),
+            to: cx.new(|cx| InputState::new(window, cx).placeholder(tr("name@example.com"))),
         });
         cx.new(|cx| Root::new(view, window, cx))
     })
@@ -379,7 +389,7 @@ impl Redirect {
                 window.remove_window();
             }
             Err(error) => {
-                self.error = Some(error.to_string());
+                self.error = Some(words::error_text(&error));
                 cx.notify();
             }
         }
@@ -397,15 +407,19 @@ impl Render for Redirect {
                 .child(div().flex().flex_wrap().gap_2().children(self.accounts.iter().enumerate().map(|(index, sender)| {
                     button(("redirect-sender", sender.id as u64), sender.address.clone(), cx)
                         .when(index == self.selected, |item| item.bg(style::color(palette.colors.accent_tint_deep)))
-                        .on_click(cx.listener(move |this, _, _, cx| { this.selected = index; cx.notify(); }))
+                        .on_press(cx.listener(move |this, _, _, cx| { this.selected = index; cx.notify(); }))
                 })))
-                .child(Input::new(&self.to))
+                .child(reach::field(&self.to).named("Send to"))
                 .when_some(self.error.clone(), |this, error| this.child(style::text(error, TextRole::ReadingMeta, cx)))
-                .child(button("send-redirect", "Send redirect", cx).on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))))
+                .child(button("send-redirect", "Send redirect", cx).on_press(cx.listener(|this, _, window, cx| this.send(window, cx)))))
     }
 }
 
-pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
+pub fn button(
+    id: impl Into<ElementId>,
+    label: impl crate::style::Words,
+    cx: &App,
+) -> Stateful<Div> {
     let palette = style::palette(cx);
     div()
         .id(id)
@@ -416,7 +430,7 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, cx: &App
         .rounded(px(palette.radii.button))
         .border_1()
         .border_color(style::color(palette.colors.border_soft))
-        .child(style::text(label.into(), TextRole::ButtonLabel, cx))
+        .child(style::text(label, TextRole::ButtonLabel, cx))
 }
 
 #[cfg(test)]

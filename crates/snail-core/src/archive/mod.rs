@@ -9,6 +9,7 @@
 
 pub mod bench;
 pub mod export;
+pub mod mbox;
 pub mod pack;
 
 use std::collections::VecDeque;

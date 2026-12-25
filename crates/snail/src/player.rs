@@ -6,6 +6,8 @@
 //! device until something plays. Speed goes through [`Stretched`], a WSOLA time-stretch, because
 //! rodio's own `set_speed` resamples and so raises the pitch.
 
+use snail_ui::tr;
+use snail_ui::words::tr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -230,23 +232,24 @@ fn open(
 ) -> Result<Loaded, String> {
     if device.is_none() {
         let mut opened = DeviceSinkBuilder::open_default_sink()
-            .map_err(|error| format!("No sound output: {error}"))?;
+            .map_err(|error| tr!("No sound output: {error}", error = error))?;
         opened.log_on_drop(false);
         *device = Some(opened);
     }
     let Some(mixer) = device.as_ref().map(MixerDeviceSink::mixer) else {
-        return Err("No sound output".into());
+        return Err(tr("No sound output").into());
     };
-    let file = std::fs::File::open(path).map_err(|error| format!("Couldn't open: {error}"))?;
+    let file =
+        std::fs::File::open(path).map_err(|error| tr!("Couldn't open: {error}", error = error))?;
     let decoder = rodio::Decoder::try_from(file)
-        .map_err(|error| format!("Snail can't play this file: {error}"))?;
+        .map_err(|error| tr!("Snail can't play this file: {error}", error = error))?;
     let duration = decoder
         .total_duration()
         .map(|duration| duration.as_secs_f64());
     let sample_rate = decoder.sample_rate().get();
     let frames = Arc::new(AtomicU64::new(0));
     let source = Stretched::new(decoder, tempo.clone(), frames.clone())
-        .map_err(|error| format!("Snail can't play this file: {error}"))?;
+        .map_err(|error| tr!("Snail can't play this file: {error}", error = error))?;
     let player = Player::connect_new(mixer);
     player.pause();
     player.append(source);

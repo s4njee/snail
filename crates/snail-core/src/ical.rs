@@ -15,8 +15,18 @@ use chrono::{DateTime, Datelike, Timelike, Utc};
 use chrono_tz::Tz as ChronoTz;
 
 use crate::calendar::{CalendarAttendee, CalendarEvent, CalendarReminder};
+mod edit;
+mod invitation;
 mod motion;
 mod zones;
+pub use edit::{
+    caldav_event_removal, caldav_event_revision, caldav_occurrence, caldav_series_with,
+};
+pub use invitation::{
+    Invitation, InvitationMethod, answer_invitation, invitation_for_guests, organizer,
+    organizer_address, parse_invitation, serialize_attendee_reply, serialize_event_after,
+    with_organizer, with_timezones, without_method,
+};
 pub use motion::caldav_event_motion;
 
 pub const MAX_ICAL_BYTES: usize = 8 * 1024 * 1024;
@@ -28,6 +38,14 @@ pub struct ExpandedOccurrence {
     pub start_utc: i64,
     pub end_utc: i64,
     pub original_start: String,
+    /// The texts of an occurrence that was changed inside the resource of its series.
+    pub changed: Option<ChangedOccurrence>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangedOccurrence {
+    pub summary: Option<String>,
+    pub location: Option<String>,
 }
 
 /// Expand one stored master for a buffered UI range. The cap is deliberately high enough for old
@@ -52,6 +70,7 @@ pub fn expand_event_between(
                     .original_start
                     .clone()
                     .unwrap_or_else(|| base_start.to_string()),
+                changed: None,
             })
             .into_iter()
             .collect());
@@ -90,15 +109,22 @@ pub fn expand_event_between(
             TimeOrDelta::Delta(delta) => start + delta.num_seconds(),
         };
         if start < range_end_utc && end > range_start_utc {
+            let component = &calendar.components[occurrence.comp_id as usize];
+            let identity = motion::recurrence_id(component, &resolver);
+            if identity.is_some()
+                && text_property(component, ICalendarProperty::Status)
+                    .is_some_and(|status| status.eq_ignore_ascii_case("cancelled"))
+            {
+                continue;
+            }
             occurrences.push(ExpandedOccurrence {
                 start_utc: start,
                 end_utc: end,
-                original_start: motion::recurrence_id(
-                    &calendar.components[occurrence.comp_id as usize],
-                    &resolver,
-                )
-                .unwrap_or(start)
-                .to_string(),
+                original_start: identity.unwrap_or(start).to_string(),
+                changed: identity.map(|_| ChangedOccurrence {
+                    summary: text_property(component, ICalendarProperty::Summary),
+                    location: text_property(component, ICalendarProperty::Location),
+                }),
             });
         }
     }
@@ -158,6 +184,7 @@ pub fn serialize_event(event: &CalendarEvent) -> Result<String> {
             "UID:{}",
             ical_text(event.ical_uid.as_deref().unwrap_or(&event.remote_id))
         ),
+        format!("DTSTAMP:{}", ical_timestamp(Utc::now().timestamp())),
         calendar_date_line("DTSTART", start, event.tz.as_deref(), event.all_day)?,
         calendar_date_line("DTEND", end, event.tz.as_deref(), event.all_day)?,
     ];
@@ -199,7 +226,13 @@ pub fn serialize_event(event: &CalendarEvent) -> Result<String> {
         }
     }
     for attendee in &event.attendees {
-        let mut params = vec![format!("ROLE={}", attendee.role.to_ascii_uppercase())];
+        let role = match attendee.role.to_ascii_lowercase().as_str() {
+            "optional" => "OPT-PARTICIPANT".to_string(),
+            "chair" => "CHAIR".to_string(),
+            "non-participant" => "NON-PARTICIPANT".to_string(),
+            _ => "REQ-PARTICIPANT".to_string(),
+        };
+        let mut params = vec![format!("ROLE={role}")];
         params.push(format!("PARTSTAT={}", attendee.status.to_ascii_uppercase()));
         if let Some(name) = attendee.display_name.as_deref() {
             params.push(format!("CN={}", ical_param(name)));
@@ -235,83 +268,6 @@ pub fn serialize_event(event: &CalendarEvent) -> Result<String> {
     }
     lines.extend(["END:VEVENT".into(), "END:VCALENDAR".into()]);
     Ok(lines.join("\r\n") + "\r\n")
-}
-
-/// Build an iTIP REPLY without the other attendees or local alarms.  CalDAV collections which do
-/// not advertise RFC 6638 use this payload through regular mail instead of risking both the server
-/// and Snail sending a response.
-pub fn serialize_attendee_reply(
-    invite: &CalendarEvent,
-    attendee_email: &str,
-    status: &str,
-    organizer_email: &str,
-) -> Result<String> {
-    let status = match status.to_ascii_lowercase().as_str() {
-        "accepted" => "accepted",
-        "tentative" => "tentative",
-        "declined" => "declined",
-        _ => bail!("invalid RSVP status"),
-    };
-    let mut reply = invite.clone();
-    reply.remote_id = invite
-        .ical_uid
-        .clone()
-        .unwrap_or_else(|| invite.remote_id.clone());
-    reply.href = None;
-    reply.etag = None;
-    reply.recurring_event_id = None;
-    reply.original_start = None;
-    reply.rrule = None;
-    reply.rdate = None;
-    reply.exdate = None;
-    reply.reminders.clear();
-    let display_name = invite
-        .attendees
-        .iter()
-        .find(|attendee| attendee.email.eq_ignore_ascii_case(attendee_email))
-        .and_then(|attendee| attendee.display_name.clone());
-    reply.attendees = vec![CalendarAttendee {
-        email: attendee_email.into(),
-        display_name,
-        role: "required".into(),
-        status: status.into(),
-        is_self: true,
-    }];
-    let mut raw = serialize_event(&reply)?;
-    raw = raw.replacen(
-        "PRODID:-//Snail//Calendar range expansion//EN\r\n",
-        "PRODID:-//Snail//Calendar range expansion//EN\r\nMETHOD:REPLY\r\n",
-        1,
-    );
-    raw = raw.replacen(
-        "BEGIN:VEVENT\r\n",
-        &format!(
-            "BEGIN:VEVENT\r\nORGANIZER:mailto:{}\r\n",
-            organizer_email.trim()
-        ),
-        1,
-    );
-    Ok(raw)
-}
-
-/// Extract the organizer mailbox from an iCalendar entity. Parameters such as CN are ignored;
-/// callers only need the routing address for an iMIP response.
-pub fn organizer_address(input: &str) -> Option<String> {
-    unfold(input).into_iter().find_map(|line| {
-        let upper = line.to_ascii_uppercase();
-        if !upper.starts_with("ORGANIZER") {
-            return None;
-        }
-        let (_, value) = split_line(&line)?;
-        Some(
-            value
-                .strip_prefix("mailto:")
-                .or_else(|| value.strip_prefix("MAILTO:"))
-                .unwrap_or(value)
-                .trim()
-                .to_string(),
-        )
-    })
 }
 
 fn ical_timestamp(timestamp: i64) -> String {
@@ -371,7 +327,8 @@ fn one_ical_value(value: &str) -> Result<&str> {
 fn ical_text(value: &str) -> String {
     value
         .replace('\\', "\\\\")
-        .replace(['\r', '\n'], "")
+        .replace("\r\n", "\n")
+        .replace(['\r', '\n'], "\\n")
         .replace(',', "\\,")
         .replace(';', "\\;")
 }
@@ -491,45 +448,32 @@ pub fn parse_event_resource(href: &str, etag: Option<&str>, input: &str) -> Resu
     })
 }
 
-/// A content line's name and parameters, and its value. A `:` inside a quoted parameter
-/// (`CN="Lee, Sam: Ops"`) is not the one between them.
-fn split_line(line: &str) -> Option<(&str, &str)> {
-    let head = split_unquoted(line, ':').next()?;
-    Some((head, line.get(head.len() + 1..)?))
-}
-
-fn split_unquoted(text: &str, separator: char) -> impl Iterator<Item = &str> {
-    let mut quoted = false;
-    text.split(move |ch| {
-        quoted ^= ch == '"';
-        !quoted && ch == separator
-    })
-}
-
 fn parse_attendees(input: &str) -> Vec<CalendarAttendee> {
     unfold(input)
         .into_iter()
         .filter(|line| line.to_ascii_uppercase().starts_with("ATTENDEE"))
         .filter_map(|line| {
-            let (head, value) = split_line(&line)?;
+            let (parameters, value) = property_line(&line)?;
             let mut attendee = CalendarAttendee {
-                email: value
-                    .strip_prefix("mailto:")
-                    .or_else(|| value.strip_prefix("MAILTO:"))
-                    .unwrap_or(value)
-                    .to_string(),
+                email: mail_address(value).to_string(),
                 display_name: None,
                 role: "required".into(),
                 status: "needs-action".into(),
                 is_self: false,
             };
-            for parameter in split_unquoted(head, ';').skip(1) {
+            for parameter in parameters {
                 let Some((key, value)) = parameter.split_once('=') else {
                     continue;
                 };
                 match key.to_ascii_uppercase().as_str() {
                     "CN" => attendee.display_name = Some(value.trim_matches('"').into()),
-                    "ROLE" => attendee.role = value.to_ascii_lowercase(),
+                    "ROLE" => {
+                        attendee.role = match value.to_ascii_lowercase().as_str() {
+                            "req-participant" => "required".into(),
+                            "opt-participant" => "optional".into(),
+                            role => role.into(),
+                        }
+                    }
                     "PARTSTAT" => attendee.status = value.to_ascii_lowercase(),
                     "X-SNAIL-SELF" => attendee.is_self = value.eq_ignore_ascii_case("TRUE"),
                     _ => {}
@@ -540,6 +484,36 @@ fn parse_attendees(input: &str) -> Vec<CalendarAttendee> {
         .collect()
 }
 
+/// The parameters and the value of an unfolded line. A quoted parameter may hold `;` and `:`.
+fn property_line(line: &str) -> Option<(Vec<&str>, &str)> {
+    let mut quoted = false;
+    let mut from = 0;
+    let mut parts = Vec::new();
+    for (at, letter) in line.char_indices() {
+        match letter {
+            '"' => quoted = !quoted,
+            ';' | ':' if !quoted => {
+                parts.push(&line[from..at]);
+                from = at + 1;
+                if letter == ':' {
+                    // The first part is the name.
+                    return Some((parts.split_off(1), &line[from..]));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn mail_address(value: &str) -> &str {
+    let value = value.trim();
+    match value.get(..7) {
+        Some(scheme) if scheme.eq_ignore_ascii_case("mailto:") => &value[7..],
+        _ => value,
+    }
+}
+
 fn parse_reminders(input: &str) -> Vec<CalendarReminder> {
     let mut inside = false;
     let mut reminders = Vec::new();
@@ -548,11 +522,7 @@ fn parse_reminders(input: &str) -> Vec<CalendarReminder> {
             "BEGIN:VALARM" => inside = true,
             "END:VALARM" => inside = false,
             _ if inside => {
-                if let Some(value) = line
-                    .strip_prefix("TRIGGER:-PT")
-                    .and_then(|value| value.strip_suffix('M'))
-                    && let Ok(minutes) = value.parse()
-                {
+                if let Some(minutes) = minutes_before(&line) {
                     reminders.push(CalendarReminder::MinutesBefore(minutes));
                 } else if let Some(value) = line.strip_prefix("X-SNAIL-SAME-DAY-MINUTE:")
                     && let Ok(minute) = value.parse()
@@ -569,6 +539,30 @@ fn parse_reminders(input: &str) -> Vec<CalendarReminder> {
         }
     }
     reminders
+}
+
+/// `TRIGGER:-PT15M`, `TRIGGER;RELATED=START:-P1D` or `TRIGGER:PT0S`. One after the start or
+/// counted from the end is not a reminder Snail has.
+fn minutes_before(line: &str) -> Option<i64> {
+    if !line.get(..7)?.eq_ignore_ascii_case("TRIGGER") {
+        return None;
+    }
+    let (parameters, value) = property_line(line)?;
+    if parameters.iter().any(|parameter| {
+        !["RELATED=START", "VALUE=DURATION"]
+            .iter()
+            .any(|known| parameter.eq_ignore_ascii_case(known))
+    }) {
+        return None;
+    }
+    if matches!(
+        value.trim_start_matches(['-', '+']),
+        "PT0S" | "PT0M" | "P0D"
+    ) {
+        return Some(0);
+    }
+    let seconds = iso_duration_secs(value.strip_prefix('-')?)?;
+    (seconds % 60 == 0).then_some(seconds / 60)
 }
 
 fn text_property(
@@ -1152,46 +1146,5 @@ BEGIN:VEVENT\r\nSUMMARY:No start\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         assert_eq!(starts.len(), 3);
         assert!(!starts.contains(&1_767_355_200));
         assert!(starts.contains(&1_768_046_400));
-    }
-
-    #[test]
-    fn attendee_reply_is_a_single_recipient_imip_payload_without_alarms() {
-        let invite = CalendarEvent {
-            remote_id: "invite".into(),
-            ical_uid: Some("invite@example.com".into()),
-            summary: Some("Planning".into()),
-            start_utc: Some(1_767_268_800),
-            end_utc: Some(1_767_272_400),
-            attendees: vec![
-                CalendarAttendee {
-                    email: "me@example.com".into(),
-                    display_name: Some("Me".into()),
-                    role: "required".into(),
-                    status: "needs-action".into(),
-                    is_self: true,
-                },
-                CalendarAttendee {
-                    email: "other@example.com".into(),
-                    display_name: None,
-                    role: "required".into(),
-                    status: "accepted".into(),
-                    is_self: false,
-                },
-            ],
-            reminders: vec![CalendarReminder::MinutesBefore(10)],
-            ..Default::default()
-        };
-        let raw =
-            serialize_attendee_reply(&invite, "me@example.com", "accepted", "host@example.com")
-                .unwrap();
-        assert!(raw.contains("METHOD:REPLY"));
-        assert!(raw.contains("ORGANIZER:mailto:host@example.com"));
-        assert!(raw.contains("ATTENDEE;ROLE=REQUIRED;PARTSTAT=ACCEPTED"));
-        assert!(!raw.contains("other@example.com"));
-        assert!(!raw.contains("VALARM"));
-        assert_eq!(
-            organizer_address("ORGANIZER;CN=Host:MAILTO:host@example.com\r\n"),
-            Some("host@example.com".into())
-        );
     }
 }

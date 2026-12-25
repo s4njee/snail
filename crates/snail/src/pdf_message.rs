@@ -1,4 +1,6 @@
 //! Build a paginated PDF from the same sanitized display list that draws the mail reader.
+use crate::crash::SpawnGuarded as _;
+use snail_ui::words::tr;
 use std::{collections::HashMap, path::Path, sync::LazyLock};
 
 use anyhow::Result;
@@ -91,7 +93,7 @@ fn printable(parsed: &ParsedMessage) -> snail_core::html::SanitizedDocument {
         .unwrap_or_default();
     let mut header = format!(
         "<div style='font-family: Arial; font-size: 11px; color: #222222'><h1 style='font-size: 21px; margin: 0px 0px 12px'>{}</h1>",
-        escape(parsed.subject.as_deref().unwrap_or("(No subject)"))
+        escape(parsed.subject.as_deref().unwrap_or(tr("(No subject)")))
     );
     for (name, value) in [
         ("From", from),
@@ -437,7 +439,7 @@ pub fn print(path: &Path, cx: &mut App) {
     use std::os::fd::AsFd;
     let path = path.to_path_buf();
     let task_path = path.clone();
-    let task = cx.background_executor().spawn(async move {
+    let task = cx.background_executor().spawn_guarded(async move {
         let file = std::fs::File::open(task_path)?;
         let proxy = PrintProxy::new().await?;
         let dialog = proxy

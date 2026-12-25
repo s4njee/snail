@@ -5,6 +5,11 @@
 //! episode stopped is saved every few seconds of playback and on pause, seek and close, so it
 //! resumes there. Video still opens in the system's player.
 
+use crate::crash::SpawnGuarded as _;
+use crate::reach::Press as _;
+use crate::style::px;
+use snail_ui::tr;
+use snail_ui::words::tr;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -94,7 +99,7 @@ impl FeedsWorkspace {
             return;
         }
         let model = self.model.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             urls.into_iter()
                 .filter_map(|url| model.episode(&url).map(|episode| (url, episode)))
                 .collect::<Vec<_>>()
@@ -145,7 +150,7 @@ impl FeedsWorkspace {
             .title
             .clone()
             .filter(|title| !title.trim().is_empty())
-            .unwrap_or_else(|| "Episode".into());
+            .unwrap_or_else(|| tr("Episode").into());
         let (feed_title, artwork) = (reader.row.feed_title.clone(), reader.artwork.clone());
         self.close_player(cx);
 
@@ -184,7 +189,7 @@ impl FeedsWorkspace {
         };
         let (url, item_id, feed_url) = (now.url.clone(), now.item_id, now.feed_url.clone());
         let model = self.model.clone();
-        let task = cx.background_executor().spawn({
+        let task = cx.background_executor().spawn_guarded({
             let url = url.clone();
             async move { model.episode_file(&url) }
         });
@@ -217,7 +222,7 @@ impl FeedsWorkspace {
         };
         now.waiting = false;
         let Some(path) = path else {
-            now.status.error = Some("The download is missing. Play again to fetch it.".into());
+            now.status.error = Some(tr("The download is missing. Play again to fetch it.").into());
             episodes.known.remove(url);
             return;
         };
@@ -225,7 +230,10 @@ impl FeedsWorkspace {
             match Engine::start() {
                 Ok(engine) => episodes.engine = Some(engine),
                 Err(error) => {
-                    now.status.error = Some(format!("Snail couldn't start its player: {error}"));
+                    now.status.error = Some(tr!(
+                        "Snail couldn't start its player: {error}",
+                        error = error
+                    ));
                     return;
                 }
             }
@@ -256,7 +264,7 @@ impl FeedsWorkspace {
         let limit = settings::feeds(cx).episode_limit_bytes();
         let playing = self.episodes.now.as_ref().map(|now| now.url.clone());
         let model = self.model.clone();
-        let task = cx.background_executor().spawn({
+        let task = cx.background_executor().spawn_guarded({
             let url = url.clone();
             async move {
                 let result = model.download_episode(
@@ -293,7 +301,7 @@ impl FeedsWorkspace {
                         }
                     }
                     Err(error) => {
-                        let message = format!("Couldn't download the episode: {error}");
+                        let message = tr!("Couldn't download the episode: {error}", error = error);
                         match this.episodes.now.as_mut().filter(|_| waiting) {
                             Some(now) => {
                                 now.waiting = false;
@@ -333,9 +341,9 @@ impl FeedsWorkspace {
         let model = self.model.clone();
         let url = url.to_string();
         cx.background_executor()
-            .spawn(async move { model.remove_episode_download(&url) })
+            .spawn_guarded(async move { model.remove_episode_download(&url) })
             .detach();
-        self.status = Some("Download removed".into());
+        self.status = Some(tr("Download removed").into());
         cx.notify();
     }
 
@@ -441,7 +449,7 @@ impl FeedsWorkspace {
         }
         let model = self.model.clone();
         cx.background_executor()
-            .spawn(async move {
+            .spawn_guarded(async move {
                 model.save_episode_position(
                     &url,
                     Some(item_id),
@@ -522,18 +530,21 @@ impl FeedsWorkspace {
             .duration_secs
             .or(enclosure.duration_secs.map(|secs| secs as f64));
         if episode.finished {
-            detail.push("Played".into());
+            detail.push(tr("Played").into());
         } else if episode.position_secs >= 1.0 {
             match duration {
-                Some(duration) if duration > episode.position_secs => detail.push(format!(
-                    "{} left",
-                    super::duration_label((duration - episode.position_secs) as u64)
+                Some(duration) if duration > episode.position_secs => detail.push(tr!(
+                    "{time} left",
+                    time = super::duration_label((duration - episode.position_secs) as u64)
                 )),
-                _ => detail.push(format!("Stopped at {}", clock(episode.position_secs))),
+                _ => detail.push(tr!(
+                    "Stopped at {time}",
+                    time = clock(episode.position_secs)
+                )),
             }
         }
         if episode.file_name.is_some() {
-            detail.push("Downloaded".into());
+            detail.push(tr("Downloaded").into());
         }
         detail
     }
@@ -570,24 +581,24 @@ impl FeedsWorkspace {
         let play = {
             let enclosure = enclosure.clone();
             self.button(("enclosure-play", index), play_label, true, cx)
-                .on_click(cx.listener(move |this, _, _, cx| this.play_episode(&enclosure, cx)))
+                .on_press(cx.listener(move |this, _, _, cx| this.play_episode(&enclosure, cx)))
         };
         let download = match self.episodes.downloads.get(&url) {
             Some(_) => self
                 .button(("enclosure-download", index), "Cancel download", false, cx)
-                .on_click(cx.listener({
+                .on_press(cx.listener({
                     let url = url.clone();
                     move |this, _, _, cx| this.cancel_download(&url, cx)
                 })),
             None if downloaded => self
                 .button(("enclosure-download", index), "Remove download", false, cx)
-                .on_click(cx.listener({
+                .on_press(cx.listener({
                     let url = url.clone();
                     move |this, _, _, cx| this.remove_episode_download(&url, cx)
                 })),
             None => self
                 .button(("enclosure-download", index), "Download", false, cx)
-                .on_click(cx.listener({
+                .on_press(cx.listener({
                     let url = url.clone();
                     move |this, _, _, cx| {
                         let Some(reader) = &this.reader else {
@@ -662,7 +673,7 @@ impl FeedsWorkspace {
         let (left, right) = match (&now.status.error, download) {
             (Some(_), _) => (String::new(), String::new()),
             (None, Some(progress)) => (download_label(progress), String::new()),
-            (None, None) if now.waiting || !ready => ("Loading…".into(), String::new()),
+            (None, None) if now.waiting || !ready => (tr("Loading…").into(), String::new()),
             (None, None) => (
                 clock(position),
                 duration.map_or_else(String::new, |duration| {
@@ -773,13 +784,14 @@ impl FeedsWorkspace {
                 .child(badge)
                 .child(titles)
                 .child(
-                    self.icon_button("episode-back", Icon::SkipBack, cx)
+                    self.icon_button("episode-back", Icon::SkipBack, "Skip back", cx)
                         .tooltip(tip("Back 15 seconds"))
-                        .on_click(cx.listener(|this, _, _, cx| this.skip_episode(-BACK_SECS, cx))),
+                        .on_press(cx.listener(|this, _, _, cx| this.skip_episode(-BACK_SECS, cx))),
                 )
                 .child(
                     div()
                         .id("episode-play")
+                        .named(if playing { "Pause" } else { "Play" })
                         .flex_none()
                         .size(px(36.0))
                         .rounded_full()
@@ -794,12 +806,12 @@ impl FeedsWorkspace {
                                 .text_color(style::color(palette.colors.on_accent)),
                         )
                         .tooltip(tip(if playing { "Pause" } else { "Play" }))
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_playback(cx))),
+                        .on_press(cx.listener(|this, _, _, cx| this.toggle_playback(cx))),
                 )
                 .child(
-                    self.icon_button("episode-forward", Icon::SkipForward, cx)
+                    self.icon_button("episode-forward", Icon::SkipForward, "Skip forward", cx)
                         .tooltip(tip("Forward 30 seconds"))
-                        .on_click(
+                        .on_press(
                             cx.listener(|this, _, _, cx| this.skip_episode(FORWARD_SECS, cx)),
                         ),
                 )
@@ -807,12 +819,12 @@ impl FeedsWorkspace {
                 .child(
                     self.button("episode-speed", player::speed_label(speed), false, cx)
                         .tooltip(tip("Playback speed"))
-                        .on_click(cx.listener(|this, _, _, cx| this.cycle_speed(cx))),
+                        .on_press(cx.listener(|this, _, _, cx| this.cycle_speed(cx))),
                 )
                 .child(
-                    self.icon_button("episode-close", Icon::Close, cx)
+                    self.icon_button("episode-close", Icon::Close, "Close player", cx)
                         .tooltip(tip("Close the player"))
-                        .on_click(cx.listener(|this, _, _, cx| this.close_player(cx))),
+                        .on_press(cx.listener(|this, _, _, cx| this.close_player(cx))),
                 )
                 .into_any_element(),
         )
@@ -821,7 +833,7 @@ impl FeedsWorkspace {
 
 /// A plain-text tooltip.
 pub(super) fn tip(text: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView {
-    move |window, cx| gpui_kit::component::tooltip::Tooltip::new(text).build(window, cx)
+    move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tr(text)).build(window, cx)
 }
 
 /// Where an episode picks up: where it stopped, unless it was played or nearly so.
@@ -851,9 +863,12 @@ fn download_label(progress: &DownloadProgress) -> String {
         progress.total.load(Ordering::Relaxed),
     );
     if total > 0 {
-        format!("Downloading {}%", done * 100 / total.max(1))
+        tr!(
+            "Downloading {percent}%",
+            percent = done * 100 / total.max(1)
+        )
     } else {
-        format!("Downloading {}", super::size_label(done))
+        tr!("Downloading {size}", size = super::size_label(done))
     }
 }
 

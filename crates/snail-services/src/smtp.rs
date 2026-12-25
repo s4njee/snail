@@ -8,9 +8,14 @@
 
 use std::time::Duration;
 
+use crate::pinned_tls::{self, Trust};
+use mail_send::smtp::AssertReply as _;
 use mail_send::smtp::message::{Address, Message, Parameters};
-use mail_send::{Credentials, SmtpClientBuilder};
+use mail_send::{Credentials, SmtpClient, SmtpClientBuilder};
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+use tokio_rustls::client::TlsStream;
 
 use snail_core::mime;
 use snail_core::providers::TerminalSendError;
@@ -34,7 +39,7 @@ pub struct SmtpConfig {
     pub username: String,
     pub password: String,
     pub oauth: Option<std::sync::Arc<dyn crate::microsoft::AccessToken>>,
-    pub bridge_cert: Option<tokio_rustls::rustls::pki_types::CertificateDer<'static>>,
+    pub trust: crate::pinned_tls::Trust,
     pub timeout: Duration,
 }
 
@@ -64,7 +69,7 @@ impl SmtpConfig {
             username: username.to_string(),
             password: password.to_string(),
             oauth: None,
-            bridge_cert: None,
+            trust: Default::default(),
             timeout: Duration::from_secs(60),
         }
     }
@@ -175,8 +180,13 @@ pub enum SmtpErrorKind {
     Rejected,
     /// The app-specific password was refused.
     Auth,
+    /// The server's certificate is not trusted. Nothing was sent; the outbox retries.
+    Tls,
     /// A transient failure; the outbox retries.
     Temporary,
+    /// The server had the whole message and then went quiet. It may have been delivered, so the
+    /// outbox does not retry (backlogv2 S3.4).
+    Uncertain,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -228,7 +238,13 @@ fn from_mail_send(error: mail_send::Error) -> SmtpError {
                 message: format!("{code} {text}"),
             }
         }
-        Error::Tls(_) | Error::InvalidTLSName | Error::MissingStartTls => SmtpError {
+        Error::Tls(_) => SmtpError {
+            kind: SmtpErrorKind::Tls,
+            message: "The sending server’s certificate is not one this computer trusts, or not \
+                      the one you trusted for this account."
+                .into(),
+        },
+        Error::InvalidTLSName | Error::MissingStartTls => SmtpError {
             kind: SmtpErrorKind::Temporary,
             message: "Could not verify the sending server’s TLS connection.".into(),
         },
@@ -252,14 +268,12 @@ async fn builder(config: &SmtpConfig) -> Result<SmtpClientBuilder<String>, SmtpE
         kind: SmtpErrorKind::Rejected,
         message,
     };
-    let builder = if let Some(cert) = &config.bridge_cert {
-        if config.host != crate::bridge_tls::HOST || config.security == SmtpSecurity::Plain {
-            return Err(configuration(
-                "Bridge sending must use TLS on the local loopback address.".into(),
-            ));
+    let builder = if !matches!(config.trust, Trust::System) {
+        if config.security == SmtpSecurity::Plain {
+            return Err(configuration("This sending server must use TLS.".into()));
         }
-        let connector = crate::bridge_tls::connector(cert.clone())
-            .map_err(|_| configuration("Could not use the saved Bridge certificate.".into()))?;
+        let connector = pinned_tls::connector(&config.host, &config.trust)
+            .map_err(|_| configuration("Could not use the trusted certificate.".into()))?;
         SmtpClientBuilder::new_with_tls_connector(config.host.clone(), config.port, connector)
     } else {
         SmtpClientBuilder::new(config.host.clone(), config.port).map_err(configuration)?
@@ -292,21 +306,131 @@ async fn builder(config: &SmtpConfig) -> Result<SmtpClientBuilder<String>, SmtpE
     Ok(builder.credentials(credentials).timeout(config.timeout))
 }
 
+/// [`SmtpClientBuilder::connect`] opens its own socket, which knows no proxy. This is the same
+/// conversation on a connection made by [`crate::tcp`].
+async fn connect_tls(
+    builder: &SmtpClientBuilder<String>,
+    config: &SmtpConfig,
+) -> mail_send::Result<SmtpClient<TlsStream<TcpStream>>> {
+    tokio::time::timeout(config.timeout, async {
+        let mut client = SmtpClient {
+            stream: crate::tcp::connect(&config.host, config.port).await?,
+            timeout: config.timeout,
+        };
+        let mut client = if config.security == SmtpSecurity::ImplicitTls {
+            let mut client = client
+                .into_tls(&builder.tls_connector, &builder.tls_hostname)
+                .await?;
+            client.read().await?.assert_positive_completion()?;
+            client
+        } else {
+            client.read().await?.assert_positive_completion()?;
+            client.ehlo(&builder.local_host).await?;
+            // A server that does not offer STARTTLS refuses the command, and nothing else is
+            // said to it.
+            client
+                .start_tls(&builder.tls_connector, &builder.tls_hostname)
+                .await
+                .map_err(|error| match error {
+                    mail_send::Error::UnexpectedReply(_) => mail_send::Error::MissingStartTls,
+                    other => other,
+                })?
+        };
+        sign_in(&mut client, builder).await?;
+        Ok(client)
+    })
+    .await
+    .map_err(|_| mail_send::Error::Timeout)?
+}
+
+async fn connect_plain(
+    builder: &SmtpClientBuilder<String>,
+    config: &SmtpConfig,
+) -> mail_send::Result<SmtpClient<TcpStream>> {
+    tokio::time::timeout(config.timeout, async {
+        let mut client = SmtpClient {
+            stream: crate::tcp::connect(&config.host, config.port).await?,
+            timeout: config.timeout,
+        };
+        client.read().await?.assert_positive_completion()?;
+        sign_in(&mut client, builder).await?;
+        Ok(client)
+    })
+    .await
+    .map_err(|_| mail_send::Error::Timeout)?
+}
+
+async fn sign_in<T: AsyncRead + AsyncWrite + Unpin>(
+    client: &mut SmtpClient<T>,
+    builder: &SmtpClientBuilder<String>,
+) -> mail_send::Result<()> {
+    let capabilities = client.ehlo(&builder.local_host).await?;
+    if let Some(credentials) = &builder.credentials {
+        client.authenticate(credentials, &capabilities).await?;
+    }
+    Ok(())
+}
+
 /// Check SMTP authentication without submitting any messages.
 pub async fn probe(config: &SmtpConfig) -> Result<(), SmtpError> {
     let builder = builder(config).await?;
     if config.security == SmtpSecurity::Plain {
-        let client = builder.connect_plain().await.map_err(from_mail_send)?;
+        let client = connect_plain(&builder, config)
+            .await
+            .map_err(from_mail_send)?;
         let _ = client.quit().await;
     } else {
-        let client = builder
-            .implicit_tls(config.security == SmtpSecurity::ImplicitTls)
-            .connect()
+        let client = connect_tls(&builder, config)
             .await
             .map_err(from_mail_send)?;
         let _ = client.quit().await;
     }
     Ok(())
+}
+
+/// How long to wait for the verdict on a message the server has all of. Giving up early is what
+/// makes duplicates, so RFC 5321 asks for ten minutes. Two is where a sync gives up.
+const VERDICT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// `SmtpClient::send`, telling apart a connection lost before the end of the message, which the
+/// server then throws away, from one lost after it (backlogv2 S3.4).
+async fn hand_over<T: AsyncRead + AsyncWrite + Unpin>(
+    client: &mut SmtpClient<T>,
+    message: Message<'_>,
+    timeout: std::time::Duration,
+) -> Result<(), SmtpError> {
+    let lost = |message: String| SmtpError {
+        kind: SmtpErrorKind::Uncertain,
+        message,
+    };
+    client
+        .mail_from(
+            message.mail_from.email.as_ref(),
+            &message.mail_from.parameters,
+        )
+        .await
+        .map_err(from_mail_send)?;
+    for to in &message.rcpt_to {
+        client
+            .rcpt_to(to.email.as_ref(), &to.parameters)
+            .await
+            .map_err(from_mail_send)?;
+    }
+    client
+        .cmd(b"DATA\r\n")
+        .await
+        .and_then(|reply| reply.assert_code(354))
+        .map_err(from_mail_send)?;
+    // The line that ends the message goes out last, so a failure here means it did not.
+    tokio::time::timeout(timeout, client.write_message(message.body.as_ref()))
+        .await
+        .map_err(|_| from_mail_send(mail_send::Error::Timeout))?
+        .map_err(|error| from_mail_send(error.into()))?;
+    let verdict = tokio::time::timeout(timeout.max(VERDICT), client.read())
+        .await
+        .map_err(|_| lost("The server did not say whether it accepted the message.".into()))?
+        .map_err(|error| lost(error.to_string()))?;
+    verdict.assert_positive_completion().map_err(from_mail_send)
 }
 
 /// Send raw RFC 822 bytes. The envelope comes from the headers; `Bcc:` is stripped from what goes
@@ -329,17 +453,17 @@ pub async fn send(config: &SmtpConfig, raw: &[u8]) -> Result<mime::SmtpEnvelope,
     let builder = builder(config).await?;
     match config.security {
         SmtpSecurity::Plain => {
-            let mut client = builder.connect_plain().await.map_err(from_mail_send)?;
-            client.send(message).await.map_err(from_mail_send)?;
+            let mut client = connect_plain(&builder, config)
+                .await
+                .map_err(from_mail_send)?;
+            hand_over(&mut client, message, config.timeout).await?;
             let _ = client.quit().await;
         }
         SmtpSecurity::StartTls | SmtpSecurity::ImplicitTls => {
-            let mut client = builder
-                .implicit_tls(config.security == SmtpSecurity::ImplicitTls)
-                .connect()
+            let mut client = connect_tls(&builder, config)
                 .await
                 .map_err(from_mail_send)?;
-            client.send(message).await.map_err(from_mail_send)?;
+            hand_over(&mut client, message, config.timeout).await?;
             let _ = client.quit().await;
         }
     }

@@ -1,5 +1,7 @@
 //! GPUI-free command catalogue shared by key bindings, menus, the palette and Settings.
 
+use crate::words::tr;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CommandId {
     PreviousMessage,
@@ -29,6 +31,8 @@ pub enum CommandId {
     ArchiveConversation,
     ToggleRead,
     MoveToMailbox,
+    CopyToMailbox,
+    TagMessages,
     ToggleThreadGrouping,
     ToggleRemoteImages,
     ToggleBodyPreference,
@@ -40,9 +44,17 @@ pub enum CommandId {
     SaveEvent,
     Cancel,
     CycleAppearance,
+    /// backlogv2 S4.2: the size of message and article text.
+    TextLarger,
+    TextSmaller,
+    TextActualSize,
     ToggleDiagnostics,
     /// E26.3: the Compression window.
     ShowCompressionActivity,
+    /// Fetch now, rather than at the next scheduled check.
+    GetNewMail,
+    PreviousUnread,
+    NextUnread,
     ShowMail,
     ShowCalendar,
     ShowSettings,
@@ -239,6 +251,36 @@ pub const COMMANDS: &[Command] = &[
         List,
         Block,
         HasMessages
+    ),
+    command!(
+        PreviousUnread,
+        "list.previous_unread",
+        "Previous unread message",
+        "p",
+        None,
+        List,
+        Block,
+        HasMessages
+    ),
+    command!(
+        NextUnread,
+        "list.next_unread",
+        "Next unread message",
+        "n",
+        None,
+        List,
+        Block,
+        HasMessages
+    ),
+    command!(
+        GetNewMail,
+        "mail.get_new",
+        "Get new mail",
+        "cmd-shift-n",
+        menu(MenuGroup::Message, 1),
+        Global,
+        Allow,
+        Always
     ),
     command!(
         ConfirmSelection,
@@ -491,6 +533,26 @@ pub const COMMANDS: &[Command] = &[
         HasSelection
     ),
     command!(
+        CopyToMailbox,
+        "mail.copy",
+        "Copy to mailbox",
+        "shift-m",
+        menu(MenuGroup::Message, 82),
+        List,
+        Block,
+        HasSelection
+    ),
+    command!(
+        TagMessages,
+        "mail.tag",
+        "Tag messages",
+        "t",
+        menu(MenuGroup::Message, 82),
+        List,
+        Block,
+        HasSelection
+    ),
+    command!(
         ToggleThreadGrouping,
         "mail.group_threads",
         "Toggle thread grouping",
@@ -596,6 +658,36 @@ pub const COMMANDS: &[Command] = &[
         "Cycle appearance",
         "f3",
         menu(MenuGroup::View, 70),
+        Global,
+        Allow,
+        Always
+    ),
+    command!(
+        TextLarger,
+        "view.text_larger",
+        "Larger message text",
+        "cmd-=",
+        menu(MenuGroup::View, 71),
+        Global,
+        Allow,
+        Always
+    ),
+    command!(
+        TextSmaller,
+        "view.text_smaller",
+        "Smaller message text",
+        "cmd--",
+        menu(MenuGroup::View, 72),
+        Global,
+        Allow,
+        Always
+    ),
+    command!(
+        TextActualSize,
+        "view.text_actual_size",
+        "Normal message text",
+        "cmd-0",
+        menu(MenuGroup::View, 73),
         Global,
         Allow,
         Always
@@ -1115,6 +1207,8 @@ pub const COMMANDS: &[Command] = &[
 /// Further keys for a command, beside its default binding (backlog-rss R6.3: arrows and `j`/`k`
 /// both move through articles, as in other feed readers).
 pub const ALIASES: &[(CommandId, &str)] = &[
+    // The same key with Shift, which is how it is labelled.
+    (CommandId::TextLarger, "cmd-+"),
     (CommandId::FeedsPreviousArticle, "up"),
     (CommandId::FeedsNextArticle, "down"),
     (CommandId::FeedsToggleRead, "u"),
@@ -1140,13 +1234,76 @@ pub fn aliases(id: CommandId) -> impl Iterator<Item = &'static str> {
         .map(|(_, binding)| *binding)
 }
 
-/// Every key for a command, as Settings → Keyboard and the palette show it: `j or ↓`.
-pub fn bindings_label(command: &Command, platform: ShortcutPlatform) -> String {
+/// Which program's keys Snail answers to (backlogv2 S6.7).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShortcutPreset {
+    #[default]
+    Snail,
+    /// Thunderbird's keys where it has one for the same thing, and Snail's for the rest.
+    Thunderbird,
+}
+
+/// Every key of a command that differs under Thunderbird's keys, replacing both its default and
+/// its aliases. From Mozilla's published list, except the last group: Snail commands that had
+/// to give up a key Thunderbird uses for something else.
+const THUNDERBIRD: &[(CommandId, &[&str])] = &[
+    (CommandId::Compose, &["cmd-n"]),
+    (CommandId::Forward, &["cmd-l"]),
+    (CommandId::EditAsNew, &["cmd-e"]),
+    (CommandId::Send, &["cmd-enter"]),
+    (CommandId::Archive, &["a"]),
+    // A Mac's delete key is "backspace" here.
+    (CommandId::Trash, &["delete", "backspace"]),
+    (CommandId::Junk, &["j"]),
+    (CommandId::NotJunk, &["shift-j"]),
+    (CommandId::ToggleRead, &["m"]),
+    (CommandId::MarkAllMailRead, &["shift-c"]),
+    (CommandId::ToggleFlagged, &["s"]),
+    (CommandId::NextMessage, &["down", "f"]),
+    (CommandId::PreviousMessage, &["up", "b"]),
+    (CommandId::GetNewMail, &["f5"]),
+    (CommandId::SaveEml, &["cmd-s"]),
+    // Its search box, its quick filter and its search window are all Snail's one search.
+    (
+        CommandId::FocusSearch,
+        &["cmd-k", "cmd-shift-k", "cmd-shift-f", "cmd-f"],
+    ),
+    (CommandId::ShowCalendar, &["cmd-3"]),
+    (CommandId::CalendarNewEvent, &["cmd-i", "n"]),
+    (CommandId::CalendarToday, &["alt-end", "t"]),
+    // Moved out of the way.
+    (CommandId::OpenPalette, &["cmd-shift-p"]),
+    (CommandId::ShowFeeds, &["cmd-2"]),
+    (CommandId::MoveToMailbox, &["v"]),
+    (CommandId::CopyToMailbox, &["shift-v"]),
+    (CommandId::ToggleBodyPreference, &["shift-f5"]),
+    (CommandId::GoToReminder, &["cmd-shift-g"]),
+];
+
+/// Every key of a command, the main one first. Empty when it has none.
+pub fn bindings(command: &Command, preset: ShortcutPreset) -> Vec<&'static str> {
+    if preset == ShortcutPreset::Thunderbird
+        && let Some((_, keys)) = THUNDERBIRD.iter().find(|(id, _)| *id == command.id)
+    {
+        return keys.to_vec();
+    }
     std::iter::once(command.default_binding)
         .chain(aliases(command.id))
+        .filter(|binding| !binding.is_empty())
+        .collect()
+}
+
+/// Every key for a command, as Settings → Keyboard and the palette show it: `j or ↓`.
+pub fn bindings_label(
+    command: &Command,
+    preset: ShortcutPreset,
+    platform: ShortcutPlatform,
+) -> String {
+    bindings(command, preset)
+        .into_iter()
         .map(|binding| display_binding(binding, platform))
         .collect::<Vec<_>>()
-        .join(" or ")
+        .join(tr(" or "))
 }
 
 pub fn commands() -> &'static [Command] {
@@ -1176,12 +1333,17 @@ pub enum ShortcutPlatform {
 
 pub fn display_binding(binding: &str, platform: ShortcutPlatform) -> String {
     // Key by key, so "backspace" is not read as "back" + "space".
-    let keys: Vec<&str> = if binding.len() > 1 {
+    let keys: Vec<&str> = if let Some(modifiers) = binding.strip_suffix("--") {
+        // The last key is the minus itself.
+        modifiers.split('-').chain(["-"]).collect()
+    } else if binding.len() > 1 {
         binding.split('-').collect()
     } else {
         vec![binding]
     };
-    let shown: Vec<&str> = keys
+    // A letter pressed with a modifier is written as on the keycap: Ctrl+K, but plain k.
+    let chord = keys.len() > 1;
+    let shown: Vec<String> = keys
         .into_iter()
         .map(|key| match (platform, key) {
             (ShortcutPlatform::Mac, "cmd") => "⌘",
@@ -1190,17 +1352,29 @@ pub fn display_binding(binding: &str, platform: ShortcutPlatform) -> String {
             (ShortcutPlatform::Mac, "backspace") => "⌫",
             (ShortcutPlatform::Mac, "enter") => "↵",
             (ShortcutPlatform::Mac, "escape") => "Esc",
-            (ShortcutPlatform::Other, "cmd") => "Ctrl",
-            (ShortcutPlatform::Other, "shift") => "Shift",
-            (ShortcutPlatform::Other, "alt") => "Alt",
-            (ShortcutPlatform::Other, "backspace") => "Backspace",
-            (ShortcutPlatform::Other, "delete") => "Delete",
-            (_, "space") => "Space",
+            (ShortcutPlatform::Other, "cmd") => tr("Ctrl"),
+            (ShortcutPlatform::Other, "shift") => tr("Shift"),
+            (ShortcutPlatform::Other, "alt") => tr("Alt"),
+            (ShortcutPlatform::Other, "backspace") => tr("Backspace"),
+            (ShortcutPlatform::Other, "delete") => tr("Delete"),
+            (ShortcutPlatform::Other, "enter") => tr("Enter"),
+            (ShortcutPlatform::Other, "escape") => tr("Esc"),
+            (_, "comma") => ",",
+            (_, "end") => tr("End"),
+            (_, "space") => tr("Space"),
             (_, "up") => "↑",
             (_, "down") => "↓",
             (_, "left") => "←",
             (_, "right") => "→",
             (_, key) => key,
+        })
+        .map(|key| {
+            let function_key = key.len() > 1 && key.starts_with('f');
+            if (chord && key.len() == 1) || function_key {
+                key.to_ascii_uppercase()
+            } else {
+                key.to_string()
+            }
         })
         .collect();
     match platform {
@@ -1246,6 +1420,48 @@ mod tests {
         assert_eq!(binding(CommandId::Cancel), "escape");
     }
 
+    /// Commands offered on the same screen must not share a key, whichever keys are chosen.
+    #[test]
+    fn no_preset_gives_one_key_to_two_commands() {
+        use CommandContext::{Calendar, Compose, Editor, Feeds, Global, List, Reading};
+        for preset in [ShortcutPreset::Snail, ShortcutPreset::Thunderbird] {
+            for screen in [
+                &[Global, List, Reading][..],
+                &[Global, Compose],
+                &[Global, Calendar],
+                &[Global, Editor],
+                &[Global, Feeds],
+            ] {
+                let mut taken = std::collections::HashMap::new();
+                for command in commands().iter().filter(|it| screen.contains(&it.context)) {
+                    for key in bindings(command, preset) {
+                        // In Feeds, "new" means a feed.
+                        if command.id == CommandId::Compose && screen.contains(&Feeds) {
+                            continue;
+                        }
+                        if let Some(other) = taken.insert(key, command.id) {
+                            panic!("{preset:?}: {key} is {other:?} and {:?}", command.id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_plain_thunderbird_key_never_fires_while_typing() {
+        for (id, keys) in THUNDERBIRD {
+            for key in *keys {
+                if key.trim_start_matches("shift-").len() == 1 || key.contains("delete") {
+                    assert!(
+                        context_predicate(command(*id)).ends_with("&& !Input"),
+                        "{id:?} on {key}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn printable_shortcuts_are_blocked_inside_inputs() {
         for id in [
@@ -1271,10 +1487,15 @@ mod tests {
         assert_eq!(binding(CommandId::FeedsToggleRead), "m");
         assert_eq!(binding(CommandId::FeedsFullArticle), "f");
         assert_eq!(
-            bindings_label(command(CommandId::FeedsNextArticle), ShortcutPlatform::Mac),
+            bindings_label(
+                command(CommandId::FeedsNextArticle),
+                ShortcutPreset::Snail,
+                ShortcutPlatform::Mac
+            ),
             "j or ↓"
         );
-        for (id, _) in ALIASES {
+        // A key with Cmd or Ctrl types nothing, so only the plain ones stay out of inputs.
+        for (id, _) in ALIASES.iter().filter(|(_, key)| !key.contains("cmd-")) {
             assert!(context_predicate(command(*id)).ends_with("&& !Input"));
         }
     }
@@ -1289,12 +1510,17 @@ mod tests {
         assert_eq!(binding(CommandId::CalendarSearch), "/");
         assert_eq!(binding(CommandId::CalendarShortcuts), "?");
         assert_eq!(
-            bindings_label(command(CommandId::CalendarNext), ShortcutPlatform::Other),
+            bindings_label(
+                command(CommandId::CalendarNext),
+                ShortcutPreset::Snail,
+                ShortcutPlatform::Other
+            ),
             "j or →"
         );
         assert_eq!(
             bindings_label(
                 command(CommandId::CalendarMonthView),
+                ShortcutPreset::Snail,
                 ShortcutPlatform::Other
             ),
             "m or 1"
@@ -1302,6 +1528,7 @@ mod tests {
         assert_eq!(
             bindings_label(
                 command(CommandId::CalendarTimelineView),
+                ShortcutPreset::Snail,
                 ShortcutPlatform::Other
             ),
             "l or 6"
@@ -1326,14 +1553,14 @@ mod tests {
 
     #[test]
     fn bindings_render_with_platform_glyphs() {
-        assert_eq!(display_binding("cmd-shift-a", ShortcutPlatform::Mac), "⌘⇧a");
+        assert_eq!(display_binding("cmd-shift-a", ShortcutPlatform::Mac), "⌘⇧A");
         assert_eq!(
             display_binding("cmd-backspace", ShortcutPlatform::Mac),
             "⌘⌫"
         );
         assert_eq!(
             display_binding("cmd-enter", ShortcutPlatform::Other),
-            "Ctrl+enter"
+            "Ctrl+Enter"
         );
         assert_eq!(
             display_binding("backspace", ShortcutPlatform::Other),
@@ -1341,8 +1568,13 @@ mod tests {
         );
         assert_eq!(
             display_binding("cmd-comma", ShortcutPlatform::Other),
-            "Ctrl+comma"
+            "Ctrl+,"
         );
         assert_eq!(display_binding("?", ShortcutPlatform::Mac), "?");
+        assert_eq!(display_binding("k", ShortcutPlatform::Other), "k");
+        assert_eq!(
+            display_binding("shift-f5", ShortcutPlatform::Other),
+            "Shift+F5"
+        );
     }
 }

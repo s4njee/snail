@@ -6,6 +6,12 @@
 //! deletes, `Tab`/`Shift+Tab` indent and outdent, `Ctrl/Cmd+Shift+↑/↓` reorder, `Ctrl/Cmd+Z`
 //! undoes, `Esc` leaves the list.
 
+use crate::crash::SpawnGuarded as _;
+use crate::reach;
+use crate::reach::{Press as _, spoken};
+use crate::style::px;
+use snail_ui::words::tr;
+use snail_ui::{tr, trn, words};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,7 +19,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use chrono::{NaiveDate, TimeZone, Utc};
 use chrono_tz::Tz;
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -24,6 +30,7 @@ use snail_core::store::{
 };
 use snail_ui::text::TextRole;
 
+use super::read_out;
 use super::{CalendarRequest, CalendarWorkspace, calendar_color};
 
 mod organization;
@@ -337,7 +344,7 @@ fn build_rows_in_zone(
                 for (label, group) in [("Overdue", overdue), ("Today", due_today)] {
                     if !group.is_empty() {
                         rows.push(Row::Header {
-                            label: label.into(),
+                            label: tr(label).into(),
                             section: None,
                         });
                         rows.extend(group.into_iter().map(|index| Row::Item { index, depth: 0 }));
@@ -381,7 +388,7 @@ fn build_rows_in_zone(
     }
     if !done.is_empty() {
         rows.push(Row::Header {
-            label: "Done today".into(),
+            label: tr("Done today").into(),
             section: None,
         });
         rows.extend(done.into_iter().map(|index| Row::Item { index, depth: 0 }));
@@ -391,20 +398,20 @@ fn build_rows_in_zone(
 
 fn list_title(list: &ReminderList, pane: Option<&Pane>) -> String {
     match list {
-        ReminderList::Inbox => "Inbox".into(),
-        ReminderList::Today(_) => "Today".into(),
-        ReminderList::Upcoming(..) => "Upcoming".into(),
-        ReminderList::Completed => "Completed".into(),
-        ReminderList::Search(_) => "Find reminders".into(),
+        ReminderList::Inbox => tr("Inbox").into(),
+        ReminderList::Today(_) => tr("Today").into(),
+        ReminderList::Upcoming(..) => tr("Upcoming").into(),
+        ReminderList::Completed => tr("Completed").into(),
+        ReminderList::Search(_) => tr("Find reminders").into(),
         ReminderList::SavedFilter(id) => pane
             .and_then(|pane| pane.saved_filters.iter().find(|filter| filter.id == *id))
-            .map_or_else(|| "Filter".into(), |filter| filter.name.clone()),
+            .map_or_else(|| tr("Filter").into(), |filter| filter.name.clone()),
         ReminderList::Project(id) => pane
             .and_then(|pane| pane.projects.iter().find(|project| project.id == *id))
             .map(|project| project.name.clone())
-            .unwrap_or_else(|| "Project".into()),
+            .unwrap_or_else(|| tr("Project").into()),
         ReminderList::Label(label) => format!("@{label}"),
-        ReminderList::Between(..) | ReminderList::All => "Reminders".into(),
+        ReminderList::Between(..) | ReminderList::All => tr("Reminders").into(),
     }
 }
 
@@ -481,7 +488,7 @@ impl CalendarWorkspace {
         let timezone = self.local_timezone.clone();
         let show_declined = self.prefs.show_declined;
         let history_query = self.reminders.schedule.history_query.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             load_pane(
                 &store,
                 list.as_ref(),
@@ -611,7 +618,7 @@ impl CalendarWorkspace {
         cx: &mut Context<Self>,
     ) {
         let store = self.store();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let snapshot = store.reminder_snapshot(&ids)?;
             work(&store)?;
             Ok::<_, anyhow::Error>(snapshot)
@@ -621,7 +628,7 @@ impl CalendarWorkspace {
             this.update(cx, |this, cx| {
                 match result {
                     Ok(snapshot) => this.offer_undo(label, snapshot, cx),
-                    Err(error) => this.notice = Some(format!("{error:#}")),
+                    Err(error) => this.notice = Some(words::error_text(&error)),
                 }
                 this.request_load(cx);
             })
@@ -672,7 +679,7 @@ impl CalendarWorkspace {
     }
 
     pub fn offer_linked_reminder_undo(&mut self, before: ReminderSnapshot, cx: &mut Context<Self>) {
-        self.offer_undo("Updated reminder".into(), before, cx);
+        self.offer_undo(tr("Updated reminder").into(), before, cx);
     }
 
     pub fn try_undo_reminder(&mut self, cx: &mut Context<Self>) -> bool {
@@ -690,12 +697,15 @@ impl CalendarWorkspace {
         let store = self.store();
         let task = cx
             .background_executor()
-            .spawn(async move { (undo.restore)(&store) });
+            .spawn_guarded(async move { (undo.restore)(&store) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
                 if let Err(error) = result {
-                    this.notice = Some(format!("Could not undo: {error:#}"));
+                    this.notice = Some(tr!(
+                        "Could not undo: {error}",
+                        error = words::error_text(&error)
+                    ));
                 }
                 this.request_load(cx);
             })
@@ -726,7 +736,7 @@ impl CalendarWorkspace {
         };
         if reminder.is_done() {
             self.reminder_change(
-                format!("Reopened “{}”", reminder.title),
+                tr!("Reopened “{title}”", title = reminder.title),
                 vec![id],
                 move |store| store.uncomplete_reminder(id),
                 cx,
@@ -756,24 +766,25 @@ impl CalendarWorkspace {
         let today = self.reminder_today();
         let title = reminder.title.clone();
         let store = self.store();
-        let task = cx
-            .background_executor()
-            .spawn(async move { store.complete_reminder_group(id, with_children, now, today) });
+        let task = cx.background_executor().spawn_guarded(async move {
+            store.complete_reminder_group(id, with_children, now, today)
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
                 match result {
                     Ok((snapshot, outcome)) => {
                         let label = match outcome {
-                            Completion::Done => format!("Completed “{title}”"),
-                            Completion::Moved(due) => format!(
-                                "Completed “{title}” · next {}",
-                                due_label(&due, this.reminder_today())
+                            Completion::Done => tr!("Completed “{title}”", title = title),
+                            Completion::Moved(due) => tr!(
+                                "Completed “{title}” · next {when}",
+                                title = title,
+                                when = due_label(&due, this.reminder_today())
                             ),
                         };
                         this.offer_undo(label, snapshot, cx);
                     }
-                    Err(error) => this.notice = Some(format!("{error:#}")),
+                    Err(error) => this.notice = Some(words::error_text(&error)),
                 }
                 this.request_load(cx);
             })
@@ -790,7 +801,7 @@ impl CalendarWorkspace {
         self.select_neighbour(id);
         self.reminders.editor = None;
         self.reminder_change(
-            format!("Deleted “{title}”"),
+            tr!("Deleted “{title}”", title = title),
             vec![id],
             move |store| store.delete_reminders(&[id]),
             cx,
@@ -874,7 +885,7 @@ impl CalendarWorkspace {
                 .is_some_and(|r| r.parent_id.is_some())
             {
                 self.reminder_change(
-                    "Outdented".into(),
+                    tr("Outdented").into(),
                     vec![id],
                     move |store| store.set_reminder_parent(id, None),
                     cx,
@@ -900,7 +911,7 @@ impl CalendarWorkspace {
                 return;
             }
             self.reminder_change(
-                "Indented".into(),
+                tr("Indented").into(),
                 vec![id],
                 move |store| store.set_reminder_parent(id, Some(parent)),
                 cx,
@@ -941,7 +952,7 @@ impl CalendarWorkspace {
             return;
         };
         self.reminder_change(
-            "Moved".into(),
+            tr("Moved").into(),
             vec![id, other],
             move |store| store.move_reminder(id, &order, direction).map(|_| ()),
             cx,
@@ -953,7 +964,7 @@ impl CalendarWorkspace {
         let store = self.store();
         let task = cx
             .background_executor()
-            .spawn(async move { store.set_reminder_collapsed(id, collapsed) });
+            .spawn_guarded(async move { store.set_reminder_collapsed(id, collapsed) });
         cx.spawn(async move |this, cx| {
             let _ = task.await;
             this.update(cx, |this, cx| this.load_reminders(cx)).ok();
@@ -966,17 +977,17 @@ impl CalendarWorkspace {
         let reminder = reminder.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { store.reminder_message(&reminder) });
+            .spawn_guarded(async move { store.reminder_message(&reminder) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| match result {
                 Ok(Some(id)) => cx.emit(CalendarRequest::OpenMessage(id)),
                 Ok(None) => {
-                    this.notice = Some("That message is no longer on this computer.".into());
+                    this.notice = Some(tr("That message is no longer on this computer.").into());
                     cx.notify();
                 }
                 Err(error) => {
-                    this.notice = Some(format!("{error:#}"));
+                    this.notice = Some(words::error_text(&error));
                     cx.notify();
                 }
             })
@@ -994,7 +1005,7 @@ impl CalendarWorkspace {
         let Some(id) = reminder.event_id else { return };
         let store = self.store();
         let origin = reminder.event_occurrence_start;
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let event = store.event_by_id(id)?;
             Ok::<_, anyhow::Error>(event.and_then(|row| origin.or(row.event.start_utc)))
         });
@@ -1006,7 +1017,7 @@ impl CalendarWorkspace {
                     this.open_event(id, start, window, cx);
                 }
                 _ => {
-                    this.notice = Some("That event is no longer available.".into());
+                    this.notice = Some(tr("That event is no longer available.").into());
                     cx.notify();
                 }
             })
@@ -1113,8 +1124,9 @@ impl CalendarWorkspace {
                 }
                 selected.is_some()
             }
-            ("tab", false, outdent) => {
-                self.indent_selected(outdent, cx);
+            // Tab goes on to the next control, as it does everywhere.
+            ("]" | "[", true, false) => {
+                self.indent_selected(keystroke.key == "[", cx);
                 true
             }
             ("escape", false, false) => {
@@ -1134,7 +1146,7 @@ impl CalendarWorkspace {
     // ---- Projects and sections (C3.4). ----
 
     fn begin_new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Project name"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Project name")));
         let sub = cx.subscribe_in(
             &input,
             window,
@@ -1153,7 +1165,7 @@ impl CalendarWorkspace {
                         .as_ref()
                         .map_or(0, |pane| pane.projects.len());
                     let color = (count % 5).to_string();
-                    let task = cx.background_executor().spawn(async move {
+                    let task = cx.background_executor().spawn_guarded(async move {
                         store.insert_project(&name, Some(&color), None, Utc::now().timestamp())
                     });
                     cx.spawn_in(window, async move |this, cx| {
@@ -1161,7 +1173,7 @@ impl CalendarWorkspace {
                         this.update_in(cx, |this, window, cx| match result {
                             Ok(id) => this.show_reminders(ReminderList::Project(id), window, cx),
                             Err(error) => {
-                                this.notice = Some(format!("{error:#}"));
+                                this.notice = Some(words::error_text(&error));
                                 cx.notify();
                             }
                         })
@@ -1185,7 +1197,7 @@ impl CalendarWorkspace {
     }
 
     fn begin_new_section(&mut self, project: i64, window: &mut Window, cx: &mut Context<Self>) {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Section name"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Section name")));
         let sub = cx.subscribe_in(
             &input,
             window,
@@ -1203,7 +1215,7 @@ impl CalendarWorkspace {
                 let store = this.store();
                 let task = cx
                     .background_executor()
-                    .spawn(async move { store.insert_section(project, &name) });
+                    .spawn_guarded(async move { store.insert_section(project, &name) });
                 cx.spawn(async move |this, cx| {
                     if let Err(error) = task.await {
                         log::warn!("could not add a section: {error:#}");
@@ -1274,7 +1286,7 @@ impl CalendarWorkspace {
                      cx: &mut Context<Self>| {
             cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder(placeholder)
+                    .placeholder(tr(placeholder))
                     .default_value(value)
             })
         };
@@ -1352,7 +1364,7 @@ impl CalendarWorkspace {
         let alerts = field("10m before, tomorrow 9am", alerts_text, window, cx);
         let notes = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Notes")
+                .placeholder(tr("Notes"))
                 .default_value(reminder.notes.clone().unwrap_or_default())
         });
         let mut subscriptions = Vec::new();
@@ -1546,7 +1558,7 @@ impl CalendarWorkspace {
             Ok(reminder) => reminder,
             Err(error) => {
                 if let Some(editor) = &mut self.reminders.editor {
-                    editor.error = Some(error.to_string());
+                    editor.error = Some(words::error_text(&error));
                 }
                 cx.notify();
                 return;
@@ -1557,8 +1569,11 @@ impl CalendarWorkspace {
         window.focus(&self.reminders.focus, cx);
         let label = if original.due != reminder.due {
             match &reminder.due {
-                Some(due) => format!("Rescheduled to {}", due_label(due, self.reminder_today())),
-                None => "Removed the due date".into(),
+                Some(due) => tr!(
+                    "Rescheduled to {when}",
+                    when = due_label(due, self.reminder_today())
+                ),
+                None => tr("Removed the due date").into(),
             }
         } else if original.project_id != reminder.project_id {
             let name = reminder
@@ -1571,10 +1586,10 @@ impl CalendarWorkspace {
                             .map(|project| project.name.clone())
                     })
                 })
-                .unwrap_or_else(|| "Inbox".into());
-            format!("Moved to {name}")
+                .unwrap_or_else(|| tr("Inbox").into());
+            tr!("Moved to {name}", name = name)
         } else {
-            format!("Saved “{}”", reminder.title)
+            tr!("Saved “{title}”", title = reminder.title)
         };
         let id = reminder.id;
         self.reminder_change(
@@ -1586,6 +1601,14 @@ impl CalendarWorkspace {
     }
 
     // ---- Drawing. ----
+
+    /// Known once the reminders have been opened; until then a reminder is read without it.
+    pub(super) fn project_name(&self, item: &Reminder) -> Option<&str> {
+        let id = item.project_id?;
+        let projects = &self.reminders.pane.as_ref()?.projects;
+        let project = projects.iter().find(|project| project.id == id)?;
+        Some(&project.name)
+    }
 
     pub(super) fn reminders_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = style::palette(cx);
@@ -1600,6 +1623,7 @@ impl CalendarWorkspace {
                     cx: &mut Context<Self>| {
             div()
                 .id(id)
+                .chosen(selected)
                 .h(px(26.0))
                 .px_2()
                 .flex()
@@ -1652,6 +1676,7 @@ impl CalendarWorkspace {
                     .child(
                         div()
                             .id("reminder-quick-add")
+                            .named("Add a reminder")
                             .size(px(22.0))
                             .flex()
                             .items_center()
@@ -1659,7 +1684,7 @@ impl CalendarWorkspace {
                             .rounded(px(palette.radii.button))
                             .cursor_pointer()
                             .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                            .on_click(cx.listener(|this, _, _, cx| this.request_quick_add(cx)))
+                            .on_press(cx.listener(|this, _, _, cx| this.request_quick_add(cx)))
                             .child("+"),
                     ),
             )
@@ -1667,7 +1692,7 @@ impl CalendarWorkspace {
                 item(
                     "reminders-inbox".into(),
                     None,
-                    "Inbox".into(),
+                    tr("Inbox").into(),
                     Some(inbox),
                     current == Some(ReminderList::Inbox),
                     cx,
@@ -1680,7 +1705,7 @@ impl CalendarWorkspace {
                         this.drop_reminder(id, Some((None, None)), None, cx);
                     }
                 }))
-                .on_click(cx.listener(|this, _, window, cx| {
+                .on_press(cx.listener(|this, _, window, cx| {
                     this.show_reminders(ReminderList::Inbox, window, cx)
                 })),
             )
@@ -1688,12 +1713,12 @@ impl CalendarWorkspace {
                 item(
                     "reminders-today".into(),
                     None,
-                    "Today".into(),
+                    tr("Today").into(),
                     Some(today_count),
                     matches!(current, Some(ReminderList::Today(_))),
                     cx,
                 )
-                .on_click(cx.listener(move |this, _, window, cx| {
+                .on_press(cx.listener(move |this, _, window, cx| {
                     this.show_reminders(ReminderList::Today(today), window, cx)
                 })),
             );
@@ -1702,34 +1727,34 @@ impl CalendarWorkspace {
                 item(
                     "reminders-upcoming".into(),
                     None,
-                    "Upcoming".into(),
+                    tr("Upcoming").into(),
                     None,
                     matches!(current, Some(ReminderList::Upcoming(..))),
                     cx,
                 )
-                .on_click(cx.listener(|this, _, window, cx| this.show_upcoming(window, cx))),
+                .on_press(cx.listener(|this, _, window, cx| this.show_upcoming(window, cx))),
             )
             .child(
                 item(
                     "reminders-completed".into(),
                     None,
-                    "Completed".into(),
+                    tr("Completed").into(),
                     None,
                     current == Some(ReminderList::Completed),
                     cx,
                 )
-                .on_click(cx.listener(|this, _, window, cx| this.show_completed(window, cx))),
+                .on_press(cx.listener(|this, _, window, cx| this.show_completed(window, cx))),
             )
             .child(
                 item(
                     "reminders-find".into(),
                     None,
-                    "Find reminders…".into(),
+                    tr("Find reminders…").into(),
                     None,
                     matches!(current, Some(ReminderList::Search(_))),
                     cx,
                 )
-                .on_click(cx.listener(|this, _, window, cx| this.find_reminders("", window, cx))),
+                .on_press(cx.listener(|this, _, window, cx| this.find_reminders("", window, cx))),
             );
         if let Some(pane) = &pane {
             for project in pane.projects.iter().filter(|project| !project.archived) {
@@ -1774,7 +1799,7 @@ impl CalendarWorkspace {
                             cx.stop_propagation();
                         }),
                     )
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_press(cx.listener(move |this, _, window, cx| {
                         this.show_reminders(ReminderList::Project(id), window, cx)
                     })),
                 );
@@ -1790,7 +1815,7 @@ impl CalendarWorkspace {
                     .rounded(px(palette.radii.button))
                     .border_1()
                     .border_color(style::color(palette.colors.accent))
-                    .child(div().flex_1().child(Input::new(&input))),
+                    .child(div().flex_1().child(reach::field(&input))),
             ),
             None => column.child(
                 div()
@@ -1802,7 +1827,7 @@ impl CalendarWorkspace {
                     .rounded(px(palette.radii.button))
                     .cursor_pointer()
                     .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                    .on_click(cx.listener(|this, _, window, cx| this.begin_new_project(window, cx)))
+                    .on_press(cx.listener(|this, _, window, cx| this.begin_new_project(window, cx)))
                     .child(style::text("+ New project", TextRole::SidebarCount, cx)),
             ),
         };
@@ -1825,12 +1850,12 @@ impl CalendarWorkspace {
                         item(
                             ("archived-project", id as u64).into(),
                             None,
-                            format!("Restore {}", project.name),
+                            tr!("Restore {name}", name = project.name),
                             None,
                             false,
                             cx,
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_press(cx.listener(move |this, _, _, cx| {
                             this.project_action(id, ProjectAction::Restore, cx)
                         })),
                     );
@@ -1856,7 +1881,7 @@ impl CalendarWorkspace {
                         current == Some(ReminderList::Label(label.clone())),
                         cx,
                     )
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_press(cx.listener(move |this, _, window, cx| {
                         this.show_reminders(ReminderList::Label(name.clone()), window, cx)
                     })),
                 );
@@ -1894,10 +1919,7 @@ impl CalendarWorkspace {
                     .gap_3()
                     .child(style::text(title, TextRole::CalendarTitle, cx))
                     .child(style::text(
-                        match open {
-                            1 => "1 open".to_string(),
-                            n => format!("{n} open"),
-                        },
+                        trn!(open, "{count} open", "{count} open"),
                         TextRole::CalendarYear,
                         cx,
                     )),
@@ -2005,7 +2027,7 @@ impl CalendarWorkspace {
                             .rounded(px(palette.radii.button))
                             .bg(style::color(palette.colors.accent_fill))
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| this.request_quick_add(cx)))
+                            .on_press(cx.listener(|this, _, _, cx| this.request_quick_add(cx)))
                             .child(style::text(
                                 "+ Add",
                                 TextRole::CalendarButtonLabelFilled,
@@ -2045,7 +2067,7 @@ impl CalendarWorkspace {
                         .rounded(px(palette.radii.button))
                         .border_1()
                         .border_color(style::color(palette.colors.accent))
-                        .child(div().flex_1().child(Input::new(&input))),
+                        .child(div().flex_1().child(reach::field(&input))),
                 ),
             );
         }
@@ -2120,6 +2142,8 @@ impl CalendarWorkspace {
         }
         div()
             .id("reminders-pane")
+            .role(Role::Group)
+            .aria_label(tr("Reminders"))
             .key_context("Reminders")
             .track_focus(&self.reminders.focus)
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -2130,7 +2154,7 @@ impl CalendarWorkspace {
             .flex_col()
             .child(header)
             .when_some(self.reminders.schedule.search.as_ref(), |this, search| {
-                this.child(div().px_5().py_2().child(Input::new(search)))
+                this.child(div().px_5().py_2().child(reach::field(search)))
             })
             .when_some(
                 match list {
@@ -2165,7 +2189,12 @@ impl CalendarWorkspace {
             .border_color(style::color(palette.colors.border_soft))
             .cursor_pointer()
             .hover(|this| this.bg(style::color(palette.colors.sunken)))
-            .on_click(on_click)
+            .named(match label {
+                "‹" => "Earlier",
+                "›" => "Later",
+                label => label,
+            })
+            .on_press(on_click)
             .child(style::text(label, TextRole::ButtonLabel, cx))
             .into_any_element()
     }
@@ -2223,7 +2252,7 @@ impl CalendarWorkspace {
                     _ => {}
                 }),
             )
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_press(cx.listener(move |this, _, window, cx| {
                 this.reminders.selected_section = Some(id);
                 this.reminders.selected = None;
                 window.focus(&this.reminders.focus, cx);
@@ -2246,7 +2275,7 @@ impl CalendarWorkspace {
                             .px_2()
                             .cursor_pointer()
                             .child(style::text(symbol, TextRole::SidebarCount, cx))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_press(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.organization_change(
                                     "Moved section",
@@ -2263,7 +2292,7 @@ impl CalendarWorkspace {
                     .px_1()
                     .cursor_pointer()
                     .child(style::text("Remove section", TextRole::SidebarCount, cx))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_press(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.reminders.selected_section = None;
                         this.organization_change(
@@ -2301,6 +2330,7 @@ impl CalendarWorkspace {
                         let selected = self.reminders.filter_priority == priority;
                         div()
                             .id(("filter-reminder-priority", index))
+                            .chosen(selected)
                             .px_2()
                             .py_1()
                             .cursor_pointer()
@@ -2310,14 +2340,14 @@ impl CalendarWorkspace {
                             } else {
                                 palette.colors.sunken
                             }))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_press(cx.listener(move |this, _, _, cx| {
                                 this.reminders.filter_priority = priority;
                                 this.load_reminders(cx);
                             }))
                             .child(style::text(
                                 match priority {
-                                    None => "Any priority".into(),
-                                    Some(4) => "No priority".into(),
+                                    None => tr("Any priority").into(),
+                                    Some(4) => tr("No priority").into(),
                                     Some(p) => format!("p{p}"),
                                 },
                                 TextRole::SidebarItem,
@@ -2334,9 +2364,10 @@ impl CalendarWorkspace {
                         let selected = self.reminders.filter_label == label;
                         let text = label
                             .as_ref()
-                            .map_or_else(|| "Any label".into(), |label| format!("@{label}"));
+                            .map_or_else(|| tr("Any label").into(), |label| format!("@{label}"));
                         div()
                             .id(("filter-reminder-label", index))
+                            .chosen(selected)
                             .px_2()
                             .py_1()
                             .cursor_pointer()
@@ -2346,7 +2377,7 @@ impl CalendarWorkspace {
                             } else {
                                 palette.colors.sunken
                             }))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_press(cx.listener(move |this, _, _, cx| {
                                 this.reminders.filter_label.clone_from(&label);
                                 this.load_reminders(cx);
                             }))
@@ -2408,7 +2439,7 @@ impl CalendarWorkspace {
             meta.push((
                 format!(
                     "↻ {}",
-                    quickadd::describe_repeat(repeat).unwrap_or_else(|| "repeats".into())
+                    quickadd::describe_repeat(repeat).unwrap_or_else(|| tr("repeats").into())
                 ),
                 None,
             ));
@@ -2450,9 +2481,15 @@ impl CalendarWorkspace {
         let ring = priority_color(reminder.priority, palette);
         let message = reminder.message_id.is_some() || reminder.message_key.is_some();
         let row_reminder = reminder.clone();
+        let mut row_name = read_out::reminder(reminder, None, self.project_name(reminder));
+        for (text, _) in &meta {
+            row_name.push_str(", ");
+            row_name.push_str(text);
+        }
         let linked_event = reminder.event_id.map(|_| reminder.clone());
         div()
             .id(("reminder-row", id as u64))
+            .named(row_name)
             .min_h(px(ROW_HEIGHT))
             .pl(px(20.0 + f32::from(depth) * 28.0))
             .pr_5()
@@ -2486,7 +2523,7 @@ impl CalendarWorkspace {
                     ))
                 },
             )
-            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+            .on_press(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.reminders.selected = Some(id);
                 this.reminders.selected_section = None;
                 window.focus(&this.reminders.focus, cx);
@@ -2505,7 +2542,7 @@ impl CalendarWorkspace {
                             && !matches!(list, ReminderList::Today(_) | ReminderList::Upcoming(..)),
                         |this| {
                             this.cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_press(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.toggle_collapsed(id, cx)
                                 }))
@@ -2516,6 +2553,11 @@ impl CalendarWorkspace {
             .child(
                 div()
                     .id(("reminder-check", id as u64))
+                    .named(if done {
+                        tr!("Mark {title} as not done", title = reminder.title)
+                    } else {
+                        tr!("Mark {title} as done", title = reminder.title)
+                    })
                     .size(px(18.0))
                     .flex_none()
                     .flex()
@@ -2530,7 +2572,7 @@ impl CalendarWorkspace {
                     })
                     .cursor_pointer()
                     .hover(|this| this.bg(ring.opacity(0.25)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_press(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.toggle_reminder(id, cx)
                     }))
@@ -2570,7 +2612,7 @@ impl CalendarWorkspace {
                                                 style::color(palette.colors.muted)
                                             }),
                                         )
-                                        .child(text)
+                                        .child(spoken(text))
                                 })),
                         )
                     }),
@@ -2583,7 +2625,7 @@ impl CalendarWorkspace {
                         .cursor_pointer()
                         .rounded(px(palette.radii.button))
                         .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                        .on_press(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             this.open_reminder_event(&reminder, window, cx);
                         }))
@@ -2594,11 +2636,12 @@ impl CalendarWorkspace {
                 this.child(
                     div()
                         .id(("reminder-message", id as u64))
+                        .named("Open message")
                         .px_2()
                         .rounded(px(palette.radii.button))
                         .cursor_pointer()
                         .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_press(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.open_reminder_message(&row_reminder, cx)
                         }))
@@ -2609,10 +2652,11 @@ impl CalendarWorkspace {
                 this.child(
                     div()
                         .id(("reminder-postpone", id as u64))
+                        .named(tr!("Postpone {title}", title = reminder.title))
                         .px_2()
                         .cursor_pointer()
                         .child(style::text("Postpone", TextRole::SidebarCount, cx))
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_press(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.open_postpone(schedule::DateTarget::Item(id), cx);
                         })),
@@ -2669,12 +2713,13 @@ impl CalendarWorkspace {
                         .rounded(px(palette.radii.button))
                         .border_1()
                         .border_color(style::color(palette.colors.border_soft))
-                        .child(div().flex_1().child(Input::new(input))),
+                        .child(div().flex_1().child(reach::field(input).named(label))),
                 )
         };
         let chip = |id: ElementId, label: String, selected: bool, cx: &mut Context<Self>| {
             div()
                 .id(id)
+                .chosen(selected)
                 .px_2()
                 .py(px(3.0))
                 .rounded(px(palette.radii.button))
@@ -2711,7 +2756,7 @@ impl CalendarWorkspace {
                 chip(
                     ("reminder-priority", level as usize).into(),
                     if level == 4 {
-                        "None".into()
+                        tr("None").into()
                     } else {
                         format!("p{level}")
                     },
@@ -2727,7 +2772,7 @@ impl CalendarWorkspace {
                 .flex()
                 .items_center()
                 .gap_1()
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_press(cx.listener(move |this, _, _, cx| {
                     if let Some(editor) = &mut this.reminders.editor {
                         editor.priority = level;
                     }
@@ -2748,11 +2793,11 @@ impl CalendarWorkspace {
             .child(
                 chip(
                     "reminder-project-inbox".into(),
-                    "Inbox".into(),
+                    tr("Inbox").into(),
                     editor.project_id.is_none(),
                     cx,
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_press(cx.listener(|this, _, _, cx| {
                     if let Some(editor) = &mut this.reminders.editor {
                         editor.project_id = None;
                         editor.section_id = None;
@@ -2769,7 +2814,7 @@ impl CalendarWorkspace {
                     editor.project_id == Some(pid),
                     cx,
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_press(cx.listener(move |this, _, _, cx| {
                     if let Some(editor) = &mut this.reminders.editor {
                         if editor.project_id != Some(pid) {
                             editor.section_id = None;
@@ -2794,11 +2839,11 @@ impl CalendarWorkspace {
                 .child(
                     chip(
                         "reminder-section-none".into(),
-                        "None".into(),
+                        tr("None").into(),
                         editor.section_id.is_none(),
                         cx,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_press(cx.listener(|this, _, _, cx| {
                         if let Some(editor) = &mut this.reminders.editor {
                             editor.section_id = None;
                         }
@@ -2814,7 +2859,7 @@ impl CalendarWorkspace {
                         editor.section_id == Some(sid),
                         cx,
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_press(cx.listener(move |this, _, _, cx| {
                         if let Some(editor) = &mut this.reminders.editor {
                             editor.section_id = Some(sid);
                         }
@@ -2826,9 +2871,7 @@ impl CalendarWorkspace {
         });
 
         Some(
-            div()
-                .absolute()
-                .inset_0()
+            reach::dialog("reminder-dialog", "Reminder")
                 .bg(hsla(0.0, 0.0, 0.0, 0.34))
                 .flex()
                 .justify_center()
@@ -2888,11 +2931,11 @@ impl CalendarWorkspace {
                                                 .child(
                                                     chip(
                                                         "reminder-default-alert".into(),
-                                                        "Alert at due time".into(),
+                                                        tr("Alert at due time").into(),
                                                         !editor.mute_default_alert,
                                                         cx,
                                                     )
-                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                    .on_press(cx.listener(|this, _, _, cx| {
                                                         if let Some(editor) =
                                                             &mut this.reminders.editor
                                                         {
@@ -2918,7 +2961,7 @@ impl CalendarWorkspace {
                                                     palette.colors.border_soft,
                                                 ))
                                                 .child(
-                                                    Textarea::new(&editor.notes)
+                                                    reach::text_area(&editor.notes)
                                                         .size_full()
                                                         .text_size(px(14.0)),
                                                 ),
@@ -2934,7 +2977,7 @@ impl CalendarWorkspace {
                                                             false,
                                                             cx,
                                                         )
-                                                        .on_click(move |_, _, cx| {
+                                                        .on_press(move |_, _, cx| {
                                                             cx.open_url(&open)
                                                         })
                                                     },
@@ -2961,9 +3004,9 @@ impl CalendarWorkspace {
                                 .items_center()
                                 .gap_2()
                                 .child(
-                                    chip("reminder-delete".into(), "Delete".into(), false, cx)
+                                    chip("reminder-delete".into(), tr("Delete").into(), false, cx)
                                         .text_color(style::color(palette.colors.danger))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                        .on_press(cx.listener(move |this, _, _, cx| {
                                             this.delete_reminder(id, cx)
                                         })),
                                 )
@@ -2972,11 +3015,11 @@ impl CalendarWorkspace {
                                     this.child(
                                         chip(
                                             "reminder-open-message".into(),
-                                            "✉ Open message".into(),
+                                            tr("✉ Open message").into(),
                                             false,
                                             cx,
                                         )
-                                        .on_click(
+                                        .on_press(
                                             cx.listener(move |this, _, _, cx| {
                                                 this.reminders.editor = None;
                                                 this.open_reminder_message(&reminder, cx)
@@ -2989,11 +3032,11 @@ impl CalendarWorkspace {
                                     this.child(
                                         chip(
                                             "reminder-open-event".into(),
-                                            "Open event".into(),
+                                            tr("Open event").into(),
                                             false,
                                             cx,
                                         )
-                                        .on_click(
+                                        .on_press(
                                             cx.listener(move |this, _, window, cx| {
                                                 this.open_reminder_event(&reminder, window, cx)
                                             }),
@@ -3002,8 +3045,8 @@ impl CalendarWorkspace {
                                 })
                                 .child(div().flex_1())
                                 .child(
-                                    chip("reminder-cancel".into(), "Cancel".into(), false, cx)
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                    chip("reminder-cancel".into(), tr("Cancel").into(), false, cx)
+                                        .on_press(cx.listener(|this, _, _, cx| {
                                             this.cancel_reminder_editor(cx)
                                         })),
                                 )
@@ -3017,7 +3060,7 @@ impl CalendarWorkspace {
                                         .rounded(px(palette.radii.button))
                                         .bg(style::color(palette.colors.accent_fill))
                                         .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, window, cx| {
+                                        .on_press(cx.listener(|this, _, window, cx| {
                                             this.save_reminder_editor(window, cx)
                                         }))
                                         .child(style::text(
@@ -3040,9 +3083,7 @@ impl CalendarWorkspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = style::palette(cx);
-        div()
-            .absolute()
-            .inset_0()
+        reach::dialog("complete-dialog", "Complete the reminder")
             .bg(hsla(0.0, 0.0, 0.0, 0.34))
             .flex()
             .justify_center()
@@ -3064,9 +3105,11 @@ impl CalendarWorkspace {
                     .flex_col()
                     .gap_4()
                     .child(style::text(
-                        format!(
-                            "Complete “{title}” and its {open} open sub-reminder{}?",
-                            if open == 1 { "" } else { "s" }
+                        trn!(
+                            open,
+                            "Complete “{title}” and its {count} open sub-reminder?",
+                            "Complete “{title}” and its {count} open sub-reminders?",
+                            title = title
                         ),
                         TextRole::ListHeaderTitle,
                         cx,
@@ -3104,7 +3147,7 @@ impl CalendarWorkspace {
                                     .rounded(px(palette.radii.button))
                                     .bg(style::color(palette.colors.accent_fill))
                                     .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_press(cx.listener(move |this, _, _, cx| {
                                         this.reminders.confirm = None;
                                         if let Some(reminder) = this.find_reminder(id).cloned() {
                                             this.complete_now(reminder, true, cx);
@@ -3157,8 +3200,8 @@ impl CalendarWorkspace {
                                 .id("reminder-undo")
                                 .text_color(style::color(palette.colors.accent))
                                 .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| this.undo_reminders(cx)))
-                                .child("Undo"),
+                                .on_press(cx.listener(|this, _, _, cx| this.undo_reminders(cx)))
+                                .child(spoken("Undo")),
                         ),
                 )
                 .into_any_element(),

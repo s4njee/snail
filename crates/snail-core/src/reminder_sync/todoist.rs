@@ -2,7 +2,6 @@
 
 use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Timelike};
-use reqwest::blocking::Client;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -14,7 +13,7 @@ use crate::quickadd::{Mode, parse};
 
 pub fn fetch(token: &str, today: NaiveDate, zone: &str) -> Result<ImportPlan> {
     ensure!(!token.trim().is_empty(), "Paste a Todoist API token first.");
-    let client = Client::builder()
+    let client = crate::proxy::http()
         .timeout(Duration::from_secs(40))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;

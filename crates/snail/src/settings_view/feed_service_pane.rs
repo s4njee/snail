@@ -1,8 +1,14 @@
 //! Settings → Feeds: the feed service Snail syncs with (backlog-rss R10).
 
-use gpui_kit::component::input::{Input, InputState};
+use crate::crash::SpawnGuarded as _;
+use crate::reach;
+use crate::reach::Press as _;
+use crate::style::px;
+use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use snail_ui::words::tr;
+use snail_ui::{tr, trn, words};
 
 use snail_ui::text::TextRole;
 
@@ -31,7 +37,7 @@ pub struct FeedServicePane {
 }
 
 fn feeds(count: usize) -> String {
-    format!("{count} feed{}", if count == 1 { "" } else { "s" })
+    trn!(count, "{count} feed", "{count} feeds")
 }
 
 /// What each service calls the things to type, and where to find them.
@@ -62,12 +68,12 @@ impl FeedServicePane {
             own_feeds: 0,
             form: None,
             address: cx
-                .new(|cx| InputState::new(window, cx).placeholder("https://rss.example.com")),
+                .new(|cx| InputState::new(window, cx).placeholder(tr("https://rss.example.com"))),
             username: cx
-                .new(|cx| InputState::new(window, cx).placeholder("Username or email address")),
+                .new(|cx| InputState::new(window, cx).placeholder(tr("Username or email address"))),
             secret: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("Password or API key")
+                    .placeholder(tr("Password or API key"))
                     .masked(true)
             }),
             add_feeds: false,
@@ -81,13 +87,13 @@ impl FeedServicePane {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { (model.service(), model.own_feed_count()) });
+            .spawn_guarded(async move { (model.service(), model.own_feed_count()) });
         cx.spawn(async move |this, cx| {
             let (status, own_feeds) = task.await;
             this.update(cx, |this, cx| {
                 match status {
                     Ok(status) => this.status = status,
-                    Err(error) => this.note = Some(format!("{error:#}")),
+                    Err(error) => this.note = Some(words::error_text(&error)),
                 }
                 this.own_feeds = own_feeds;
                 cx.notify();
@@ -113,7 +119,9 @@ impl FeedServicePane {
         self.note = None;
         self.confirm = false;
         let model = self.model.clone();
-        let task = cx.background_executor().spawn(async move { job(model) });
+        let task = cx
+            .background_executor()
+            .spawn_guarded(async move { job(model) });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             this.update_in(cx, |this, window, cx| {
@@ -121,7 +129,7 @@ impl FeedServicePane {
                 let ok = result.is_ok();
                 match result {
                     Ok(note) => this.note = note,
-                    Err(error) => this.note = Some(format!("{error:#}")),
+                    Err(error) => this.note = Some(words::error_text(&error)),
                 }
                 done(this, ok, window, cx);
                 this.reload(cx);
@@ -177,7 +185,8 @@ impl FeedServicePane {
             |model| {
                 model.disconnect_service()?;
                 Ok(Some(
-                    "Disconnected. Your feeds are still here, fetched from their own sites.".into(),
+                    tr("Disconnected. Your feeds are still here, fetched from their own sites.")
+                        .into(),
                 ))
             },
             |_, _, _, _| {},
@@ -193,21 +202,28 @@ impl FeedServicePane {
         } else if status.kind.home().is_some() {
             status.username.clone()
         } else {
-            format!("{} at {}", status.username, status.address)
+            tr!(
+                "{user} at {server}",
+                user = status.username,
+                server = status.address
+            )
         };
-        let mut facts = vec![format!("{} synced", feeds(status.feeds))];
+        let mut facts = vec![tr!("{feeds} synced", feeds = feeds(status.feeds))];
         if status.local_feeds > 0 {
-            facts.push(format!("{} only in Snail", feeds(status.local_feeds)));
+            facts.push(tr!(
+                "{feeds} only in Snail",
+                feeds = feeds(status.local_feeds)
+            ));
         }
         facts.push(match status.last_sync_at {
-            Some(at) => format!("last synced {}", crate::feeds_view::ago(at)),
-            None => "not synced yet".into(),
+            Some(at) => tr!("last synced {when}", when = crate::feeds_view::ago(at)),
+            None => tr("not synced yet").into(),
         });
         if status.waiting > 0 {
-            facts.push(format!(
-                "{} change{} waiting to be sent",
+            facts.push(trn!(
                 status.waiting,
-                if status.waiting == 1 { "" } else { "s" }
+                "{count} change waiting to be sent",
+                "{count} changes waiting to be sent"
             ));
         }
         div()
@@ -223,7 +239,7 @@ impl FeedServicePane {
             .when_some(status.error.clone(), |this, error| {
                 this.child(
                     style::text(
-                        format!("The last sync didn’t finish. {error}"),
+                        tr!("The last sync didn’t finish. {error}", error = error),
                         TextRole::ReadingMeta,
                         cx,
                     )
@@ -237,7 +253,7 @@ impl FeedServicePane {
                         .gap_2()
                         .child(
                             labelled_button("feed-service-sync".into(), "Sync now", palette, cx)
-                                .on_click(
+                                .on_press(
                                     cx.listener(|this, _, window, cx| this.sync(window, cx)),
                                 ),
                         )
@@ -248,7 +264,7 @@ impl FeedServicePane {
                                 palette,
                                 cx,
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_press(cx.listener(|this, _, _, cx| {
                                 this.confirm = true;
                                 cx.notify();
                             })),
@@ -257,18 +273,15 @@ impl FeedServicePane {
             })
             .when(self.confirm, |this| {
                 let waiting = if status.waiting > 0 {
-                    " Changes waiting to be sent are dropped."
+                    tr(" Changes waiting to be sent are dropped.")
                 } else {
                     ""
                 };
                 this.child(confirm_block(
-                    format!(
-                        "Stop syncing with {}? Your feeds and articles stay in Snail, and nothing changes there.{waiting}",
-                        status.kind.label()
-                    ),
+                    tr!("Stop syncing with {service}? Your feeds and articles stay in Snail, and nothing changes there.{waiting}", service = status.kind.label(), waiting = waiting),
                     labelled_button("feed-service-yes".into(), "Disconnect", palette, cx)
-                        .on_click(cx.listener(|this, _, window, cx| this.disconnect(window, cx))),
-                    labelled_button("feed-service-no".into(), "Cancel", palette, cx).on_click(
+                        .on_press(cx.listener(|this, _, window, cx| this.disconnect(window, cx))),
+                    labelled_button("feed-service-no".into(), "Cancel", palette, cx).on_press(
                         cx.listener(|this, _, _, cx| {
                             this.confirm = false;
                             cx.notify();
@@ -292,7 +305,7 @@ impl FeedServicePane {
                     TextRole::ButtonLabel,
                     cx,
                 )))
-                .child(div().w(px(340.0)).child(Input::new(input)))
+                .child(div().w(px(340.0)).child(reach::field(input).named(label)))
         };
         let add_feeds = self.add_feeds;
         div()
@@ -311,7 +324,7 @@ impl FeedServicePane {
                                 choice == kind,
                                 cx,
                             )
-                            .on_click(cx.listener(
+                            .on_press(cx.listener(
                                 move |this: &mut Self, _, _, cx| {
                                     this.form = Some(choice);
                                     this.note = None;
@@ -344,6 +357,7 @@ impl FeedServicePane {
                         .child(clickable_toggle(
                             "feed-service-add-feeds",
                             add_feeds,
+                            "Add my feeds to the service",
                             cx.listener(|this, _, _, cx| {
                                 this.add_feeds = !this.add_feeds;
                                 cx.notify();
@@ -351,15 +365,15 @@ impl FeedServicePane {
                             palette,
                         ))
                         .child(style::text(
-                            format!(
-                                "Also add my {} to {}",
-                                feeds(self.own_feeds),
-                                if kind == ServiceKind::Reader {
-                                    "it"
-                                } else {
-                                    kind.label()
-                                }
-                            ),
+                            if kind == ServiceKind::Reader {
+                                tr!("Also add my {feeds} to it", feeds = feeds(self.own_feeds))
+                            } else {
+                                tr!(
+                                    "Also add my {feeds} to {service}",
+                                    feeds = feeds(self.own_feeds),
+                                    service = kind.label()
+                                )
+                            },
                             TextRole::ButtonLabel,
                             cx,
                         )),
@@ -370,13 +384,13 @@ impl FeedServicePane {
                     div()
                         .flex()
                         .gap_2()
-                        .child(primary_button("Connect", palette, cx).on_click(
+                        .child(primary_button("Connect", palette, cx).on_press(
                             cx.listener(move |this, _, window, cx| this.connect(kind, window, cx)),
                         ))
                         .child(
                             labelled_button("feed-service-cancel".into(), "Cancel", palette, cx)
                                 .h(px(34.0))
-                                .on_click(cx.listener(|this, _, window, cx| {
+                                .on_press(cx.listener(|this, _, window, cx| {
                                     this.form = None;
                                     this.note = None;
                                     this.secret
@@ -402,7 +416,7 @@ impl Render for FeedServicePane {
                     palette,
                     cx,
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_press(cx.listener(|this, _, _, cx| {
                     this.form = Some(ServiceKind::FreshRss);
                     this.note = None;
                     this.reload(cx);

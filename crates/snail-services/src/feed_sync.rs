@@ -11,11 +11,11 @@ use snail_core::store::{EDIT_FOLDER, EDIT_TITLE, ServiceItem, ServiceOp, Store};
 use crate::feed_service::{
     FeedService, Login, Refused, ServiceKind, Sink, normalize_base, sign_in,
 };
-use crate::feeds::RefreshReport;
+use crate::feeds::{Connection, RefreshReport};
 use crate::secrets::SecretStore;
 
 /// The keychain entry with the service's password or API key.
-const SECRET: &str = "feed-service";
+pub(crate) const SECRET: &str = "feed-service";
 /// How often Snail asks the service for news.
 const SYNC_EVERY: i64 = 15 * 60;
 /// How soon to carry on after a pass that left articles waiting.
@@ -42,6 +42,8 @@ pub struct SyncReport {
     /// One per feed with new articles.
     pub feeds: Vec<RefreshReport>,
     pub error: Option<String>,
+    /// Nothing was exchanged because this computer is offline.
+    pub offline: bool,
 }
 
 pub fn status(store: &Store) -> Result<Option<ServiceStatus>> {
@@ -102,11 +104,12 @@ fn connect_at(
         .set(SECRET, &login.secret)
         .context("Snail couldn’t save the password in your keychain")?;
     store.connect_feed_service(login.kind.key(), &base_url, &login.username, now)?;
-    let mut report = pass(store, service.as_ref(), now);
+    let connection = Connection::new(&crate::network::is_online);
+    let mut report = pass(store, service.as_ref(), &connection, now);
     if add_feeds && report.error.is_none() {
         let local: Vec<i64> = store.feeds()?.iter().map(|feed| feed.id).collect();
         if store.queue_service_subscriptions(&local)? > 0 {
-            let second = pass(store, service.as_ref(), now);
+            let second = pass(store, service.as_ref(), &connection, now);
             report.feeds.extend(second.feeds);
             report.error = second.error;
         }
@@ -124,14 +127,19 @@ pub fn disconnect(store: &Store, secrets: &dyn SecretStore) -> Result<()> {
 }
 
 /// Sync if a pass is due. `None` when it is not, or no service is connected. Blocks.
-pub fn sync_due(store: &Store, secrets: &dyn SecretStore, now: i64) -> Option<SyncReport> {
+pub fn sync_due(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    connection: &Connection,
+    now: i64,
+) -> Option<SyncReport> {
     let service = store.feed_service().ok().flatten()?;
     if service.next_sync_at > now {
         return None;
     }
     Some(match open(store, secrets) {
-        Ok(client) => pass(store, client.as_ref(), now),
-        Err(error) => failed(store, error, now),
+        Ok(client) => pass(store, client.as_ref(), connection, now),
+        Err(error) => failed(store, error, connection, now),
     })
 }
 
@@ -163,7 +171,14 @@ fn open(store: &Store, secrets: &dyn SecretStore) -> Result<Box<dyn FeedService>
     Ok(sign_in(&login)?.0)
 }
 
-fn failed(store: &Store, error: anyhow::Error, now: i64) -> SyncReport {
+fn failed(store: &Store, error: anyhow::Error, connection: &Connection, now: i64) -> SyncReport {
+    if connection.explains(&error) {
+        // The sync stays due, so it runs as soon as there is a network again.
+        return SyncReport {
+            offline: true,
+            ..Default::default()
+        };
+    }
     log::warn!("feeds: could not sync with the service: {error:#}");
     let message = error.to_string();
     if let Err(error) = store.record_feed_service_sync(now, now + SYNC_EVERY, None, Some(&message))
@@ -199,7 +214,7 @@ impl Sink for StoreSink<'_> {
     }
 }
 
-fn pass(store: &Store, service: &dyn FeedService, now: i64) -> SyncReport {
+fn pass(store: &Store, service: &dyn FeedService, connection: &Connection, now: i64) -> SyncReport {
     let mut sink = StoreSink {
         store,
         now,
@@ -220,7 +235,7 @@ fn pass(store: &Store, service: &dyn FeedService, now: i64) -> SyncReport {
     })();
     let mut report = match result {
         Ok(()) => SyncReport::default(),
-        Err(error) => failed(store, error, now),
+        Err(error) => failed(store, error, connection, now),
     };
     // Articles stored before a failure are here all the same.
     report.feeds = sink
@@ -229,7 +244,7 @@ fn pass(store: &Store, service: &dyn FeedService, now: i64) -> SyncReport {
         .map(|(feed_id, new_items)| RefreshReport {
             feed_id,
             new_items,
-            error: None,
+            ..Default::default()
         })
         .collect();
     report

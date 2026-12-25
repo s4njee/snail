@@ -7,10 +7,15 @@
 //! loopback redirect. Snail keeps the client and the resulting refresh token in the OS keychain
 //! and never sees the Google password.
 
+use crate::reach;
+use crate::reach::{Press as _, spoken};
+use crate::style::px;
+use snail_ui::words::tr;
+use snail_ui::{tr, words};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -73,22 +78,23 @@ pub struct Onboarding {
 impl Onboarding {
     pub fn new(hub: Entity<SyncHub>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let client_id = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("1234-abc.apps.googleusercontent.com")
+            InputState::new(window, cx).placeholder(tr("1234-abc.apps.googleusercontent.com"))
         });
         let client_secret = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Client secret")
+                .placeholder(tr("Client secret"))
                 .masked(true)
         });
         let icloud_address =
-            cx.new(|cx| InputState::new(window, cx).placeholder("name@icloud.com"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("name@icloud.com")));
         let icloud_password = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("xxxx-xxxx-xxxx-xxxx")
+                .placeholder(tr("xxxx-xxxx-xxxx-xxxx"))
                 .masked(true)
         });
-        let icloud_username = cx
-            .new(|cx| InputState::new(window, cx).placeholder("IMAP username (optional override)"));
+        let icloud_username = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr("IMAP username (optional override)"))
+        });
         let load = hub.update(cx, |hub, cx| hub.load_client(cx));
         cx.spawn(async move |this, cx| {
             let client = load.await;
@@ -154,6 +160,24 @@ impl Onboarding {
         cx.notify();
     }
 
+    /// Gmail over IMAP, without a Google Cloud client.
+    fn choose_gmail_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.choose_mail(window, cx);
+        if let Some(form) = &self.mail_form {
+            form.update(cx, |form, cx| {
+                form.choose(snail_services::imap_account::Preset::Gmail, window, cx)
+            });
+        }
+    }
+
+    fn app_password_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div().flex().child(
+            secondary_button("Use an app password instead", cx).on_press(
+                cx.listener(|this, _, window, cx| this.choose_gmail_password(window, cx)),
+            ),
+        )
+    }
+
     fn show_provider(&mut self, cx: &mut Context<Self>) {
         if let Some(cancel) = self.cancel.take() {
             cancel.store(true, Ordering::Relaxed);
@@ -169,16 +193,22 @@ impl Onboarding {
     /// "Choose client JSON…": the file Google Cloud Console's "Download JSON" gives you.
     fn choose_file(&mut self, cx: &mut Context<Self>) {
         let Some(path) = rfd::FileDialog::new()
-            .set_title("Choose your Google OAuth client JSON")
+            .set_title(tr("Choose your Google OAuth client JSON"))
             .add_filter("JSON", &["json"])
             .pick_file()
         else {
             return;
         };
         let parsed = std::fs::read_to_string(&path)
-            .map_err(|error| format!("Could not read {}: {error}", path.display()))
+            .map_err(|error| {
+                tr!(
+                    "Could not read {path}: {error}",
+                    path = path.display(),
+                    error = error
+                )
+            })
             .and_then(|json| {
-                GoogleOAuth::from_client_json(&json).map_err(|error| error.to_string())
+                GoogleOAuth::from_client_json(&json).map_err(|error| words::error_text(&error))
             });
         self.use_client(parsed, cx);
     }
@@ -186,7 +216,7 @@ impl Onboarding {
     fn save_pasted(&mut self, cx: &mut Context<Self>) {
         let id = self.client_id.read(cx).value().to_string();
         let secret = self.client_secret.read(cx).value().to_string();
-        let parsed = GoogleOAuth::checked(&id, &secret).map_err(|error| error.to_string());
+        let parsed = GoogleOAuth::checked(&id, &secret).map_err(|error| words::error_text(&error));
         self.use_client(parsed, cx);
     }
 
@@ -250,7 +280,7 @@ impl Onboarding {
                     }
                     Err(error) => {
                         // A cancel is the user's own choice; say nothing.
-                        this.error = (error != "Sign-in was cancelled.").then_some(error);
+                        this.error = (error != tr("Sign-in was cancelled.")).then_some(error);
                         this.step = Step::SignIn;
                     }
                 }
@@ -382,8 +412,8 @@ fn link(label: &'static str, url: &'static str, cx: &App) -> Stateful<Div> {
         .cursor_pointer()
         .text_color(style::color(palette.colors.accent))
         .text_size(px(12.5))
-        .child(label)
-        .on_click(move |_, _, _| open_url(url))
+        .child(spoken(label))
+        .on_press(move |_, _, _| open_url(url))
 }
 
 /// One numbered instruction.
@@ -413,12 +443,11 @@ impl Render for Onboarding {
         let reconnecting = self.hub.read(cx).has_accounts();
 
         let (label, title, body): (&str, &str, String) = match self.step {
-            Step::Loading => ("Accounts", "Connect an account", "Checking the keychain…".into()),
+            Step::Loading => ("Accounts", "Connect an account", tr("Checking the keychain…").into()),
             Step::Provider => (
                 "First run",
                 "Connect an account",
-                "Choose your mail provider. Snail keeps credentials in the operating system’s secure store."
-                    .into(),
+                tr("Choose your mail provider. Snail keeps credentials in the operating system’s secure store.").into(),
             ),
             Step::Client => (
                 "Step 1 of 3",
@@ -434,12 +463,9 @@ impl Render for Onboarding {
                 } else {
                     "Sign in with Google"
                 },
-                format!(
-                    "Your browser opens Google's sign-in page. Snail never sees your password — it \
-                     keeps only a refresh token, in {}. Google will warn that the app is not \
-                     verified: it is your own client, so choose Advanced, then continue.",
-                    keychain_name()
-                ),
+                tr!("Your browser opens Google's sign-in page. Snail never sees your password — it \
+                     keeps only a refresh token, in {keychain_name}. Google will warn that the app is not \
+                     verified: it is your own client, so choose Advanced, then continue.", keychain_name = keychain_name()),
             ),
             Step::Waiting => (
                 "Step 2 of 3",
@@ -455,32 +481,25 @@ impl Render for Onboarding {
                 } else {
                     "Connect iCloud"
                 },
-                format!(
-                    "Use an app-specific password, not your Apple Account password. Snail stores it in {} and verifies both Calendar and Mail before saving the account.",
-                    keychain_name()
-                ),
+                tr!("Use an app-specific password, not your Apple Account password. Snail stores it in {keychain_name} and verifies both Calendar and Mail before saving the account.", keychain_name = keychain_name()),
             ),
             Step::ICloudWaiting => (
                 "iCloud",
                 "Checking your iCloud account…",
-                "Snail is discovering the CalDAV account, IMAP login, mailboxes, and service endpoints. Nothing is downloaded until you choose what to sync."
-                    .into(),
+                tr("Snail is discovering the CalDAV account, IMAP login, mailboxes, and service endpoints. Nothing is downloaded until you choose what to sync.").into(),
             ),
             Step::Mail => (
                 "Mail",
                 "Connect a mail account",
-                "Choose your provider or look up the server settings for any IMAP mailbox.".into(),
+                tr("Choose your provider or look up the server settings for any IMAP mailbox.").into(),
             ),
             Step::Choose => (
                 "Step 3 of 3",
                 "Choose what to sync",
-                format!(
-                    "{} is connected. Turn off anything you do not want stored locally, then \
-                     start the first sync.",
-                    self.connected_address
+                tr!("{youraccount} is connected. Turn off anything you do not want stored locally, then \
+                     start the first sync.", youraccount = self.connected_address
                         .as_deref()
-                        .unwrap_or("Your account")
-                ),
+                        .unwrap_or(tr("Your account"))),
             ),
         };
 
@@ -504,10 +523,8 @@ impl Render for Onboarding {
                                 TextRole::ReadingMeta,
                                 cx,
                             ))
-                            .child(primary_button("Continue with Google", cx).on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.choose_google(cx)),
-                            )),
+                            .child(primary_button("Continue with Google", cx).on_press(cx.listener(|this, _, _, cx| this.choose_google(cx))))
+                            .child(self.app_password_button(cx)),
                     )
                     .child(
                         div()
@@ -524,10 +541,7 @@ impl Render for Onboarding {
                                 TextRole::ReadingMeta,
                                 cx,
                             ))
-                            .child(primary_button("Continue with iCloud", cx).on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.choose_icloud(cx)),
-                            )),
+                            .child(primary_button("Continue with iCloud", cx).on_press(cx.listener(|this, _, _, cx| this.choose_icloud(cx)))),
                     )
                     .child(
                         div()
@@ -537,7 +551,7 @@ impl Render for Onboarding {
                             .child(style::text("More mail providers", TextRole::EventTitle, cx))
                             .child(style::text("Microsoft, Fastmail, Yahoo, Proton Bridge, or another IMAP account.", TextRole::ReadingMeta, cx))
                             .child(primary_button("Connect another mail provider", cx)
-                                .on_click(cx.listener(|this, _, window, cx| this.choose_mail(window, cx)))),
+                                .on_press(cx.listener(|this, _, window, cx| this.choose_mail(window, cx)))),
                     )
                     .child(
                         div()
@@ -557,10 +571,7 @@ impl Render for Onboarding {
                             ))
                             .child(
                                 secondary_button("Use Calendar on this computer", cx)
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|_, _, _, cx| cx.emit(UseWithoutAccount)),
-                                    ),
+                                    .on_press(cx.listener(|_, _, _, cx| cx.emit(UseWithoutAccount))),
                             ),
                     );
             }
@@ -620,18 +631,18 @@ impl Render for Onboarding {
                             .flex_col()
                             .gap_2()
                             .child(style::text("Client ID", TextRole::ComposeLabel, cx))
-                            .child(Input::new(&self.client_id))
+                            .child(reach::field(&self.client_id).named("Google client ID"))
                             .child(style::text("Client secret", TextRole::ComposeLabel, cx))
-                            .child(Input::new(&self.client_secret))
+                            .child(reach::field(&self.client_secret))
                             .child(
                                 div()
                                     .flex()
                                     .gap_2()
                                     .pt_1()
-                                    .child(primary_button("Save client", cx).on_click(
+                                    .child(primary_button("Save client", cx).on_press(
                                         cx.listener(|this, _, _, cx| this.save_pasted(cx)),
                                     ))
-                                    .child(secondary_button("Choose JSON instead", cx).on_click(
+                                    .child(secondary_button("Choose JSON instead", cx).on_press(
                                         cx.listener(|this, _, _, cx| {
                                             this.paste = false;
                                             cx.notify();
@@ -646,9 +657,9 @@ impl Render for Onboarding {
                             .gap_2()
                             .child(
                                 primary_button("Choose client JSON…", cx)
-                                    .on_click(cx.listener(|this, _, _, cx| this.choose_file(cx))),
+                                    .on_press(cx.listener(|this, _, _, cx| this.choose_file(cx))),
                             )
-                            .child(secondary_button("Paste ID and secret", cx).on_click(
+                            .child(secondary_button("Paste ID and secret", cx).on_press(
                                 cx.listener(|this, _, _, cx| {
                                     this.paste = true;
                                     this.error = None;
@@ -657,6 +668,7 @@ impl Render for Onboarding {
                             )),
                     );
                 }
+                content = content.child(self.app_password_button(cx));
             }
             Step::SignIn => {
                 let client_id = self
@@ -671,17 +683,22 @@ impl Render for Onboarding {
                             .gap_2()
                             .child(
                                 primary_button("Sign in with Google", cx)
-                                    .on_click(cx.listener(|this, _, _, cx| this.sign_in(cx))),
+                                    .on_press(cx.listener(|this, _, _, cx| this.sign_in(cx))),
                             )
                             .child(
                                 secondary_button("Use a different client", cx)
-                                    .on_click(cx.listener(|this, _, _, cx| this.change_client(cx))),
+                                    .on_press(cx.listener(|this, _, _, cx| this.change_client(cx))),
                             ),
                     )
+                    .child(self.app_password_button(cx))
                     .child(
                         div().min_w_0().child(
-                            style::text(format!("Client {client_id}"), TextRole::SidebarCount, cx)
-                                .truncate(),
+                            style::text(
+                                tr!("Client {client_id}", client_id = client_id),
+                                TextRole::SidebarCount,
+                                cx,
+                            )
+                            .truncate(),
                         ),
                     );
             }
@@ -692,11 +709,11 @@ impl Render for Onboarding {
                         .gap_2()
                         .child(
                             primary_button("Open the browser again", cx)
-                                .on_click(cx.listener(|this, _, _, cx| this.restart_sign_in(cx))),
+                                .on_press(cx.listener(|this, _, _, cx| this.restart_sign_in(cx))),
                         )
                         .child(
                             secondary_button("Cancel", cx)
-                                .on_click(cx.listener(|this, _, _, cx| this.cancel_sign_in(cx))),
+                                .on_press(cx.listener(|this, _, _, cx| this.cancel_sign_in(cx))),
                         ),
                 );
             }
@@ -733,19 +750,19 @@ impl Render for Onboarding {
                             .flex_col()
                             .gap_2()
                             .child(style::text("iCloud email", TextRole::ComposeLabel, cx))
-                            .child(Input::new(&self.icloud_address))
+                            .child(reach::field(&self.icloud_address).named("iCloud address"))
                             .child(style::text(
                                 "App-specific password",
                                 TextRole::ComposeLabel,
                                 cx,
                             ))
-                            .child(Input::new(&self.icloud_password))
+                            .child(reach::field(&self.icloud_password).named("App-specific password"))
                             .child(style::text(
                                 "IMAP username override (optional)",
                                 TextRole::ComposeLabel,
                                 cx,
                             ))
-                            .child(Input::new(&self.icloud_username))
+                            .child(reach::field(&self.icloud_username))
                             .child(style::text(
                                 "Usually Snail tries the full address, then its name part. Legacy @me.com, @mac.com, and custom-domain accounts can override the IMAP username.",
                                 TextRole::SidebarCount,
@@ -757,24 +774,18 @@ impl Render for Onboarding {
                             .flex()
                             .gap_2()
                             .child(
-                                primary_button("Connect iCloud", cx).on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| this.connect_icloud(cx)),
-                                ),
+                                primary_button("Connect iCloud", cx).on_press(cx.listener(|this, _, _, cx| this.connect_icloud(cx))),
                             )
                             .child(
-                                secondary_button("Back", cx).on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| this.show_provider(cx)),
-                                ),
+                                secondary_button("Back", cx).on_press(cx.listener(|this, _, _, cx| this.show_provider(cx))),
                             ),
                     );
             }
             Step::ICloudWaiting => {
-                content = content.child(secondary_button("Back", cx).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| this.show_provider(cx)),
-                ));
+                content = content.child(
+                    secondary_button("Back", cx)
+                        .on_press(cx.listener(|this, _, _, cx| this.show_provider(cx))),
+                );
             }
             Step::Mail => {
                 if let Some(form) = &self.mail_form {
@@ -782,7 +793,7 @@ impl Render for Onboarding {
                 }
                 content = content.child(
                     secondary_button("Choose another provider", cx)
-                        .on_click(cx.listener(|this, _, _, cx| this.show_provider(cx))),
+                        .on_press(cx.listener(|this, _, _, cx| this.show_provider(cx))),
                 );
             }
             Step::Choose => {
@@ -808,7 +819,7 @@ impl Render for Onboarding {
                             .border_b_1()
                             .border_color(style::color(palette.colors.border_soft))
                             .cursor_pointer()
-                            .on_click(move |_, _, cx| {
+                            .on_press(move |_, _, cx| {
                                 hub.update(cx, |hub, cx| {
                                     hub.set_setup_collection(&item, !item.enabled, cx)
                                 });
@@ -847,7 +858,7 @@ impl Render for Onboarding {
                             .when(crate::system_open::can_request_default(), |view| {
                                 view.child(
                                     secondary_button("Make Snail the default mail app", cx)
-                                        .on_click(cx.listener(|_, _, _, cx| {
+                                        .on_press(cx.listener(|_, _, _, cx| {
                                             crate::settings::dismiss_default_mail_offer(cx);
                                             crate::system_open::request_default(cx);
                                             cx.notify();
@@ -858,17 +869,15 @@ impl Render for Onboarding {
                 }
                 content = content.child(choices).child(
                     primary_button("Start syncing", cx)
-                        .on_click(cx.listener(|this, _, _, cx| this.finish_setup(cx))),
+                        .on_press(cx.listener(|this, _, _, cx| this.finish_setup(cx))),
                 );
             }
         }
 
         if matches!(self.step, Step::Client | Step::SignIn) {
             content = content.child(
-                secondary_button("Choose another provider", cx).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| this.show_provider(cx)),
-                ),
+                secondary_button("Choose another provider", cx)
+                    .on_press(cx.listener(|this, _, _, cx| this.show_provider(cx))),
             );
         }
 
@@ -922,7 +931,7 @@ impl Render for Onboarding {
                         .id("back-to-mail")
                         .cursor_pointer()
                         .child(style::text("Back to mail", TextRole::ButtonLabel, cx))
-                        .on_click(cx.listener(|this, _, _, cx| this.back_to_mail(cx))),
+                        .on_press(cx.listener(|this, _, _, cx| this.back_to_mail(cx))),
                 )
             })
     }

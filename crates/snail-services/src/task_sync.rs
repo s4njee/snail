@@ -49,7 +49,7 @@ pub fn grant_google_tasks(
     let refresh = tokens
         .refresh_token
         .context("Google did not provide offline Tasks permission.")?;
-    let identity: reqwest::blocking::Response = reqwest::blocking::Client::builder()
+    let identity: reqwest::blocking::Response = snail_core::proxy::http()
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
         .build()?

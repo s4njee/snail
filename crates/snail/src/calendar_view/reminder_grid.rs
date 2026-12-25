@@ -1,5 +1,6 @@
 //! Reminder layers shared by Month and the time grids (C4.9).
 use super::*;
+use crate::style::px;
 
 pub(super) type ReminderDays<'a> =
     HashMap<CivilDate, Vec<(&'a Reminder, snail_core::reminders::Due)>>;
@@ -55,6 +56,7 @@ impl CalendarWorkspace {
         let id = item.id;
         div()
             .id(("grid-reminder-chip", id as u64))
+            .named(read_out::reminder(item, minute, self.project_name(item)))
             .mt_1()
             .h(px(20.))
             .px_2()
@@ -67,7 +69,7 @@ impl CalendarWorkspace {
             .bg(style::color(palette.colors.personal_tint))
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_press(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
                 this.open_reminder_editor(id, window, cx);
             }))
@@ -96,6 +98,11 @@ impl CalendarWorkspace {
         let id = item.id;
         div()
             .id(("grid-timed-reminder", id as u64))
+            .named(read_out::reminder(
+                item,
+                item.due.as_ref().and_then(|due| due.minute),
+                self.project_name(item),
+            ))
             .absolute()
             .top(px(top))
             .left(relative(left))
@@ -111,7 +118,7 @@ impl CalendarWorkspace {
             .border_color(style::color(palette.colors.personal))
             .bg(style::color(palette.colors.personal_tint))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_press(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
                 this.open_reminder_editor(id, window, cx);
             }))

@@ -19,7 +19,176 @@ pub struct ContactSyncState {
     pub last_error: Option<String>,
 }
 
+/// Books that serve every mail account: the one on this computer, and those on a server of their
+/// own. A Google or iCloud book stays with its account.
+const SHARED: &str = "(SELECT id FROM account WHERE kind IN ('local','caldav'))";
+
+/// A contact as the address book lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BookContact {
+    /// The account's address and name, `None` for the book on this computer, which can be edited.
+    pub account: Option<String>,
+    /// Without its photo.
+    pub contact: Contact,
+}
+
+/// What importing a file did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ContactImport {
+    pub added: usize,
+    /// People already in the book who gained an address, number or note.
+    pub updated: usize,
+    pub unchanged: usize,
+}
+
 impl Store {
+    /// Contacts from every book whose name, address or number contains `query`, by name, and how
+    /// many there are.
+    pub fn address_book(&self, query: &str, limit: u32) -> Result<(Vec<BookContact>, usize)> {
+        let pattern = format!("%{}%", like_text(query));
+        self.with_db(|conn| {
+            let matching = "FROM provider_contact p JOIN account a ON a.id=p.account_id
+                 WHERE lower(COALESCE(p.name,'')) LIKE ?1 ESCAPE '\\'
+                    OR p.phones_json LIKE ?1 ESCAPE '\\'
+                    OR EXISTS (SELECT 1 FROM provider_contact_email e
+                               WHERE e.account_id=p.account_id AND e.remote_id=p.remote_id
+                                 AND e.address_key LIKE ?1 ESCAPE '\\')";
+            let total =
+                conn.query_row(&format!("SELECT count(*) {matching}"), [&pattern], |row| {
+                    row.get::<_, i64>(0)
+                })? as usize;
+            let mut stmt = conn.prepare(&format!(
+                "SELECT a.kind,COALESCE(a.display_name,a.address),p.remote_id,p.name,p.phones_json,
+                        p.note,
+                        (SELECT json_group_array(address) FROM
+                            (SELECT address FROM provider_contact_email e
+                             WHERE e.account_id=p.account_id AND e.remote_id=p.remote_id
+                             ORDER BY position))
+                 {matching}
+                 ORDER BY lower(COALESCE(p.name,
+                            (SELECT min(address_key) FROM provider_contact_email e
+                             WHERE e.account_id=p.account_id AND e.remote_id=p.remote_id),
+                            p.phones_json)), p.account_id, p.remote_id LIMIT ?2"
+            ))?;
+            let rows = stmt
+                .query_map(params![pattern, limit], |row| {
+                    let list = |index| -> rusqlite::Result<Vec<String>> {
+                        Ok(serde_json::from_str(&row.get::<_, String>(index)?).unwrap_or_default())
+                    };
+                    let local = row.get::<_, String>(0)? == "local";
+                    Ok(BookContact {
+                        account: if local { None } else { Some(row.get(1)?) },
+                        contact: Contact {
+                            remote_id: row.get(2)?,
+                            name: row.get(3)?,
+                            phones: list(4)?,
+                            note: row.get(5)?,
+                            emails: list(6)?,
+                            photo: None,
+                        },
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok((rows, total))
+        })
+    }
+
+    /// Add a contact to the book on this computer, or replace the one with the same id. Returns
+    /// it as kept.
+    pub fn save_local_contact(&self, mut contact: Contact, now: i64) -> Result<Contact> {
+        contact.normalize();
+        ensure!(
+            !contact.is_empty(),
+            "A contact needs a name, an address or a phone number."
+        );
+        if contact.remote_id.is_empty() {
+            contact.remote_id = new_id();
+        }
+        let account = self.local_calendar_account(now)?;
+        self.with_db(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            // The editor works without the photo; an imported one stays.
+            if contact.photo.is_none() {
+                contact.photo = tx
+                    .query_row(
+                        "SELECT photo FROM provider_contact WHERE account_id=?1 AND remote_id=?2",
+                        params![account, contact.remote_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+            }
+            upsert(&tx, account, contact.clone(), true)?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        Ok(contact)
+    }
+
+    pub fn delete_local_contact(&self, id: &str) -> Result<()> {
+        self.with_db(|conn| {
+            conn.execute(
+                "DELETE FROM provider_contact WHERE remote_id=?1
+                 AND account_id IN (SELECT id FROM account WHERE kind='local')",
+                [id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Put imported people into the book on this computer. Someone already there, by any address
+    /// or by the same name and number, gains what is new and loses nothing, so importing a file
+    /// twice changes nothing.
+    pub fn import_local_contacts(&self, people: Vec<Contact>, now: i64) -> Result<ContactImport> {
+        let account = self.local_calendar_account(now)?;
+        self.with_db(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let mut done = ContactImport::default();
+            for mut person in people {
+                person.normalize();
+                if person.is_empty() {
+                    continue;
+                }
+                let mut known = None;
+                for email in &person.emails {
+                    known = known.or(find(&tx, account, email)?);
+                }
+                if known.is_none() && person.emails.is_empty() {
+                    known = tx
+                        .query_row(
+                            "SELECT remote_id FROM provider_contact
+                             WHERE account_id=?1 AND name IS ?2 AND phones_json=?3",
+                            params![account, person.name, serde_json::to_string(&person.phones)?],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                }
+                let Some(id) = known else {
+                    person.remote_id = new_id();
+                    upsert(&tx, account, person, true)?;
+                    done.added += 1;
+                    continue;
+                };
+                let old = load(&tx, account, &id)?;
+                let mut merged = old.clone();
+                merged.name = merged.name.or(person.name);
+                merged.note = merged.note.or(person.note);
+                merged.photo = merged.photo.or(person.photo);
+                merged.emails.extend(person.emails);
+                merged.phones.extend(person.phones);
+                merged.normalize();
+                if merged == old {
+                    done.unchanged += 1;
+                } else {
+                    upsert(&tx, account, merged, true)?;
+                    done.updated += 1;
+                }
+            }
+            tx.commit()?;
+            Ok(done)
+        })
+    }
+
     pub fn contact_sync_state(&self, account_id: i64) -> Result<ContactSyncState> {
         self.with_db(|conn| {
             Ok(conn
@@ -111,7 +280,7 @@ impl Store {
                 )?;
             }
             for contact in batch.contacts {
-                upsert(&tx, account_id, contact)?;
+                upsert(&tx, account_id, contact, false)?;
             }
             tx.execute(
                 "INSERT INTO provider_contact_sync (account_id,cursor,last_success,last_attempt)
@@ -130,48 +299,36 @@ impl Store {
         self.with_db(|conn| {
             let tx = conn.unchecked_transaction()?;
             ensure_owner(&tx, account)?;
-            upsert(&tx, account.id, contact)?;
+            upsert(&tx, account.id, contact, false)?;
             tx.commit()?;
             Ok(())
         })
     }
 
     /// Only match a provider contact belonging to the account receiving the message.
+    /// The saved contact with this address, from the account's own book first and then from the
+    /// shared ones.
     pub fn saved_contact(&self, account_id: i64, address: &str) -> Result<Option<Contact>> {
         let Some(key) = email_key(address) else {
             return Ok(None);
         };
         self.with_db(|conn| {
-            let found = conn
+            let found: Option<(i64, String)> = conn
                 .query_row(
-                    "SELECT p.remote_id,p.name,p.phones_json,p.photo
-                 FROM provider_contact_email e JOIN provider_contact p USING(account_id,remote_id)
-                 WHERE e.account_id=?1 AND e.address_key=?2
-                 ORDER BY p.name IS NULL, p.remote_id LIMIT 1",
+                    &format!(
+                        "SELECT account_id,remote_id
+                         FROM provider_contact_email e JOIN provider_contact p
+                              USING(account_id,remote_id)
+                         WHERE (account_id=?1 OR account_id IN {SHARED}) AND e.address_key=?2
+                         ORDER BY account_id<>?1, p.name IS NULL, remote_id LIMIT 1"
+                    ),
                     params![account_id, key],
-                    |row| {
-                        Ok(Contact {
-                            remote_id: row.get(0)?,
-                            name: row.get(1)?,
-                            phones: serde_json::from_str::<Vec<String>>(&row.get::<_, String>(2)?)
-                                .unwrap_or_default(),
-                            photo: row.get(3)?,
-                            emails: Vec::new(),
-                        })
-                    },
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?;
-            let Some(mut contact) = found else {
-                return Ok(None);
-            };
-            let mut stmt = conn.prepare(
-                "SELECT address FROM provider_contact_email WHERE account_id=?1 AND remote_id=?2
-                 ORDER BY position",
-            )?;
-            contact.emails = stmt
-                .query_map(params![account_id, contact.remote_id], |row| row.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            Ok(Some(contact))
+            found
+                .map(|(account, id)| load(conn, account, &id))
+                .transpose()
         })
     }
 
@@ -181,22 +338,14 @@ impl Store {
         prefix: &str,
         limit: u32,
     ) -> Result<Vec<ContactRow>> {
-        let pattern = format!(
-            "{}%",
-            prefix
-                .trim()
-                .to_lowercase()
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_")
-        );
+        let pattern = format!("{}%", like_text(prefix));
         self.with_db(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "WITH saved AS (
                     SELECT e.address_key,e.address,p.name,
-                           ROW_NUMBER() OVER (PARTITION BY e.address_key ORDER BY p.name IS NULL,p.remote_id) AS rn
+                           ROW_NUMBER() OVER (PARTITION BY e.address_key ORDER BY account_id<>?1,p.name IS NULL,p.remote_id) AS rn
                     FROM provider_contact_email e JOIN provider_contact p USING(account_id,remote_id)
-                    WHERE e.account_id=?1
+                    WHERE account_id=?1 OR account_id IN {SHARED}
                 ), observed AS (
                     SELECT lower(address) AS address_key, address, name,
                            (sent*2+received) AS score,last_seen,
@@ -215,7 +364,7 @@ impl Store {
                 SELECT address,name,score FROM candidates
                 WHERE lower(address) LIKE ?2 ESCAPE '\\' OR lower(COALESCE(name,'')) LIKE ?2 ESCAPE '\\'
                 ORDER BY in_book DESC, score DESC, last_seen DESC, address COLLATE NOCASE LIMIT ?3"
-            )?;
+            ))?;
             Ok(stmt.query_map(params![account_id,pattern,limit], |row| {
                 Ok(ContactRow { address: row.get(0)?, name: row.get(1)?, score: row.get(2)? })
             })?.collect::<rusqlite::Result<_>>()?)
@@ -233,14 +382,70 @@ fn ensure_owner(conn: &rusqlite::Connection, account: &AccountRow) -> Result<()>
     Ok(())
 }
 
-fn upsert(tx: &rusqlite::Transaction<'_>, account: i64, mut contact: Contact) -> Result<()> {
+/// Text for a LIKE pattern, compared in lower case.
+fn like_text(text: &str) -> String {
+    text.trim()
+        .to_lowercase()
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
+fn new_id() -> String {
+    format!("local-{:032x}", rand::random::<u128>())
+}
+
+fn find(conn: &rusqlite::Connection, account: i64, address: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT remote_id FROM provider_contact_email WHERE account_id=?1 AND address_key=?2
+             ORDER BY remote_id LIMIT 1",
+            params![account, email_key(address)],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn load(conn: &rusqlite::Connection, account: i64, id: &str) -> Result<Contact> {
+    let mut contact = conn.query_row(
+        "SELECT name,phones_json,photo,note FROM provider_contact
+         WHERE account_id=?1 AND remote_id=?2",
+        params![account, id],
+        |row| {
+            Ok(Contact {
+                remote_id: id.to_owned(),
+                name: row.get(0)?,
+                phones: serde_json::from_str(&row.get::<_, String>(1)?).unwrap_or_default(),
+                photo: row.get(2)?,
+                note: row.get(3)?,
+                emails: Vec::new(),
+            })
+        },
+    )?;
+    let mut stmt = conn.prepare(
+        "SELECT address FROM provider_contact_email WHERE account_id=?1 AND remote_id=?2
+         ORDER BY position",
+    )?;
+    contact.emails = stmt
+        .query_map(params![account, id], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(contact)
+}
+
+/// `keep_all` is for the book on this computer, where someone with only a phone number stays.
+fn upsert(
+    tx: &rusqlite::Transaction<'_>,
+    account: i64,
+    mut contact: Contact,
+    keep_all: bool,
+) -> Result<()> {
     ensure!(
         !contact.remote_id.is_empty() && contact.remote_id.len() <= 2048,
         "Invalid contact ID"
     );
     contact.normalize();
     // People with no usable email cannot participate in Snail's mail features.
-    if contact.emails.is_empty() {
+    if contact.emails.is_empty() && !keep_all {
         tx.execute(
             "DELETE FROM provider_contact WHERE account_id=?1 AND remote_id=?2",
             params![account, contact.remote_id],
@@ -248,16 +453,17 @@ fn upsert(tx: &rusqlite::Transaction<'_>, account: i64, mut contact: Contact) ->
         return Ok(());
     }
     tx.execute(
-        "INSERT INTO provider_contact (account_id,remote_id,name,phones_json,photo)
-         VALUES (?1,?2,?3,?4,?5)
+        "INSERT INTO provider_contact (account_id,remote_id,name,phones_json,photo,note)
+         VALUES (?1,?2,?3,?4,?5,?6)
          ON CONFLICT(account_id,remote_id) DO UPDATE SET name=excluded.name,
-            phones_json=excluded.phones_json,photo=excluded.photo",
+            phones_json=excluded.phones_json,photo=excluded.photo,note=excluded.note",
         params![
             account,
             contact.remote_id,
             contact.name,
             serde_json::to_string(&contact.phones)?,
-            contact.photo
+            contact.photo,
+            contact.note
         ],
     )?;
     tx.execute(
@@ -289,6 +495,89 @@ mod tests {
             phones: vec!["+1 555 0100".into()],
             ..Contact::default()
         }
+    }
+
+    #[test]
+    fn the_local_book_is_edited_searched_and_offered_to_every_account() {
+        let store = Store::open_in_memory().unwrap();
+        let mail = store
+            .insert_account("imap", "me@example.test", None, 0)
+            .unwrap();
+        let hana = store.save_local_contact(contact(""), 1).unwrap();
+        assert!(hana.remote_id.starts_with("local-"));
+        let plumber = Contact {
+            name: Some("Plumber".into()),
+            phones: vec!["555 0199".into()],
+            note: Some("Ask for Jo\nMornings only".into()),
+            ..Default::default()
+        };
+        let plumber = store.save_local_contact(plumber, 1).unwrap();
+        assert!(store.save_local_contact(Contact::default(), 1).is_err());
+
+        let (all, total) = store.address_book("", 10).unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(all[0].contact, plumber);
+        assert_eq!(all[0].account, None);
+        assert_eq!(store.address_book("0199", 10).unwrap().1, 1);
+        assert_eq!(store.address_book("ALIAS@", 10).unwrap().1, 1);
+        assert_eq!(store.address_book("100%", 10).unwrap().1, 0);
+
+        assert_eq!(store.suggest_contacts(mail, "saved", 10).unwrap().len(), 2);
+        assert_eq!(
+            store.saved_contact(mail, "hana@example.test").unwrap(),
+            Some(hana.clone())
+        );
+        let edited = Contact {
+            emails: vec!["new@example.test".into()],
+            ..hana.clone()
+        };
+        store.save_local_contact(edited, 2).unwrap();
+        assert!(
+            store
+                .saved_contact(mail, "hana@example.test")
+                .unwrap()
+                .is_none()
+        );
+        store.delete_local_contact(&hana.remote_id).unwrap();
+        assert_eq!(store.address_book("", 10).unwrap().1, 1);
+    }
+
+    #[test]
+    fn importing_twice_adds_nothing_and_loses_nothing() {
+        let store = Store::open_in_memory().unwrap();
+        store.save_local_contact(contact(""), 1).unwrap();
+        let people = || {
+            vec![
+                Contact {
+                    name: Some("Another spelling".into()),
+                    emails: vec!["Alias@example.test".into(), "third@example.test".into()],
+                    note: Some("From the old book".into()),
+                    ..Default::default()
+                },
+                Contact {
+                    name: Some("Plumber".into()),
+                    phones: vec!["555".into()],
+                    ..Default::default()
+                },
+            ]
+        };
+        let count = |added, updated, unchanged| ContactImport {
+            added,
+            updated,
+            unchanged,
+        };
+        assert_eq!(
+            store.import_local_contacts(people(), 2).unwrap(),
+            count(1, 1, 0)
+        );
+        assert_eq!(
+            store.import_local_contacts(people(), 3).unwrap(),
+            count(0, 0, 2)
+        );
+        let (found, _) = store.address_book("third@", 5).unwrap();
+        assert_eq!(found[0].contact.name.as_deref(), Some("Saved Hana"));
+        assert_eq!(found[0].contact.emails.len(), 3);
+        assert_eq!(found[0].contact.note.as_deref(), Some("From the old book"));
     }
 
     #[test]

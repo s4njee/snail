@@ -640,6 +640,25 @@ impl GmailAccount {
         let (pushed, rejected) = self.push_triage(store, now - options.settle_secs, now)?;
         report.pushed = pushed;
         report.rejected = rejected;
+        report.pushed += crate::transfer::push(store, self.account_id, now, |transfer| {
+            if let Some(id) = crate::transfer::sent_before(transfer)
+                && !self
+                    .client
+                    .list_ids(&format!("in:anywhere rfc822msgid:{id}"), None)?
+                    .ids
+                    .is_empty()
+            {
+                return Ok(None);
+            }
+            match self
+                .client
+                .insert_message(&transfer.raw, &gmail_transfer_labels(transfer))
+            {
+                Ok(()) => Ok(None),
+                Err(error) if is_rejection(&error.to_string()) => Ok(Some(error.to_string())),
+                Err(error) => Err(error),
+            }
+        })?;
         let sends = outbox::drain_sends_for(store, &self.client, Some(self.account_id), 20, now)?;
         if let Some(auth) = self.tokens.failure() {
             // A send that failed only because the token did is not the message's fault.
@@ -718,7 +737,8 @@ impl GmailAccount {
                     })?;
                 }
                 _ => {
-                    let query = selected_mail_query(options.backfill_days, &enabled_mailboxes);
+                    let days = self.start_over(store, options.backfill_days, now)?;
+                    let query = selected_mail_query(days, &enabled_mailboxes);
                     let backfill = self.client.backfill_step(
                         store,
                         self.account_id,
@@ -730,7 +750,11 @@ impl GmailAccount {
                     report.backfilled = true;
                     report.backfill_more = !backfill.complete;
                     report.inserted = backfill.inserted;
+                    live_ready = backfill.complete;
                 }
+            }
+            if live_ready {
+                self.finish_catch_up(store, &mut report)?;
             }
         }
         report.relabelled += drafts;
@@ -786,6 +810,49 @@ impl GmailAccount {
                 None => SyncError::Other(error),
             }
         })
+    }
+
+    /// How many days to fetch when there is no usable history cursor. When there was one, this
+    /// also notes that the stored mail has to be compared with Gmail once a new cursor exists:
+    /// history is what would have said what was deleted or moved meanwhile.
+    fn start_over(&self, store: &Store, days: u32, now: i64) -> Result<u32> {
+        let key = catch_up_key(self.account_id);
+        let state = store.get_sync_state(self.account_id, "gmail", "")?;
+        let started = state
+            .as_ref()
+            .is_some_and(|state| state.cursor_json.is_some());
+        if !started && !store.gmail_ids(self.account_id)?.is_empty() {
+            let last = state.and_then(|state| state.last_sync);
+            store.set_meta(&key, &days_since(last, now).max(days).to_string())?;
+        }
+        // The same answer for every step of one backfill: the query is part of its cursor.
+        let noted = store.meta(&key)?.and_then(|days| days.parse().ok());
+        Ok(noted.unwrap_or(days))
+    }
+
+    /// Compare the stored mail with Gmail if [`Self::start_over`] asked for it. A failure is
+    /// tried again on the next pass and does not fail this one, except a sign-in problem.
+    fn finish_catch_up(&self, store: &Store, report: &mut SyncReport) -> Result<()> {
+        let key = catch_up_key(self.account_id);
+        if store.meta(&key)?.is_none_or(|days| days.is_empty()) {
+            return Ok(());
+        }
+        match self.client.catch_up(store, self.account_id) {
+            Ok(done) => {
+                report.deleted += done.applied.deleted;
+                report.relabelled += done.applied.relabelled;
+                if !done.more {
+                    store.set_meta(&key, "")?;
+                }
+            }
+            Err(error) => {
+                if let Some(auth) = self.tokens.failure() {
+                    return Err(auth.into());
+                }
+                log::warn!("catching up account {}: {error:#}", self.account_id);
+            }
+        }
+        Ok(())
     }
 
     /// One historical slice into `report`. Its failure is kept on the job's own state and does
@@ -852,6 +919,18 @@ impl GmailAccount {
                     .flatten();
                 delta =
                     target.and_then(|(kind, label)| gmail_move_delta(&kind, label.as_deref(), old));
+            }
+            if let Some(TriageAction::Tag { tag, on }) = action {
+                delta = store
+                    .gmail_folder_target(self.account_id, tag)?
+                    .and_then(|(_, label)| label)
+                    .map(|label| {
+                        if on {
+                            (vec![label], vec![])
+                        } else {
+                            (vec![], vec![label])
+                        }
+                    });
             }
             let Some(gmail_id) = gmail_id else {
                 store.set_op_state(op.id, "done", None, now)?;
@@ -923,6 +1002,15 @@ impl GmailAccount {
     }
 }
 
+fn catch_up_key(account_id: i64) -> String {
+    format!("gmail-catch-up:{account_id}")
+}
+
+/// Whole days since the last sync, and one more for the day it fell on.
+fn days_since(last: Option<i64>, now: i64) -> u32 {
+    last.map_or(0, |last| (now - last).max(0) / 86_400 + 1) as u32
+}
+
 fn selected_mail_query(days: u32, mailboxes: &[(String, String)]) -> String {
     match selected_mail_terms(mailboxes) {
         None => snail_core::providers::gmail::backfill_query(days),
@@ -978,6 +1066,24 @@ fn is_rejection(error: &str) -> bool {
     error.starts_with("Gmail 4") && !error.starts_with("Gmail 429")
 }
 
+/// The labels that put a message from another account into the folder it was moved to.
+fn gmail_transfer_labels(transfer: &snail_core::store::Transfer) -> Vec<String> {
+    let place = match transfer.folder.kind.as_str() {
+        "inbox" => Some("INBOX"),
+        "sent" => Some("SENT"),
+        "trash" => Some("TRASH"),
+        "junk" => Some("SPAM"),
+        "label" => transfer.label.as_deref(),
+        _ => None,
+    };
+    place
+        .into_iter()
+        .chain(transfer.unread.then_some("UNREAD"))
+        .chain(transfer.starred.then_some("STARRED"))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Rows the store invented rather than fetched: a sent message's stand-in (E7.11) and imports.
 fn is_local_only(gmail_id: &str) -> bool {
     gmail_id.starts_with("sent-") || gmail_id.starts_with("import-")
@@ -997,7 +1103,7 @@ pub fn gmail_label_delta(action: &TriageAction) -> Option<(Vec<String>, Vec<Stri
         TriageAction::Trash => (labels(&["TRASH"]), labels(&["INBOX"])),
         TriageAction::Junk => (labels(&["SPAM"]), labels(&["INBOX", "TRASH"])),
         TriageAction::NotJunk => (labels(&["INBOX"]), labels(&["SPAM"])),
-        TriageAction::MoveTo { .. } => return None,
+        TriageAction::MoveTo { .. } | TriageAction::Tag { .. } => return None,
         TriageAction::MarkRead(true) => (vec![], labels(&["UNREAD"])),
         TriageAction::MarkRead(false) => (labels(&["UNREAD"]), vec![]),
         TriageAction::MarkFlagged(true) => (labels(&["STARRED"]), vec![]),

@@ -61,7 +61,7 @@ fn imap_config(user: &str) -> ImapConfig {
         username: user.to_string(),
         password: "test".into(),
         oauth: None,
-        bridge_cert: None,
+        trust: Default::default(),
         timeout: Duration::from_secs(20),
         // iCloud has no MOVE; exercise COPY + STORE + UID EXPUNGE unless a test opts back in.
         disable_move: true,
@@ -223,7 +223,7 @@ fn account_with_store(user: &str, store: Arc<Store>, smtp: Option<&Sink>) -> Acc
         username: format!("{user}@icloud.com"),
         password: "test".into(),
         oauth: None,
-        bridge_cert: None,
+        trust: Default::default(),
         timeout: Duration::from_secs(10),
     };
     let mail = ICloudMail::with_configs(
@@ -709,8 +709,22 @@ fn a_reply_threads_with_its_parent() {
         "(\\Seen)",
         None,
     );
+    // A conversation begun here: its first message is in Sent, which syncs after the Inbox.
+    other.append("INBOX", &reply("Lunch", "yes@x", "lunch@x"), "()", None);
+    other.append(
+        "Sent Messages",
+        &message("Lunch", "lunch@x"),
+        "(\\Seen)",
+        None,
+    );
     let account = account(&user, None);
     sync(&account);
+    let thread = |subject: &str| {
+        let id = message_by_subject(&account, subject);
+        account.store.thread_id_of(id).unwrap()
+    };
+    assert!(thread("Lunch").is_some());
+    assert_eq!(thread("Lunch"), thread("Re: Lunch"));
     let parent = account
         .store
         .thread_id_of(message_by_subject(&account, "Plans"))
@@ -785,7 +799,7 @@ fn trash_uses_move_where_the_server_has_it() {
             username: String::new(),
             password: String::new(),
             oauth: None,
-            bridge_cert: None,
+            trust: Default::default(),
             timeout: Duration::from_secs(1),
         },
     )
@@ -861,6 +875,145 @@ fn undoing_an_archive_that_already_reached_the_server_moves_it_back() {
     assert_eq!(subjects(&account, mailbox(&account, "inbox")), ["Oops"]);
 }
 
+// --- What must never be hit (backlogv2 S3.5) --------------------------------------------------
+
+/// Make a folder again under the same name, as a server or another client can, holding one
+/// message whose UID is one that Snail knows from the old folder.
+fn replace_folder(other: &mut Other, folder: &str, raw: &[u8]) {
+    let before = (other.uidvalidity(folder), other.uids(folder)[0]);
+    other.command(None, "SELECT INBOX");
+    other.command(None, &format!("DELETE \"{folder}\""));
+    other.command(None, &format!("CREATE \"{folder}\""));
+    other.append(folder, raw, "()", None);
+    assert_ne!(other.uidvalidity(folder), before.0);
+    assert_eq!(
+        other.uids(folder)[0],
+        before.1,
+        "the old UID names new mail"
+    );
+}
+
+#[test]
+#[ignore = "needs the Dovecot test server: scripts/imap-test/run.sh"]
+fn a_change_queued_for_a_replaced_folder_does_not_touch_the_new_mail() {
+    for (index, action) in [
+        TriageAction::Trash,
+        TriageAction::Archive,
+        TriageAction::MarkRead(true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let user = unique_user(&format!("stale{index}"));
+        let mut other = Other::new(&user);
+        other.append("Junk", &message("Old", "old@x"), "()", None);
+        let account = account(&user, None);
+        sync(&account);
+        let id = message_by_subject(&account, "Old");
+        account
+            .store
+            .apply_triage(id, &action, "stale", now())
+            .unwrap();
+        replace_folder(&mut other, "Junk", &message("New", "new@x"));
+
+        let report = sync(&account);
+        assert_eq!((report.pushed, report.rejected), (0, 1), "{action:?}");
+        let uids = other.uids("Junk");
+        assert_eq!(uids.len(), 1, "{action:?}");
+        assert!(!other.seen("Junk", uids[0]), "{action:?}");
+        assert!(other.uids("Deleted Messages").is_empty());
+        assert!(other.uids("Archive").is_empty());
+        let _ = sync(&account);
+        assert!(message_by_subject(&account, "New") > 0);
+    }
+}
+
+#[test]
+#[ignore = "needs the Dovecot test server: scripts/imap-test/run.sh"]
+fn moving_a_message_leaves_mail_another_client_marked_deleted() {
+    let user = unique_user("expunge");
+    let mut other = Other::new(&user);
+    other.append("INBOX", &message("Move me", "move@x"), "()", None);
+    other.append("INBOX", &message("Marked", "marked@x"), "(\\Deleted)", None);
+    let marked = other.uids("INBOX")[1];
+    let account = account(&user, None);
+    sync(&account);
+    let id = message_by_subject(&account, "Move me");
+    account
+        .store
+        .apply_triage(id, &TriageAction::Trash, "trash-1", now())
+        .unwrap();
+    assert_eq!(sync(&account).pushed, 1);
+    assert_eq!(other.uids("INBOX"), [marked]);
+}
+
+#[test]
+#[ignore = "needs the Dovecot test server: scripts/imap-test/run.sh"]
+fn discarding_a_draft_from_a_replaced_folder_leaves_the_new_drafts() {
+    let user = unique_user("stale-draft");
+    let mut other = Other::new(&user);
+    let account = account(&user, None);
+    let raw = message("Mine", "mine@example.net");
+    let (local, _) = account
+        .store
+        .save_editable_draft(account.id, None, &raw, false, now())
+        .unwrap();
+    sync(&account);
+    assert_eq!(other.uids("Drafts").len(), 1);
+    // Snail is restarted in between. Its connection still has Drafts open, and Dovecot now and
+    // then corrupts its index when a folder is replaced under someone who has it open.
+    let store = account.store.clone();
+    drop(account);
+    let account = account_with_store(&user, store, None);
+    replace_folder(
+        &mut other,
+        "Drafts",
+        &message("Theirs", "theirs@example.net"),
+    );
+    assert!(account.store.discard_editable_draft(local).unwrap());
+    sync(&account);
+    assert_eq!(other.uids("Drafts").len(), 1);
+    assert_eq!(subjects(&account, mailbox(&account, "drafts")), ["Theirs"]);
+}
+
+#[test]
+#[ignore = "needs the Dovecot test server: scripts/imap-test/run.sh"]
+fn a_folder_replaced_on_the_server_is_not_deleted() {
+    use snail_services::mailboxes::Edit;
+    let user = unique_user("stale-folder");
+    let mut other = Other::new(&user);
+    other.command(None, "CREATE Projects");
+    other.append("Projects", &message("Old", "old@x"), "()", None);
+    let account = account(&user, None);
+    sync(&account);
+    let folder = account
+        .store
+        .mailboxes()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.name == "Projects")
+        .unwrap();
+    replace_folder(&mut other, "Projects", &message("New", "new@x"));
+    let delete = || {
+        account.mail.change_mailbox(Edit::Delete {
+            folder: folder.clone(),
+        })
+    };
+    assert!(delete().is_err());
+    assert_eq!(other.uids("Projects").len(), 1);
+    // Once the new folder has been seen, deleting it is what the person asked for.
+    other.command(None, "SELECT INBOX");
+    sync(&account);
+    delete().unwrap();
+    assert!(
+        account
+            .store
+            .mailbox_id(account.id, "Projects")
+            .unwrap()
+            .is_none()
+    );
+}
+
 // --- Send (E4.17, E4.20) ----------------------------------------------------------------------
 
 fn outgoing(user: &str, message_id: &str) -> Vec<u8> {
@@ -892,6 +1045,34 @@ fn send_delivers_bcc_only_in_the_envelope_and_files_one_sent_copy() {
 
     let mut other = Other::new(&user);
     assert_eq!(other.uids("Sent Messages").len(), 1, "Snail filed the copy");
+}
+
+/// The answer to a send was lost, and the message turns up in Sent.
+#[test]
+#[ignore = "needs the Dovecot test server: scripts/imap-test/run.sh"]
+fn a_message_that_may_have_gone_counts_as_sent_once_it_is_in_sent() {
+    let user = unique_user("maybe");
+    let account = account(&user, None);
+    sync(&account);
+    let raw = outgoing(&user, "maybe-1@snail");
+    let hash = account.store.cache().put(&raw).unwrap();
+    account
+        .store
+        .enqueue_delivery(account.id, &hash, None, None, "Outgoing", now())
+        .unwrap();
+    let op = account.store.due_sends(None, 1, now()).unwrap()[0].id;
+    account
+        .store
+        .set_op_state(op, "uncertain", Some("lost"), now())
+        .unwrap();
+    assert!(!account.mail.find_sent(&raw).unwrap());
+    sync(&account);
+    assert_eq!(account.store.stuck_sends().unwrap().len(), 1);
+
+    let mut other = Other::new(&user);
+    other.append("Sent Messages", &raw, "(\\Seen)", None);
+    sync(&account);
+    assert!(account.store.stuck_sends().unwrap().is_empty());
 }
 
 #[test]
@@ -1112,6 +1293,59 @@ fn killed_mid_sync_converges_without_duplicates() {
     let seen = rows.iter().filter(|row| !row.unread).count();
     assert_eq!(seen, 50, "flags converge too");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "needs the Dovecot test server: scripts/imap-test/run.sh"]
+fn a_full_disk_stops_the_sync_and_loses_nothing() {
+    let user = unique_user("full");
+    let mut other = Other::new(&user);
+    for index in 0..120 {
+        let body = format!("{index} ").repeat(400);
+        let mut mail = message(&format!("Bulk {index:03}"), &format!("bulk-{index}@x"));
+        mail.extend(body.as_bytes());
+        other.append("INBOX", &mail, "()", None);
+    }
+    let account = account(&user, None);
+    // SQLite answers a store that may not grow just as it answers a full disk.
+    let limit = |pages: i64| {
+        account
+            .store
+            .with_db(|conn| {
+                let used: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+                conn.query_row(
+                    &format!("PRAGMA max_page_count = {}", used + pages),
+                    [],
+                    |_| Ok(()),
+                )?;
+                Ok(())
+            })
+            .unwrap()
+    };
+    let options = SyncOptions {
+        backfill_limit: 1000,
+        ..eager()
+    };
+    limit(60);
+    for _ in 0..2 {
+        let error = account
+            .mail
+            .sync(&options, &mut |_, _| {})
+            .expect_err("the store is full");
+        assert!(format!("{error:?}").contains("full"), "{error:?}");
+    }
+    let inbox = mailbox(&account, "inbox");
+    let kept = subjects(&account, inbox).len();
+    assert!(
+        kept < 120,
+        "{kept} fitted, so the limit is too large to test with"
+    );
+
+    limit(1_000_000);
+    account.mail.sync(&options, &mut |_, _| {}).unwrap();
+    let stored = subjects(&account, inbox);
+    let unique: HashSet<&String> = stored.iter().collect();
+    assert_eq!((stored.len(), unique.len()), (120, 120));
 }
 
 #[test]
@@ -1551,4 +1785,276 @@ fn notification_archive_and_mark_read_use_the_imap_undo_queue() {
             .pending,
         0
     );
+}
+
+#[test]
+#[ignore = "needs the Dovecot test server: scripts/imap-test/run.sh"]
+fn tags_come_from_and_go_to_the_servers_keywords() {
+    let user = unique_user("tags");
+    let account = account(&user, None);
+    let mut other = Other::new(&user);
+    other.append(
+        "INBOX",
+        &message("Tagged elsewhere", "tag-1@example.com"),
+        "($label1 $Forwarded NonJunk)",
+        None,
+    );
+    other.append("INBOX", &message("Plain", "tag-2@example.com"), "()", None);
+    sync(&account);
+    let names = |message: i64| -> Vec<String> {
+        account
+            .store
+            .message_tags(&[message])
+            .unwrap()
+            .remove(&message)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|tag| tag.name)
+            .collect()
+    };
+    let tagged = message_by_subject(&account, "Tagged elsewhere");
+    let plain = message_by_subject(&account, "Plain");
+    assert_eq!(names(tagged), ["Important"]);
+    assert!(names(plain).is_empty());
+
+    // Tagged here, seen there; and another client's change comes back.
+    let trip = account
+        .store
+        .ensure_tag(account.id, "trip_to_rome")
+        .unwrap();
+    let tag = |on| TriageAction::Tag { tag: trip, on };
+    account
+        .store
+        .apply_triage(plain, &tag(true), "tag-on", now())
+        .unwrap();
+    assert_eq!(names(plain), ["Trip to rome"]);
+    assert_eq!(sync(&account).pushed, 1);
+    let uids = other.uids("INBOX");
+    let found = other
+        .runtime
+        .block_on(async { other.conn.uid_search("KEYWORD trip_to_rome").await })
+        .unwrap();
+    assert_eq!(found, HashSet::from([uids[1]]));
+    other.command(
+        Some("INBOX"),
+        &format!("UID STORE {} +FLAGS ($Label3)", uids[1]),
+    );
+    other.command(
+        Some("INBOX"),
+        &format!("UID STORE {} -FLAGS ($label1)", uids[0]),
+    );
+    sync(&account);
+    let mut both = names(plain);
+    both.sort();
+    assert_eq!(both, ["Personal", "Trip to rome"]);
+    assert!(names(tagged).is_empty());
+
+    // A tag lists its mail from every folder, and Undo takes it off the server again.
+    let op = account
+        .store
+        .apply_triage(tagged, &tag(true), "tag-too", now())
+        .unwrap();
+    sync(&account);
+    let query = snail_core::store::SearchQuery {
+        mailbox_id: Some(trip),
+        ..Default::default()
+    };
+    assert_eq!(account.store.search(&query, 10).unwrap().len(), 2);
+    account.store.undo_triage(op, now()).unwrap();
+    sync(&account);
+    let found = other
+        .runtime
+        .block_on(async { other.conn.uid_search("KEYWORD trip_to_rome").await })
+        .unwrap();
+    assert_eq!(found.len(), 1);
+
+    // Moving keeps the tag, and the tag's own row is never taken for a server folder.
+    account
+        .store
+        .apply_triage(plain, &TriageAction::Archive, "move", now())
+        .unwrap();
+    sync(&account);
+    sync(&account);
+    let archived = message_by_subject(&account, "Plain");
+    assert_eq!(names(archived).len(), 2);
+    assert_eq!(account.store.search(&query, 10).unwrap().len(), 1);
+}
+
+#[test]
+#[ignore = "needs the Dovecot test server: scripts/imap-test/run.sh"]
+fn a_message_from_this_computer_moves_to_a_server_folder_once() {
+    use snail_core::store::LocalMessage;
+    let user = unique_user("transfer");
+    let account = account(&user, None);
+    sync(&account);
+    let folder = account.store.local_folder("Saved", now()).unwrap();
+    let raw = message("From another account", "transfer@example.com");
+    let id = account
+        .store
+        .import_local(
+            folder,
+            &LocalMessage {
+                raw: &raw,
+                starred: true,
+                received: Some(1_764_252_180),
+                tags: vec!["$label2".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let archive = mailbox(&account, "archive");
+    let target = account
+        .store
+        .mailboxes()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.id == archive)
+        .unwrap();
+    let op = account
+        .store
+        .transfer_message(id, &target, true, now())
+        .unwrap()[0];
+    // A try that reached the server but whose answer was lost does not make a second copy.
+    let mut other = Other::new(&user);
+    other.append(&target.name, &raw, "(\\Seen \\Flagged $label2)", None);
+    let started = account.store.next_transfer(account.id, 0, now()).unwrap();
+    assert_eq!(started.unwrap().op, op);
+    sync(&account);
+    sync(&account);
+    assert_eq!(other.uids(&target.name).len(), 1);
+    let stored = account.store.page(archive, 10, 0).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(account.store.page(folder, 10, 0).unwrap().len(), 0);
+
+    // And one that goes up for the first time keeps its flags and tags.
+    account.store.undo_triage(op + 1, now()).unwrap();
+    let inbox = mailbox(&account, "inbox");
+    let target = account
+        .store
+        .mailboxes()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.id == inbox)
+        .unwrap();
+    account
+        .store
+        .transfer_message(id, &target, false, now())
+        .unwrap();
+    sync(&account);
+    let copy = account.store.page(inbox, 10, 0).unwrap().remove(0);
+    assert!(!copy.unread && account.store.message_flagged(copy.id).unwrap());
+    let tags = account.store.message_tags(&[copy.id]).unwrap();
+    assert_eq!(tags[&copy.id][0].name, "Work");
+    assert_eq!(account.store.raw_bytes(copy.id).unwrap().unwrap(), raw);
+}
+
+// --- Filters on the server (backlogv2 S7.10) ---------------------------------------------------
+
+#[test]
+#[ignore = "needs the Dovecot test server: scripts/imap-test/run.sh"]
+fn filters_go_to_the_server_and_come_off_again() {
+    use snail_core::filters::{FilterPlace, MailFilter};
+    use snail_services::managesieve::{Sent, remove_with, send_with};
+
+    let user = unique_user("sieve");
+    let port =
+        std::env::var("SNAIL_SIEVE_TEST_PORT").map_or(14190, |port| port.parse().expect("a port"));
+    let config = ImapConfig {
+        port,
+        security: Security::TlsAcceptInvalid,
+        ..imap_config(&user)
+    };
+    let filters = |store: &Store, account: i64, flag: bool| {
+        store
+            .register_imap_folder(account, "Caf&AOk-", "other")
+            .unwrap();
+        let folder = store
+            .mailboxes()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.name == "Caf&AOk-")
+            .unwrap();
+        for filter in [
+            MailFilter {
+                from: "shop \"one\"".into(),
+                place: FilterPlace::Folder(folder.id),
+                mark_read: true,
+                ..Default::default()
+            },
+            MailFilter {
+                has_attachment: true,
+                flag,
+                quiet: true,
+                ..Default::default()
+            },
+        ] {
+            let filter = MailFilter {
+                account,
+                enabled: true,
+                ..filter
+            };
+            store.save_mail_filter(&filter, now()).unwrap();
+        }
+    };
+    let mine = account(&user, None);
+    filters(&mine.store, mine.id, true);
+    let done = Sent::Done {
+        included: 2,
+        left_out: 0,
+    };
+    assert_eq!(
+        send_with(&mine.store, &config, mine.id, false).unwrap(),
+        done
+    );
+    // Sending again after a change needs no question.
+    mine.store
+        .save_mail_filter(
+            &MailFilter {
+                account: mine.id,
+                enabled: true,
+                subject: "invoice".into(),
+                flag: true,
+                ..Default::default()
+            },
+            now(),
+        )
+        .unwrap();
+    assert!(matches!(
+        send_with(&mine.store, &config, mine.id, false).unwrap(),
+        Sent::Done { included: 3, .. }
+    ));
+
+    // A second computer does not write over the first one's filters unasked.
+    let other = account(&user, None);
+    filters(&other.store, other.id, false);
+    assert_eq!(
+        send_with(&other.store, &config, other.id, false).unwrap(),
+        Sent::InTheWay("Snail".into())
+    );
+    assert_eq!(other.store.sieve_state(other.id).unwrap(), None);
+    assert_eq!(
+        send_with(&other.store, &config, other.id, true).unwrap(),
+        done
+    );
+    assert_eq!(
+        send_with(&mine.store, &config, mine.id, false).unwrap(),
+        Sent::InTheWay("Snail".into())
+    );
+
+    remove_with(&other.store, &config, other.id).unwrap();
+    assert_eq!(other.store.sieve_state(other.id).unwrap(), None);
+    remove_with(&other.store, &config, other.id).unwrap();
+
+    let refused = send_with(
+        &mine.store,
+        &ImapConfig {
+            password: "wrong".into(),
+            ..config
+        },
+        mine.id,
+        true,
+    )
+    .unwrap_err();
+    assert!(format!("{refused:#}").contains("password"), "{refused:#}");
 }

@@ -26,10 +26,10 @@ Snail asks for an account when it first opens. What you need depends on your pro
 | Fastmail or Yahoo | An app password from the provider's security settings |
 | Proton | Proton Bridge running on this computer, its password and its exported certificate |
 | Other IMAP provider | Your address and password. Snail looks up the servers, or you can type them in |
-| Gmail | Your own Google Cloud client. Snail's setup lists the steps, and they take a while |
+| Gmail | An app password, from your Google Account's security settings. It needs 2-Step Verification, and brings mail only. Your own Google Cloud client brings the calendar and contacts too, and takes a while to set up |
 | Microsoft 365 or Outlook.com | Your own Microsoft client ID. See [the steps](MAIL_ACCOUNTS.md#microsoft-365-and-outlookcom) |
 
-Gmail and Microsoft need this extra setup because the downloads don't include a sign-in client for
+Microsoft, and Gmail with its calendar, need extra setup because the downloads don't include a sign-in client for
 them. If you'd rather look around first, choose **Use Calendar on this computer**. You can add mail
 later in **Settings → Accounts**.
 
@@ -93,9 +93,11 @@ Press **N** for a new event. For a reminder, press **Ctrl+Shift+T** anywhere and
 
 ## 7. Before you rely on it
 
-- **Snail works only while it's open.** Filters, Send Later, snoozed mail and new-mail notifications
-  all wait until you open it again.
+- **Snail works only while it's running.** Filters, Send Later, snoozed mail and new-mail notifications
+  wait until it runs again. **Settings → General** can keep it running when you close the window, and start
+  it when you log in.
 - **It isn't a backup.** Snail copies what's on the server, so mail deleted there is deleted here too.
+  Folders on this computer are the other way round: nothing else has a copy of them.
   **Settings → Storage → Export all mail…** saves the mail on this computer as a standard mbox file.
 - **Your mail isn't encrypted on disk.** Use your system's disk encryption and screen lock.
 - **This is a preview.** Keep your current mail app installed while you try it. Both can use the same

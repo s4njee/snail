@@ -370,7 +370,7 @@ impl GoogleOAuth {
     }
 
     pub fn exchange(&self, code: &str, redirect_uri: &str, verifier: &str) -> Result<Tokens> {
-        let response = reqwest::blocking::Client::builder()
+        let response = snail_core::proxy::http()
             .timeout(Duration::from_secs(30))
             .build()?
             .post(GOOGLE_TOKEN_URL)
@@ -388,7 +388,7 @@ impl GoogleOAuth {
 
     /// Refresh ahead of expiry. A refresh may return a new refresh token; keep it if so.
     pub fn refresh(&self, refresh_token: &str) -> Result<Tokens> {
-        let response = reqwest::blocking::Client::builder()
+        let response = snail_core::proxy::http()
             .timeout(Duration::from_secs(30))
             .build()?
             .post(GOOGLE_TOKEN_URL)
@@ -517,7 +517,7 @@ fn parse_token_response(response: reqwest::blocking::Response) -> Result<Tokens>
 /// Revoke a Google refresh token before removing its local account. A 400 means the token is
 /// already invalid and therefore already revoked for our purposes.
 pub fn revoke_google_token(token: &str) -> Result<()> {
-    let response = reqwest::blocking::Client::builder()
+    let response = snail_core::proxy::http()
         .timeout(Duration::from_secs(30))
         .build()?
         .post(GOOGLE_REVOKE_URL)
@@ -855,6 +855,50 @@ impl AccountStore {
             "caldav" => self.secrets.delete(&Self::caldav_password_key(address)),
             _ => Ok(()),
         }
+    }
+
+    /// Delete every secret Snail keeps, for *Remove all data* (S3.6). Google access is revoked
+    /// where Google can be reached. Returns what is left for the person to do.
+    pub fn forget_everything(&self, pgp_fingerprints: &[String]) -> Vec<String> {
+        let mut left = Vec::new();
+        for account in self.store.accounts().unwrap_or_default() {
+            if matches!(account.kind.as_str(), "gmail" | "google") {
+                let tokens = [
+                    self.google_refresh_token(&account.address),
+                    self.google_tasks_refresh_token(&account.address),
+                    self.google_contacts_refresh_token(&account.address),
+                ];
+                let revoked = tokens.into_iter().all(|token| match token {
+                    Ok(Some(token)) => revoke_google_token(&token).is_ok(),
+                    Ok(None) => true,
+                    Err(_) => false,
+                });
+                if !revoked {
+                    left.push(format!(
+                        "Google could not be told that Snail no longer needs access to {}. Remove Snail at myaccount.google.com/permissions.",
+                        account.address
+                    ));
+                }
+            }
+            if let Err(error) = self.forget(&account.kind, &account.address) {
+                left.push(format!(
+                    "The saved password for {} could not be deleted: {error:#}",
+                    account.address
+                ));
+            }
+        }
+        let others = [
+            Self::GOOGLE_CLIENT_KEY.to_string(),
+            crate::feed_sync::SECRET.to_string(),
+        ]
+        .into_iter()
+        .chain(pgp_fingerprints.iter().map(|key| Self::pgp_passphrase_key(key)));
+        for key in others {
+            if let Err(error) = self.secrets.delete(&key) {
+                left.push(format!("A saved secret could not be deleted: {error:#}"));
+            }
+        }
+        left
     }
 
     /// Revoke what the provider supports, wipe the keychain item, then cascade the local rows and

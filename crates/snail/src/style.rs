@@ -5,8 +5,10 @@
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use snail_ui::words::tr;
 
 use snail_ui::text::{self, Family, TextColor, TextRole};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use snail_ui::theme::{self, Color, Mode, ThemeId, Tint};
@@ -90,6 +92,49 @@ pub fn apply(pref: ThemePref, cx: &mut App) {
     cx.refresh_windows();
 }
 
+/// The sizes Settings offers and the shortcuts step through, in percent (backlogv2 S4.2).
+pub const TEXT_SIZES: [u32; 8] = [80, 90, 100, 110, 125, 150, 175, 200];
+
+/// The interface's size and, on top of it, the size of message and article text, in percent.
+static INTERFACE_SIZE: AtomicU32 = AtomicU32::new(100);
+static MESSAGE_SIZE: AtomicU32 = AtomicU32::new(100);
+
+/// Paint at these sizes from the next frame. [`apply`] refreshes the windows.
+pub fn set_text_sizes(interface: u32, message: u32) {
+    let allowed = |size: u32| size.clamp(TEXT_SIZES[0], TEXT_SIZES[TEXT_SIZES.len() - 1]);
+    INTERFACE_SIZE.store(allowed(interface), Ordering::Relaxed);
+    MESSAGE_SIZE.store(allowed(message), Ordering::Relaxed);
+}
+
+fn interface_scale() -> f32 {
+    INTERFACE_SIZE.load(Ordering::Relaxed) as f32 / 100.0
+}
+
+fn message_scale() -> f32 {
+    interface_scale() * MESSAGE_SIZE.load(Ordering::Relaxed) as f32 / 100.0
+}
+
+/// A length in the interface's own units, on screen. Views import this in place of GPUI's `px`,
+/// so everything grows together: a row stays tall enough for its text.
+pub fn px(units: f32) -> Pixels {
+    gpui_kit::px(units * interface_scale())
+}
+
+/// The other way: a measured length, such as a pointer's position, in the interface's units.
+pub fn units(length: Pixels) -> f32 {
+    f32::from(length) / interface_scale()
+}
+
+/// [`px`] for what is inside a message or an article, which has a size of its own.
+pub fn message_px(units: f32) -> Pixels {
+    gpui_kit::px(units * message_scale())
+}
+
+/// [`units`] for what is inside a message or an article.
+pub fn message_units(length: Pixels) -> f32 {
+    f32::from(length) / message_scale()
+}
+
 /// The active Snail palette, as a GPUI global, so `text` and `palette` need no plumbing.
 struct ActivePalette(&'static theme::Theme);
 
@@ -134,6 +179,7 @@ pub fn install(id: ThemeId, cx: &mut App) {
         id => theme::Theme::by_id(id),
     };
     cx.set_global(ActivePalette(palette));
+    crate::reach::set_ring(color(palette.colors.accent), color(palette.colors.card));
     map_component_theme(palette, cx);
 }
 
@@ -207,12 +253,36 @@ pub fn color_u32(color: Color) -> u32 {
     (color[0] as u32) << 24 | (color[1] as u32) << 16 | (color[2] as u32) << 8 | color[3] as u32
 }
 
+/// What can be shown as text. A literal is one of the app's own texts and appears in the chosen
+/// language. Everything built at run time is shown as it is, because it may be a person's words.
+pub trait Words {
+    fn words(self) -> SharedString;
+}
+
+impl Words for &'static str {
+    fn words(self) -> SharedString {
+        tr(self).into()
+    }
+}
+
+impl Words for String {
+    fn words(self) -> SharedString {
+        self.into()
+    }
+}
+
+impl Words for SharedString {
+    fn words(self) -> SharedString {
+        self
+    }
+}
+
 /// The only way a view produces text (plan.md E1.4). Roles with letter-spacing render through the
 /// tracked element (E1.5); everything else is one text run.
-pub fn text(content: impl Into<SharedString>, role: TextRole, cx: &App) -> Div {
+pub fn text(content: impl Words, role: TextRole, cx: &App) -> Div {
     let palette = palette(cx);
     let spec = text::spec(role);
-    let raw: SharedString = content.into();
+    let raw = content.words();
     let content = if spec.uppercase {
         raw.to_uppercase().into()
     } else {
@@ -233,13 +303,13 @@ pub fn text(content: impl Into<SharedString>, role: TextRole, cx: &App) -> Div {
             px(spec.size * spec.tracking_em),
         ))
     } else {
-        style.child(content)
+        style.child(crate::reach::spoken(content))
     }
 }
 
 /// `text` for a heading that may run to several lines, such as an article title: the role's face,
 /// size and colour, without its tracking, which is single-line by construction (`tracked`).
-pub fn wrapping_text(content: impl Into<SharedString>, role: TextRole, cx: &App) -> Div {
+pub fn wrapping_text(content: impl Words, role: TextRole, cx: &App) -> Div {
     let palette = palette(cx);
     let spec = text::spec(role);
     div()
@@ -249,7 +319,7 @@ pub fn wrapping_text(content: impl Into<SharedString>, role: TextRole, cx: &App)
         .font_weight(weight(spec.weight))
         .line_height(px(spec.size * spec.line_height))
         .text_color(color(color_for(&palette.colors, spec.color)))
-        .child(content.into())
+        .child(crate::reach::spoken(content))
 }
 
 fn font(spec: &text::TextSpec, cx: &App) -> Font {

@@ -49,6 +49,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("v37", V37),
     ("v38", V38),
     ("v39", V39),
+    ("v40", V40),
+    ("v41", V41),
+    ("v42", V42),
+    ("v43", V43),
 ];
 
 /// Migrations that rebuild a table other tables reference. SQLite cannot change a table
@@ -1212,6 +1216,57 @@ CREATE TABLE mail_filter_handled (
 -- The last mail_notification_arrival the account's filters have seen.
 ALTER TABLE account ADD COLUMN filters_through INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE identity ADD COLUMN reply_to TEXT;
+"#;
+
+/// v40 (backlogv2 S7.3): a filter can tag, and the flags of stored IMAP mail are read once more,
+/// because keywords were not kept before.
+const V40: &str = r#"
+ALTER TABLE mail_filter ADD COLUMN tag_id INTEGER REFERENCES mailbox(id) ON DELETE SET NULL;
+UPDATE sync_state SET highest_modseq = NULL WHERE kind = 'imap';
+"#;
+
+/// v43 (plan.md E8.1): which conversation each Message-ID belongs to, its own and the ones it
+/// names, so mail joins its conversation whatever order it arrives in.
+const V43: &str = r#"
+CREATE TABLE thread_reference (
+  account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+  message_key TEXT NOT NULL,
+  thread_id INTEGER NOT NULL REFERENCES thread(id) ON DELETE CASCADE,
+  PRIMARY KEY (account_id, message_key)
+) WITHOUT ROWID;
+CREATE INDEX thread_reference_thread ON thread_reference(thread_id);
+"#;
+
+/// v42 (backlogv2 S7.7, S7.8, S7.10): searches kept in the sidebar, message templates, what
+/// Snail put on a server as its filters, and which read receipt requests have been answered. The answer is kept by Message-ID, because IMAP can bring
+/// the same message back as a new row.
+const V42: &str = r#"
+CREATE TABLE saved_search (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  query TEXT NOT NULL UNIQUE
+);
+CREATE TABLE template (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  subject TEXT NOT NULL,
+  body TEXT NOT NULL,
+  rich INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE read_receipt (
+  message_key TEXT PRIMARY KEY,
+  sent INTEGER NOT NULL,
+  answered_at INTEGER NOT NULL
+);
+ALTER TABLE account ADD COLUMN sieve_state TEXT;
+"#;
+
+/// v41 (backlogv2 S8.2): a note on a contact, for the address book kept on this computer. iCloud
+/// books synced before this have none, so they are read again.
+const V41: &str = r#"
+ALTER TABLE provider_contact ADD COLUMN note TEXT;
+UPDATE provider_contact_sync SET cursor = NULL
+ WHERE account_id IN (SELECT id FROM account WHERE kind = 'icloud');
 "#;
 
 /// v39 (backlog-rss R10): one feed service, what each feed and item is called there, and the

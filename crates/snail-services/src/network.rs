@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 pub fn is_online() -> bool {
-    let Ok(client) = reqwest::blocking::Client::builder()
+    let Ok(client) = snail_core::proxy::http()
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(5))
         .build()

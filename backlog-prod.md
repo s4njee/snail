@@ -107,9 +107,11 @@ The things people do without thinking in Apple Mail and Thunderbird, and stop at
 **Status.** See [Everyday mail actions](docs/MAIL_ACTIONS.md) for shortcuts and platform details.
 
 - [x] **D3.1 — All Inboxes and Flagged.** Built-in views combine the matching mail across accounts.
-- [ ] **D3.2 — Drag and drop.** Moving messages between folders of the same account and dropping
+- [x] **D3.2 — Drag and drop.** Moving messages between folders of the same account and dropping
       files into Compose are implemented. Native drag-out is wired on macOS and Wayland. Windows
       and X11 still need an outbound native drag backend. Explicit attachment saving works there.
+      *(Done. X11 tried against a GTK window; the Windows side uses the shell's own drag and has
+      only been compiled.)*
 - [x] **D3.3 — Select all and Mark all as read.** Select the displayed rows or mark all locally
       matching messages as read, including collapsed threads, with one undo.
 - [x] **D3.4 — Open a message in its own window.** Double-click a row to open Reply, Forward, and
@@ -120,8 +122,9 @@ The things people do without thinking in Apple Mail and Thunderbird, and stop at
       envelope and adds Resent headers. Gmail REST can forward a message as an attachment instead.
 - [x] **D3.7 — View source.** See raw headers and source, with text copy and the original bytes
       available through .eml export.
-- [ ] **D3.8 — Save as .eml.** Saving writes the original bytes. Native .eml drag-out uses the
+- [x] **D3.8 — Save as .eml.** Saving writes the original bytes. Native .eml drag-out uses the
       same backend as D3.2, so drag-out on X11 and Windows remains open.
+      *(Done with D3.2.)*
 - [x] **D3.9 — Manage folders on the server.** Create, rename, move and delete IMAP folders and
       Gmail labels. Verified the IMAP operations against Dovecot. Live Gmail still needs testing.
 - [x] **D3.10 — Quick filters and sort.** Unread, Flagged, and Has attachment combine with the
@@ -254,40 +257,52 @@ See [New-mail notifications](docs/MAIL_NOTIFICATIONS.md) for defaults and platfo
 Apple Mail inherits VoiceOver, Dynamic Type and localization from macOS. Thunderbird has
 screen-reader support and dozens of languages.
 
-- [ ] **D10.1 — Screen reader (P0).** GPUI's platform accessibility support is limited; check
+- [x] **D10.1 — Screen reader (P0).** GPUI's platform accessibility support is limited; check
       where it stands upstream and expose roles and labels for the list, reading pane, buttons and
       Compose. Without this, Snail is unusable for screen-reader users.
-- [ ] **D10.2 — Text size (P0, Adopt).** A setting for interface and message text size, plus
+      *(Done with backlogv2 S4.1 and S4.4: list, reading pane, buttons, fields, dialogs and
+      Compose have names and roles. Checked on Linux through AT-SPI; nobody has listened with NVDA
+      or VoiceOver yet.)*
+- [x] **D10.2 — Text size (P0, Adopt).** A setting for interface and message text size, plus
       Cmd/Ctrl `+` / `-` in the reading pane, as Apple Mail has.
-- [ ] **D10.3 — Contrast fixes found this session (P0).** Dark's filled buttons are 3.29:1 (white on
+      *(Done with backlogv2 S4.2.)*
+- [x] **D10.3 — Contrast fixes found this session (P0).** Dark's filled buttons are 3.29:1 (white on
       `#5b8ee0`), below AA for 12 px text; the theme test pins it. Light's `soft` timestamp grey is
       3.52:1 on its ground. Fix both and remove the pinned exceptions.
-- [ ] **D10.4 — Focus visibility (P1).** A visible focus ring on every control reachable by keyboard.
+      *(Done with backlogv2 S4.3.)*
+- [x] **D10.4 — Focus visibility (P1).** A visible focus ring on every control reachable by keyboard.
+      *(Done with backlogv2 S4.4.)*
 - [ ] **D10.5 — Localization (P1).** Move strings out of the views, then format dates, times and
       numbers for the locale. Add right-to-left layout in the renderer for Arabic and Hebrew mail
       (bidi text and `dir="rtl"`).
+      *(Texts, dates and numbers are done as backlogv2 S4.6; right to left mail is S4.7. Nothing
+      mirrors the window for languages written from right to left.)*
 
 ## D11 — Reliability and support · **P0**
 
 What lets other people trust it with their mail, and lets you help them when something breaks.
 
-- [ ] **D11.1 — Crash and panic capture (Adapt).** `plan.md` declined crash *reporting*. Keep it
+- [x] **D11.1 — Crash and panic capture (Adapt).** `plan.md` declined crash *reporting*. Keep it
       local: write panics and the last log lines to a file, and add *Copy diagnostics* in Settings
       so the user can choose to send it. Nothing is uploaded automatically.
-- [ ] **D11.2 — Store safety.** Back up the store before every migration (v10 rebuilt the message
+      *(Done with backlogv2 S3.2.)*
+- [x] **D11.2 — Store safety.** Back up the store before every migration (v10 rebuilt the message
       table), keep the last two backups, and on a failed migration roll back and say so. Detect a
       corrupt store and rebuild it from the server, keeping the outbox and drafts.
+      *(Done with backlogv2 S3.1.)*
 - [ ] **D11.3 — Verification still owed against live accounts.**
   - iCloud: how the sent copy is filed and what the over-quota SMTP reply is (E4.17 and E4.20 work
     around both without assuming).
-  - Gmail: mail deleted during an offline gap long enough to force a full resync is not removed.
+  - Gmail: mail deleted during a long offline gap is now removed (backlogv2 S3.5), against a
+    stand-in server; not yet seen with a live account.
   - E21: the per-day envelope's own click, and the "Keep all mail offline" link, which waits for
     E20.
-- [ ] **D11.4 — The plan's unfinished milestones.** M5 has not started: performance budgets (E17),
-      the Linux functional pass and fractional scaling (E18.5 and E18.6), and the Windows port
+- [ ] **D11.4 — The plan's unfinished milestones.** Performance budgets (E17), the rest of the
+      Linux functional pass and scaling (E18.5 and E18.6), and the Windows port on real hardware
       (E19). Ship-quality on three platforms is these epics; this backlog does not repeat them.
-- [ ] **D11.5 — Uninstall and data export.** Document where data lives (store, cache, keychain
+- [x] **D11.5 — Uninstall and data export.** Document where data lives (store, cache, keychain
       entries), and add *Remove all local data* that also clears Snail's keychain items.
+      *(Done with backlogv2 S3.6.)*
 
 ---
 

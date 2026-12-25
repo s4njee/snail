@@ -218,7 +218,7 @@ fn first_sync(user: &str, history: OfflineHistory) -> Outcome {
             username: user.to_string(),
             password: "test".into(),
             oauth: None,
-            bridge_cert: None,
+            trust: Default::default(),
             timeout: Duration::from_secs(60),
             disable_move: false,
         },
@@ -229,7 +229,7 @@ fn first_sync(user: &str, history: OfflineHistory) -> Outcome {
             username: user.to_string(),
             password: "test".into(),
             oauth: None,
-            bridge_cert: None,
+            trust: Default::default(),
             timeout: Duration::from_secs(10),
         },
     )

@@ -5,6 +5,7 @@
 //! `CAPABILITY` re-read that iCloud requires, typed errors the sync and the scheduler can act on,
 //! backoff after failures, and a per-account ceiling on open connections.
 
+use crate::pinned_tls::{self, Trust};
 use std::collections::HashSet;
 use std::fmt;
 use std::pin::Pin;
@@ -42,7 +43,7 @@ pub struct ImapConfig {
     pub username: String,
     pub password: String,
     pub oauth: Option<Arc<dyn crate::microsoft::AccessToken>>,
-    pub bridge_cert: Option<tokio_rustls::rustls::pki_types::CertificateDer<'static>>,
+    pub trust: crate::pinned_tls::Trust,
     /// Per-command timeout. A stalled server must not hang a sync pass forever.
     pub timeout: Duration,
     /// Ignore an advertised `MOVE` and use COPY + STORE + EXPUNGE, as iCloud requires (E4.19).
@@ -72,7 +73,7 @@ impl ImapConfig {
             username: username.to_string(),
             password: password.to_string(),
             oauth: None,
-            bridge_cert: None,
+            trust: Default::default(),
             timeout: Duration::from_secs(60),
             disable_move: false,
         }
@@ -149,6 +150,8 @@ pub struct Capabilities {
     pub uidplus: bool,
     pub r#move: bool,
     pub special_use: bool,
+    /// Gmail's extensions: labels on messages and its own search (`X-GM-EXT-1`).
+    pub gmail: bool,
     pub all: HashSet<String>,
 }
 
@@ -165,6 +168,7 @@ impl Capabilities {
             uidplus: all.contains("UIDPLUS"),
             r#move: all.contains("MOVE"),
             special_use: all.contains("SPECIAL-USE"),
+            gmail: all.contains("X-GM-EXT-1"),
             all,
         }
     }
@@ -175,7 +179,7 @@ impl Capabilities {
 pub enum ImapStream {
     Tls(Box<async_native_tls::TlsStream<TcpStream>>),
     Plain(TcpStream),
-    Bridge(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    Pinned(Box<tokio_rustls::client::TlsStream<TcpStream>>),
 }
 
 impl AsyncRead for ImapStream {
@@ -187,7 +191,7 @@ impl AsyncRead for ImapStream {
         match self.get_mut() {
             ImapStream::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
             ImapStream::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
-            ImapStream::Bridge(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
+            ImapStream::Pinned(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
         }
     }
 }
@@ -201,7 +205,7 @@ impl AsyncWrite for ImapStream {
         match self.get_mut() {
             ImapStream::Tls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
             ImapStream::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
-            ImapStream::Bridge(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
+            ImapStream::Pinned(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
         }
     }
 
@@ -209,7 +213,7 @@ impl AsyncWrite for ImapStream {
         match self.get_mut() {
             ImapStream::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
             ImapStream::Plain(stream) => Pin::new(stream).poll_flush(cx),
-            ImapStream::Bridge(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+            ImapStream::Pinned(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
         }
     }
 
@@ -217,7 +221,7 @@ impl AsyncWrite for ImapStream {
         match self.get_mut() {
             ImapStream::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
             ImapStream::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
-            ImapStream::Bridge(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
+            ImapStream::Pinned(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
         }
     }
 }
@@ -242,25 +246,16 @@ impl fmt::Debug for Connection {
     }
 }
 
-async fn secure(config: &ImapConfig, tcp: TcpStream) -> ImapResult<ImapStream> {
-    let result = if let Some(cert) = &config.bridge_cert {
-        let connector = crate::bridge_tls::connector(cert.clone()).map_err(|_| {
-            ImapError::new(
-                ImapErrorKind::Tls,
-                "Could not use the saved Bridge certificate.",
-            )
-        })?;
-        if config.host != crate::bridge_tls::HOST {
-            return Err(ImapError::new(
-                ImapErrorKind::Tls,
-                "Bridge must use the local loopback address.",
-            ));
-        }
-        let name =
-            tokio_rustls::rustls::pki_types::ServerName::try_from(crate::bridge_tls::HOST).unwrap();
+pub(crate) async fn secure(config: &ImapConfig, tcp: TcpStream) -> ImapResult<ImapStream> {
+    let pinned = !matches!(config.trust, Trust::System);
+    let result = if pinned {
+        let unusable =
+            |_| ImapError::new(ImapErrorKind::Tls, "Could not use the trusted certificate.");
+        let connector = pinned_tls::connector(&config.host, &config.trust).map_err(unusable)?;
+        let name = pinned_tls::server_name(&config.host).map_err(unusable)?;
         with_timeout(config.timeout, connector.connect(name, tcp), "TLS")
             .await?
-            .map(|stream| ImapStream::Bridge(Box::new(stream)))
+            .map(|stream| ImapStream::Pinned(Box::new(stream)))
             .map_err(|error| error.to_string())
     } else {
         let connector = async_native_tls::TlsConnector::new()
@@ -273,7 +268,12 @@ async fn secure(config: &ImapConfig, tcp: TcpStream) -> ImapResult<ImapStream> {
     result.map_err(|_| {
         ImapError::new(
             ImapErrorKind::Tls,
-            "Could not verify the IMAP server's TLS connection.",
+            if pinned {
+                "The server's certificate is not the one you trusted for this account. Reconnect \
+                 the account in Settings to look at the new one."
+            } else {
+                "Could not verify the IMAP server's TLS connection."
+            },
         )
     })
 }
@@ -362,7 +362,7 @@ impl Connection {
         let timeout = config.timeout;
         let tcp = with_timeout(
             timeout,
-            TcpStream::connect((config.host.as_str(), config.port)),
+            crate::tcp::connect(&config.host, config.port),
             "connect",
         )
         .await?
@@ -590,6 +590,8 @@ pub struct Fetched {
     pub uid: u32,
     pub seen: bool,
     pub flagged: bool,
+    /// The tags among the other keywords, normalized and sorted.
+    pub keywords: Vec<String>,
     pub body: Option<Vec<u8>>,
     /// `INTERNALDATE` as epoch seconds.
     pub internal_date: Option<i64>,
@@ -647,8 +649,18 @@ impl Connection {
                                     message.seen = true;
                                 } else if flag.eq_ignore_ascii_case("\\Flagged") {
                                     message.flagged = true;
+                                } else if snail_core::tags::is_tag(flag) {
+                                    message.keywords.push(snail_core::tags::normalize(flag));
                                 }
                             }
+                        }
+                        AttributeValue::GmailLabels(labels) => {
+                            message.keywords.extend(
+                                labels
+                                    .iter()
+                                    .filter_map(|label| super::gmail::label(label))
+                                    .map(|wire| snail_core::tags::label_key(&wire)),
+                            );
                         }
                         AttributeValue::BodySection {
                             data: Some(data), ..
@@ -662,6 +674,8 @@ impl Connection {
                         _ => {}
                     }
                 }
+                message.keywords.sort();
+                message.keywords.dedup();
                 if message.uid != 0 {
                     fetched.push(message);
                 }

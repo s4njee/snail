@@ -1,6 +1,10 @@
 //! Project/section management and drag-and-drop in the reminders pane.
 
 use super::*;
+use crate::reach;
+use crate::style::px;
+use snail_ui::words;
+use snail_ui::words::tr;
 
 #[derive(Clone, Copy)]
 pub(super) enum DragItem {
@@ -48,7 +52,7 @@ impl CalendarWorkspace {
         cx: &mut Context<Self>,
     ) {
         let store = self.store();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let before = store.organization_snapshot(removed_section)?;
             change(&store)?;
             Ok::<_, anyhow::Error>(before)
@@ -58,11 +62,11 @@ impl CalendarWorkspace {
             this.update(cx, |this, cx| {
                 match result {
                     Ok(before) => this.offer_restore(
-                        label.into(),
+                        tr(label).into(),
                         move |store| store.restore_organization(&before),
                         cx,
                     ),
-                    Err(error) => this.notice = Some(format!("{error:#}")),
+                    Err(error) => this.notice = Some(words::error_text(&error)),
                 }
                 this.request_load(cx);
             })
@@ -107,13 +111,13 @@ impl CalendarWorkspace {
         let store = self.store();
         let task = cx
             .background_executor()
-            .spawn(async move { store.place_reminder(id, destination, before) });
+            .spawn_guarded(async move { store.place_reminder(id, destination, before) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
                 match result {
-                    Ok(before) => this.offer_undo("Moved reminder".into(), before, cx),
-                    Err(error) => this.notice = Some(format!("{error:#}")),
+                    Ok(before) => this.offer_undo(tr("Moved reminder").into(), before, cx),
+                    Err(error) => this.notice = Some(words::error_text(&error)),
                 }
                 this.request_load(cx);
             })
@@ -172,7 +176,7 @@ impl CalendarWorkspace {
         editor.pending = true;
         editor.error = None;
         let store = self.store();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let before = store.organization_snapshot(None)?;
             store.update_project(id, &name, Some(&color), parent)?;
             Ok::<_, anyhow::Error>(before)
@@ -183,7 +187,7 @@ impl CalendarWorkspace {
                 Ok(before) => {
                     this.reminders.project_editor = None;
                     this.offer_restore(
-                        "Updated project".into(),
+                        tr("Updated project").into(),
                         move |store| store.restore_organization(&before),
                         cx,
                     );
@@ -193,7 +197,7 @@ impl CalendarWorkspace {
                 Err(error) => {
                     if let Some(editor) = &mut this.reminders.project_editor {
                         editor.pending = false;
-                        editor.error = Some(format!("{error:#}"));
+                        editor.error = Some(words::error_text(&error));
                     }
                     cx.notify();
                 }
@@ -216,13 +220,11 @@ impl CalendarWorkspace {
                     && project.id != editor.id
             })
         });
-        let parents = std::iter::once((None, "Top level".to_string()))
+        let parents = std::iter::once((None, tr("Top level").to_string()))
             .chain(options.map(|p| (Some(p.id), p.name.clone())));
         let color_names = ["Blue", "Green", "Red", "Purple", "Orange"];
         Some(
-            div()
-                .absolute()
-                .inset_0()
+            reach::dialog("project-dialog", "Project")
                 .bg(hsla(0., 0., 0., 0.34))
                 .flex()
                 .justify_center()
@@ -242,7 +244,7 @@ impl CalendarWorkspace {
                         .bg(style::color(palette.colors.card))
                         .shadow_lg()
                         .child(style::text("Edit project", TextRole::ListHeaderTitle, cx))
-                        .child(Input::new(&editor.name))
+                        .child(reach::field(&editor.name).named("Name"))
                         .child(style::text("Colour", TextRole::EventTime, cx))
                         .child(div().flex().flex_wrap().gap_2().children(
                             color_names.into_iter().enumerate().map(|(index, name)| {
@@ -261,7 +263,7 @@ impl CalendarWorkspace {
                                     } else {
                                         palette.colors.sunken
                                     }))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_press(cx.listener(move |this, _, _, cx| {
                                         if let Some(editor) = &mut this.reminders.project_editor {
                                             editor.color = choice;
                                             cx.notify();
@@ -294,7 +296,7 @@ impl CalendarWorkspace {
                                         } else {
                                             palette.colors.sunken
                                         }))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                        .on_press(cx.listener(move |this, _, _, cx| {
                                             if let Some(editor) = &mut this.reminders.project_editor
                                             {
                                                 editor.parent = choice;

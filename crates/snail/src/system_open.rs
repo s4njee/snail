@@ -1,8 +1,10 @@
 //! Desktop activation. The per-profile lock prevents a second shell from opening the same store.
 //! An activation from a different process leaves only a bounded, local request for the first one.
 
+use crate::crash::SpawnGuarded as _;
 use anyhow::{Context as _, Result, ensure};
 use gpui_kit::*;
+use snail_ui::words;
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -237,7 +239,10 @@ pub fn install(
     mail: MailModel,
     cx: &mut App,
 ) {
-    dispatch(args, &mail, cx);
+    // Nothing to open is not a request to show the window: it opened, or was asked to stay shut.
+    if !args.is_empty() {
+        dispatch(args, &mail, cx);
+    }
     cx.spawn(async move |cx| {
         // Keep the per-profile OS lock for as long as this UI process runs.
         let primary = primary;
@@ -245,7 +250,7 @@ pub fn install(
             let inbox = primary.inbox.clone();
             let queued = cx
                 .background_executor()
-                .spawn(async move { take(&inbox) })
+                .spawn_guarded(async move { take(&inbox) })
                 .await;
             let native = std::mem::take(&mut *native.borrow_mut());
             if !native.is_empty() || !queued.is_empty() {
@@ -268,6 +273,7 @@ pub fn install(
 
 /// Calendars and feeds open in the main window, which listens to the sync hub.
 fn hand_over(target: OpenExternal, cx: &mut App) {
+    crate::background::show(cx);
     if let Some(hub) = SyncHub::global(cx) {
         hub.update(cx, |hub, cx| hub.open_external(target, cx));
     }
@@ -275,7 +281,7 @@ fn hand_over(target: OpenExternal, cx: &mut App) {
 
 fn dispatch(args: Vec<String>, mail: &MailModel, cx: &mut App) {
     if args.is_empty() {
-        cx.activate(true);
+        crate::background::show(cx);
     }
     for item in args.into_iter().take(MAX_TARGETS) {
         match parse(&item) {
@@ -300,7 +306,7 @@ fn dispatch(args: Vec<String>, mail: &MailModel, cx: &mut App) {
             Err(error) => {
                 cx.activate(true);
                 log::warn!("Could not open a desktop request: {error:#}");
-                crate::local_message::show_error(error.to_string(), cx);
+                crate::local_message::show_error(words::error_text(&error), cx);
             }
         }
     }
@@ -430,7 +436,7 @@ pub fn request_default(cx: &mut App) {
     cx.open_url("ms-settings:defaultapps?registeredAppUser=Snail");
     #[cfg(target_os = "linux")]
     {
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let output = std::process::Command::new("xdg-mime")
                 .args([
                     "default",
@@ -455,7 +461,7 @@ pub fn request_default(cx: &mut App) {
         });
         cx.spawn(async move |cx| {
             if let Err(error) = task.await {
-                cx.update(|cx| crate::local_message::show_error(error.to_string(), cx));
+                cx.update(|cx| crate::local_message::show_error(words::error_text(&error), cx));
             }
         })
         .detach();

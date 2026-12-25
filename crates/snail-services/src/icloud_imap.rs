@@ -81,7 +81,7 @@ async fn discover_account_async(
     username_override: Option<&str>,
 ) -> Result<ICloudDiscovery> {
     let endpoints = discover_endpoints_async(address).await;
-    let tcp = tokio::net::TcpStream::connect((&*endpoints.imap.host, endpoints.imap.port))
+    let tcp = crate::tcp::connect(&endpoints.imap.host, endpoints.imap.port)
         .await
         .context("connect to iCloud IMAP")?;
     let tls = async_native_tls::TlsConnector::new()

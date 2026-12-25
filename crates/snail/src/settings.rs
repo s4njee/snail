@@ -7,9 +7,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use snail_core::activity::CpuUse;
 use snail_core::archive::pack::PackCodec;
 use snail_core::paths::Paths;
+use snail_core::proxy::ProxySettings;
 use snail_core::settings::SettingsStore;
 use snail_core::store::OfflineHistory;
+use snail_ui::commands::ShortcutPreset;
 use snail_ui::theme::Tint;
+use snail_ui::words::Language;
 
 use crate::style::{self, ThemePref, XcaliburLook};
 
@@ -99,7 +102,41 @@ pub fn set_quick_add_shortcut(value: QuickAddShortcut, cx: &mut App) {
         log::warn!("could not save quick add shortcut: {error:#}");
     }
     cx.set_global(value);
-    crate::commands::rebind_quick_add(cx);
+    crate::commands::rebind(cx);
+}
+
+/// The saved choice of keys (backlogv2 S6.7).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ShortcutKeys {
+    #[default]
+    Snail,
+    Thunderbird,
+}
+
+struct ShortcutKeysState(ShortcutPreset);
+
+impl Global for ShortcutKeysState {}
+
+/// Which program's keys Snail answers to.
+pub fn shortcut_preset(cx: &App) -> ShortcutPreset {
+    cx.global::<ShortcutKeysState>().0
+}
+
+pub fn set_shortcut_preset(value: ShortcutPreset, cx: &mut App) {
+    if value == shortcut_preset(cx) {
+        return;
+    }
+    let store = cx.global::<ThemeSettings>().0.clone();
+    let saved = match value {
+        ShortcutPreset::Snail => ShortcutKeys::Snail,
+        ShortcutPreset::Thunderbird => ShortcutKeys::Thunderbird,
+    };
+    if let Err(error) = store.save("shortcut_keys", &saved) {
+        log::warn!("could not save the choice of keyboard shortcuts: {error:#}");
+    }
+    cx.set_global(ShortcutKeysState(value));
+    crate::commands::rebind(cx);
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -139,6 +176,39 @@ pub struct FeedsSettings {
     /// The episode player's speed in percent (R8.2), kept between episodes.
     #[serde(default = "default_speed_percent")]
     pub playback_speed_percent: u32,
+    /// An article is read once it has scrolled off the top of the list (R4.4).
+    #[serde(default)]
+    pub read_on_scroll: bool,
+    /// How wide an article may get (R4.3).
+    #[serde(default)]
+    pub article_width: ArticleWidth,
+}
+
+/// The widest an article's lines get. Its text size is the message text size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArticleWidth {
+    Narrow,
+    Medium,
+    #[default]
+    Full,
+}
+
+impl ArticleWidth {
+    pub const ALL: [(Self, &'static str); 3] = [
+        (Self::Narrow, "Narrow"),
+        (Self::Medium, "Medium"),
+        (Self::Full, "Full width"),
+    ];
+
+    /// In the units of a message's layout, so the line holds as many words at any text size.
+    pub fn units(self) -> Option<f32> {
+        match self {
+            Self::Narrow => Some(560.0),
+            Self::Medium => Some(720.0),
+            Self::Full => None,
+        }
+    }
 }
 
 fn default_speed_percent() -> u32 {
@@ -170,6 +240,8 @@ impl Default for FeedsSettings {
             episode_limit_gb: default_episode_limit_gb(),
             remove_played: false,
             playback_speed_percent: default_speed_percent(),
+            read_on_scroll: false,
+            article_width: ArticleWidth::default(),
         }
     }
 }
@@ -353,14 +425,126 @@ pub fn load(paths: &Paths) -> ThemePref {
     SettingsStore::new(paths).load::<Section>("theme").mode
 }
 
+/// The language of the app (backlogv2 S4.6); `None` follows the computer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct LanguageSection {
+    #[serde(with = "language_tag")]
+    language: Option<Language>,
+}
+
+mod language_tag {
+    use serde::{Deserialize as _, Deserializer, Serialize as _, Serializer};
+    use snail_ui::words::Language;
+
+    pub fn serialize<S: Serializer>(
+        language: &Option<Language>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        language.map(Language::code).serialize(serializer)
+    }
+
+    /// A language this version does not have follows the computer.
+    pub fn deserialize<'a, D: Deserializer<'a>>(
+        deserializer: D,
+    ) -> Result<Option<Language>, D::Error> {
+        let tag = Option::<String>::deserialize(deserializer)?;
+        Ok(tag.and_then(|tag| Language::from_tag(&tag)))
+    }
+}
+
+pub fn language(cx: &App) -> Option<Language> {
+    let section: LanguageSection = cx.global::<ThemeSettings>().0.load("language");
+    section.language
+}
+
+/// Persist the language and repaint every window in it.
+pub fn set_language(language: Option<Language>, cx: &mut App) {
+    let store = &cx.global::<ThemeSettings>().0;
+    if let Err(error) = store.save("language", &LanguageSection { language }) {
+        log::warn!("could not save the language: {error}");
+    }
+    use_language(language);
+    crate::commands::rebind(cx);
+    cx.refresh_windows();
+}
+
+/// The first language of the computer's list that Snail has, or English.
+fn use_language(chosen: Option<Language>) {
+    let language = chosen
+        .or_else(|| sys_locale::get_locales().find_map(|tag| Language::from_tag(&tag)))
+        .unwrap_or_default();
+    snail_ui::words::set_language(language);
+}
+
+/// Set the language before anything is shown.
+pub fn load_language(store: &SettingsStore) {
+    use_language(store.load::<LanguageSection>("language").language);
+}
+
+/// How large text is painted, in percent (backlogv2 S4.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TextSize {
+    /// Everything: lists, buttons, menus and messages.
+    pub interface: u32,
+    /// Message and article text, on top of the interface's size.
+    pub message: u32,
+}
+
+impl Default for TextSize {
+    fn default() -> Self {
+        Self {
+            interface: 100,
+            message: 100,
+        }
+    }
+}
+
+pub fn text_size(cx: &App) -> TextSize {
+    cx.global::<ThemeSettings>().0.load("text_size")
+}
+
+/// Persist the sizes and repaint every window with them.
+pub fn set_text_size(size: TextSize, cx: &mut App) {
+    if let Err(error) = cx.global::<ThemeSettings>().0.save("text_size", &size) {
+        log::warn!("could not save the text size: {error}");
+    }
+    style::set_text_sizes(size.interface, size.message);
+    style::apply(pref(cx), cx);
+}
+
+/// The message text one step larger (1) or smaller (-1), or back to normal (0).
+pub fn step_message_size(step: i32, cx: &mut App) {
+    let mut size = text_size(cx);
+    size.message = stepped(size.message, step);
+    set_text_size(size, cx);
+}
+
+fn stepped(size: u32, step: i32) -> u32 {
+    let sizes = style::TEXT_SIZES;
+    match step {
+        1.. => sizes.into_iter().find(|next| *next > size),
+        0 => Some(100),
+        _ => sizes.into_iter().rev().find(|next| *next < size),
+    }
+    .unwrap_or(size)
+}
+
 pub fn install(store: SettingsStore, pref: ThemePref, cx: &mut App) {
     cx.set_global(store.load::<QuickAddShortcut>("quick_add_shortcut"));
+    cx.set_global(ShortcutKeysState(match store.load("shortcut_keys") {
+        ShortcutKeys::Snail => ShortcutPreset::Snail,
+        ShortcutKeys::Thunderbird => ShortcutPreset::Thunderbird,
+    }));
     let calendar: CalendarSettings = store.load("calendar");
     snail_ui::calendar::set_week_start(calendar.week_start.weekday());
     cx.set_global(CalendarPrefs(calendar));
     cx.set_global(ExperimentalState(store.load("experimental")));
     cx.set_global(FeedsState(store.load("feeds")));
     style::set_xcalibur_look(store.load::<Section>("theme").look(), cx);
+    let size: TextSize = store.load("text_size");
+    style::set_text_sizes(size.interface, size.message);
     cx.set_global(ThemeSettings(store));
     cx.set_global(ThemeState { pref });
     style::apply(pref, cx);
@@ -523,6 +707,9 @@ pub struct GeneralSettings {
     pub group_by_thread: bool,
     #[serde(default = "default_undo_seconds")]
     pub undo_send_seconds: u64,
+    /// Stay in the tray when the window is closed (backlogv2 S7.4). macOS always does.
+    #[serde(default)]
+    pub keep_running: bool,
 }
 
 impl Default for GeneralSettings {
@@ -532,6 +719,7 @@ impl Default for GeneralSettings {
             load_remote_images: false,
             group_by_thread: true,
             undo_send_seconds: default_undo_seconds(),
+            keep_running: false,
         }
     }
 }
@@ -565,6 +753,17 @@ pub fn set_general(value: GeneralSettings, cx: &mut App) {
     if let Err(error) = store.save("mail", &mail) {
         log::warn!("could not update undo-send compatibility setting: {error}");
     }
+}
+
+pub fn proxy(cx: &App) -> ProxySettings {
+    cx.global::<ThemeSettings>().0.load("network")
+}
+
+/// Save how Snail reaches the internet, and use it for every connection from now on.
+pub fn set_proxy(value: &ProxySettings, cx: &App) -> anyhow::Result<()> {
+    cx.global::<ThemeSettings>().0.save("network", value)?;
+    snail_core::proxy::apply(value);
+    Ok(())
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -878,6 +1077,17 @@ mod tests {
     };
     use crate::style::{ThemePref, XcaliburLook};
     use snail_ui::theme::Tint;
+
+    #[test]
+    fn message_text_steps_through_the_sizes_and_stops_at_the_ends() {
+        assert_eq!(super::stepped(100, 1), 110);
+        assert_eq!(super::stepped(100, -1), 90);
+        assert_eq!(super::stepped(175, 0), 100);
+        assert_eq!(super::stepped(200, 1), 200);
+        assert_eq!(super::stepped(80, -1), 80);
+        // A size typed into the settings file by hand.
+        assert_eq!(super::stepped(130, 1), 150);
+    }
 
     #[test]
     fn xcaliburs_accent_and_tint_round_trip_as_xxplorer_writes_them() {

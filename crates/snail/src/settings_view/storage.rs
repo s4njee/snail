@@ -2,8 +2,13 @@
 //! the archive holds and where its bytes are, and the tools that keep it the user's: Recompress,
 //! Verify and Repair, and Export.
 
+use crate::crash::SpawnGuarded as _;
+use crate::reach::Press as _;
+use crate::style::px;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use snail_ui::words::tr;
+use snail_ui::{tr, trn, words};
 
 use snail_core::archive::pack::PackCodec;
 use snail_core::store::{ArchiveStatus, VerifyReport, YearStorage};
@@ -34,7 +39,7 @@ impl SettingsWorkspace {
         let codec = settings::storage(cx).codec.pack_codec();
         let task = cx
             .background_executor()
-            .spawn(async move { model.archive_snapshot(codec) });
+            .spawn_guarded(async move { model.archive_snapshot(codec) });
         cx.spawn(async move |this, cx| {
             let snapshot = task.await;
             this.update(cx, |this, cx| {
@@ -114,13 +119,15 @@ impl SettingsWorkspace {
         cx: &mut Context<Self>,
     ) {
         let model = self.model.clone();
-        let task = cx.background_executor().spawn(async move { job(model) });
+        let task = cx
+            .background_executor()
+            .spawn_guarded(async move { job(model) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
                 match result {
-                    Ok(()) => this.notice = Some(label.into()),
-                    Err(error) => this.error = Some(format!("{error:#}")),
+                    Ok(()) => this.notice = Some(tr(label).into()),
+                    Err(error) => this.error = Some(words::error_text(&error)),
                 }
                 this.load_archive(cx);
             })
@@ -140,7 +147,7 @@ impl SettingsWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.verify_archive() });
+            .spawn_guarded(async move { model.verify_archive() });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -148,7 +155,10 @@ impl SettingsWorkspace {
                     Ok(report) => this.archive_check = ArchiveCheck::Verified(report),
                     Err(error) => {
                         this.archive_check = ArchiveCheck::NotRun;
-                        this.error = Some(format!("Verify failed: {error:#}"));
+                        this.error = Some(tr!(
+                            "Verify failed: {error}",
+                            error = words::error_text(&error)
+                        ));
                     }
                 }
                 this.load_archive(cx);
@@ -167,7 +177,7 @@ impl SettingsWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.repair_archive(&damaged) });
+            .spawn_guarded(async move { model.repair_archive(&damaged) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -175,7 +185,10 @@ impl SettingsWorkspace {
                     Ok(report) => this.archive_check = ArchiveCheck::Repaired(report),
                     Err(error) => {
                         this.archive_check = ArchiveCheck::NotRun;
-                        this.error = Some(format!("Repair failed: {error:#}"));
+                        this.error = Some(tr!(
+                            "Repair failed: {error}",
+                            error = words::error_text(&error)
+                        ));
                     }
                 }
                 this.load_archive(cx);
@@ -195,7 +208,7 @@ impl SettingsWorkspace {
             chrono::Local::now().format("%Y-%m-%d")
         );
         let Some(path) = rfd::FileDialog::new()
-            .set_title("Export all mail as mbox")
+            .set_title(tr("Export all mail as mbox"))
             .set_file_name(name)
             .save_file()
         else {
@@ -204,7 +217,7 @@ impl SettingsWorkspace {
         self.exporting = true;
         self.notice = None;
         let model = self.model.clone();
-        let task = cx.background_executor().spawn({
+        let task = cx.background_executor().spawn_guarded({
             let path = path.clone();
             async move { model.export_mbox(None, &path) }
         });
@@ -214,22 +227,29 @@ impl SettingsWorkspace {
                 this.exporting = false;
                 match result {
                     Ok(report) => {
-                        this.notice = Some(format!(
-                            "Exported {} messages ({}) to {}.{}",
-                            count_label(report.messages),
-                            bytes_label(report.bytes),
-                            path.display(),
-                            if report.missing > 0 {
-                                format!(
-                                    " {} were not stored on this computer.",
-                                    count_label(report.missing)
+                        this.notice = Some(trn!(
+                            report.messages,
+                            "Exported {count} message ({size}) to {path}.{missing}",
+                            "Exported {count} messages ({size}) to {path}.{missing}",
+                            count = count_label(report.messages),
+                            size = bytes_label(report.bytes),
+                            path = path.display(),
+                            missing = if report.missing > 0 {
+                                tr!(
+                                    " {count} were not stored on this computer.",
+                                    count = count_label(report.missing)
                                 )
                             } else {
                                 String::new()
                             }
+                        ));
+                    }
+                    Err(error) => {
+                        this.error = Some(tr!(
+                            "Export failed: {error}",
+                            error = words::error_text(&error)
                         ))
                     }
-                    Err(error) => this.error = Some(format!("Export failed: {error:#}")),
                 }
                 cx.notify();
             })
@@ -258,6 +278,7 @@ impl SettingsWorkspace {
         let pill = |id: &'static str, label: String, selected: bool, target: StorageCodec| {
             div()
                 .id(id)
+                .chosen(selected)
                 .px_3()
                 .h(px(28.0))
                 .flex()
@@ -267,7 +288,7 @@ impl SettingsWorkspace {
                 .when(selected, |this| {
                     this.bg(style::color(palette.colors.accent_tint))
                 })
-                .on_click(cx.listener(move |this, _, _, cx| this.set_codec(target, cx)))
+                .on_press(cx.listener(move |this, _, _, cx| this.set_codec(target, cx)))
                 .child(style::text(label, TextRole::SidebarCount, cx))
         };
         let custom = codec.preset().is_none();
@@ -277,27 +298,27 @@ impl SettingsWorkspace {
             .gap_2()
             .child(pill(
                 "codec-faster",
-                "Faster (zstd 3)".into(),
+                tr("Faster (zstd 3)").into(),
                 codec == StorageCodec::FASTER,
                 StorageCodec::FASTER,
             ))
             .child(pill(
                 "codec-balanced",
-                "Balanced (zstd 9)".into(),
+                tr("Balanced (zstd 9)").into(),
                 codec == StorageCodec::BALANCED,
                 StorageCodec::BALANCED,
             ))
             .child(pill(
                 "codec-smaller",
-                "Smaller (zstd 19)".into(),
+                tr("Smaller (zstd 19)").into(),
                 codec == StorageCodec::SMALLER,
                 StorageCodec::SMALLER,
             ))
             .child(pill(
                 "codec-smallest",
                 match codec {
-                    StorageCodec::Xz { .. } => format!("Smallest ({})", target.label()),
-                    _ => "Smallest (xz 9)".into(),
+                    StorageCodec::Xz { .. } => tr!("Smallest ({label})", label = target.label()),
+                    _ => tr("Smallest (xz 9)").into(),
                 },
                 matches!(codec, StorageCodec::Xz { .. }),
                 StorageCodec::SMALLEST,
@@ -305,9 +326,9 @@ impl SettingsWorkspace {
             .child(pill(
                 "codec-custom",
                 if custom {
-                    format!("Custom (zstd {level})")
+                    tr!("Custom (zstd {level})", level = level)
                 } else {
-                    "Custom".into()
+                    tr("Custom").into()
                 },
                 custom,
                 StorageCodec::Zstd {
@@ -317,14 +338,14 @@ impl SettingsWorkspace {
         if custom {
             row = row
                 .child(
-                    labelled_button("codec-lower".into(), "−", palette, cx).on_click(cx.listener(
+                    labelled_button("codec-lower".into(), "−", palette, cx).on_press(cx.listener(
                         move |this, _, _, cx| {
                             this.set_codec(StorageCodec::Zstd { level: level - 1 }, cx)
                         },
                     )),
                 )
                 .child(
-                    labelled_button("codec-higher".into(), "+", palette, cx).on_click(cx.listener(
+                    labelled_button("codec-higher".into(), "+", palette, cx).on_press(cx.listener(
                         move |this, _, _, cx| {
                             this.set_codec(StorageCodec::Zstd { level: level + 1 }, cx)
                         },
@@ -334,7 +355,7 @@ impl SettingsWorkspace {
         if let StorageCodec::Xz { preset, extreme } = codec {
             row = row
                 .child(
-                    labelled_button("xz-lower".into(), "−", palette, cx).on_click(cx.listener(
+                    labelled_button("xz-lower".into(), "−", palette, cx).on_press(cx.listener(
                         move |this, _, _, cx| {
                             let preset = preset.saturating_sub(1);
                             this.set_codec(StorageCodec::Xz { preset, extreme }, cx)
@@ -342,7 +363,7 @@ impl SettingsWorkspace {
                     )),
                 )
                 .child(
-                    labelled_button("xz-higher".into(), "+", palette, cx).on_click(cx.listener(
+                    labelled_button("xz-higher".into(), "+", palette, cx).on_press(cx.listener(
                         move |this, _, _, cx| {
                             let preset = preset + 1;
                             this.set_codec(StorageCodec::Xz { preset, extreme }, cx)
@@ -351,7 +372,7 @@ impl SettingsWorkspace {
                 )
                 .child(pill(
                     "xz-extreme",
-                    "Extreme".into(),
+                    tr("Extreme").into(),
                     extreme,
                     StorageCodec::Xz {
                         preset,
@@ -396,7 +417,7 @@ impl SettingsWorkspace {
                             palette,
                             cx,
                         )
-                        .on_click(
+                        .on_press(
                             cx.listener(move |this, _, _, cx| this.pause_recompress(!paused, cx)),
                         ),
                     ),
@@ -405,18 +426,12 @@ impl SettingsWorkspace {
             let (packs, bytes) = archive.other_level;
             if self.recompress_confirm {
                 card = card.child(confirm_block(
-                    format!(
-                        "Rewrite {} as {}? About {} of mail, {}. It runs in the \
+                    tr!("Rewrite {packs} as {label}? About {size} of mail, {target}. It runs in the \
                          background one month at a time, pauses on battery, and every month stays \
-                         readable throughout.",
-                        packs_label(packs),
-                        target.label(),
-                        bytes_label(bytes),
-                        recompress_estimate(bytes, target)
-                    ),
+                         readable throughout.", packs = packs_label(packs), label = target.label(), size = bytes_label(bytes), target = recompress_estimate(bytes, target)),
                     labelled_button("recompress-yes".into(), "Recompress archive", palette, cx)
-                        .on_click(cx.listener(|this, _, _, cx| this.start_recompress(cx))),
-                    labelled_button("recompress-no".into(), "Cancel", palette, cx).on_click(
+                        .on_press(cx.listener(|this, _, _, cx| this.start_recompress(cx))),
+                    labelled_button("recompress-no".into(), "Cancel", palette, cx).on_press(
                         cx.listener(|this, _, _, cx| {
                             this.recompress_confirm = false;
                             cx.notify();
@@ -432,10 +447,10 @@ impl SettingsWorkspace {
                         .items_center()
                         .gap_3()
                         .child(div().flex_1().child(style::text(
-                            format!(
-                                "{} ({}) were written with another setting.",
-                                packs_label(packs),
-                                bytes_label(bytes)
+                            tr!(
+                                "{packs} ({size}) were written with another setting.",
+                                packs = packs_label(packs),
+                                size = bytes_label(bytes)
                             ),
                             TextRole::ReadingMeta,
                             cx,
@@ -447,7 +462,7 @@ impl SettingsWorkspace {
                                 palette,
                                 cx,
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_press(cx.listener(|this, _, _, cx| {
                                 this.recompress_confirm = true;
                                 cx.notify();
                             })),
@@ -502,6 +517,25 @@ impl SettingsWorkspace {
                 );
             }
         }
+        let (articles, logical, physical) = archive.feeds;
+        if articles > 0 {
+            card = card
+                .child(
+                    div()
+                        .pt_2()
+                        .child(style::text("Feeds", TextRole::SectionLabel, cx)),
+                )
+                .child(style::text(
+                    trn!(
+                        articles,
+                        "{count} article · {size}",
+                        "{count} articles · {size}",
+                        size = sizes_text(logical, physical)
+                    ),
+                    TextRole::ReadingMeta,
+                    cx,
+                ));
+        }
         card = card.child(div().pt_2().child(style::text(
             database_text(archive),
             TextRole::ReadingMeta,
@@ -539,7 +573,7 @@ impl SettingsWorkspace {
                             palette,
                             cx,
                         )
-                        .on_click(cx.listener(|this, _, _, cx| this.verify_archive(cx))),
+                        .on_press(cx.listener(|this, _, _, cx| this.verify_archive(cx))),
                     )
                     .child(
                         labelled_button(
@@ -552,7 +586,7 @@ impl SettingsWorkspace {
                             palette,
                             cx,
                         )
-                        .on_click(cx.listener(|this, _, _, cx| this.export_mail(cx))),
+                        .on_press(cx.listener(|this, _, _, cx| this.export_mail(cx))),
                     ),
             );
         match &self.archive_check {
@@ -589,7 +623,7 @@ impl SettingsWorkspace {
                                 palette,
                                 cx,
                             )
-                            .on_click(cx.listener(|this, _, _, cx| this.repair_archive(cx))),
+                            .on_press(cx.listener(|this, _, _, cx| this.repair_archive(cx))),
                         ),
                     );
                 }
@@ -621,11 +655,12 @@ fn card(palette: &snail_ui::theme::Theme) -> Div {
 }
 
 fn packs_label(packs: u64) -> String {
-    if packs == 1 {
-        "1 monthly pack".into()
-    } else {
-        format!("{} monthly packs", count_label(packs))
-    }
+    trn!(
+        packs,
+        "{count} monthly pack",
+        "{count} monthly packs",
+        count = count_label(packs)
+    )
 }
 
 /// What Smallest costs (E24.3), from the E24 spike on 50 MB of real mail in 1 MiB frames: xz 9
@@ -655,11 +690,17 @@ fn recompress_estimate(bytes: u64, target: PackCodec) -> String {
     };
     let seconds = bytes as f64 / 1_000_000.0 / megabytes_per_second;
     if seconds < 90.0 {
-        "about a minute".into()
+        tr("about a minute").into()
     } else if seconds < 90.0 * 60.0 {
-        format!("about {} minutes", (seconds / 60.0).round() as u64)
+        tr!(
+            "about {count} minutes",
+            count = (seconds / 60.0).round() as u64
+        )
     } else {
-        format!("about {:.0} hours", seconds / 3600.0)
+        tr!(
+            "about {count} hours",
+            count = words::decimal(seconds / 3600.0, 0)
+        )
     }
 }
 
@@ -667,41 +708,49 @@ fn recompress_progress_text(status: &ArchiveStatus, target: PackCodec) -> String
     let left = packs_label(status.packs_to_recompress);
     let target = target.label();
     if status.packs_to_recompress == 0 {
-        format!("Recompress to {target} is finishing.")
+        tr!("Recompress to {target} is finishing.", target = target)
     } else if status.recompress_paused {
-        format!("Recompress to {target} is paused: {left} to go.")
+        tr!(
+            "Recompress to {target} is paused: {left} to go.",
+            target = target,
+            left = left
+        )
     } else {
-        format!("Recompressing to {target}: {left} to go.")
+        tr!(
+            "Recompressing to {target}: {left} to go.",
+            target = target,
+            left = left
+        )
     }
 }
 
 /// What the packer has done and is waiting to do.
 fn packer_text(status: &ArchiveStatus) -> String {
     let mut text = if status.packs == 0 {
-        "Mail is packed by month once a month has been over for 60 days; nothing is packed yet."
+        tr("Mail is packed by month once a month has been over for 60 days; nothing is packed yet.")
             .to_string()
     } else {
-        format!(
-            "{} messages in {}: {}.",
-            count_label(status.packed_messages),
-            packs_label(status.packs),
-            sizes_text(status.packed_logical, status.packed_physical)
+        tr!(
+            "{count} messages in {packs}: {size}.",
+            count = count_label(status.packed_messages),
+            packs = packs_label(status.packs),
+            size = sizes_text(status.packed_logical, status.packed_physical)
         )
     };
     if status.months_waiting > 0 {
-        text.push_str(&format!(
-            " {} waiting to be packed in the background.",
-            if status.months_waiting == 1 {
-                "1 month is".to_string()
-            } else {
-                format!("{} months are", count_label(status.months_waiting))
-            }
+        text.push_str(&trn!(
+            status.months_waiting,
+            " {count} month is waiting to be packed in the background.",
+            " {count} months are waiting to be packed in the background.",
+            count = count_label(status.months_waiting)
         ));
     }
     if status.deleted_in_packs > 0 {
-        text.push_str(&format!(
-            " {} deleted messages are still in packs until they are compacted.",
-            count_label(status.deleted_in_packs)
+        text.push_str(&trn!(
+            status.deleted_in_packs,
+            " {count} deleted message is still in a pack until it is compacted.",
+            " {count} deleted messages are still in packs until they are compacted.",
+            count = count_label(status.deleted_in_packs)
         ));
     }
     text
@@ -709,18 +758,18 @@ fn packer_text(status: &ArchiveStatus) -> String {
 
 fn year_text(year: &YearStorage) -> String {
     let disk = year.loose_disk + year.packed_disk;
-    let mut text = format!(
-        "{} messages · {}",
-        count_label(year.messages),
-        sizes_text(year.logical, disk)
+    let mut text = tr!(
+        "{count} messages · {size}",
+        count = count_label(year.messages),
+        size = sizes_text(year.logical, disk)
     );
     match (year.loose_messages, year.packed_messages) {
-        (0, _) => text.push_str(" · packed"),
-        (_, 0) => text.push_str(" · loose"),
-        (loose, packed) => text.push_str(&format!(
-            " · {} packed, {} loose",
-            count_label(packed),
-            count_label(loose)
+        (0, _) => text.push_str(tr(" · packed")),
+        (_, 0) => text.push_str(tr(" · loose")),
+        (loose, packed) => text.push_str(&tr!(
+            " · {packed} packed, {loose} loose",
+            packed = count_label(packed),
+            loose = count_label(loose)
         )),
     }
     text
@@ -728,43 +777,53 @@ fn year_text(year: &YearStorage) -> String {
 
 fn database_text(archive: &ArchiveSnapshot) -> String {
     match archive.database_parts {
-        Some((messages, search)) => format!(
-            "Database: {} (message list and text {}, search index {}).",
-            bytes_label(archive.database_bytes),
-            bytes_label(messages),
-            bytes_label(search)
+        Some((messages, search)) => tr!(
+            "Database: {size} (message list and text {messages}, search index {index}).",
+            size = bytes_label(archive.database_bytes),
+            messages = bytes_label(messages),
+            index = bytes_label(search)
         ),
-        None => format!("Database: {}.", bytes_label(archive.database_bytes)),
+        None => tr!(
+            "Database: {size}.",
+            size = bytes_label(archive.database_bytes)
+        ),
     }
 }
 
 fn verify_text(report: &VerifyReport) -> String {
-    let checked = format!(
-        "{} packed and {} loose messages checked",
-        count_label(report.packed_messages),
-        count_label(report.loose_objects)
+    let checked = tr!(
+        "{packed} packed and {loose} loose messages checked",
+        packed = count_label(report.packed_messages),
+        loose = count_label(report.loose_objects)
     );
     match report.damaged.len() {
-        0 => format!("{checked}: all intact."),
-        1 => format!("{checked}: 1 is damaged."),
-        damaged => format!("{checked}: {} are damaged.", count_label(damaged as u64)),
+        0 => tr!("{checked}: all intact.", checked = checked),
+        1 => tr!("{checked}: 1 is damaged.", checked = checked),
+        damaged => tr!(
+            "{checked}: {count} are damaged.",
+            checked = checked,
+            count = count_label(damaged as u64)
+        ),
     }
 }
 
 fn repair_text(report: &RepairReport) -> String {
-    let mut text = format!(
-        "Repaired {} from the provider",
-        count_label(report.repaired)
+    let mut text = tr!(
+        "Repaired {count} from the provider",
+        count = count_label(report.repaired)
     );
     if report.repacked > 0 {
-        text.push_str(&format!(" and rewrote {}", packs_label(report.repacked)));
+        text.push_str(&tr!(
+            " and rewrote {files}",
+            files = packs_label(report.repacked)
+        ));
     }
     text.push('.');
     if !report.unrepaired.is_empty() {
-        text.push_str(&format!(
-            " {} could not be repaired: they are gone from the provider, changed there, or \
+        text.push_str(&tr!(
+            " {count} could not be repaired: they are gone from the provider, changed there, or \
              came from an account Repair cannot fetch from.",
-            count_label(report.unrepaired.len() as u64)
+            count = count_label(report.unrepaired.len() as u64)
         ));
     }
     text

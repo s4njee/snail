@@ -1,6 +1,12 @@
 //! The compose window (plan.md E7.1–E7.10): recipient tokens (7.2), contacts autocomplete (7.3),
 //! attachments (7.7), a minimal rich-text mode (7.8), draft autosave (7.6) and undo send (7.10).
 
+use crate::crash::SpawnGuarded as _;
+use crate::reach;
+use crate::reach::{Press as _, spoken};
+use crate::style::px;
+use snail_ui::words::tr;
+use snail_ui::{tr, words};
 use std::{
     cell::RefCell,
     ops::Range,
@@ -8,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::{Root, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -24,6 +30,7 @@ use crate::style;
 use snail_ui::commands::CommandId;
 
 mod spelling;
+mod templates;
 use spelling::{SpellEdit, Spelling};
 
 const AUTOSAVE: Duration = Duration::from_millis(1000);
@@ -79,6 +86,7 @@ fn open_window(
             ..TitleBar::window_options()
         },
         move |window, cx| {
+            window.set_window_title(&window_title(draft.subject.as_str()));
             let view = cx.new(|cx| Compose::new(mail, draft, existing, window, cx));
             let compose = view.downgrade();
             window.on_window_should_close(cx, move |_, cx| {
@@ -90,6 +98,15 @@ fn open_window(
         },
     )
     .ok();
+}
+
+fn window_title(subject: &str) -> String {
+    let subject = subject.trim();
+    if subject.is_empty() {
+        tr("New message").into()
+    } else {
+        subject.replace(['\r', '\n'], " ")
+    }
 }
 
 struct Compose {
@@ -107,6 +124,9 @@ struct Compose {
     body: Entity<TextareaState>,
     suggestions: Vec<ContactRow>,
     suggestions_generation: u64,
+    /// The templates panel, while it is open.
+    templates: Option<Vec<crate::mail_model::Template>>,
+    template_note: Option<String>,
     attachments: Vec<Attachment>,
     rich: bool,
     focus: FocusHandle,
@@ -157,11 +177,11 @@ impl Compose {
             .map_or((None, None, None), |(id, hash, private)| {
                 (Some(id), Some(hash), private)
             });
-        let to_input = cx.new(|cx| InputState::new(window, cx).placeholder("To"));
-        let cc_input = cx.new(|cx| InputState::new(window, cx).placeholder("Cc"));
+        let to_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("To")));
+        let cc_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Cc")));
         let bcc_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Bcc")
+                .placeholder(tr("Bcc"))
                 .default_value(
                     draft
                         .bcc
@@ -173,12 +193,12 @@ impl Compose {
         });
         let subject = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Subject")
+                .placeholder(tr("Subject"))
                 .default_value(draft.subject.clone())
         });
         let body = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Write your message…")
+                .placeholder(tr("Write your message…"))
                 .default_value(
                     draft
                         .body_html
@@ -207,11 +227,14 @@ impl Compose {
                 }
             },
         ));
-        subscriptions.push(cx.subscribe(&subject, |this, _state, event, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.mark_dirty(cx);
-            }
-        }));
+        subscriptions.push(
+            cx.subscribe_in(&subject, window, |this, state, event, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    window.set_window_title(&window_title(&state.read(cx).value()));
+                    this.mark_dirty(cx);
+                }
+            }),
+        );
         subscriptions.push(cx.subscribe(&bcc_input, |this, _state, event, cx| {
             if matches!(event, InputEvent::Change) {
                 this.mark_dirty(cx);
@@ -228,6 +251,12 @@ impl Compose {
 
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        // Start where the typing does: a new message needs someone to go to.
+        if draft.to.is_empty() {
+            to_input.update(cx, |input, cx| input.focus(window, cx));
+        } else {
+            body.update(cx, |body, cx| body.focus(window, cx));
+        }
         let restore_focus = focus.clone();
         let focus_lost = cx.on_focus_lost(window, move |_this, window, cx| {
             if window.is_window_active() {
@@ -254,6 +283,8 @@ impl Compose {
             body,
             suggestions: Vec::new(),
             suggestions_generation: 0,
+            templates: None,
+            template_note: None,
             attachments,
             rich,
             focus,
@@ -385,7 +416,7 @@ impl Compose {
             let generation = self.suggestions_generation;
             let mail = self.mail.clone();
             let sender = self.draft.from_addr.clone();
-            let task = cx.background_executor().spawn(async move {
+            let task = cx.background_executor().spawn_guarded(async move {
                 mail.suggest_contacts(sender.as_deref(), value.trim(), MAX_SUGGESTIONS)
             });
             cx.spawn(async move |this, cx| {
@@ -485,8 +516,7 @@ impl Compose {
                 self.save_failed = false;
                 if became_copy {
                     self.pgp_error = Some(
-                        "This draft changed elsewhere. Your edits were saved as a separate draft."
-                            .into(),
+                        tr("This draft changed elsewhere. Your edits were saved as a separate draft.").into(),
                     );
                 }
                 if let Some(hub) = crate::sync_model::SyncHub::global(cx) {
@@ -498,7 +528,10 @@ impl Compose {
                 self.dirty = false;
                 self.save_failed = true;
                 self.saved_at = None;
-                self.pgp_error = Some(format!("Draft was not saved. {error:#}"));
+                self.pgp_error = Some(tr!(
+                    "Draft was not saved. {error}",
+                    error = words::error_text(&error)
+                ));
                 false
             }
         }
@@ -524,13 +557,14 @@ impl Compose {
             return;
         }
         if self.loading_files > 0 {
-            self.pgp_error = Some("Wait for the files to finish loading before sending.".into());
+            self.pgp_error =
+                Some(tr("Wait for the files to finish loading before sending.").into());
             cx.notify();
             return;
         }
         let draft = self.collect(cx);
         if draft.to.is_empty() && draft.cc.is_empty() && draft.bcc.is_empty() {
-            self.pgp_error = Some("Enter at least one recipient.".into());
+            self.pgp_error = Some(tr("Enter at least one recipient.").into());
             cx.notify();
             return;
         }
@@ -556,7 +590,7 @@ impl Compose {
             return;
         }
         let Ok(raw) = compose::build_raw(&draft) else {
-            self.pgp_error = Some("Could not build this message".into());
+            self.pgp_error = Some(tr("Could not build this message").into());
             return;
         };
         let recipients = draft
@@ -567,14 +601,14 @@ impl Compose {
             .map(|recipient| recipient.address.clone())
             .collect::<Vec<_>>();
         if self.pgp_encrypt && self.pgp_preflight_pending {
-            self.pgp_error = Some("Still checking recipient encryption keys…".into());
+            self.pgp_error = Some(tr("Still checking recipient encryption keys…").into());
             cx.notify();
             return;
         }
         if self.pgp_encrypt && !self.pgp_missing.is_empty() {
-            self.pgp_error = Some(format!(
-                "Can't encrypt — key missing for {}",
-                self.pgp_missing.join(", ")
+            self.pgp_error = Some(tr!(
+                "Can't encrypt — key missing for {people}",
+                people = self.pgp_missing.join(", ")
             ));
             cx.notify();
             return;
@@ -598,7 +632,7 @@ impl Compose {
         let encrypt = self.pgp_encrypt;
         let (smime_sign, smime_encrypt) = (self.smime_sign, self.smime_encrypt);
         let from = draft.from_addr.unwrap_or_default();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             if smime_sign || smime_encrypt {
                 mail.protect_smime(&raw, &from, &recipients, smime_sign, smime_encrypt)
             } else {
@@ -620,7 +654,10 @@ impl Compose {
                         this.send_at = Some(Instant::now() + Duration::from_secs(seconds));
                     }
                     Err(error) => {
-                        this.pgp_error = Some(format!("Could not secure message: {error:#}"))
+                        this.pgp_error = Some(tr!(
+                            "Could not secure message: {error}",
+                            error = words::error_text(&error)
+                        ))
                     }
                 }
                 cx.notify();
@@ -657,7 +694,10 @@ impl Compose {
                 true
             }
             Err(error) => {
-                self.pgp_error = Some(format!("Message was not queued. {error:#}"));
+                self.pgp_error = Some(tr!(
+                    "Message was not queued. {error}",
+                    error = words::error_text(&error)
+                ));
                 false
             }
         }
@@ -735,7 +775,7 @@ impl Compose {
             let options = self.spelling.suggestions(word);
             if options.is_empty() {
                 menu = menu.menu_with_disabled(
-                    "No spelling suggestions",
+                    tr("No spelling suggestions"),
                     true,
                     Box::new(SpellEdit {
                         at: range.clone(),
@@ -756,7 +796,7 @@ impl Compose {
             }
             menu = menu
                 .menu(
-                    "Learn word",
+                    tr("Learn word"),
                     Box::new(SpellEdit {
                         at: range.clone(),
                         word: word.clone(),
@@ -766,11 +806,11 @@ impl Compose {
                 .separator();
         }
         let unselected = !geometry.selected;
-        menu.menu_with_disabled("Cut", unselected, Box::new(Cut))
-            .menu_with_disabled("Copy", unselected, Box::new(Copy))
-            .menu("Paste", Box::new(Paste))
+        menu.menu_with_disabled(tr("Cut"), unselected, Box::new(Cut))
+            .menu_with_disabled(tr("Copy"), unselected, Box::new(Copy))
+            .menu(tr("Paste"), Box::new(Paste))
             .separator()
-            .menu("Select All", Box::new(SelectAll))
+            .menu(tr("Select All"), Box::new(SelectAll))
     }
 
     fn attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -789,7 +829,7 @@ impl Compose {
     ) {
         self.loading_files += 1;
         cx.notify();
-        let load = cx.background_executor().spawn(async move {
+        let load = cx.background_executor().spawn_guarded(async move {
             use std::io::Read as _;
             let mut attachments = Vec::new();
             let mut failed = false;
@@ -838,8 +878,7 @@ impl Compose {
                 }
                 if failed {
                     this.pgp_error = Some(
-                        "Some files couldn’t be attached. Choose regular files under 64 MB total."
-                            .into(),
+                        tr("Some files couldn’t be attached. Choose regular files under 64 MB total.").into(),
                     );
                 }
                 if inline {
@@ -897,7 +936,8 @@ impl Compose {
         if attachment.bytes.len() > 32 * 1024 * 1024
             || total.saturating_add(attachment.bytes.len()) > 64 * 1024 * 1024
         {
-            self.pgp_error = Some("Inline images must be under 32 MB each and 64 MB total.".into());
+            self.pgp_error =
+                Some(tr("Inline images must be under 32 MB each and 64 MB total.").into());
             cx.notify();
             return None;
         }
@@ -918,10 +958,10 @@ impl Compose {
             _ => None,
         }) {
             if !inline_type(image.format.mime_type()) {
-                self.pgp_error = Some("Paste a PNG, JPEG, GIF or WebP image.".into());
+                self.pgp_error = Some(tr("Paste a PNG, JPEG, GIF or WebP image.").into());
                 cx.notify();
             } else if image.bytes.len() > 32 * 1024 * 1024 {
-                self.pgp_error = Some("Inline images must be under 32 MB each.".into());
+                self.pgp_error = Some(tr("Inline images must be under 32 MB each.").into());
                 cx.notify();
             } else if let Some(marker) = self.add_inline(
                 Attachment {
@@ -951,7 +991,10 @@ impl Compose {
         self.rich = true;
         let body = self.body.clone();
         let snippet = format!("<{tag}></{tag}>");
-        body.update(cx, |state, cx| state.insert(snippet, window, cx));
+        body.update(cx, |state, cx| {
+            state.insert(snippet, window, cx);
+            state.focus(window, cx);
+        });
         self.mark_dirty(cx);
     }
 
@@ -976,7 +1019,7 @@ impl Compose {
         let mail = self.mail.clone();
         let discover = crate::settings::pgp(cx).wkd_discovery;
         self.pgp_preflight_pending = true;
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let mut missing = mail.missing_pgp_encryption_keys(&recipients);
             if discover {
                 for address in &missing {
@@ -999,9 +1042,9 @@ impl Compose {
                 this.pgp_error = if this.pgp_missing.is_empty() {
                     None
                 } else {
-                    Some(format!(
-                        "Can't encrypt — key missing for {}",
-                        this.pgp_missing.join(", ")
+                    Some(tr!(
+                        "Can't encrypt — key missing for {people}",
+                        people = this.pgp_missing.join(", ")
                     ))
                 };
                 cx.notify();
@@ -1063,14 +1106,16 @@ impl Render for Compose {
                 .sum::<usize>()
                 + size;
             let note = if total.saturating_add(total / 3) > 20 * 1024 * 1024 {
-                " · large message, some providers may reject it"
+                tr(" · large message, some providers may reject it")
             } else {
                 ""
             };
-            format!(
-                "{} inline · {names} · {:.1} MB{note}",
-                active_images.len(),
-                size as f64 / (1024.0 * 1024.0)
+            tr!(
+                "{count} inline · {names} · {size} MB{note}",
+                count = active_images.len(),
+                names = names,
+                size = words::decimal(size as f64 / (1024.0 * 1024.0), 1),
+                note = note
             )
         });
         let spell_body = self.body.clone();
@@ -1096,22 +1141,20 @@ impl Render for Compose {
                 .items_center()
                 .gap_2()
                 .child(style::text(
-                    format!("Sending in {remaining}s"),
+                    tr!("Sending in {remaining}s", remaining = remaining),
                     TextRole::ButtonLabel,
                     cx,
                 ))
                 .child(
                     div()
+                        .id("compose-undo-send")
                         .px_3()
                         .py_1()
                         .rounded(px(palette.radii.button))
                         .border_1()
                         .border_color(style::color(palette.colors.border_strong))
                         .text_color(style::color(palette.colors.secondary))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _w, cx| this.undo_send(cx)),
-                        )
+                        .on_press(cx.listener(|this, _, _w, cx| this.undo_send(cx)))
                         .child(style::text("Undo", TextRole::ButtonLabel, cx)),
                 )
                 .into_any_element()
@@ -1122,33 +1165,29 @@ impl Render for Compose {
                 .gap_2()
                 .child(
                     div()
+                        .id("compose-close")
                         .px_3()
                         .py_1()
                         .rounded(px(palette.radii.button))
                         .border_1()
                         .border_color(style::color(palette.colors.border_strong))
                         .text_color(style::color(palette.colors.secondary))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
-                                if this.prepare_close(cx) {
-                                    window.remove_window();
-                                }
-                            }),
-                        )
+                        .on_press(cx.listener(|this, _, window, cx| {
+                            if this.prepare_close(cx) {
+                                window.remove_window();
+                            }
+                        }))
                         .child(style::text("Cancel", TextRole::ButtonLabel, cx)),
                 )
                 .child(
                     div()
+                        .id("compose-send")
                         .px_3()
                         .py_1()
                         .rounded(px(palette.radii.button))
                         .bg(style::color(palette.colors.accent_fill))
                         .text_color(style::color(palette.colors.on_accent))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _w, cx| this.begin_send(cx)),
-                        )
+                        .on_press(cx.listener(|this, _, _w, cx| this.begin_send(cx)))
                         .child(style::text("Send", TextRole::ButtonLabelFilled, cx)),
                 )
                 .into_any_element()
@@ -1180,30 +1219,32 @@ impl Render for Compose {
                         .bg(style::color(palette.colors.accent_tint))
                         .text_size(px(12.0))
                         .text_color(style::color(color))
-                        .child(
+                        .child(spoken(
                             recipient
                                 .name
                                 .clone()
                                 .unwrap_or_else(|| recipient.address.clone()),
-                        )
+                        ))
                         .child(
                             div()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _w, cx| {
-                                        this.remove_token(to, index, cx);
-                                    }),
-                                )
+                                .id(SharedString::from(format!(
+                                    "remove-recipient-{index}-{}",
+                                    recipient.address
+                                )))
+                                .named(tr!("Remove {name}", name = recipient.address))
+                                .on_press(cx.listener(move |this, _, _w, cx| {
+                                    this.remove_token(to, index, cx);
+                                }))
                                 .child("×"),
                         ),
                 );
             }
             let _ = this;
             let _ = input;
-            row.child(div().flex_1().min_w_0().child(Input::new(input)))
+            row.child(div().flex_1().min_w_0().child(reach::field(input)))
         };
 
-        let field = |label: &str, content: AnyElement, cx: &mut Context<Self>| {
+        let field = |label: &'static str, content: AnyElement, cx: &mut Context<Self>| {
             div()
                 .flex()
                 .items_center()
@@ -1213,7 +1254,7 @@ impl Render for Compose {
                 .border_b_1()
                 .border_color(style::color(palette.colors.border_soft))
                 .child(div().w(px(52.0)).flex_none().child(style::text(
-                    label.to_string(),
+                    tr(label).to_string(),
                     TextRole::ComposeLabel,
                     cx,
                 )))
@@ -1236,6 +1277,7 @@ impl Render for Compose {
                         |(index, contact)| {
                             let address = contact.address.clone();
                             div()
+                                .id(("recipient-suggestion", index))
                                 .px_2()
                                 .py_1()
                                 .rounded(px(palette.radii.control))
@@ -1244,15 +1286,11 @@ impl Render for Compose {
                                 .hover(|this| {
                                     this.bg(style::color(snail_ui::theme::LIGHT.accent_tint))
                                 })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, window, cx| {
-                                        if let Some(contact) = this.suggestions.get(index).cloned()
-                                        {
-                                            this.commit_suggestion(contact, window, cx);
-                                        }
-                                    }),
-                                )
+                                .on_press(cx.listener(move |this, _, window, cx| {
+                                    if let Some(contact) = this.suggestions.get(index).cloned() {
+                                        this.commit_suggestion(contact, window, cx);
+                                    }
+                                }))
                                 .child(match &contact.name {
                                     Some(name) => format!("{name} <{address}>"),
                                     None => address,
@@ -1361,7 +1399,11 @@ impl Render for Compose {
                         .px_5()
                         .py_2()
                         .child(style::text(
-                            "Uses your local time. Sends only while Snail is running and online.",
+                            if crate::background::keeps_running(cx) {
+                                "Uses your local time. Sends while Snail is running and online, even with its window closed."
+                            } else {
+                                "Uses your local time. Sends only while Snail is running and online."
+                            },
                             TextRole::ReadingMeta,
                             cx,
                         ))
@@ -1370,7 +1412,7 @@ impl Render for Compose {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(div().w(px(180.)).child(Input::new(&self.schedule)))
+                                .child(div().w(px(180.)).child(reach::field(&self.schedule).named("Send at, year month day hour minute")))
                                 .child(compose_button(
                                     "Schedule",
                                     cx.listener(|this, _, _, cx| this.schedule_send(cx)),
@@ -1421,11 +1463,11 @@ impl Render for Compose {
                     .items_center()
                     .gap_2()
                     .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_from_choices(cx)))
+                    .on_press(cx.listener(|this, _, _, cx| this.toggle_from_choices(cx)))
                     .child(style::text(
                         from_label(
                             self.draft.from_name.as_deref(),
-                            self.draft.from_addr.as_deref().unwrap_or("choose account"),
+                            self.draft.from_addr.as_deref().unwrap_or(tr("choose account")),
                         ),
                         TextRole::ComposeSubject,
                         cx,
@@ -1460,7 +1502,7 @@ impl Render for Compose {
                                     TextRole::ButtonLabel,
                                     cx,
                                 ))
-                                .on_click(cx.listener(move |this, _, window, cx| {
+                                .on_press(cx.listener(move |this, _, window, cx| {
                                     this.choose_from(choice.clone(), window, cx)
                                 }))
                         }))
@@ -1515,13 +1557,13 @@ impl Render for Compose {
             .when(self.show_bcc, |this| {
                 this.child(field(
                     "Bcc",
-                    Input::new(&self.bcc_input).into_any_element(),
+                    reach::field(&self.bcc_input).into_any_element(),
                     cx,
                 ))
             })
             .child(field(
                 "Subject",
-                Input::new(&self.subject)
+                reach::field(&self.subject)
                     .when(
                         snail_ui::html::first_strong_is_rtl(&self.subject.read(cx).value())
                             == Some(true),
@@ -1547,8 +1589,9 @@ impl Render for Compose {
                             .size_full()
                             .relative()
                             .child(
-                                Textarea::new(&self.body)
+                                reach::text_area(&self.body)
                                     .size_full()
+.with(|input| input
                                     .readonly(sending || self.preparing_pgp)
                                     .on_paste({
                                         let compose = cx.entity().downgrade();
@@ -1566,7 +1609,7 @@ impl Render for Compose {
                                             }
                                             None => menu,
                                         }
-                                    }),
+                                    })),
                             )
                             .child(
                                 gpui::canvas(
@@ -1630,13 +1673,15 @@ impl Render for Compose {
                         .child(style::text(info, TextRole::ReadingMeta, cx)),
                 )
             })
+            .children(self.templates_panel(cx))
             .child(
                 // Format bar (7.8) and attachments (7.7).
                 div()
                     .flex_none()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap_3()
+                    .gap_2()
                     .px_5()
                     .py_2()
                     .bg(style::color(palette.colors.sunken))
@@ -1647,25 +1692,22 @@ impl Render for Compose {
                             .into_iter()
                             .map(|(label, tag)| {
                                 let tag = tag.to_string();
-                                div()
+                                div().id(SharedString::from(format!("compose-format-{tag}")))
                                     .px_2()
                                     .py_1()
                                     .rounded(px(palette.radii.control))
                                     .text_size(px(12.0))
                                     .text_color(style::color(palette.colors.muted))
                                     .hover(|this| this.bg(style::color(palette.colors.card)))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, window, cx| {
+                                    .on_press(cx.listener(move |this, _, window, cx| {
                                             this.format(&tag, window, cx)
-                                        }),
-                                    )
-                                    .child(label)
+                                        }))
+                                    .child(spoken(label))
                             }),
                     )
                     .child(div().flex_1())
                     .child(
-                        div()
+                        div().id("compose-pgp-sign")
                             .px_2()
                             .py_1()
                             .rounded(px(palette.radii.control))
@@ -1676,9 +1718,7 @@ impl Render for Compose {
                                 palette.colors.muted
                             }))
                             .hover(|this| this.bg(style::color(palette.colors.card)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _w, cx| {
+                            .on_press(cx.listener(|this, _, _w, cx| {
                                     this.pgp_sign = !this.pgp_sign;
                                     if this.pgp_sign {
                                         this.pgp_encrypt |= this.smime_encrypt;
@@ -1689,12 +1729,11 @@ impl Render for Compose {
                                     }
                                     this.pgp_error = None;
                                     cx.notify();
-                                }),
-                            )
-                            .child(if self.pgp_sign { "✓ Sign" } else { "Sign" }),
+                                }))
+                            .child(spoken(if self.pgp_sign { "✓ Sign" } else { "Sign" })),
                     )
                     .child(
-                        div()
+                        div().id("compose-pgp-encrypt")
                             .px_2()
                             .py_1()
                             .rounded(px(palette.radii.control))
@@ -1705,9 +1744,7 @@ impl Render for Compose {
                                 palette.colors.muted
                             }))
                             .hover(|this| this.bg(style::color(palette.colors.card)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _w, cx| {
+                            .on_press(cx.listener(|this, _, _w, cx| {
                                     this.pgp_encrypt = !this.pgp_encrypt;
                                     if this.pgp_encrypt {
                                         this.pgp_sign |= this.smime_sign;
@@ -1718,13 +1755,8 @@ impl Render for Compose {
                                     this.pgp_error = None;
                                     this.refresh_pgp_preflight(cx);
                                     cx.notify();
-                                }),
-                            )
-                            .child(if self.pgp_encrypt {
-                                "✓ Encrypt"
-                            } else {
-                                "Encrypt"
-                            }),
+                                }))
+                            .child(spoken(if self.pgp_encrypt { "✓ Encrypt" } else { "Encrypt" })),
                     )
                     .child(compose_button(
                         if self.smime_sign {
@@ -1762,19 +1794,33 @@ impl Render for Compose {
                         }),
                         cx,
                     ))
+                    .child(compose_button(
+                        if self.draft.request_receipt {
+                            "✓ Ask for read receipt"
+                        } else {
+                            "Ask for read receipt"
+                        },
+                        cx.listener(|this, _, _, cx| {
+                            this.draft.request_receipt = !this.draft.request_receipt;
+                            this.mark_dirty(cx);
+                        }),
+                        cx,
+                    ))
+                    .child(compose_button(
+                        "Templates",
+                        cx.listener(|this, _, _, cx| this.toggle_templates(cx)),
+                        cx,
+                    ))
                     .child(
-                        div()
+                        div().id("compose-attach")
                             .px_2()
                             .py_1()
                             .rounded(px(palette.radii.control))
                             .text_size(px(12.0))
                             .text_color(style::color(palette.colors.muted))
                             .hover(|this| this.bg(style::color(palette.colors.card)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| this.attach(window, cx)),
-                            )
-                            .child("Attach…"),
+                            .on_press(cx.listener(|this, _, window, cx| this.attach(window, cx)))
+                            .child(spoken("Attach…")),
                     )
                     .children(self.attachments.clone().into_iter().enumerate().map(
                         |(index, attachment)| {
@@ -1794,22 +1840,19 @@ impl Render for Compose {
                                         palette.colors.secondary
                                     },
                                 ))
-                                .child(format!(
+                                .child(spoken(format!(
                                     "{} · {}",
                                     attachment.filename,
                                     human_size(attachment.bytes.len())
-                                ))
+                                )))
                                 .child(
-                                    div()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _w, cx| {
+                                    div().id(("remove-attachment", index)).named(tr!("Remove {name}", name = attachment.filename))
+                                        .on_press(cx.listener(move |this, _, _w, cx| {
                                                 if index < this.attachments.len() {
                                                     this.attachments.remove(index);
                                                 }
                                                 this.mark_dirty(cx);
-                                            }),
-                                        )
+                                            }))
                                         .child("×"),
                                 )
                         },
@@ -1821,17 +1864,18 @@ impl Render for Compose {
 
 fn compose_button(
     label: &'static str,
-    click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     cx: &App,
-) -> Div {
+) -> Stateful<Div> {
     let palette = style::palette(cx);
     div()
+        .id(label)
         .px_2()
         .py_1()
         .rounded(px(palette.radii.button))
         .border_1()
         .border_color(style::color(palette.colors.border_strong))
-        .on_mouse_down(MouseButton::Left, click)
+        .on_press(click)
         .child(style::text(label, TextRole::ButtonLabel, cx))
 }
 
@@ -1852,16 +1896,18 @@ pub(crate) fn schedule_epoch<T: chrono::TimeZone>(
     let at = match tz.from_local_datetime(&date) {
         chrono::LocalResult::Single(at) => at.timestamp(),
         chrono::LocalResult::Ambiguous(_, _) => {
-            return Err("That time occurs twice when the clocks change. Choose another time.");
+            return Err(tr(
+                "That time occurs twice when the clocks change. Choose another time.",
+            ));
         }
         chrono::LocalResult::None => {
-            return Err(
+            return Err(tr(
                 "That local time does not exist when the clocks change. Choose another time.",
-            );
+            ));
         }
     };
     if at <= now {
-        return Err("Choose a future delivery time.");
+        return Err(tr("Choose a future delivery time."));
     }
     Ok(at)
 }
@@ -1910,9 +1956,9 @@ fn human_size(bytes: usize) -> String {
     const MB: f64 = KB * 1024.0;
     let size = bytes as f64;
     if size >= MB {
-        format!("{:.1} MB", size / MB)
+        tr!("{number} MB", number = words::decimal(size / MB, 1))
     } else if size >= KB {
-        format!("{:.0} KB", size / KB)
+        tr!("{number} KB", number = words::decimal(size / KB, 0))
     } else {
         format!("{bytes} B")
     }

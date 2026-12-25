@@ -1,18 +1,26 @@
 //! Shared IMAP account form for Settings and first run.
+use crate::crash::SpawnGuarded as _;
+use crate::reach;
+use crate::reach::Press as _;
+use crate::style::px;
+use snail_ui::words;
+use snail_ui::words::tr;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use snail_services::imap_account::{
     self, Connected, Endpoint, MailServers, Preset, Settings, TlsMode,
 };
+use snail_services::pinned_tls::{self, TrustedCertificate, UntrustedCertificate};
+use snail_services::thunderbird;
 use snail_ui::text::TextRole;
 
-use crate::{style, sync_model::SyncHub};
+use crate::{certificate, style, sync_model::SyncHub};
 
 pub struct MailConnected(pub Connected);
 impl EventEmitter<MailConnected> for AccountForm {}
@@ -78,8 +86,14 @@ pub struct AccountForm {
     password: Entity<InputState>,
     client_id: Entity<InputState>,
     bridge_certificate: Option<String>,
+    trusted: Vec<TrustedCertificate>,
+    /// Presented by a server and waiting for the user to look at it.
+    untrusted: Option<UntrustedCertificate>,
     imap: ServerInputs,
     smtp: ServerInputs,
+    /// Accounts found in Thunderbird, and the one this form is filled in from.
+    thunderbird: Vec<thunderbird::Account>,
+    from_thunderbird: Option<thunderbird::Account>,
     expanded: bool,
     busy: bool,
     notice: Option<String>,
@@ -114,8 +128,12 @@ impl AccountForm {
                 cx,
             ),
             bridge_certificate: None,
+            trusted: Vec::new(),
+            untrusted: None,
             imap: ServerInputs::new("993", TlsMode::Implicit, window, cx),
             smtp: ServerInputs::new("587", TlsMode::StartTls, window, cx),
+            thunderbird: Vec::new(),
+            from_thunderbird: None,
             expanded: false,
             busy: false,
             notice: None,
@@ -131,17 +149,63 @@ impl AccountForm {
                     this.imap.fill(settings.servers.imap, window, cx);
                     this.smtp.fill(settings.servers.smtp, window, cx);
                     this.bridge_certificate = settings.bridge_certificate;
+                    this.trusted = settings.trusted;
                     if let Some(client) = settings.microsoft_client_id {
                         fill(&this.client_id, client, window, cx);
                     }
                 }
-                Err(error) => this.error = Some(format!("{error:#}")),
+                Err(error) => this.error = Some(words::error_text(&error)),
             }
+        } else if onboarding {
+            this.find_thunderbird(cx);
         }
         this
     }
 
-    fn choose(&mut self, preset: Preset, window: &mut Window, cx: &mut Context<Self>) {
+    /// Offer the accounts of a Thunderbird on this computer (backlogv2 S6.1).
+    fn find_thunderbird(&mut self, cx: &mut Context<Self>) {
+        let task = cx.background_executor().spawn_guarded(async move {
+            let accounts = thunderbird::default_profile()
+                .and_then(|folder| thunderbird::read(&folder).ok())
+                .map(|profile| profile.accounts)
+                .unwrap_or_default();
+            anyhow::Ok(accounts)
+        });
+        cx.spawn(async move |this, cx| {
+            let accounts = task.await.unwrap_or_default();
+            this.update(cx, |this, cx| {
+                this.thunderbird = accounts;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Fill the form in from a Thunderbird account. The password stays to be typed.
+    pub fn use_thunderbird(
+        &mut self,
+        account: &thunderbird::Account,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || self.reconnect.is_some() {
+            return;
+        }
+        fill(&self.address, account.address.clone(), window, cx);
+        self.choose(Preset::for_address(&account.address), window, cx);
+        if self.preset == Preset::Other
+            && let Some(servers) = account.servers.clone()
+        {
+            self.apply(servers, window, cx);
+            self.expanded = true;
+        }
+        self.notice = Some(tr("Filled in from Thunderbird. Enter the password to connect.").into());
+        self.from_thunderbird = Some(account.clone());
+        cx.notify();
+    }
+
+    pub fn choose(&mut self, preset: Preset, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.reconnect.is_some() {
             return;
         }
@@ -149,6 +213,7 @@ impl AccountForm {
         fill(&self.password, String::new(), window, cx);
         self.notice = None;
         self.error = None;
+        self.untrusted = None;
         self.expanded = false;
         let address = read(&self.address, cx);
         self.apply(
@@ -176,11 +241,11 @@ impl AccountForm {
         }
         let address = read(&self.address, cx).trim().to_string();
         self.error = None;
-        self.notice = Some("Looking up your mail provider…".into());
+        self.notice = Some(tr("Looking up your mail provider…").into());
         self.busy = true;
         let lookup = cx
             .background_executor()
-            .spawn(async move { imap_account::discover(&address) });
+            .spawn_guarded(async move { imap_account::discover(&address) });
         cx.spawn_in(window, async move |this, cx| {
             let result = lookup.await;
             this.update_in(cx, |this, window, cx| {
@@ -192,13 +257,13 @@ impl AccountForm {
                         if this.preset != preset { fill(&this.password, String::new(), window, cx); }
                         this.preset = preset;
                         this.expanded = true;
-                        this.notice = Some("Settings found. Review the server names before connecting.".into());
+                        this.notice = Some(tr("Settings found. Review the server names before connecting.").into());
                     }
                     Ok((_, None)) => {
                         this.expanded = true;
-                        this.notice = Some("No complete settings were found. Enter the servers listed by your provider.".into());
+                        this.notice = Some(tr("No complete settings were found. Enter the servers listed by your provider.").into());
                     }
-                    Err(error) => this.error = Some(format!("{error:#}")),
+                    Err(error) => this.error = Some(words::error_text(&error)),
                 }
                 cx.notify();
             }).ok();
@@ -211,14 +276,16 @@ impl AccountForm {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Choose Bridge certificate".into()),
+            prompt: Some(tr("Choose Bridge certificate").into()),
         });
         cx.spawn(async move |this, cx| {
             let result = match pick.await {
                 Ok(Ok(Some(paths))) => {
                     if let Some(path) = paths.into_iter().next() {
                         cx.background_executor()
-                            .spawn(async move { Settings::import_bridge_certificate(&path) })
+                            .spawn_guarded(
+                                async move { Settings::import_bridge_certificate(&path) },
+                            )
                             .await
                             .map(Some)
                     } else {
@@ -237,7 +304,7 @@ impl AccountForm {
                         this.error = None;
                     }
                     Ok(None) => {}
-                    Err(error) => this.error = Some(format!("{error:#}")),
+                    Err(error) => this.error = Some(words::error_text(&error)),
                 }
                 cx.notify();
             })
@@ -269,7 +336,7 @@ impl AccountForm {
         let servers = match servers {
             Ok(servers) => servers,
             Err(error) => {
-                self.error = Some(error.to_string());
+                self.error = Some(words::error_text(&error));
                 cx.notify();
                 return;
             }
@@ -279,15 +346,19 @@ impl AccountForm {
             preset: self.preset,
             servers,
             bridge_certificate: self.bridge_certificate.clone(),
+            trusted: self.trusted.clone(),
             microsoft_client_id: (!client_id.trim().is_empty()).then_some(client_id),
         };
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Some(cancel.clone());
         self.busy = true;
         self.error = None;
+        self.untrusted = None;
         self.notice = Some(if self.preset == Preset::Microsoft {
-            "Complete sign-in in your browser. Snail will check incoming and outgoing mail access."
-        } else { "Checking sign-in on both mail servers…" }.into());
+            tr("Complete sign-in in your browser. Snail will check incoming and outgoing mail access.")
+        } else {
+            tr("Checking sign-in on both mail servers…")
+        }.into());
         let password = read(&self.password, cx);
         let reconnect = self.reconnect.as_ref().map(|(id, _)| *id);
         let task = self.hub.update(cx, |hub, cx| {
@@ -310,10 +381,30 @@ impl AccountForm {
                 match result {
                     Ok(connected) => {
                         fill(&this.password, String::new(), window, cx);
+                        // Its names and signatures come along; what is already here stays.
+                        if let Some(from) = this.from_thunderbird.take()
+                            && from.address.eq_ignore_ascii_case(&connected.address)
+                        {
+                            let accounts = this.hub.read(cx).reminder_accounts();
+                            if let Err(error) = thunderbird::import_identities(
+                                accounts.store(),
+                                connected.id,
+                                &from.identities,
+                            ) {
+                                log::warn!("could not import Thunderbird signatures: {error:#}");
+                            }
+                        }
                         cx.emit(MailConnected(connected));
                     }
-                    Err(error) if error != "Sign-in was cancelled." => this.error = Some(error),
-                    Err(_) => {}
+                    Err(error) => match error.downcast_ref::<UntrustedCertificate>() {
+                        Some(untrusted) => this.untrusted = Some(untrusted.clone()),
+                        None => {
+                            let message = words::error_text(&error);
+                            if message != tr("Sign-in was cancelled.") {
+                                this.error = Some(message);
+                            }
+                        }
+                    },
                 }
                 cx.notify();
             })
@@ -360,8 +451,20 @@ impl AccountForm {
                         div()
                             .flex()
                             .gap_2()
-                            .child(div().flex_1().child(Input::new(&fields.host)))
-                            .child(div().w(px(76.0)).child(Input::new(&fields.port)))
+                            .child(div().flex_1().child(reach::field(&fields.host).named(
+                                if inbound {
+                                    "Incoming mail server"
+                                } else {
+                                    "Outgoing mail server"
+                                },
+                            )))
+                            .child(div().w(px(76.0)).child(reach::field(&fields.port).named(
+                                if inbound {
+                                    "Incoming port"
+                                } else {
+                                    "Outgoing port"
+                                },
+                            )))
                             .child(
                                 button(
                                     if inbound { "imap-tls" } else { "smtp-tls" },
@@ -371,12 +474,16 @@ impl AccountForm {
                                     },
                                     cx,
                                 )
-                                .on_click(cx.listener(
+                                .on_press(cx.listener(
                                     move |this, _, _, cx| this.toggle_security(inbound, cx),
                                 )),
                             ),
                     )
-                    .child(Input::new(&fields.username)),
+                    .child(reach::field(&fields.username).named(if inbound {
+                        "Incoming username"
+                    } else {
+                        "Outgoing username"
+                    })),
             );
         }
         content
@@ -411,27 +518,58 @@ impl Render for AccountForm {
                             .when(preset == self.preset, |button| {
                                 button.bg(style::color(palette.colors.accent_tint))
                             })
-                            .on_click(cx.listener(
+                            .on_press(cx.listener(
                                 move |this, _, window, cx| this.choose(preset, window, cx),
                             ))
                         },
                     )))
                 })
+                .when(!self.thunderbird.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(style::text("From Thunderbird:", TextRole::ReadingMeta, cx))
+                            .children(self.thunderbird.iter().enumerate().map(
+                                |(index, account)| {
+                                    let account = account.clone();
+                                    div()
+                                        .id(("thunderbird-account", index))
+                                        .px_3()
+                                        .py_2()
+                                        .rounded(px(palette.radii.button))
+                                        .border_1()
+                                        .border_color(style::color(palette.colors.border_soft))
+                                        .cursor_pointer()
+                                        .child(style::text(
+                                            account.address.clone(),
+                                            TextRole::ButtonLabel,
+                                            cx,
+                                        ))
+                                        .on_press(cx.listener(move |this, _, window, cx| {
+                                            this.use_thunderbird(&account, window, cx)
+                                        }))
+                                },
+                            )),
+                    )
+                })
                 .child(style::text(self.preset.hint(), TextRole::ReadingMeta, cx));
         content = if let Some((_, address)) = &self.reconnect {
             content.child(style::text(address.clone(), TextRole::EventTitle, cx))
         } else {
-            content.child(Input::new(&self.address))
+            content.child(reach::field(&self.address).named("Email address"))
         };
         if self.preset == Preset::Microsoft {
             if snail_services::microsoft::MicrosoftOAuth::configured().is_none()
                 || !read(&self.client_id, cx).is_empty()
             {
                 content = content.child(style::text("Use the client ID from a Microsoft Entra desktop app registration with IMAP and SMTP permission.", TextRole::ReadingMeta, cx))
-                    .child(Input::new(&self.client_id));
+                    .child(reach::field(&self.client_id).named("Client ID"));
             }
         } else {
-            content = content.child(Input::new(&self.password));
+            content = content.child(reach::field(&self.password));
             if self.preset == Preset::Bridge {
                 content = content.child(
                     button(
@@ -443,7 +581,7 @@ impl Render for AccountForm {
                         },
                         cx,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| this.choose_certificate(cx))),
+                    .on_press(cx.listener(|this, _, _, cx| this.choose_certificate(cx))),
                 );
             }
             if self.preset == Preset::Other
@@ -460,7 +598,7 @@ impl Render for AccountForm {
                             self.preset == Preset::Other && self.reconnect.is_none(),
                             |row| {
                                 row.child(
-                                    button("mail-discover-servers", "Find settings", cx).on_click(
+                                    button("mail-discover-servers", "Find settings", cx).on_press(
                                         cx.listener(|this, _, window, cx| {
                                             this.discover(window, cx)
                                         }),
@@ -478,7 +616,7 @@ impl Render for AccountForm {
                                 },
                                 cx,
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_press(cx.listener(|this, _, _, cx| {
                                 if !this.busy {
                                     this.expanded = !this.expanded;
                                     cx.notify();
@@ -500,6 +638,18 @@ impl Render for AccountForm {
                     style::text(error, TextRole::ReadingMeta, cx)
                         .text_color(style::color(palette.colors.danger)),
                 )
+            })
+            .when_some(self.untrusted.clone(), |this, untrusted| {
+                this.child(certificate::question(
+                    &untrusted,
+                    cx.listener(|this, _, window, cx| {
+                        if let Some(untrusted) = this.untrusted.take() {
+                            pinned_tls::trust(&mut this.trusted, untrusted.certificate);
+                            this.connect(window, cx);
+                        }
+                    }),
+                    cx,
+                ))
             });
         let connect = match (self.preset, self.reconnect.is_some()) {
             (Preset::Microsoft, _) => "Sign in with Microsoft",
@@ -508,7 +658,7 @@ impl Render for AccountForm {
         };
         if self.busy {
             if self.cancel.is_some() {
-                content = content.child(button("mail-cancel-sign-in", "Cancel", cx).on_click(
+                content = content.child(button("mail-cancel-sign-in", "Cancel", cx).on_press(
                     cx.listener(|this, _, _, _| {
                         if let Some(cancel) = &this.cancel {
                             cancel.store(true, Ordering::Relaxed);
@@ -520,7 +670,7 @@ impl Render for AccountForm {
             content = content.child(
                 button("mail-connect-account", connect, cx)
                     .bg(style::color(palette.colors.accent_tint))
-                    .on_click(cx.listener(|this, _, window, cx| this.connect(window, cx))),
+                    .on_press(cx.listener(|this, _, window, cx| this.connect(window, cx))),
             );
         }
         content
@@ -536,7 +686,7 @@ fn field(
 ) -> Entity<InputState> {
     cx.new(|cx| {
         let mut state = InputState::new(window, cx)
-            .placeholder(placeholder)
+            .placeholder(tr(placeholder))
             .masked(masked);
         if !value.is_empty() {
             state.set_value(value.to_string(), window, cx);

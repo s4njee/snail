@@ -229,7 +229,7 @@ impl GoogleContacts {
 }
 
 pub(super) fn client() -> Result<Client> {
-    Ok(Client::builder()
+    Ok(snail_core::proxy::http()
         .redirect(reqwest::redirect::Policy::none())
         .referer(false)
         .timeout(Duration::from_secs(15))
@@ -284,6 +284,7 @@ impl Person {
         self.phone_numbers
             .sort_by_key(|value| !value.metadata.primary);
         let mut contact = Contact {
+            note: None,
             remote_id: self.resource_name,
             name: self
                 .names

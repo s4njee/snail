@@ -7,6 +7,8 @@ use chrono::{DateTime, Datelike, Duration, NaiveDate, Timelike, Utc, Weekday};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 
+use crate::words::tr;
+
 pub mod timeline;
 
 pub const MONTH_ROWS: usize = 6;
@@ -406,7 +408,7 @@ pub fn render_in_zone(
             local_start_minute: 0,
             local_end_date: CivilDate::new(end.year(), end.month(), end.day())?,
             local_end_minute: 0,
-            local_label: "all day".into(),
+            local_label: tr("all day").into(),
             original_label: None,
             all_day: true,
         });

@@ -1,15 +1,23 @@
 //! Managing calendars from the sidebar (backlog-calendar C1): local calendars, subscriptions,
 //! colours and names, moving events by dropping them on a calendar, ICS import and export.
 
+use crate::crash::SpawnGuarded as _;
+use crate::reach;
+use crate::reach::Press as _;
+use crate::style::px;
+use snail_ui::words::tr;
+use snail_ui::{tr, trn, words};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
 use chrono::Utc;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use snail_services::calendar_management;
+use snail_services::pinned_tls::{TrustedCertificate, UntrustedCertificate};
 
 use snail_ui::text::TextRole;
 
@@ -57,6 +65,10 @@ pub(super) enum ManageSheet {
     NewCalendar {
         name: Entity<InputState>,
         swatch: u8,
+        /// The accounts that can hold it, and the chosen one; `None` is this computer.
+        accounts: Vec<(i64, String)>,
+        account: Option<i64>,
+        busy: bool,
         error: Option<String>,
     },
     Subscribe {
@@ -79,6 +91,8 @@ pub(super) enum ManageSheet {
         server: Entity<InputState>,
         username: Entity<InputState>,
         password: Entity<InputState>,
+        /// Presented by the server and waiting for the user to look at it.
+        untrusted: Option<UntrustedCertificate>,
         busy: bool,
         error: Option<String>,
     },
@@ -94,8 +108,8 @@ pub(super) enum ManageSheet {
 impl ManageSheet {
     fn set_error(&mut self, message: String) {
         match self {
-            Self::NewCalendar { error, .. } => *error = Some(message),
-            Self::Subscribe { error, busy, .. }
+            Self::NewCalendar { error, busy, .. }
+            | Self::Subscribe { error, busy, .. }
             | Self::ConnectCalDav { error, busy, .. }
             | Self::Edit { error, busy, .. }
             | Self::Import { error, busy, .. } => {
@@ -123,9 +137,9 @@ impl CalendarWorkspace {
                 let model = model.clone();
                 let reports = cx
                     .background_executor()
-                    .spawn(
-                        async move { model.refresh_subscriptions(Utc::now().timestamp(), false) },
-                    )
+                    .spawn_guarded(async move {
+                        model.refresh_subscriptions(Utc::now().timestamp(), false)
+                    })
                     .await;
                 let changed = reports
                     .iter()
@@ -155,14 +169,16 @@ impl CalendarWorkspace {
         cx: &mut Context<Self>,
     ) {
         let model = self.model.clone();
-        let task = cx.background_executor().spawn(async move { work(model) });
+        let task = cx
+            .background_executor()
+            .spawn_guarded(async move { work(model) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
                 match result {
                     Ok(value) => done(this, value, cx),
                     Err(error) => {
-                        let message = format!("{error:#}");
+                        let message = words::error_text(&error);
                         match &mut this.sheet {
                             Some(sheet) => sheet.set_error(message),
                             None => this.notice = Some(message),
@@ -186,7 +202,7 @@ impl CalendarWorkspace {
     ) -> Entity<InputState> {
         let input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(placeholder)
+                .placeholder(tr(placeholder))
                 .default_value(value)
         });
         let sub = cx.subscribe_in(
@@ -222,6 +238,13 @@ impl CalendarWorkspace {
         self.sheet = Some(ManageSheet::NewCalendar {
             name,
             swatch,
+            accounts: if self.sync.is_some() {
+                self.model.calendar_accounts()
+            } else {
+                Vec::new()
+            },
+            account: None,
+            busy: false,
             error: None,
         });
         cx.notify();
@@ -319,10 +342,10 @@ impl CalendarWorkspace {
         self.add_menu_open = false;
         self.sheet_subscriptions.clear();
         let server = self.text_input("Server, e.g. https://caldav.fastmail.com", "", window, cx);
-        let username = cx.new(|cx| InputState::new(window, cx).placeholder("Username"));
+        let username = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Username")));
         let password = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Password or app password")
+                .placeholder(tr("Password or app password"))
                 .masked(true)
         });
         for input in [&username, &password] {
@@ -341,6 +364,7 @@ impl CalendarWorkspace {
             server,
             username,
             password,
+            untrusted: None,
             busy: false,
             error: None,
         });
@@ -352,33 +376,46 @@ impl CalendarWorkspace {
         server: String,
         username: String,
         password: String,
+        trust: Option<TrustedCertificate>,
         cx: &mut Context<Self>,
     ) {
         let Some(hub) = self.sync.clone() else {
             if let Some(sheet) = &mut self.sheet {
-                sheet.set_error("Snail cannot connect accounts right now.".into());
+                sheet.set_error(tr("Snail cannot connect accounts right now.").into());
             }
             return;
         };
         let task = hub.update(cx, |hub, cx| {
-            hub.connect_caldav(server, username, password, cx)
+            hub.connect_caldav(server, username, password, trust, cx)
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
                 match result {
                     Ok(count) => {
-                        this.notice = Some(format!(
-                            "Connected: {count} calendar{}. Events arrive with the first sync.",
-                            if count == 1 { "" } else { "s" }
+                        this.notice = Some(trn!(
+                            count,
+                            "Connected: {count} calendar. Events arrive with the first sync.",
+                            "Connected: {count} calendars. Events arrive with the first sync."
                         ));
                         this.close_sheet(cx);
                     }
-                    Err(message) => {
-                        if let Some(sheet) = &mut this.sheet {
-                            sheet.set_error(message);
+                    Err(error) => match (
+                        &mut this.sheet,
+                        error.downcast_ref::<UntrustedCertificate>(),
+                    ) {
+                        (
+                            Some(ManageSheet::ConnectCalDav {
+                                untrusted, busy, ..
+                            }),
+                            Some(found),
+                        ) => {
+                            *untrusted = Some(found.clone());
+                            *busy = false;
                         }
-                    }
+                        (Some(sheet), _) => sheet.set_error(words::error_text(&error)),
+                        (None, _) => {}
+                    },
                 }
                 this.request_load(cx);
                 cx.notify();
@@ -404,8 +441,8 @@ impl CalendarWorkspace {
         };
         self.sheet_subscriptions.clear();
         let name = self.text_input("Calendar name", &calendar.name, window, cx);
-        let export_from = cx.new(|cx| InputState::new(window, cx).placeholder("First day"));
-        let export_to = cx.new(|cx| InputState::new(window, cx).placeholder("Last day"));
+        let export_from = cx.new(|cx| InputState::new(window, cx).placeholder(tr("First day")));
+        let export_to = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Last day")));
         self.sheet = Some(ManageSheet::Edit {
             swatch: calendar.swatch,
             export_from,
@@ -423,8 +460,8 @@ impl CalendarWorkspace {
     pub fn open_import(&mut self, cx: &mut Context<Self>) {
         self.add_menu_open = false;
         let Some(path) = rfd::FileDialog::new()
-            .set_title("Import calendar")
-            .add_filter("Calendar", &["ics", "ical", "ifb", "icalendar"])
+            .set_title(tr("Import calendar"))
+            .add_filter(tr("Calendar"), &["ics", "ical", "ifb", "icalendar"])
             .pick_file()
         else {
             cx.notify();
@@ -456,6 +493,14 @@ impl CalendarWorkspace {
         );
     }
 
+    /// Preview the calendar part of a message.
+    pub fn open_import_bytes(&mut self, name: String, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        self.preview_import(
+            move |model| model.read_import_bytes(Path::new(&name), &bytes),
+            cx,
+        );
+    }
+
     fn preview_import(
         &mut self,
         read: impl FnOnce(crate::calendar_model::CalendarModel) -> anyhow::Result<ImportPreview>
@@ -470,9 +515,14 @@ impl CalendarWorkspace {
                 let target = this.load.as_ref().and_then(|load| {
                     // Import into a calendar of the same name if there is one.
                     let name = preview.suggested_name();
-                    load.calendars
-                        .iter()
-                        .find(|item| !item.read_only && item.name.eq_ignore_ascii_case(&name))
+                    let mut writable = load.calendars.iter().filter(|item| !item.read_only);
+                    let named = writable
+                        .clone()
+                        .find(|item| item.name.eq_ignore_ascii_case(&name));
+                    // One event, as from a mail, does not need a calendar of its own.
+                    let single = preview.parsed.events.len() == 1;
+                    named
+                        .or_else(|| single.then(|| writable.next()).flatten())
                         .map(|item| item.id)
                 });
                 this.sheet = Some(ManageSheet::Import {
@@ -499,9 +549,9 @@ impl CalendarWorkspace {
             }
         };
         let Some(path) = rfd::FileDialog::new()
-            .set_title("Export calendar")
+            .set_title(tr("Export calendar"))
             .set_file_name(format!("{}.ics", calendar.name))
-            .add_filter("Calendar", &["ics"])
+            .add_filter(tr("Calendar"), &["ics"])
             .save_file()
         else {
             return;
@@ -511,9 +561,11 @@ impl CalendarWorkspace {
         self.run_then_reload(
             move |model| model.export_calendar(id, range.as_ref(), &path),
             move |this, count, cx| {
-                this.notice = Some(format!(
-                    "Exported {count} event{} from {name}.",
-                    if count == 1 { "" } else { "s" }
+                this.notice = Some(trn!(
+                    count,
+                    "Exported {count} event from {name}.",
+                    "Exported {count} events from {name}.",
+                    name = name
                 ));
                 cx.notify();
             },
@@ -538,7 +590,7 @@ impl CalendarWorkspace {
             }
             date_for(&text, self.today)
                 .map(Some)
-                .ok_or_else(|| format!("“{text}” isn't a day Snail understands."))
+                .ok_or_else(|| tr!("“{text}” isn't a day Snail understands.", text = text))
         };
         let (from, to) = (day(export_from)?, day(export_to)?);
         if from.is_none() && to.is_none() {
@@ -547,7 +599,7 @@ impl CalendarWorkspace {
         if let (Some(from), Some(to)) = (from, to)
             && to < from
         {
-            return Err("The last day is before the first.".into());
+            return Err(tr("The last day is before the first.").into());
         }
         Ok(Some(ExportRange {
             from,
@@ -559,7 +611,7 @@ impl CalendarWorkspace {
     /// Every calendar and reminder into a folder the user picks (C1.8).
     pub fn export_everything(&mut self, cx: &mut Context<Self>) {
         let Some(parent) = rfd::FileDialog::new()
-            .set_title("Choose where to save the export")
+            .set_title(tr("Choose where to save the export"))
             .pick_folder()
         else {
             return;
@@ -567,12 +619,12 @@ impl CalendarWorkspace {
         self.run_then_reload(
             move |model| model.export_everything(&parent, Utc::now().timestamp()),
             |this, report, cx| {
-                this.notice = Some(format!(
-                    "Exported {} calendars, {} events and {} reminders to {}.",
-                    report.calendars,
-                    report.events,
-                    report.tasks,
-                    report.folder.display()
+                this.notice = Some(tr!(
+                    "Exported {calendars}, {events} and {reminders} to {folder}.",
+                    calendars = trn!(report.calendars, "{count} calendar", "{count} calendars"),
+                    events = trn!(report.events, "{count} event", "{count} events"),
+                    reminders = trn!(report.tasks, "{count} reminder", "{count} reminders"),
+                    folder = report.folder.display()
                 ));
                 cx.notify();
             },
@@ -598,7 +650,8 @@ impl CalendarWorkspace {
         self.run_then_reload(
             move |model| model.move_event(event_id, calendar_id, copy, Utc::now().timestamp()),
             move |this, _, cx| {
-                this.notice = Some(if copy { "Copied." } else { "Moved." }.into());
+                this.notice = Some(tr(if copy { "Copied." } else { "Moved." }).into());
+                cx.emit(super::CalendarRequest::Sync);
                 cx.notify();
             },
             cx,
@@ -606,25 +659,51 @@ impl CalendarWorkspace {
     }
 
     pub(super) fn submit_sheet(&mut self, cx: &mut Context<Self>) {
+        self.submit_sheet_trusting(None, cx);
+    }
+
+    /// `trust` is the server certificate the user just accepted.
+    fn submit_sheet_trusting(&mut self, trust: Option<TrustedCertificate>, cx: &mut Context<Self>) {
         let Some(sheet) = &mut self.sheet else { return };
         match sheet {
             ManageSheet::NewCalendar {
                 name,
                 swatch,
+                account,
+                busy,
                 error,
+                ..
             } => {
+                if *busy {
+                    return;
+                }
                 let name = name.read(cx).value().trim().to_string();
                 if name.is_empty() {
-                    *error = Some("A calendar needs a name.".into());
+                    *error = Some(tr("A calendar needs a name.").into());
                     cx.notify();
                     return;
                 }
-                let swatch = *swatch;
+                let (swatch, account) = (*swatch, *account);
+                *busy = true;
+                *error = None;
+                let accounts = self
+                    .sync
+                    .as_ref()
+                    .map(|hub| hub.read(cx).reminder_accounts());
                 self.run_then_reload(
-                    move |model| model.create_calendar(&name, Some(swatch), Utc::now().timestamp()),
+                    move |model| {
+                        let now = Utc::now().timestamp();
+                        match account.zip(accounts) {
+                            Some((account, accounts)) => {
+                                calendar_management::create(&accounts, account, &name, swatch, now)
+                            }
+                            None => model.create_calendar(&name, Some(swatch), now),
+                        }
+                    },
                     |this, _, cx| this.close_sheet(cx),
                     cx,
                 );
+                cx.notify();
             }
             ManageSheet::Subscribe {
                 address,
@@ -636,7 +715,8 @@ impl CalendarWorkspace {
                 }
                 let address = address.read(cx).value().trim().to_string();
                 if address.is_empty() {
-                    *error = Some("Paste a calendar address, or pick a holiday calendar.".into());
+                    *error =
+                        Some(tr("Paste a calendar address, or pick a holiday calendar.").into());
                     cx.notify();
                     return;
                 }
@@ -648,6 +728,7 @@ impl CalendarWorkspace {
                 server,
                 username,
                 password,
+                untrusted,
                 busy,
                 error,
             } => {
@@ -658,13 +739,14 @@ impl CalendarWorkspace {
                 let username = username.read(cx).value().trim().to_string();
                 let password = password.read(cx).value().to_string();
                 if server.is_empty() || username.is_empty() || password.is_empty() {
-                    *error = Some("Fill in the server, username and password.".into());
+                    *error = Some(tr("Fill in the server, username and password.").into());
                     cx.notify();
                     return;
                 }
                 *busy = true;
                 *error = None;
-                self.connect_caldav(server, username, password, cx);
+                *untrusted = None;
+                self.connect_caldav(server, username, password, trust, cx);
             }
             ManageSheet::Edit {
                 calendar,
@@ -677,20 +759,35 @@ impl CalendarWorkspace {
                 let new_name = name.read(cx).value().trim().to_string();
                 let rename = (new_name != calendar.name).then_some(new_name);
                 let recolour = (*swatch != calendar.swatch).then_some(*swatch);
+                if *busy {
+                    return;
+                }
+                let Some(accounts) = self
+                    .sync
+                    .as_ref()
+                    .map(|hub| hub.read(cx).reminder_accounts())
+                else {
+                    return;
+                };
+                if rename.is_none() && recolour.is_none() {
+                    self.close_sheet(cx);
+                    return;
+                }
                 *busy = true;
                 self.run_then_reload(
-                    move |model| {
-                        if let Some(name) = rename {
-                            model.rename_calendar(id, &name)?;
+                    move |_| calendar_management::edit(&accounts, id, rename.as_deref(), recolour),
+                    |this, refused, cx| {
+                        if let Some(reason) = refused {
+                            this.notice = Some(tr!(
+                                "Changed on this computer only. {reason}",
+                                reason = reason
+                            ));
                         }
-                        if let Some(swatch) = recolour {
-                            model.set_calendar_swatch(id, swatch)?;
-                        }
-                        Ok(())
+                        this.close_sheet(cx);
                     },
-                    |this, _, cx| this.close_sheet(cx),
                     cx,
                 );
+                cx.notify();
             }
             ManageSheet::Import {
                 preview,
@@ -710,16 +807,24 @@ impl CalendarWorkspace {
                 self.run_then_reload(
                     move |model| model.import(&preview, &target, Utc::now().timestamp()),
                     |this, report, cx| {
-                        let mut notice = format!(
-                            "Imported {} event{}.",
+                        let mut notice = trn!(
                             report.added,
-                            if report.added == 1 { "" } else { "s" }
+                            "Imported {count} event.",
+                            "Imported {count} events."
                         );
                         if report.duplicates > 0 {
-                            notice.push_str(&format!(" {} already there.", report.duplicates));
+                            notice.push_str(&trn!(
+                                report.duplicates,
+                                " {count} already there.",
+                                " {count} already there."
+                            ));
                         }
                         if report.skipped > 0 {
-                            notice.push_str(&format!(" {} could not be read.", report.skipped));
+                            notice.push_str(&trn!(
+                                report.skipped,
+                                " {count} could not be read.",
+                                " {count} could not be read."
+                            ));
                         }
                         this.notice = Some(notice);
                         this.close_sheet(cx);
@@ -791,6 +896,7 @@ impl CalendarWorkspace {
                 .child(
                     div()
                         .id("calendar-add")
+                        .named("Add a calendar")
                         .size(px(22.0))
                         .flex()
                         .items_center()
@@ -798,7 +904,7 @@ impl CalendarWorkspace {
                         .rounded(px(palette.radii.button))
                         .cursor_pointer()
                         .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_press(cx.listener(|this, _, _, cx| {
                             this.add_menu_open = !this.add_menu_open;
                             cx.notify();
                         }))
@@ -824,20 +930,20 @@ impl CalendarWorkspace {
                     .border_1()
                     .border_color(style::color(palette.colors.border_soft))
                     .bg(style::color(palette.colors.card))
-                    .child(item("calendar-new", "New calendar", cx).on_click(
+                    .child(item("calendar-new", "New calendar", cx).on_press(
                         cx.listener(|this, _, window, cx| this.open_new_calendar(window, cx)),
                     ))
                     .child(
-                        item("calendar-subscribe", "Subscribe to a calendar…", cx).on_click(
+                        item("calendar-subscribe", "Subscribe to a calendar…", cx).on_press(
                             cx.listener(|this, _, window, cx| this.open_subscribe(window, cx)),
                         ),
                     )
                     .child(
                         item("calendar-import", "Import a calendar file…", cx)
-                            .on_click(cx.listener(|this, _, _, cx| this.open_import(cx))),
+                            .on_press(cx.listener(|this, _, _, cx| this.open_import(cx))),
                     )
                     .child(
-                        item("calendar-caldav", "Connect a CalDAV server…", cx).on_click(
+                        item("calendar-caldav", "Connect a CalDAV server…", cx).on_press(
                             cx.listener(|this, _, window, cx| this.open_connect_caldav(window, cx)),
                         ),
                     ),
@@ -892,7 +998,7 @@ impl CalendarWorkspace {
                     },
                 ))
             })
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_calendar(id, cx)))
+            .on_press(cx.listener(move |this, _, _, cx| this.toggle_calendar(id, cx)))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, _, window, cx| {
@@ -937,6 +1043,7 @@ impl CalendarWorkspace {
             .child(
                 div()
                     .id(("calendar-settings", id as u64))
+                    .named("Calendar settings")
                     .absolute()
                     .right(px(4.0))
                     .px_1()
@@ -944,7 +1051,7 @@ impl CalendarWorkspace {
                     .invisible()
                     .group_hover(group, |this| this.visible())
                     .hover(|this| this.bg(style::color(palette.colors.card)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_press(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.open_calendar_settings(id, window, cx);
                     }))
@@ -964,6 +1071,9 @@ impl CalendarWorkspace {
                 ManageSheet::NewCalendar {
                     name,
                     swatch,
+                    accounts,
+                    account,
+                    busy,
                     error,
                 } => (
                     "New calendar",
@@ -971,16 +1081,23 @@ impl CalendarWorkspace {
                         .flex()
                         .flex_col()
                         .gap_3()
-                        .child(self.field(Input::new(name).into_any_element(), cx))
+                        .child(self.field(reach::field(name).into_any_element(), cx))
                         .child(self.swatch_picker(*swatch, cx))
+                        .when(!accounts.is_empty(), |this| {
+                            this.child(self.calendar_homes(accounts, *account, cx))
+                        })
                         .child(style::text(
-                            "Kept on this computer. Export it any time from its ⋯ menu.",
+                            if account.is_some() {
+                                "Made in that account, so your other devices show it too."
+                            } else {
+                                "Kept on this computer. Export it any time from its ⋯ menu."
+                            },
                             TextRole::SettingsRowHelper,
                             cx,
                         ))
                         .into_any_element(),
-                    "Create",
-                    false,
+                    if *busy { "Creating…" } else { "Create" },
+                    *busy,
                     error.clone(),
                 ),
                 ManageSheet::Subscribe {
@@ -994,7 +1111,7 @@ impl CalendarWorkspace {
                             .flex()
                             .flex_col()
                             .gap_3()
-                            .child(self.field(Input::new(address).into_any_element(), cx))
+                            .child(self.field(reach::field(address).into_any_element(), cx))
                             .child(style::text(
                                 "Read-only, refreshed once a day or as often as the calendar asks. \
                              Or pick a public holiday calendar:",
@@ -1005,10 +1122,10 @@ impl CalendarWorkspace {
                                 HOLIDAY_CALENDARS.iter().enumerate().map(
                                     |(index, (label, url))| {
                                         let url = url.to_string();
-                                        let name = label.to_string();
+                                        let name = tr(label).to_string();
                                         self.chip(
                                             ("holiday", index),
-                                            label,
+                                            *label,
                                             false,
                                             cx.listener(move |this, _, _, cx| {
                                                 if let Some(ManageSheet::Subscribe {
@@ -1045,6 +1162,7 @@ impl CalendarWorkspace {
                     server,
                     username,
                     password,
+                    untrusted,
                     busy,
                     error,
                 } => (
@@ -1053,9 +1171,9 @@ impl CalendarWorkspace {
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .child(self.field(Input::new(server).into_any_element(), cx))
-                        .child(self.field(Input::new(username).into_any_element(), cx))
-                        .child(self.field(Input::new(password).into_any_element(), cx))
+                        .child(self.field(reach::field(server).into_any_element(), cx))
+                        .child(self.field(reach::field(username).into_any_element(), cx))
+                        .child(self.field(reach::field(password).into_any_element(), cx))
                         .child(style::text(
                             "Any CalDAV server over https: Fastmail (caldav.fastmail.com), \
                              Nextcloud (your-server/remote.php/dav), Radicale, a work server. \
@@ -1063,6 +1181,16 @@ impl CalendarWorkspace {
                             TextRole::SettingsRowHelper,
                             cx,
                         ))
+                        .when_some(untrusted.as_ref(), |this, untrusted| {
+                            let accepted = untrusted.certificate.clone();
+                            this.child(crate::certificate::question(
+                                untrusted,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.submit_sheet_trusting(Some(accepted.clone()), cx)
+                                }),
+                                cx,
+                            ))
+                        })
                         .into_any_element(),
                     if *busy { "Connecting…" } else { "Connect" },
                     *busy,
@@ -1106,9 +1234,7 @@ impl CalendarWorkspace {
             };
 
         Some(
-            div()
-                .absolute()
-                .inset_0()
+            reach::dialog("manage-dialog", "Calendars")
                 .bg(hsla(0.0, 0.0, 0.0, 0.34))
                 .flex()
                 .justify_center()
@@ -1175,14 +1301,17 @@ impl CalendarWorkspace {
     ) -> AnyElement {
         let id = calendar.id;
         let where_text = match calendar.kind {
-            CalendarKind::Local => "On this computer.".to_string(),
+            CalendarKind::Local => tr("On this computer.").to_string(),
             CalendarKind::Subscription => match &calendar.error {
-                Some(error) => format!("Subscribed, read-only. Last refresh failed: {error}"),
-                None => "Subscribed, read-only. Refreshed automatically.".to_string(),
+                Some(error) => tr!(
+                    "Subscribed, read-only. Last refresh failed: {error}",
+                    error = error
+                ),
+                None => tr("Subscribed, read-only. Refreshed automatically.").to_string(),
             },
-            CalendarKind::Provider => format!(
-                "From {}. The new name and colour show on this computer only.",
-                calendar.group
+            CalendarKind::Provider => tr!(
+                "From {account}. A new name or colour is changed there too, if the account allows it.",
+                account = calendar.group
             ),
         };
         let removable = calendar.kind != CalendarKind::Provider;
@@ -1197,7 +1326,7 @@ impl CalendarWorkspace {
             .flex()
             .flex_col()
             .gap_3()
-            .child(self.field(Input::new(name).into_any_element(), cx))
+            .child(self.field(reach::field(name).into_any_element(), cx))
             .child(self.swatch_picker(swatch, cx))
             .child(style::text(where_text, TextRole::SettingsRowHelper, cx))
             .child(style::text(
@@ -1213,12 +1342,12 @@ impl CalendarWorkspace {
                     .child(
                         div()
                             .flex_1()
-                            .child(self.field(Input::new(export_from).into_any_element(), cx)),
+                            .child(self.field(reach::field(export_from).into_any_element(), cx)),
                     )
                     .child(
                         div()
                             .flex_1()
-                            .child(self.field(Input::new(export_to).into_any_element(), cx)),
+                            .child(self.field(reach::field(export_to).into_any_element(), cx)),
                     ),
             )
             .child(
@@ -1273,19 +1402,21 @@ impl CalendarWorkspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let count = preview.event_count();
-        let mut summary = format!(
-            "{} has {count} event{}.",
-            preview
+        let mut summary = trn!(
+            count,
+            "{file} has {count} event.",
+            "{file} has {count} events.",
+            file = preview
                 .path
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            if count == 1 { "" } else { "s" }
+                .unwrap_or_default()
         );
         if preview.parsed.skipped > 0 {
-            summary.push_str(&format!(
-                " {} could not be read and will be left out.",
-                preview.parsed.skipped
+            summary.push_str(&trn!(
+                preview.parsed.skipped,
+                " {count} could not be read and will be left out.",
+                " {count} could not be read and will be left out."
             ));
         }
         let writable: Vec<CalendarListItem> = self
@@ -1313,7 +1444,7 @@ impl CalendarWorkspace {
                     .gap_1()
                     .child(self.chip(
                         ("import-new", 0usize),
-                        &format!("New calendar “{new_name}”"),
+                        tr!("New calendar “{new_name}”", new_name = new_name),
                         target.is_none(),
                         cx.listener(|this, _, _, cx| {
                             if let Some(ManageSheet::Import { target, .. }) = &mut this.sheet {
@@ -1327,7 +1458,7 @@ impl CalendarWorkspace {
                         let id = calendar.id;
                         self.chip(
                             ("import-into", id as usize),
-                            &calendar.name,
+                            calendar.name,
                             target == Some(id),
                             cx.listener(move |this, _, _, cx| {
                                 if let Some(ManageSheet::Import { target, .. }) = &mut this.sheet {
@@ -1361,6 +1492,36 @@ impl CalendarWorkspace {
             .into_any_element()
     }
 
+    /// Where a new calendar goes: this computer, or an account.
+    fn calendar_homes(
+        &self,
+        accounts: &[(i64, String)],
+        chosen: Option<i64>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let homes = std::iter::once((None, tr(crate::calendar_model::LOCAL_GROUP).to_string()))
+            .chain(accounts.iter().map(|(id, name)| (Some(*id), name.clone())));
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .children(homes.enumerate().map(|(index, (home, name))| {
+                self.chip(
+                    ("calendar-home", index),
+                    name,
+                    home == chosen,
+                    cx.listener(move |this, _, _, cx| {
+                        if let Some(ManageSheet::NewCalendar { account, .. }) = &mut this.sheet {
+                            *account = home;
+                        }
+                        cx.notify();
+                    }),
+                    cx,
+                )
+            }))
+            .into_any_element()
+    }
+
     fn swatch_picker(&self, selected: u8, cx: &mut Context<Self>) -> AnyElement {
         let palette = style::palette(cx);
         div()
@@ -1370,6 +1531,8 @@ impl CalendarWorkspace {
                 let color = calendar_color(swatch, palette);
                 div()
                     .id(("swatch", swatch as usize))
+                    .chosen(swatch == selected)
+                    .named(tr!("Colour {number}", number = swatch + 1))
                     .size(px(22.0))
                     .rounded(px(11.0))
                     .bg(color)
@@ -1380,7 +1543,7 @@ impl CalendarWorkspace {
                     } else {
                         color
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_press(cx.listener(move |this, _, _, cx| {
                         match &mut this.sheet {
                             Some(ManageSheet::NewCalendar { swatch: chosen, .. })
                             | Some(ManageSheet::Edit { swatch: chosen, .. }) => *chosen = swatch,
@@ -1395,7 +1558,7 @@ impl CalendarWorkspace {
     fn chip(
         &self,
         id: impl Into<ElementId>,
-        label: &str,
+        label: impl style::Words,
         selected: bool,
         on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         cx: &mut Context<Self>,
@@ -1403,6 +1566,7 @@ impl CalendarWorkspace {
         let palette = style::palette(cx);
         div()
             .id(id)
+            .chosen(selected)
             .px_2()
             .py_1()
             .rounded(px(palette.radii.button))
@@ -1417,15 +1581,15 @@ impl CalendarWorkspace {
             })
             .cursor_pointer()
             .hover(|this| this.bg(style::color(palette.colors.sunken)))
-            .on_click(on_click)
-            .child(style::text(label.to_string(), TextRole::ButtonLabel, cx))
+            .on_press(on_click)
+            .child(style::text(label, TextRole::ButtonLabel, cx))
             .into_any_element()
     }
 
     fn button(
         &self,
         id: &'static str,
-        label: &str,
+        label: &'static str,
         enabled: bool,
         on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         cx: &mut Context<Self>,
@@ -1447,9 +1611,9 @@ impl CalendarWorkspace {
                     .border_color(style::color(palette.colors.border_soft))
             })
             .when(!enabled, |this| this.opacity(0.55))
-            .when(enabled, |this| this.cursor_pointer().on_click(on_click))
+            .when(enabled, |this| this.cursor_pointer().on_press(on_click))
             .child(style::text(
-                label.to_string(),
+                label,
                 if primary {
                     TextRole::CalendarButtonLabelFilled
                 } else {

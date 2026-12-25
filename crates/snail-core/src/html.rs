@@ -161,7 +161,11 @@ fn sanitize_with(source: &str, extra_properties: &[&'static str]) -> SanitizedDo
         ]))
         .url_schemes(HashSet::from(["http", "https", "mailto", "cid"]))
         .filter_style_properties(properties)
-        .attribute_filter(move |_tag, attribute, value| {
+        .attribute_filter(move |tag, attribute, value| {
+            // Only a picture has a source, and only a picture's is held back until asked for.
+            if attribute == "src" && tag != "img" {
+                return None;
+            }
             // Event attributes are not on the allowlist, but reject them here as defense in depth.
             if attribute.to_ascii_lowercase().starts_with("on") {
                 return None;
@@ -327,6 +331,11 @@ pub fn linked_plain_document(text: &str, quoted: Option<&str>) -> Option<Sanitiz
         .then(|| sanitize_document(&html))
 }
 
+/// The words of some HTML, with its line breaks.
+pub fn to_text(html: &str) -> String {
+    mail_parser::decoders::html::html_to_text(html)
+}
+
 /// A no-link fallback for literal plain text, including characters that look like Markdown.
 pub fn literal_plain_html(text: &str) -> String {
     format!(
@@ -346,8 +355,9 @@ struct RemotePrivacy {
 }
 
 fn web_resource(url: &str) -> Option<String> {
-    let trimmed = url.trim();
-    let url = if trimmed.starts_with("//") {
+    let clean: String = url.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = clean.trim();
+    let url = if trimmed.starts_with(['/', '\\']) {
         format!("https:{trimmed}")
     } else {
         trimmed.to_owned()
@@ -550,9 +560,20 @@ fn is_remote_resource_attribute(tag: &str, attribute: &str) -> bool {
     (tag == "img" && attribute == "src") || attribute == "background"
 }
 
+/// Whether a browser would go to the network for this address. It is read as a browser reads it:
+/// line breaks and tabs are dropped, `\` is `/`, and `https:host` needs no slashes.
 fn is_remote_url(value: &str) -> bool {
-    let lower = value.trim().to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("//")
+    let start: String = value
+        .chars()
+        .filter(|character| !character.is_control())
+        .skip_while(|character| character.is_whitespace())
+        .take(6)
+        .map(|character| match character {
+            '\\' => '/',
+            other => other.to_ascii_lowercase(),
+        })
+        .collect();
+    start.starts_with("http:") || start.starts_with("https:") || start.starts_with("//")
 }
 
 fn is_dangerous_url(value: &str) -> bool {
@@ -817,7 +838,7 @@ fn extract_styles(html: &str) -> String {
         let end = start + close;
         output.push_str(&html[start..end]);
         output.push('\n');
-        cursor = end + 8;
+        cursor = end + "</style".len();
     }
     output
 }
@@ -1007,6 +1028,34 @@ mod tests {
         assert!(!document.html.contains("data:image"));
         assert!(document.stylesheet.contains(".x{color:red}"));
         assert!(document.plain_text.contains("Safe"));
+    }
+
+    #[test]
+    fn a_style_closed_by_a_broken_tag_is_not_a_crash() {
+        sanitize_document("<style>p{color:red}</style\u{fffd}><p>x</p>");
+    }
+
+    #[test]
+    fn odd_spellings_of_a_web_address_are_held_back_too() {
+        for source in [
+            "ht\ntps://x.test/a.png",
+            "https:x.test/a.png",
+            "https:\\\\x.test/a.png",
+            "/\\x.test/a.png",
+            "\\\\x.test/a.png",
+        ] {
+            let document = sanitize_document(&format!("<img src=\"{source}\" width=90>"));
+            assert!(!document.html.contains("x.test"), "{}", document.html);
+        }
+    }
+
+    #[test]
+    fn a_source_on_anything_but_a_picture_is_dropped() {
+        let document = sanitize_document(
+            r#"<a href="https://x.test/" src="https://x.test/a.png">x</a><p src="cid:a">y</p>"#,
+        );
+        assert!(!document.html.contains("src"), "{}", document.html);
+        assert!(document.remote_resources.is_empty());
     }
 
     #[test]

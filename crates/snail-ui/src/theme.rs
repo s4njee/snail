@@ -95,9 +95,10 @@ pub const LIGHT: Colors = Colors {
     ink: [0x19, 0x19, 0x19, 0xff],
     body_ink: [0x20, 0x20, 0x20, 0xff],
     secondary: [0x3b, 0x3b, 0x3b, 0xff],
-    muted: [0x6a, 0x6a, 0x6a, 0xff],
-    soft: [0x84, 0x84, 0x84, 0xff],
-    faint: [0x99, 0x99, 0x99, 0xff],
+    // Each step reads at 4.5:1 or better on every ground above (backlogv2 S4.3).
+    muted: [0x5c, 0x5c, 0x5c, 0xff],
+    soft: [0x66, 0x66, 0x66, 0xff],
+    faint: [0x6c, 0x6c, 0x6c, 0xff],
 
     accent: [0x2c, 0x5f, 0xb8, 0xff],
     accent_hover: [0x23, 0x4e, 0x99, 0xff],
@@ -149,16 +150,17 @@ pub const DARK: Colors = Colors {
     body_ink: [0xe6, 0xe6, 0xe6, 0xff],
     secondary: [0xc8, 0xc8, 0xc8, 0xff],
     muted: [0xa3, 0xa3, 0xa3, 0xff],
-    soft: [0x8a, 0x8a, 0x8a, 0xff],
-    faint: [0x6e, 0x6e, 0x6e, 0xff],
+    soft: [0x96, 0x96, 0x96, 0xff],
+    faint: [0x8f, 0x8f, 0x8f, 0xff],
 
     accent: [0x5b, 0x8e, 0xe0, 0xff],
     accent_hover: [0x7a, 0xa5, 0xe8, 0xff],
     accent_tint: [0x1e, 0x2c, 0x42, 0xff],
     accent_tint_deep: [0x25, 0x34, 0x4d, 0xff],
     accent_text: [0x9c, 0xc0, 0xf2, 0xff],
-    accent_fill: [0x5b, 0x8e, 0xe0, 0xff],
-    accent_fill_hover: [0x7a, 0xa5, 0xe8, 0xff],
+    // Darker than the accent, so white 12 px labels read on it (S4.3).
+    accent_fill: [0x3d, 0x70, 0xc8, 0xff],
+    accent_fill_hover: [0x35, 0x66, 0xbd, 0xff],
     on_accent: [0xff, 0xff, 0xff, 0xff],
 
     border_hairline: [0xff, 0xff, 0xff, 14],
@@ -975,36 +977,45 @@ mod tests {
 
     #[test]
     fn filled_button_labels_are_readable() {
-        // E22.1 split the fill from the accent so a theme whose accent cannot carry a label
-        // (Blackbird's indigo) still gets readable buttons. Dark's white-on-blue predates that
-        // split and sits below AA for 12 px text; it is pinned here, not passed, so fixing it is
-        // a deliberate change.
-        for (theme, name, floor) in [
-            (&LIGHT_THEME, "light", 4.5),
-            (&DARK_THEME, "dark", 3.0),
-            (&BLACKBIRD_THEME, "blackbird", 4.5),
-            (&BLACKBIRD_LIGHT_THEME, "blackbird light", 4.5),
-            (&XCALIBUR_THEME, "xcalibur", 4.5),
-        ] {
+        for (theme, name) in THEMES {
             let ratio = contrast(theme.colors.on_accent, theme.colors.accent_fill);
-            assert!(ratio >= floor, "{name} on_accent/accent_fill: {ratio:.2}");
+            assert!(ratio >= 4.5, "{name} on_accent/accent_fill: {ratio:.2}");
+            // Xcalibur's hover is the suite's own, a shade under while the pointer is on it.
+            let floor = if name == "xcalibur" { 4.2 } else { 4.5 };
+            let ratio = contrast(theme.colors.on_accent, theme.colors.accent_fill_hover);
+            assert!(ratio >= floor, "{name} on_accent/accent_fill_hover: {ratio:.2}");
         }
     }
 
     #[test]
-    fn faint_is_low_contrast_except_where_raised() {
-        // Documented, not guarded: the handoff's faint micro-label tone is below AA. Blackbird
-        // deliberately raised its faint tone to AA (`deviations` in its tokens.json).
-        for (theme, name) in [(&LIGHT_THEME, "light"), (&DARK_THEME, "dark")] {
-            let ratio = contrast(theme.colors.faint, theme.colors.canvas);
-            assert!(ratio < 4.5, "{name} faint unexpectedly passes: {ratio:.2}");
+    fn the_quietest_text_is_still_readable() {
+        // Timestamps, counts and section labels carry information, so they meet the same floor
+        // as other text wherever a list or a page puts them (S4.3).
+        for (theme, name) in THEMES {
+            let c = &theme.colors;
+            for (tone, fg) in [("soft", c.soft), ("faint", c.faint)] {
+                let ratio = contrast(fg, c.canvas);
+                assert!(ratio >= 4.5, "{name} {tone}/canvas: {ratio:.2}");
+            }
         }
-        for (colors, name) in [
-            (&BLACKBIRD, "blackbird"),
-            (&BLACKBIRD_LIGHT, "blackbird light"),
-        ] {
-            let ratio = contrast(colors.faint, colors.canvas);
-            assert!(ratio >= 4.5, "{name} faint lost its AA raise: {ratio:.2}");
+        for (c, name) in [(&LIGHT, "light"), (&DARK, "dark")] {
+            for (tone, fg) in [("muted", c.muted), ("soft", c.soft), ("faint", c.faint)] {
+                for (ground, bg) in [
+                    ("chrome", c.chrome),
+                    ("sunken", c.sunken),
+                    ("card", c.card),
+                    ("list_ground", c.list_ground),
+                    ("page_ground", c.page_ground),
+                ] {
+                    let ratio = contrast(fg, bg);
+                    assert!(ratio >= 4.5, "{name} {tone}/{ground}: {ratio:.2}");
+                }
+            }
+            assert!(
+                contrast(c.muted, c.canvas) > contrast(c.soft, c.canvas)
+                    && contrast(c.soft, c.canvas) > contrast(c.faint, c.canvas),
+                "{name}: the three tones stay in order"
+            );
         }
     }
 
@@ -1066,8 +1077,7 @@ mod tests {
         assert!(luminance(light.page_ground) < luminance(light.card));
         // The settings page stays a step lighter than its nav, so the two do not merge.
         assert!(luminance(light.chrome) < luminance(light.page_ground));
-        // Timestamps (`soft`) and helper text sit on the greys; they keep AA there. (Light's own
-        // `soft` is a known 3.5:1 tone on its canvas, like `faint`.)
+        // Timestamps (`soft`) and helper text sit on the greys; they keep AA there.
         for (pair, bg) in [
             ("soft/list_ground", light.list_ground),
             ("soft/page_ground", light.page_ground),

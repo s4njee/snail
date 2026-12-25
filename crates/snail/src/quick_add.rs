@@ -8,12 +8,18 @@
 //! after a highlighted part turns it back into plain text; `Enter` saves and keeps the field open
 //! for the next one; `Esc` closes it.
 
+use crate::crash::SpawnGuarded as _;
+use crate::reach;
+use crate::reach::spoken;
+use crate::style::px;
+use snail_ui::words::tr;
+use snail_ui::{tr, words};
 use std::ops::Range;
 use std::sync::Arc;
 
 use anyhow::Result;
 use chrono::{Local, NaiveDate};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{IndentInline, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -225,16 +231,12 @@ impl QuickAddPanel {
         cx.notify();
     }
 
-    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let plain = !keystroke.modifiers.control
             && !keystroke.modifiers.platform
             && !keystroke.modifiers.alt;
         match keystroke.key.as_str() {
-            "tab" if plain && !keystroke.modifiers.shift => {
-                self.accept_suggestion(window, cx);
-                cx.stop_propagation();
-            }
             "backspace" if plain => {
                 let (cursor, selected) = {
                     let state = self.input.read(cx);
@@ -288,9 +290,9 @@ impl QuickAddPanel {
         let parsed = self.parsed.clone();
         if parsed.title.trim().is_empty() {
             self.error = Some(if self.context.event.is_some() {
-                "Type the event first.".into()
+                tr("Type the event first.").into()
             } else {
-                "Type what to remember first.".into()
+                tr("Type what to remember first.").into()
             });
             cx.notify();
             return;
@@ -300,7 +302,7 @@ impl QuickAddPanel {
         let store = self.store.clone();
         let calendar = self.calendar.clone();
         self.saving = true;
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let now = Local::now().timestamp();
             match &context.event {
                 Some(target) => {
@@ -331,7 +333,7 @@ impl QuickAddPanel {
                         this.reparse(cx);
                         cx.emit(QuickAddSaved(before));
                     }
-                    Err(error) => this.error = Some(format!("{error:#}")),
+                    Err(error) => this.error = Some(words::error_text(&error)),
                 }
                 cx.notify();
             })
@@ -406,7 +408,7 @@ impl QuickAddPanel {
                 Some(if known {
                     format!("# {}", name.replace('_', " "))
                 } else {
-                    format!("# {} (new)", name.replace('_', " "))
+                    tr!("# {name} (new)", name = name.replace('_', " "))
                 })
             }
             None => self
@@ -416,7 +418,7 @@ impl QuickAddPanel {
                 .map(|project| format!("# {}", project.name)),
         };
         if self.context.event.is_none() {
-            chips.push((Part::Project, project.unwrap_or_else(|| "Inbox".into())));
+            chips.push((Part::Project, project.unwrap_or_else(|| tr("Inbox").into())));
         }
         for label in &self.parsed.labels {
             chips.push((Part::Label, format!("@{label}")));
@@ -451,7 +453,7 @@ impl QuickAddPanel {
                             .text_color(style::color(palette.colors.ink))
                             .mr_1()
                             .child(if self.parsed.title.is_empty() {
-                                "Untitled".to_string()
+                                tr("Untitled").to_string()
                             } else {
                                 self.parsed.title.clone()
                             }),
@@ -464,7 +466,7 @@ impl QuickAddPanel {
                             .bg(tint)
                             .text_color(ink)
                             .text_size(px(12.0))
-                            .child(label)
+                            .child(spoken(label))
                     })),
             )
             .into_any_element()
@@ -519,9 +521,7 @@ impl Render for QuickAddPanel {
         } else {
             "Tab completes · Enter adds · Esc closes"
         };
-        div()
-            .absolute()
-            .inset_0()
+        reach::dialog("quick-add-dialog", title)
             .bg(rgba(0x11182742))
             .flex()
             .justify_center()
@@ -536,9 +536,16 @@ impl Render for QuickAddPanel {
                     .id("quick-add")
                     .key_context("QuickAdd")
                     .track_focus(&self.focus)
-                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                        this.on_key(event, window, cx)
+                    // Tab in a line to type in arrives as this action, never as a key.
+                    .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                        if !this.suggestions.is_empty() {
+                            this.accept_suggestion(window, cx);
+                            cx.stop_propagation();
+                        }
                     }))
+                    .capture_key_down(
+                        cx.listener(|this, event: &KeyDownEvent, _, cx| this.on_key(event, cx)),
+                    )
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .w(px(600.0))
                     .max_w(relative(0.94))
@@ -561,7 +568,11 @@ impl Render for QuickAddPanel {
                             .rounded(px(palette.radii.button))
                             .border_1()
                             .border_color(style::color(palette.colors.accent))
-                            .child(div().flex_1().child(Input::new(&self.input))),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(reach::field(&self.input).named("Quick add")),
+                            ),
                     )
                     .when(!self.suggestions.is_empty(), |this| {
                         this.child(div().flex().gap_1().children(
@@ -688,9 +699,11 @@ fn save_event(
         .find(|(part, _)| *part == Part::Date)
         .map(|(_, label)| format!(" · {label}"))
         .unwrap_or_default();
-    Ok(format!(
-        "Added “{}” to {}{when}",
-        draft.title, target.calendar_name
+    Ok(tr!(
+        "Added “{title}” to {calendar}{when}",
+        title = draft.title,
+        calendar = target.calendar_name,
+        when = when
     ))
 }
 
@@ -713,7 +726,7 @@ fn event_chips(parsed: &QuickAdd, target: &EventQuickAdd, today: NaiveDate) -> V
         chips.push((
             Part::Date,
             if draft.all_day {
-                format!("{day} · all day")
+                tr!("{day} · all day", day = day)
             } else {
                 let end = chrono::DateTime::from_timestamp(draft.end_utc, 0)
                     .map(|at| at.with_timezone(&zone).format("%H:%M").to_string())
@@ -732,7 +745,7 @@ fn event_chips(parsed: &QuickAdd, target: &EventQuickAdd, today: NaiveDate) -> V
         ));
     }
     if let Some(location) = &parsed.location {
-        chips.push((Part::Location, format!("at {location}")));
+        chips.push((Part::Location, tr!("at {place}", place = location)));
     }
     chips.push((Part::Project, target.calendar_name.clone()));
     chips
@@ -765,9 +778,9 @@ pub fn save(
                     .into_iter()
                     .find(|project| project.id == id)
                     .map(|project| project.name)
-                    .unwrap_or_else(|| "Inbox".into()),
+                    .unwrap_or_else(|| tr("Inbox").into()),
             ),
-            None => (None, "Inbox".into()),
+            None => (None, tr("Inbox").into()),
         },
     };
     let mut due = parsed.due().or_else(|| context.due.clone());
@@ -792,7 +805,7 @@ pub fn save(
         event_occurrence_start: context.event_occurrence_start,
         ..Default::default()
     };
-    let (verb, before) = if let Some(id) = context.existing_reminder {
+    let before = if let Some(id) = context.existing_reminder {
         let snapshot = store.reminder_snapshot(&[id])?;
         let mut item = snapshot
             .reminders
@@ -824,19 +837,30 @@ pub fn save(
             item.labels = new.labels;
         }
         store.update_reminder(&item)?;
-        ("Updated", Some(snapshot))
+        Some(snapshot)
     } else {
         store.insert_reminder(&new, now)?;
-        ("Added", None)
+        None
     };
     let when = due
         .map(|due| format!(" · {}", due_label(&due, Local::now().date_naive())))
         .unwrap_or_default();
-    let preposition = if before.is_some() { "in" } else { "to" };
-    Ok((
-        format!("{verb} “{}” {preposition} {project_name}{when}", new.title),
-        before,
-    ))
+    let line = if before.is_some() {
+        tr!(
+            "Updated “{title}” in {project}{when}",
+            title = new.title,
+            project = project_name,
+            when = when
+        )
+    } else {
+        tr!(
+            "Added “{title}” to {project}{when}",
+            title = new.title,
+            project = project_name,
+            when = when
+        )
+    };
+    Ok((line, before))
 }
 
 fn lists(store: &Store) -> (Vec<Project>, Vec<String>) {
@@ -880,14 +904,14 @@ fn part_colors(part: Part, palette: &snail_ui::theme::Theme) -> (Hsla, Hsla) {
 pub fn date_label(date: NaiveDate, today: NaiveDate) -> String {
     let days = (date - today).num_days();
     match days {
-        0 => "Today".into(),
-        1 => "Tomorrow".into(),
-        -1 => "Yesterday".into(),
-        2..=6 => date.format("%a").to_string(),
+        0 => tr("Today").into(),
+        1 => tr("Tomorrow").into(),
+        -1 => tr("Yesterday").into(),
+        2..=6 => words::date(&date, "%a"),
         _ if date.format("%Y").to_string() == today.format("%Y").to_string() => {
-            date.format("%-d %b").to_string()
+            words::date(&date, "%-d %b")
         }
-        _ => date.format("%-d %b %Y").to_string(),
+        _ => words::date(&date, "%-d %b %Y"),
     }
 }
 

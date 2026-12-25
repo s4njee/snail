@@ -357,9 +357,11 @@ pub struct ApplyResult {
     pub updated_items: usize,
 }
 
+/// The `+` keeps SQLite off the index of every unread item, which it would walk once per feed: with
+/// 1,000 feeds and 67,000 unread items that took over a minute.
 const FEED_COLUMNS: &str = "f.id, f.url, f.site_url, f.title, f.custom_title, f.icon_url, \
     f.folder_id, \
-    (SELECT count(*) FROM feed_item i WHERE i.feed_id = f.id AND i.read = 0 AND i.muted = 0), \
+    (SELECT count(*) FROM feed_item i WHERE i.feed_id = f.id AND +i.read = 0 AND i.muted = 0), \
     f.refresh_minutes, f.load_images, f.retention_days, f.oldest_first, f.is_default, \
     f.last_fetch_at, f.last_success_at, f.last_new_item_at, f.last_error, f.http_status, \
     f.error_count, f.dead, f.next_fetch_at, f.full_article, f.notify, f.mail_list, f.mail_archive, \
@@ -368,6 +370,15 @@ const FEED_COLUMNS: &str = "f.id, f.url, f.site_url, f.title, f.custom_title, f.
 const ITEM_COLUMNS: &str = "i.id, i.feed_id, COALESCE(f.custom_title, f.title, f.url), i.title, \
     i.author, i.link, i.published, i.summary, i.thumbnail_url, i.read, i.starred, \
     i.updated_after_read, i.enclosures_json IS NOT NULL";
+
+/// When a feed is due, as SQL. On battery that is two of its intervals after the last fetch.
+fn due_at(on_battery: bool) -> &'static str {
+    if on_battery {
+        "(next_fetch_at + max(next_fetch_at - coalesce(last_fetch_at, next_fetch_at), 0))"
+    } else {
+        "next_fetch_at"
+    }
+}
 
 fn feed_row(row: &Row) -> rusqlite::Result<FeedRow> {
     let url: String = row.get(1)?;
@@ -744,10 +755,14 @@ impl Store {
 
     // ----- fetching ------------------------------------------------------------------------
 
-    /// Feeds due at `now`, soonest first. Dead feeds are never due.
-    pub fn due_feeds(&self, now: i64, limit: u32) -> Result<Vec<DueFeed>> {
+    /// Feeds due at `now`, soonest first. Dead feeds are never due. On battery a feed waits
+    /// twice as long after its last fetch (R3.3).
+    pub fn due_feeds(&self, now: i64, on_battery: bool, limit: u32) -> Result<Vec<DueFeed>> {
         self.feeds_for_fetch(
-            "dead = 0 AND mail_list IS NULL AND remote_id IS NULL AND next_fetch_at <= ?1",
+            &format!(
+                "dead = 0 AND mail_list IS NULL AND remote_id IS NULL AND {} <= ?1",
+                due_at(on_battery)
+            ),
             Value::Integer(now),
             limit,
         )
@@ -799,11 +814,14 @@ impl Store {
     }
 
     /// The earliest time any live feed is due, for the refresh loop's next wake-up.
-    pub fn next_feed_due(&self) -> Result<Option<i64>> {
+    pub fn next_feed_due(&self, on_battery: bool) -> Result<Option<i64>> {
         self.with_db(|conn| {
             Ok(conn.query_row(
-                "SELECT min(next_fetch_at) FROM feed
-                 WHERE dead = 0 AND mail_list IS NULL AND remote_id IS NULL",
+                &format!(
+                    "SELECT min({}) FROM feed
+                     WHERE dead = 0 AND mail_list IS NULL AND remote_id IS NULL",
+                    due_at(on_battery)
+                ),
                 [],
                 |row| row.get(0),
             )?)
@@ -1019,7 +1037,11 @@ impl Store {
             "SELECT {ITEM_COLUMNS} FROM feed_item i JOIN feed f ON f.id = i.feed_id WHERE {scope}"
         );
         if query.unread_only || query.unread == Some(true) {
-            sql.push_str(" AND i.read = 0");
+            // One feed is found by its own index, not by walking everything unread.
+            sql.push_str(match query.scope {
+                FeedScope::Feed(_) => " AND +i.read = 0",
+                _ => " AND i.read = 0",
+            });
         } else if query.unread == Some(false) {
             sql.push_str(" AND i.read = 1");
         }
@@ -1780,7 +1802,7 @@ mod tests {
         let store = store();
         let id = subscribe(&store, "http://old.test/rss", None);
         assert_eq!(
-            store.due_feeds(NOW, 10).unwrap().len(),
+            store.due_feeds(NOW, false, 10).unwrap().len(),
             1,
             "a new feed is due at once"
         );
@@ -1805,15 +1827,20 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(store.due_feeds(NOW, 10).unwrap().is_empty());
-        let due = store.due_feeds(NOW + 1800, 10).unwrap();
+        assert!(store.due_feeds(NOW, false, 10).unwrap().is_empty());
+        let due = store.due_feeds(NOW + 1800, false, 10).unwrap();
         assert_eq!(due[0].url, "https://new.test/rss");
         assert_eq!(due[0].etag.as_deref(), Some("\"abc\""));
         assert_eq!(due[0].hints.ttl_minutes, Some(60));
         let row = store.feed(id).unwrap().unwrap();
         assert_eq!(row.title, "New Title");
         assert_eq!(row.last_success_at, Some(NOW));
-        assert_eq!(store.next_feed_due().unwrap(), Some(NOW + 1800));
+        assert_eq!(store.next_feed_due(false).unwrap(), Some(NOW + 1800));
+
+        // On battery the half hour becomes an hour, but asking for a refresh still works.
+        assert!(store.due_feeds(NOW + 3599, true, 10).unwrap().is_empty());
+        assert_eq!(store.due_feeds(NOW + 3600, true, 10).unwrap().len(), 1);
+        assert_eq!(store.next_feed_due(true).unwrap(), Some(NOW + 3600));
 
         // A failure keeps the validators and records the error.
         store
@@ -1877,6 +1904,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(store.prune_feed_items(NOW).unwrap(), 1);
+        let (articles, text) = store.feed_storage().unwrap();
+        assert_eq!((articles, text.objects, text.missing), (3, 3, 0));
         let left: Vec<_> = store
             .feed_items(&FeedItemQuery::new(FeedScope::Feed(feed)), 10)
             .unwrap()

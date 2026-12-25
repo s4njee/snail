@@ -5,12 +5,18 @@
 //! Deleting waits: the event leaves the calendar at once, and only after the undo toast has gone
 //! is it deleted for real (and on the server). Undo just puts it back, so nothing is sent twice.
 
+use crate::crash::SpawnGuarded as _;
+use crate::reach;
+use crate::reach::{Press as _, spoken};
+use crate::style::px;
+use snail_ui::words::tr;
+use snail_ui::{tr, words};
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{TimeZone, Utc};
 use chrono_tz::Tz;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -301,7 +307,7 @@ impl CalendarWorkspace {
                 .map(|calendar| (calendar.id, calendar.name))
         });
         let Some((calendar_id, calendar_name)) = target else {
-            self.notice = Some("Could not find a writable calendar.".into());
+            self.notice = Some(tr("Could not find a writable calendar.").into());
             return;
         };
         cx.emit(CalendarRequest::QuickAdd(QuickAddContext {
@@ -341,7 +347,10 @@ impl CalendarWorkspace {
             .find(|calendar| calendar.id == event.calendar_id)
             .is_some_and(|calendar| calendar.read_only)
         {
-            self.notice = Some(format!("“{}” is on a read-only calendar.", event.title));
+            self.notice = Some(tr!(
+                "“{title}” is on a read-only calendar.",
+                title = event.title
+            ));
             cx.notify();
             return true;
         }
@@ -416,7 +425,7 @@ impl CalendarWorkspace {
             return;
         };
         let model = self.model.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             model.delete_event(
                 pending.event_id,
                 pending.occurrence,
@@ -429,8 +438,13 @@ impl CalendarWorkspace {
             let result = task.await;
             this.update(cx, |this, cx| {
                 if let Err(error) = result {
-                    this.notice = Some(format!("Could not delete “{title}”: {error:#}"));
+                    this.notice = Some(tr!(
+                        "Could not delete “{title}”: {error}",
+                        title = title,
+                        error = words::error_text(&error)
+                    ));
                 }
+                cx.emit(super::CalendarRequest::Sync);
                 this.request_load(cx);
             })
             .ok();
@@ -460,7 +474,7 @@ impl CalendarWorkspace {
         match self.model.event_details(event_id, occurrence) {
             Ok(details) => details,
             Err(error) => {
-                self.notice = Some(format!("{error:#}"));
+                self.notice = Some(words::error_text(&error));
                 cx.notify();
                 None
             }
@@ -479,11 +493,12 @@ impl CalendarWorkspace {
         let Some(details) = self.selected_details(cx) else {
             return false;
         };
-        self.notice = Some(format!(
-            "Copied “{}”. Pick a day and press {} to paste.",
-            details.draft.title,
-            bindings_label(
+        self.notice = Some(tr!(
+            "Copied “{title}”. Pick a day and press {keys} to paste.",
+            title = details.draft.title,
+            keys = bindings_label(
                 snail_ui::commands::command(CommandId::CalendarPasteEvent),
+                crate::settings::shortcut_preset(cx),
                 shortcut_platform()
             )
         ));
@@ -518,7 +533,7 @@ impl CalendarWorkspace {
         });
         if !writable {
             let Some((calendar_id, _)) = self.default_calendar() else {
-                self.notice = Some("Make a calendar first: + next to Calendars.".into());
+                self.notice = Some(tr("Make a calendar first: + next to Calendars.").into());
                 return;
             };
             draft.calendar_id = calendar_id;
@@ -573,7 +588,7 @@ impl CalendarWorkspace {
         let input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(match kind {
                 PromptKind::GoTo => "tomorrow, fri, 25 dec, 2027-01-04, next month",
-                PromptKind::Search => "Title, place, notes or someone invited",
+                PromptKind::Search => tr("Title, place, notes or someone invited"),
             })
         });
         let subscriptions = vec![cx.subscribe_in(
@@ -791,10 +806,13 @@ impl CalendarWorkspace {
             PromptKind::GoTo => style::text(
                 match prompt.date {
                     Some(date) => {
-                        format!("{} · Enter to go", date.to_naive().format("%A %-d %B %Y"))
+                        tr!(
+                            "{day} · Enter to go",
+                            day = words::date(&date.to_naive(), "%A %-d %B %Y")
+                        )
                     }
-                    None if text.trim().is_empty() => "Type a day.".into(),
-                    None => "That is not a day Snail can find.".into(),
+                    None if text.trim().is_empty() => tr("Type a day.").into(),
+                    None => tr("That is not a day Snail can find.").into(),
                 },
                 TextRole::ReadingMeta,
                 cx,
@@ -825,7 +843,7 @@ impl CalendarWorkspace {
                                 Some(when),
                                 (!hit.location.is_empty()).then(|| hit.location.clone()),
                                 Some(hit.calendar.clone()),
-                                hit.recurring.then(|| "repeats".to_string()),
+                                hit.recurring.then(|| tr("repeats").to_string()),
                             ]
                             .into_iter()
                             .flatten()
@@ -834,6 +852,7 @@ impl CalendarWorkspace {
                             let found = hit.clone();
                             div()
                                 .id(("event-search-hit", index))
+                                .chosen(selected)
                                 .px_3()
                                 .py_2()
                                 .flex()
@@ -845,7 +864,7 @@ impl CalendarWorkspace {
                                     this.bg(style::color(palette.colors.accent_tint))
                                 })
                                 .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                                .on_click(cx.listener(move |this, _, window, cx| {
+                                .on_press(cx.listener(move |this, _, window, cx| {
                                     this.keys.prompt = None;
                                     window.focus(&this.focus, cx);
                                     this.show_found_event(&found, window, cx);
@@ -886,9 +905,7 @@ impl CalendarWorkspace {
             PromptKind::Search => "↑ ↓ choose · Enter shows it · Esc closes",
         };
         Some(
-            div()
-                .absolute()
-                .inset_0()
+            reach::dialog("calendar-prompt-dialog", title)
                 .bg(rgba(0x11182742))
                 .flex()
                 .justify_center()
@@ -944,7 +961,12 @@ impl CalendarWorkspace {
                                 .rounded(px(palette.radii.button))
                                 .border_1()
                                 .border_color(style::color(palette.colors.accent))
-                                .child(div().flex_1().child(Input::new(&prompt.input))),
+                                .child(div().flex_1().child(reach::field(&prompt.input).named(
+                                    match prompt.kind {
+                                        PromptKind::GoTo => "Go to a date",
+                                        PromptKind::Search => "Search the calendar",
+                                    },
+                                ))),
                         )
                         .child(body)
                         .child(style::text(hint, TextRole::SidebarCount, cx)),
@@ -1005,9 +1027,7 @@ impl CalendarWorkspace {
                 }))
         };
         Some(
-            div()
-                .absolute()
-                .inset_0()
+            reach::dialog("cheat-sheet-dialog", "Keyboard shortcuts")
                 .bg(rgba(0x11182742))
                 .flex()
                 .justify_center()
@@ -1060,9 +1080,9 @@ impl CalendarWorkspace {
         let pending = self.keys.pending_delete.as_ref()?;
         let palette = style::palette(cx);
         let label = if pending.scope == EventEditScope::This {
-            format!("Deleted this “{}”", pending.title)
+            tr!("Deleted this “{title}”", title = pending.title)
         } else {
-            format!("Deleted “{}”", pending.title)
+            tr!("Deleted “{title}”", title = pending.title)
         };
         Some(
             div()
@@ -1083,14 +1103,14 @@ impl CalendarWorkspace {
                         .bg(style::color(palette.colors.ink))
                         .text_color(style::color(palette.colors.canvas))
                         .text_size(px(12.0))
-                        .child(label)
+                        .child(spoken(label))
                         .child(
                             div()
                                 .id("event-undo")
                                 .text_color(style::color(palette.colors.accent))
                                 .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| this.undo_delete(cx)))
-                                .child("Undo"),
+                                .on_press(cx.listener(|this, _, _, cx| this.undo_delete(cx)))
+                                .child(spoken("Undo")),
                         ),
                 )
                 .into_any_element(),

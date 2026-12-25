@@ -29,11 +29,15 @@ lzma-rust2 = { version = "=0.26.0", default-features = false, features = ["std",
 # `full_encoding`: without it, subjects and names in Japanese, Chinese and Korean charsets are garbled.
 mail-parser = { version = "0.11", features = ["full_encoding"] }
 mail-builder = "1.0.0"
+hyper-util = { version = "0.1", default-features = false, features = [
+    "client-proxy-system",
+] }
 reqwest = { version = "0.12", default-features = false, features = [
     "blocking",
     "json",
     "rustls-tls",
     "gzip",
+    "socks",
 ] }
 base64 = "0.22"
 ammonia = "4"

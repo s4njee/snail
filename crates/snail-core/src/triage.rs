@@ -46,9 +46,18 @@ pub enum TriageAction {
     Junk,
     NotJunk,
     /// The target and optional source are local mailbox ids, never foreign-account names.
-    MoveTo { target: i64, source: Option<i64> },
+    MoveTo {
+        target: i64,
+        source: Option<i64>,
+    },
     MarkRead(bool),
     MarkFlagged(bool),
+    /// Put a tag (or Gmail label) on the message where it is, or take it off. `tag` is the local
+    /// mailbox id behind it.
+    Tag {
+        tag: i64,
+        on: bool,
+    },
     /// A move to an arbitrary named mailbox (IMAP folders; Gmail labels, E8.6).
     Move {
         mailbox: String,
@@ -65,17 +74,8 @@ impl TriageAction {
             TriageAction::MoveTo { .. } => "move",
             TriageAction::MarkRead(_) => "mark_read",
             TriageAction::MarkFlagged(_) => "mark_flagged",
+            TriageAction::Tag { .. } => "tag",
             TriageAction::Move { .. } => "move",
-        }
-    }
-
-    /// The state-independent inverse (a flag toggle). Archive/Trash/Move need the previous mailbox,
-    /// which lives in the payload, not the action.
-    pub fn toggle_inverse(&self) -> Option<TriageAction> {
-        match self {
-            TriageAction::MarkRead(read) => Some(TriageAction::MarkRead(!read)),
-            TriageAction::MarkFlagged(flagged) => Some(TriageAction::MarkFlagged(!flagged)),
-            _ => None,
         }
     }
 }
@@ -87,9 +87,36 @@ pub struct TriagePayload {
     pub previous_mailbox: Option<String>,
     pub previous_unread: bool,
     pub previous_flagged: bool,
+    /// Whether the message had the tag already. Absent for other actions and in older operations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_tagged: Option<bool>,
 }
 
 impl TriagePayload {
+    /// The action that puts back what this one changed, once the server has been told. An action
+    /// that changed nothing (reading what was read) is repeated, not reversed.
+    pub fn inverse(&self) -> Option<TriageAction> {
+        match &self.action {
+            TriageAction::MarkRead(_) => Some(TriageAction::MarkRead(!self.previous_unread)),
+            TriageAction::MarkFlagged(_) => Some(TriageAction::MarkFlagged(self.previous_flagged)),
+            TriageAction::Tag { tag, on } => Some(TriageAction::Tag {
+                tag: *tag,
+                on: self.previous_tagged.unwrap_or(!on),
+            }),
+            TriageAction::MoveTo {
+                target,
+                source: Some(source),
+            } => Some(TriageAction::MoveTo {
+                target: *source,
+                source: Some(*target),
+            }),
+            _ => self
+                .previous_mailbox
+                .clone()
+                .map(|mailbox| TriageAction::Move { mailbox }),
+        }
+    }
+
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).unwrap_or_else(|_| "{}".into())
     }
@@ -104,19 +131,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn flag_toggles_invert_themselves() {
-        assert_eq!(
-            TriageAction::MarkRead(true).toggle_inverse(),
-            Some(TriageAction::MarkRead(false))
-        );
-        assert_eq!(
-            TriageAction::MarkFlagged(false).toggle_inverse(),
-            Some(TriageAction::MarkFlagged(true))
-        );
-        assert_eq!(TriageAction::Archive.toggle_inverse(), None);
-    }
-
-    #[test]
     fn payload_round_trips() {
         let payload = TriagePayload {
             action: TriageAction::Move {
@@ -125,6 +139,7 @@ mod tests {
             previous_mailbox: Some("Inbox".into()),
             previous_unread: false,
             previous_flagged: true,
+            previous_tagged: None,
         };
         assert_eq!(TriagePayload::from_json(&payload.to_json()), Some(payload));
     }

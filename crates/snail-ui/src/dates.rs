@@ -4,9 +4,9 @@
 //! database and is testable for any zone. "Today" and "yesterday" are **calendar days** in the
 //! local zone, not rolling 24-hour windows: a message from 11 pm reads "Yesterday" at 8 am.
 
-const MONTHS: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
+use chrono::{DateTime, Utc};
+
+use crate::words::{self, tr};
 
 /// A local calendar date and wall-clock time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,33 +45,23 @@ pub fn civil(epoch: i64, offset_secs: i32) -> Civil {
     }
 }
 
-/// "9:14 AM".
-pub fn clock(at: &Civil) -> String {
-    let hour = match at.hour % 12 {
-        0 => 12,
-        hour => hour,
-    };
-    let half = if at.hour < 12 { "AM" } else { "PM" };
-    format!("{hour}:{:02} {half}", at.minute)
-}
-
 /// The list row's timestamp: the time today, "Yesterday", then the date — with the year only
 /// when it is not this year. Each offset is the local zone's offset *at that instant*, so a
 /// daylight-saving change between the two does not shift the day.
 pub fn row_timestamp(epoch: i64, offset_secs: i32, now: i64, now_offset_secs: i32) -> String {
     let at = civil(epoch, offset_secs);
     let today = civil(now, now_offset_secs);
+    let local = DateTime::<Utc>::from_timestamp(epoch + i64::from(offset_secs), 0)
+        .unwrap_or_default()
+        .naive_utc();
     if at.days == today.days {
-        clock(&at)
+        words::date(&local, "%-I:%M %p")
     } else if at.days == today.days - 1 {
-        "Yesterday".into()
+        tr("Yesterday").into()
+    } else if at.year == today.year {
+        words::date(&local, "%b %-d")
     } else {
-        let month = MONTHS[(at.month - 1) as usize];
-        if at.year == today.year {
-            format!("{month} {}", at.day)
-        } else {
-            format!("{month} {}, {}", at.day, at.year)
-        }
+        words::date(&local, "%b %-d, %Y")
     }
 }
 

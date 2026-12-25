@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use snail_core::feeds::{self, Enclosure};
 use snail_core::store::{NewFeedItem, ServiceFeed, ServiceItem, feed_url_key};
 
-use crate::feeds::{client_builder, is_private_feed};
+use crate::feeds::{Unreachable, client_builder, is_private_feed};
 
 /// The most bytes read from any one answer: a hundred long articles fit well inside.
 const MAX_ANSWER: u64 = 50 * 1024 * 1024;
@@ -258,9 +258,9 @@ impl Http {
     fn send(&self, request: RequestBuilder) -> Result<Vec<u8>> {
         let response = request.send().map_err(|error| {
             if error.is_timeout() {
-                anyhow!("The service took too long to answer.")
+                Unreachable("The service took too long to answer.").into()
             } else if error.is_connect() {
-                anyhow!("Snail couldn’t reach the service.")
+                Unreachable("Snail couldn’t reach the service.").into()
             } else {
                 anyhow!("The connection to the service broke: {error}")
             }

@@ -6,6 +6,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod catch_up;
+pub use catch_up::CatchUp;
+
 use crate::labels::MailboxKind;
 
 /// Google silently disables compression without the literal string `gzip` in the User-Agent (E4.9).
@@ -324,7 +327,11 @@ pub fn backfill_query(days: u32) -> String {
 
 /// Minimal metadata: enough to know a message's thread and labels without paying for a body.
 pub fn message_meta_url(id: &str) -> String {
-    format!("{BASE}/messages/{id}?format=minimal")
+    format!("{BASE}{}", message_meta_path(id))
+}
+
+fn message_meta_path(id: &str) -> String {
+    format!("/messages/{id}?format=minimal")
 }
 
 /// The headers of a message that is not stored locally, for a one-off remote listing (E21.4).
@@ -995,7 +1002,7 @@ impl GmailClient {
         BASE
     }
     pub fn new(tokens: Arc<dyn TokenSource>) -> Result<Self> {
-        let http = reqwest::blocking::Client::builder()
+        let http = crate::proxy::http()
             .timeout(Duration::from_secs(60))
             .build()?;
         Ok(Self {
@@ -1070,6 +1077,50 @@ impl GmailClient {
         read_json(response)
     }
 
+    /// One attempt to send. Sets `uncertain` when the message may have gone although this fails:
+    /// Gmail had all of it, and then the connection or Gmail itself broke.
+    fn send_once(
+        &self,
+        url: &str,
+        body: &Value,
+        uncertain: &std::cell::Cell<bool>,
+    ) -> Result<(), GmailError> {
+        let token = self.tokens.access_token().map_err(|error| GmailError {
+            kind: ApiError::Auth,
+            status: 0,
+            message: error.to_string(),
+        })?;
+        let response = self
+            .http
+            .post(url)
+            .bearer_auth(token)
+            .header(reqwest::header::USER_AGENT, USER_AGENT)
+            .json(body)
+            .send()
+            .map_err(|error| {
+                uncertain.set(!error.is_connect() && !error.is_builder());
+                GmailError {
+                    kind: ApiError::Network,
+                    status: 0,
+                    message: error.to_string(),
+                }
+            })?;
+        let status = response.status();
+        // The answer's body does not matter: a lost one must not cause a second send.
+        if status.is_success() {
+            return Ok(());
+        }
+        if status.is_server_error() {
+            uncertain.set(true);
+            return Err(GmailError {
+                kind: ApiError::Other,
+                status: status.as_u16(),
+                message: format!("Gmail had a problem while sending ({status})"),
+            });
+        }
+        read_json(response).map(|_| ())
+    }
+
     /// Retry only the retryable class — 403 `usageLimits`, 429, 5xx (E4.8). Terminal errors
     /// (`domainPolicy`, auth) return at once. The quota is per user **per minute** and shared with
     /// the user's phone, so a throttle pauses *every* request on this client, not just the one
@@ -1117,7 +1168,7 @@ impl GmailClient {
     }
 
     pub fn labels(&self) -> Result<Vec<GmailLabel>> {
-        let json = self.get_json(&format!("{BASE}/labels"))?;
+        let json = self.get_json(&format!("{}/labels", self.base()))?;
         Ok(parse_labels(&json))
     }
 
@@ -1318,6 +1369,15 @@ impl GmailClient {
             message: error.to_string(),
         })?;
         read_json(response)
+    }
+
+    /// Put a message into the mailbox without sending it, dated by its own Date header.
+    pub fn insert_message(&self, raw: &[u8], labels: &[String]) -> Result<()> {
+        self.post_json(
+            &format!("{BASE}/messages?internalDateSource=dateHeader"),
+            serde_json::json!({ "raw": encode_raw(raw), "labelIds": labels }),
+        )?;
+        Ok(())
     }
 
     pub fn list_ids(&self, query: &str, page_token: Option<&str>) -> Result<MessageList> {
@@ -1984,8 +2044,35 @@ impl MailProvider for GmailClient {
     }
 
     fn send(&self, raw: &[u8]) -> Result<()> {
-        self.post_json(&send_url(), serde_json::json!({ "raw": encode_raw(raw) }))?;
-        Ok(())
+        let url = format!("{}/messages/send", self.base());
+        let body = serde_json::json!({ "raw": encode_raw(raw) });
+        let uncertain = std::cell::Cell::new(false);
+        let sent = self.with_retry(|| {
+            self.quota.acquire(quota_cost("POST", &url));
+            self.send_once(&url, &body, &uncertain)
+        });
+        match sent {
+            Err(error) if uncertain.get() => {
+                Err(super::UncertainSendError(error.to_string()).into())
+            }
+            sent => Ok(sent?),
+        }
+    }
+
+    fn find_sent(&self, raw: &[u8]) -> Result<bool> {
+        let Some(id) = crate::mime::parse_raw(raw)?.message_id else {
+            return Ok(false);
+        };
+        let query = format!("in:sent rfc822msgid:{}", id.trim_matches(['<', '>']));
+        let url = format!(
+            "{}/messages?maxResults=1&q={}",
+            self.base(),
+            urlencode(&query)
+        );
+        let found = self.get_json(&url)?;
+        Ok(found["messages"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty()))
     }
 }
 
@@ -2114,6 +2201,154 @@ mod tests {
             .delete_sender_trash_filter(&id, "sender@example.net")
             .unwrap();
         server.join().unwrap();
+    }
+
+    /// A server that gives each request the next answer, or hangs up on it when there is none.
+    /// Returns the client for it and the request lines it has seen.
+    fn answering(
+        answers: Vec<Option<(&'static str, Value)>>,
+    ) -> (GmailClient, Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = GmailClient::new(Arc::new(FixedToken("fixture".into()))).unwrap();
+        client.test_base = Some(format!("http://{}", listener.local_addr().unwrap()));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let requests = seen.clone();
+        std::thread::spawn(move || {
+            for answer in answers {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let (mut line, mut length) = (String::new(), 0);
+                reader.read_line(&mut line).unwrap();
+                requests.lock().unwrap().push(line.trim_end().to_owned());
+                while line.trim() != "" {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; length]).unwrap();
+                if let Some((status, body)) = answer {
+                    let body = body.to_string();
+                    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                }
+            }
+        });
+        (client, seen)
+    }
+
+    fn catch_up_store() -> (Store, i64) {
+        let store = Store::open_in_memory().unwrap();
+        let account = store
+            .insert_account("gmail", "me@example.com", None, 0)
+            .unwrap();
+        (store, account)
+    }
+
+    #[test]
+    fn catching_up_removes_what_gmail_deleted_and_refiles_the_rest() {
+        let (store, account) = catch_up_store();
+        for id in ["read", "gone", "unlisted"] {
+            let labels = meta(id, &["INBOX", "UNREAD"]);
+            let raw = raw(id, &format!("{id}@example.com"));
+            import_message(&store, account, None, id, &labels, &raw).unwrap();
+        }
+        let sent = meta("sent-1", &["SENT"]);
+        let sent_raw = raw("Sent", "sent@example.com");
+        import_message(&store, account, None, "sent-1", &sent, &sent_raw).unwrap();
+        let ok = |value: Value| Some(("200 OK", value));
+        // The local stand-in for a sent message is never looked for.
+        let answers = vec![
+            ok(json!({"messages": [{"id": "new"}], "nextPageToken": "2"})),
+            ok(json!({"messages": [{"id": "read"}]})),
+            ok(json!({"labels": [
+                {"id": "INBOX", "name": "INBOX", "type": "system"},
+                {"id": "STARRED", "name": "STARRED", "type": "system"}
+            ]})),
+            ok(json!({})),
+            ok(json!({"messages": [{"id": "read"}]})),
+            Some(("404 Not Found", json!({"error": {"message": "gone"}}))),
+            ok(json!({"id": "unlisted", "labelIds": ["INBOX"]})),
+        ];
+        let (client, seen) = answering(answers);
+        let report = client.catch_up(&store, account).unwrap();
+        assert_eq!((report.applied.deleted, report.applied.relabelled), (1, 1));
+        assert!(!report.more);
+        assert!(!store.gmail_message_exists(account, "gone").unwrap());
+        assert!(store.gmail_message_exists(account, "unlisted").unwrap());
+        assert!(store.gmail_message_exists(account, "sent-1").unwrap());
+        let (id, labels) = store
+            .gmail_message_labels(account, "read")
+            .unwrap()
+            .unwrap();
+        assert_eq!(labels, ["STARRED"]);
+        assert_eq!(mailbox_of(&store, id), "Archive");
+        let seen = seen.lock().unwrap();
+        assert!(seen[1].contains("includeSpamTrash=true&pageToken=2"));
+        assert!(seen[3].contains("labelIds=INBOX"));
+    }
+
+    /// Any failure part way, a lost connection or a server error, removes nothing.
+    #[test]
+    fn an_interrupted_catch_up_removes_nothing() {
+        let (store, account) = catch_up_store();
+        let labels = meta("kept", &["INBOX"]);
+        import_message(
+            &store,
+            account,
+            None,
+            "kept",
+            &labels,
+            &raw("Kept", "kept@x"),
+        )
+        .unwrap();
+        let (client, _) = answering(vec![
+            Some(("200 OK", json!({}))),
+            Some(("200 OK", json!({"labels": []}))),
+            Some(("403 Forbidden", json!({"error": {"message": "no"}}))),
+        ]);
+        assert!(client.catch_up(&store, account).is_err());
+        assert!(store.gmail_message_exists(account, "kept").unwrap());
+    }
+
+    /// backlogv2 S3.4: only an answer that says Gmail did not take the message leads to another
+    /// request.
+    #[test]
+    fn a_send_whose_answer_is_lost_is_uncertain_and_not_repeated() {
+        let raw = raw("Once", "once@example.com");
+        let uncertain = |client: &GmailClient| {
+            let error = client.send(&raw).unwrap_err();
+            error
+                .downcast_ref::<crate::providers::UncertainSendError>()
+                .is_some()
+        };
+        let (client, seen) = answering(vec![None]);
+        assert!(uncertain(&client));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        let (client, seen) = answering(vec![Some(("502 Bad Gateway", json!({})))]);
+        assert!(uncertain(&client));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        // Expired sign-in, and no server at all: nothing was sent.
+        let (client, _) = answering(vec![Some(("401 Unauthorized", json!({})))]);
+        assert!(!uncertain(&client));
+        let mut client = GmailClient::new(Arc::new(FixedToken("fixture".into()))).unwrap();
+        client.test_base = Some("http://127.0.0.1:1".into());
+        assert!(!uncertain(&client));
+    }
+
+    #[test]
+    fn a_message_that_may_have_gone_is_looked_for_by_its_id() {
+        let raw = raw("Once", "once@example.com");
+        let (client, seen) = answering(vec![
+            Some(("200 OK", json!({"resultSizeEstimate": 0}))),
+            Some(("200 OK", json!({"messages": [{"id": "m1"}]}))),
+        ]);
+        assert!(!client.find_sent(&raw).unwrap());
+        assert!(client.find_sent(&raw).unwrap());
+        assert!(seen.lock().unwrap()[0].contains("in%3Asent%20rfc822msgid%3Aonce%40example.com"));
     }
 
     #[test]

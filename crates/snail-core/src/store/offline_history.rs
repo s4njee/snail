@@ -393,7 +393,7 @@ impl Store {
                 "SELECT count(s.collection), count(*) FROM mailbox m
                  LEFT JOIN sync_state s ON s.account_id = m.account_id AND s.kind = 'imap-history'
                       AND s.collection = m.name AND s.full_resync_needed = 0
-                 WHERE m.account_id = ?1 AND m.sync_enabled = 1 AND m.kind <> 'drafts'",
+                 WHERE m.account_id = ?1 AND m.sync_enabled = 1 AND m.kind NOT IN ('drafts','tag')",
                 [account_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
@@ -516,6 +516,31 @@ impl Store {
             }
         }
         Ok(totals)
+    }
+
+    /// How many feed articles are kept, and what their text takes (backlog-rss R11.5). Pictures
+    /// are shared with mail in the cache and are not counted.
+    pub fn feed_storage(&self) -> Result<(u64, StorageTotals)> {
+        let (articles, hashes) = self.with_db(|conn| {
+            let articles: i64 =
+                conn.query_row("SELECT count(*) FROM feed_item", [], |row| row.get(0))?;
+            let mut statement = conn.prepare(
+                "SELECT content_hash FROM feed_item WHERE content_hash IS NOT NULL
+                 UNION SELECT full_hash FROM feed_item WHERE full_hash IS NOT NULL",
+            )?;
+            let hashes = statement
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((articles as u64, hashes))
+        })?;
+        let mut totals = StorageTotals::default();
+        for hash in hashes {
+            match object_stat(&self.cache().path(&hash)) {
+                Ok(stat) => totals.add(stat),
+                Err(_) => totals.missing += 1,
+            }
+        }
+        Ok((articles, totals))
     }
 
     /// Every stored object, mail or not (Settings → Advanced, and the benchmark).

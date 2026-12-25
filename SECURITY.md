@@ -53,6 +53,16 @@ layout. A bug in the sanitizer, the image decoders or the font decoder is also p
 exactly the kind of report we want. **Open in browser** hands the sanitized message to your browser
 with a policy that blocks scripts and remote content.
 
+### PDF previews
+
+A PDF is drawn by a separate, short-lived copy of Snail, so a damaged file ends that copy and not the app.
+That copy still runs as you: it isn't a sandbox.
+
+### Invitations
+
+An answer to your invitation is applied only when the message comes from the address of that guest. The
+From address of a message can be forged, so this stops mistakes and not a determined sender.
+
 ### Remote images and tracking
 
 **Protects against:** a sender learning that you opened a message. Remote images and web fonts are
@@ -84,9 +94,15 @@ temporary folder, and Snail doesn't delete them.
 ### Connections
 
 Mail, contacts and calendar accounts need an encrypted connection with a valid certificate. Snail
-doesn't fall back to an unencrypted mail login. The exception is Proton Bridge, whose certificate you choose
-yourself, and which works only on the same computer. Feeds and subscribed pages may use plain HTTP
-when their address does.
+doesn't fall back to an unencrypted mail login. Feeds and subscribed pages may use plain HTTP when their
+address does. Proton Bridge has its own certificate, which you choose yourself, and works only on the
+same computer.
+
+For a mail or CalDAV server with a private certificate, Snail shows the certificate and asks. It then
+accepts that one certificate for that server and no other.
+
+Mail, feeds and pictures can go through a SOCKS proxy that you choose. Whoever runs the proxy can see which
+servers you use. Filters that run on the mail server are sent over the same encrypted sign-in as your mail.
 
 TLS protects mail on its way to your provider. Your provider can still read it, unless the message
 itself is encrypted.

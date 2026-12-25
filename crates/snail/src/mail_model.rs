@@ -5,6 +5,7 @@
 //! The shell runs list and reading snapshots on the background executor with a generation guard;
 //! no SQLite or MIME parsing is performed while GPUI is drawing the mailbox (E5.12).
 
+use snail_ui::words::tr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -19,10 +20,12 @@ use snail_services::pgp::{DiscoveryResult, WkdClient};
 use snail_services::secrets::KeyringStore;
 
 // The shell sees these through the model, so it never names the store.
+pub use snail_core::store::Tag;
 pub use snail_core::store::{
-    AccountRow, AlertAction, BlockedSender, ContactAccess, ContactSyncState, Correspondent,
-    CountScope, DraftEncryption, MailSort, MailboxRow, MessageHygiene, MessageRow, SearchHit,
-    SearchQuery, SmartMailbox,
+    AccountRow, AlertAction, BlockedSender, BookContact, ContactAccess, ContactImport,
+    ContactSyncState, Correspondent, CountScope, DraftEncryption, MailSort, MailboxRow,
+    MessageHygiene, MessageRow, SavedSearch, SearchHit, SearchQuery, SmartMailbox, StuckSend,
+    Template,
 };
 
 /// An address the user can send from (backlogv2 S7.2), and the account that sends it.
@@ -56,8 +59,11 @@ pub struct MailListSnapshot {
     pub rows: Vec<MessageRow>,
     pub rolled_back: usize,
     pub send_failed: i64,
+    /// Messages the outbox will not send by itself.
+    pub stuck_sends: Vec<StuckSend>,
     pub send_pending: i64,
     pub followup_enabled: bool,
+    pub tags: std::collections::HashMap<i64, Vec<Tag>>,
 }
 
 pub struct MailReadingSource {
@@ -68,6 +74,8 @@ pub struct MailReadingSource {
     pub sender_warning: Option<snail_core::privacy::SenderWarning>,
     pub sender_contact: Option<SenderContact>,
     pub smime: snail_services::smime::Status,
+    /// Who asked for a read receipt that has not been answered yet.
+    pub receipt: Option<String>,
 }
 
 pub struct SenderContact {
@@ -286,7 +294,7 @@ impl MailModel {
             return CryptoReading {
                 state: VerificationState::Encrypted {
                     decrypted: false,
-                    detail: "Encrypted · import the matching secret key".into(),
+                    detail: tr("Encrypted · import the matching secret key").into(),
                 },
                 plaintext: None,
             };
@@ -298,7 +306,7 @@ impl MailModel {
             return CryptoReading {
                 state: VerificationState::Encrypted {
                     decrypted: true,
-                    detail: "Encrypted · decrypted in memory".into(),
+                    detail: tr("Encrypted · decrypted in memory").into(),
                 },
                 plaintext: Some(plaintext.as_bytes().to_vec()),
             };
@@ -312,7 +320,7 @@ impl MailModel {
                         return CryptoReading {
                             state: VerificationState::Encrypted {
                                 decrypted: true,
-                                detail: "Encrypted · decrypted in memory".into(),
+                                detail: tr("Encrypted · decrypted in memory").into(),
                             },
                             plaintext: Some(plaintext.as_bytes().to_vec()),
                         };
@@ -326,11 +334,11 @@ impl MailModel {
             state: if needs_prompt {
                 VerificationState::Encrypted {
                     decrypted: false,
-                    detail: "Encrypted · passphrase required".into(),
+                    detail: tr("Encrypted · passphrase required").into(),
                 }
             } else {
                 VerificationState::DecryptionFailed {
-                    detail: "Could not decrypt this message".into(),
+                    detail: tr("Could not decrypt this message").into(),
                 }
             },
             plaintext: None,
@@ -347,6 +355,15 @@ impl MailModel {
         edit: snail_services::mailboxes::Edit,
     ) -> anyhow::Result<()> {
         snail_services::mailboxes::apply(self.store.clone(), accounts, account, edit)
+    }
+
+    /// Unread mail in every inbox: the number on the badge.
+    pub fn unread_in_inboxes(&self) -> i64 {
+        self.mailboxes()
+            .iter()
+            .filter(|mailbox| mailbox.kind == "inbox")
+            .map(|mailbox| mailbox.unread)
+            .sum()
     }
 
     pub fn mailboxes(&self) -> Vec<MailboxRow> {
@@ -377,7 +394,10 @@ impl MailModel {
             .accounts()
             .unwrap_or_default()
             .into_iter()
-            .map(|row| (row.id, row.address))
+            .map(|row| match row.display_name {
+                Some(name) if row.kind == "local" => (row.id, name),
+                _ => (row.id, row.address),
+            })
             .collect();
         let rows = match mailboxes.get(selected_mailbox) {
             Some(mailbox) if group_threads => self
@@ -389,13 +409,17 @@ impl MailModel {
             None => Vec::new(),
         };
         let (send_failed, send_pending) = self.send_queue();
+        let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
+        let tags = self.row_tags(&ids, None);
         MailListSnapshot {
+            tags,
             mailboxes,
             account_names,
             selected_mailbox,
             rows,
             rolled_back,
             send_failed,
+            stuck_sends: self.store.stuck_sends().unwrap_or_default(),
             send_pending,
             followup_enabled: self.followup_enabled(),
         }
@@ -461,6 +485,7 @@ impl MailModel {
             .from_addr
             .as_deref()
             .and_then(|address| self.sender_contact(id, address, row.from_name.clone()));
+        let receipt = self.receipt_request(id, &raw, &parsed);
         let smime = self.display_smime(&raw, &mut parsed);
         let thread = self
             .thread_id_of(id)
@@ -474,7 +499,75 @@ impl MailModel {
             sender_warning,
             sender_contact,
             smime,
+            receipt,
         })
+    }
+
+    /// Who to offer a read receipt to (S7.8). Mail the user sent, junk, and requests already
+    /// answered are never offered.
+    fn receipt_request(&self, id: i64, raw: &[u8], parsed: &ParsedMessage) -> Option<String> {
+        let to = snail_core::receipt::requested_by(raw)?;
+        let key = parsed.message_id.as_deref()?;
+        let mailbox = self.mailbox_of(id)?;
+        let kind = self
+            .mailboxes()
+            .into_iter()
+            .find(|row| row.id == mailbox)?
+            .kind;
+        let mine = parsed
+            .from_addr
+            .as_deref()
+            .is_none_or(|from| self.sender_id(Some(from)).is_some());
+        if mine || matches!(kind.as_str(), "junk" | "trash" | "sent" | "drafts") {
+            return None;
+        }
+        // Asked before the answer is known, a failed read must not offer it twice.
+        (!self.store.receipt_answered(key).unwrap_or(true)).then_some(to)
+    }
+
+    /// Send the read receipt the user chose to send, or record that they said no.
+    pub fn answer_receipt(&self, id: i64, to: &str, send: bool) -> anyhow::Result<()> {
+        let parsed = self
+            .parsed(id)
+            .ok_or_else(|| anyhow::anyhow!("The message is no longer here."))?;
+        let key = parsed.message_id.clone().unwrap_or_default();
+        let outgoing = if send {
+            let from = self
+                .from_for_message(self.account_of(id), &parsed)
+                .ok_or_else(|| anyhow::anyhow!("No account can send it."))?;
+            let account = self
+                .sender_id(Some(&from))
+                .ok_or_else(|| anyhow::anyhow!("No account can send it."))?;
+            let name = self
+                .from_addresses()
+                .into_iter()
+                .find(|choice| choice.address.eq_ignore_ascii_case(&from))
+                .and_then(|choice| choice.name);
+            let raw =
+                snail_core::receipt::answer(&parsed, name.as_deref(), &from, to, now_epoch())?;
+            Some((raw, account))
+        } else {
+            None
+        };
+        if self.store.answer_receipt(&key, send, now_epoch())?
+            && let Some((raw, account)) = outgoing
+        {
+            self.enqueue_send_for(&raw, account)
+                .ok_or_else(|| anyhow::anyhow!("The receipt could not be queued."))?;
+        }
+        Ok(())
+    }
+
+    pub fn templates(&self) -> Vec<Template> {
+        self.store.templates().unwrap_or_default()
+    }
+
+    pub fn save_template(&self, subject: &str, body: &str, rich: bool) -> anyhow::Result<bool> {
+        self.store.save_template(subject, body, rich)
+    }
+
+    pub fn delete_template(&self, id: i64) -> anyhow::Result<()> {
+        self.store.delete_template(id)
     }
 
     pub fn sender_warning(
@@ -675,32 +768,166 @@ impl MailModel {
         self.store.message_flagged(id).unwrap_or(false)
     }
 
+    /// The account that folders on this computer belong to.
+    pub fn local_mail_account(&self) -> Option<snail_core::store::AccountRow> {
+        let id = self.store.local_calendar_account(now_epoch()).ok()?;
+        let rows = self.store.accounts().ok()?;
+        rows.into_iter().find(|row| row.id == id)
+    }
+
+    pub fn is_local_account(&self, account: i64) -> bool {
+        self.store.is_local_account(account).unwrap_or(false)
+    }
+
+    pub fn has_local_mail(&self) -> bool {
+        self.store.has_local_mail().unwrap_or(false)
+    }
+
+    /// The folder for mail that is moved to this computer before there is any.
+    pub fn saved_mail_folder(&self) -> anyhow::Result<MailboxRow> {
+        use anyhow::Context as _;
+        let id = self.store.local_folder("Saved", now_epoch())?;
+        self.store
+            .mailboxes()?
+            .into_iter()
+            .find(|row| row.id == id)
+            .context("The folder was not made.")
+    }
+
+    /// Move messages to a folder of any account, or copy them there. Returns the operations, for
+    /// Undo.
     pub fn move_to_folder(
         &self,
         ids: &[i64],
         folder: MailboxRow,
         source: Option<i64>,
+        copy: bool,
     ) -> anyhow::Result<Vec<i64>> {
         if source == Some(folder.id) {
             return Ok(Vec::new());
         }
         let mut ops = Vec::new();
         for &id in ids {
-            if self.account_of(id) == Some(folder.account_id)
-                && self.mailbox_of(id) != Some(folder.id)
-            {
-                if let Some(op) = self.triage(
+            let here = self.account_of(id) == Some(folder.account_id);
+            if here && copy && folder.kind == "label" {
+                ops.extend(self.triage(
+                    id,
+                    &snail_core::triage::TriageAction::Tag {
+                        tag: folder.id,
+                        on: true,
+                    },
+                ));
+            } else if copy || !here {
+                ops.extend(
+                    self.store
+                        .transfer_message(id, &folder, !copy, now_epoch())?,
+                );
+            } else if self.mailbox_of(id) != Some(folder.id) {
+                ops.extend(self.triage(
                     id,
                     &snail_core::triage::TriageAction::MoveTo {
                         target: folder.id,
                         source,
                     },
-                ) {
-                    ops.push(op);
-                }
+                ));
             }
         }
         Ok(ops)
+    }
+
+    /// Tags to show on these rows. The one whose list is open says nothing new.
+    pub fn row_tags(
+        &self,
+        ids: &[i64],
+        open: Option<i64>,
+    ) -> std::collections::HashMap<i64, Vec<Tag>> {
+        let mut tags = self.store.message_tags(ids).unwrap_or_default();
+        for list in tags.values_mut() {
+            list.retain(|tag| Some(tag.id) != open);
+        }
+        tags
+    }
+
+    /// The account's tags, each with whether all of these messages have it; the messages that
+    /// belong to the account; and whether new tags can be made here.
+    #[allow(clippy::type_complexity)]
+    pub fn tag_choices(
+        &self,
+        account: i64,
+        messages: &[i64],
+    ) -> anyhow::Result<(Vec<i64>, Vec<(Tag, bool)>, bool)> {
+        let messages: Vec<i64> = messages
+            .iter()
+            .copied()
+            .filter(|id| self.account_of(*id) == Some(account))
+            .collect();
+        let on = self.store.message_tags(&messages)?;
+        let tags = self
+            .store
+            .tags(account)?
+            .into_iter()
+            .map(|tag| {
+                let everywhere = messages.iter().all(|id| {
+                    on.get(id)
+                        .is_some_and(|tags| tags.iter().any(|other| other.key == tag.key))
+                });
+                (tag, everywhere)
+            })
+            .collect();
+        let gmail = self
+            .store
+            .accounts()?
+            .iter()
+            .any(|row| row.id == account && row.kind == "gmail");
+        Ok((messages, tags, !gmail))
+    }
+
+    pub fn tag(&self, account: i64, id: i64) -> Option<Tag> {
+        self.store
+            .tags(account)
+            .ok()?
+            .into_iter()
+            .find(|tag| tag.id == id)
+    }
+
+    pub fn new_tag(&self, account: i64, name: &str) -> anyhow::Result<Tag> {
+        use anyhow::Context as _;
+        let keyword = snail_core::tags::keyword(name)
+            .context("Use at least one letter or digit from A to Z for a tag.")?;
+        let id = self.store.ensure_tag(account, &keyword)?;
+        self.tag(account, id).context("The tag was not made.")
+    }
+
+    /// Put a tag on messages of one account, or take it off. Returns the operations, for Undo.
+    pub fn set_tag(
+        &self,
+        account: i64,
+        messages: &[i64],
+        tag: &Tag,
+        on: bool,
+    ) -> anyhow::Result<Vec<i64>> {
+        let id = if tag.id == 0 {
+            self.store.ensure_tag(account, &tag.key)?
+        } else {
+            tag.id
+        };
+        let had = self.store.message_tags(messages)?;
+        Ok(messages
+            .iter()
+            .filter(|message| {
+                self.account_of(**message) == Some(account)
+                    && had
+                        .get(message)
+                        .is_some_and(|tags| tags.iter().any(|tag| tag.id == id))
+                        != on
+            })
+            .filter_map(|message| {
+                self.triage(
+                    *message,
+                    &snail_core::triage::TriageAction::Tag { tag: id, on },
+                )
+            })
+            .collect())
     }
 
     pub fn mailbox_of(&self, message_id: i64) -> Option<i64> {
@@ -911,6 +1138,18 @@ impl MailModel {
         }
     }
 
+    pub fn saved_searches(&self) -> Vec<SavedSearch> {
+        self.store.saved_searches().unwrap_or_default()
+    }
+
+    pub fn save_search(&self, name: &str, query: &str) -> anyhow::Result<()> {
+        self.store.save_search(name, query)
+    }
+
+    pub fn delete_saved_search(&self, id: i64) -> anyhow::Result<()> {
+        self.store.delete_saved_search(id)
+    }
+
     pub fn search_suggestions(
         &self,
         context: &snail_ui::search::SuggestionContext,
@@ -991,10 +1230,6 @@ impl MailModel {
             .collect()
     }
 
-    pub fn enqueue_send(&self, raw: &[u8]) -> Option<String> {
-        self.enqueue_send_as(raw, None)
-    }
-
     /// Every address the user can send from, by account, each account's default first. An
     /// address that is an account of its own is sent by that account, not as another's alias.
     pub fn from_addresses(&self) -> Vec<FromAddress> {
@@ -1054,9 +1289,13 @@ impl MailModel {
     /// The From address for answering or passing on a message: the one it was sent to, else its
     /// account's default.
     pub fn from_for_message(&self, account: Option<i64>, parsed: &ParsedMessage) -> Option<String> {
-        let own = account
+        let mut own = account
             .map(|id| self.account_addresses(id))
             .unwrap_or_default();
+        if own.is_empty() {
+            // Mail on this computer: whichever address it was sent to.
+            own.extend(self.from_addresses().into_iter().map(|from| from.address));
+        }
         snail_core::compose::addressed_to(parsed, &own)
             .map(str::to_owned)
             .or_else(|| own.first().cloned())
@@ -1135,6 +1374,21 @@ impl MailModel {
 
     pub fn scheduled_sends(&self) -> Vec<snail_core::store::ScheduledSend> {
         self.store.scheduled_sends().unwrap_or_default()
+    }
+
+    pub fn send_again(&self, id: i64) -> bool {
+        self.store.send_again(id, now_epoch()).unwrap_or(false)
+    }
+
+    /// The person says a message that may have been sent did arrive.
+    pub fn confirm_sent(&self, id: i64) -> bool {
+        match snail_services::outbox::confirm_sent(&self.store, id, now_epoch()) {
+            Ok(()) => true,
+            Err(error) => {
+                log::warn!("could not settle a sent message: {error:#}");
+                false
+            }
+        }
     }
 
     pub fn cancel_scheduled_send(&self, id: i64) -> bool {

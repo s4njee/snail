@@ -1,5 +1,8 @@
 use super::*;
 use crate::mail_model::ContactAccess;
+use crate::style::px;
+use snail_ui::tr;
+use snail_ui::words::tr;
 
 pub(super) struct PersonScope {
     pub(super) name: String,
@@ -56,7 +59,7 @@ impl Shell {
             .rounded(px(palette.radii.button))
             .cursor_pointer()
             .hover(|this| this.bg(style::color(palette.colors.sunken)))
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_sender_card(cx)))
+            .on_press(cx.listener(|this, _, _, cx| this.toggle_sender_card(cx)))
             .child(identity)
             .child(style::text(
                 if self.sender_card_open { "▴" } else { "▾" },
@@ -90,6 +93,7 @@ impl Shell {
             );
             phones.extend(saved.phones.clone());
         }
+        let note = contact.saved.as_ref().and_then(|saved| saved.note.clone());
         let compose_from = contact
             .account
             .as_ref()
@@ -102,7 +106,8 @@ impl Shell {
         let add_label = match (provider, contact.access) {
             (Some("gmail"), Some(ContactAccess::Create)) => Some("Add to Google Contacts"),
             (Some("icloud"), _) => Some("Add to iCloud Contacts"),
-            _ => None,
+            (Some("gmail") | None, _) => None,
+            _ => Some("Add to contacts"),
         };
         let search_name = name.clone().unwrap_or_else(|| address.clone());
         let search_addresses = addresses.clone();
@@ -139,9 +144,16 @@ impl Shell {
                     .gap_1()
                     .children(addresses.into_iter().map(text_row))
                     .children(phones.into_iter().map(|phone| {
-                        style::text(format!("Phone · {phone}"), TextRole::ReadingMeta, cx)
-                            .truncate()
-                    })),
+                        style::text(
+                            tr!("Phone · {number}", number = phone),
+                            TextRole::ReadingMeta,
+                            cx,
+                        )
+                        .truncate()
+                    }))
+                    .when_some(note, |this, note| {
+                        this.child(style::text(note, TextRole::ReadingMeta, cx))
+                    }),
             )
             .child(
                 div()
@@ -150,17 +162,17 @@ impl Shell {
                     .gap_2()
                     .child(
                         crate::message_actions::button("contact-copy", "Copy address", cx)
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_press(cx.listener(move |this, _, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                     copy_address.clone(),
                                 ));
-                                this.sender_card_status = Some("Address copied.".into());
+                                this.sender_card_status = Some(tr("Address copied.").into());
                                 cx.notify();
                             })),
                     )
                     .child(
                         crate::message_actions::button("contact-compose", "New message", cx)
-                            .on_click(move |_, _, cx| {
+                            .on_press(move |_, _, cx| {
                                 crate::compose::open(
                                     compose_mail.clone(),
                                     snail_core::compose::Draft {
@@ -181,7 +193,7 @@ impl Shell {
                             "Mail with this person",
                             cx,
                         )
-                        .on_click(cx.listener(
+                        .on_press(cx.listener(
                             move |this, _, window, cx| {
                                 this.open_person_mail(
                                     search_name.clone(),
@@ -196,7 +208,7 @@ impl Shell {
                         add_label.filter(|_| !already_saved && !self.sender_card_busy),
                         |this, label| {
                             this.child(
-                                crate::message_actions::button("contact-add", label, cx).on_click(
+                                crate::message_actions::button("contact-add", label, cx).on_press(
                                     cx.listener(|this, _, _, cx| this.add_sender_to_contacts(cx)),
                                 ),
                             )
@@ -213,7 +225,7 @@ impl Shell {
                                     "Set up Google Contacts",
                                     cx,
                                 )
-                                .on_click(cx.listener(
+                                .on_press(cx.listener(
                                     |this, _, _, cx| {
                                         this.workspace = WorkspaceMode::Settings;
                                         this.settings_workspace
@@ -251,7 +263,7 @@ impl Shell {
         let generation = self.generation;
         let task = cx
             .background_executor()
-            .spawn(async move { mail.sender_contact(id, &address, name) });
+            .spawn_guarded(async move { mail.sender_contact(id, &address, name) });
         cx.spawn(async move |this, cx| {
             let contact = task.await;
             this.update(cx, |this, cx| {
@@ -290,11 +302,11 @@ impl Shell {
         let name = sender.header_name.clone();
         let generation = self.generation;
         self.sender_card_busy = true;
-        self.sender_card_status = Some("Adding contact…".into());
+        self.sender_card_status = Some(tr("Adding contact…").into());
         let mail = self.mail.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { mail.add_sender_contact(&account, &address, name.as_deref()) });
+        let task = cx.background_executor().spawn_guarded(async move {
+            mail.add_sender_contact(&account, &address, name.as_deref())
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -311,9 +323,9 @@ impl Shell {
                         {
                             sender.saved = Some(saved);
                         }
-                        "Added to contacts.".into()
+                        tr("Added to contacts.").into()
                     }
-                    Err(error) => format!("Could not add contact. {error}"),
+                    Err(error) => tr!("Could not add contact. {error}", error = error),
                 });
                 cx.notify();
             })

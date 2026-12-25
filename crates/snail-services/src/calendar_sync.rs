@@ -181,11 +181,10 @@ fn push_local_writes(
         })
         .collect();
     for op in ops {
-        let write: CalendarWrite = serde_json::from_str(
-            op.payload_json
-                .as_deref()
-                .context("calendar op has no payload")?,
-        )?;
+        // Read afresh: sending an earlier edit of the same event may have changed it.
+        let payload = store.op_payload(op.id)?;
+        let write: CalendarWrite =
+            serde_json::from_str(payload.as_deref().context("calendar op has no payload")?)?;
         match provider.apply(std::slice::from_ref(&write)) {
             Ok(outcomes) => {
                 let outcome = outcomes
@@ -202,7 +201,7 @@ fn push_local_writes(
                     }
                     WriteOutcome::Applied(event) => {
                         if let Some(event_id) = op.target_id {
-                            store.accept_calendar_write(event_id, &event)?;
+                            store.settle_calendar_write(op.id, event_id, &write, &event)?;
                         }
                         store.set_op_state(op.id, "done", None, now)?;
                         report.pushed += 1;
@@ -313,8 +312,16 @@ mod tests {
                             ..Default::default()
                         })),
                     },
-                    CalendarWrite::Put { event, .. } => {
-                        WriteOutcome::Applied(Box::new(event.clone()))
+                    CalendarWrite::Put {
+                        event, base_etag, ..
+                    } => {
+                        // A server names what it is given, and knows only its own versions.
+                        assert_eq!(event.href.is_some(), base_etag.is_some());
+                        let mut taken = event.clone();
+                        taken.remote_id = event.remote_id.replace("local-", "server-");
+                        taken.href = Some(taken.remote_id.clone());
+                        taken.etag = Some(format!("{}+", base_etag.as_deref().unwrap_or("v")));
+                        WriteOutcome::Applied(Box::new(taken))
                     }
                     CalendarWrite::Delete { event, .. } => {
                         WriteOutcome::Deleted(EventIdentity::Event(event.remote_id.clone()))
@@ -350,6 +357,50 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(state.sync_token.as_deref(), Some("event-token"));
+    }
+
+    #[test]
+    fn an_event_edited_twice_before_a_sync_is_one_event() {
+        let store = Store::open_in_memory().unwrap();
+        let account = store
+            .insert_account("gmail", "me@example.com", None, 0)
+            .unwrap();
+        let fake = Fake {
+            full_once: Mutex::new(false),
+            conflict: false,
+        };
+        sync_account_with_power(&store, account, "google", &fake, 1, false).unwrap();
+        let calendar = store.calendars_for_account(account).unwrap().remove(0);
+        let mut id = 0;
+        for (index, title) in ["One", "Two", "Three"].into_iter().enumerate() {
+            let event = CalendarEvent {
+                remote_id: "local-1".into(),
+                summary: Some(title.into()),
+                ..Default::default()
+            };
+            let write = CalendarWrite::Put {
+                calendar: calendar.info.clone(),
+                event: event.clone(),
+                base_etag: None,
+            };
+            id = store
+                .queue_calendar_write(
+                    account,
+                    calendar.id,
+                    &event,
+                    &write,
+                    title,
+                    2 + index as i64,
+                )
+                .unwrap();
+        }
+        let report =
+            sync_account_with_power(&store, account, "google", &fake, 1_002, false).unwrap();
+        assert_eq!((report.pushed, report.conflicts), (3, 0));
+        let row = store.event_by_id(id).unwrap().unwrap().event;
+        assert_eq!(row.remote_id, "server-1");
+        assert_eq!(row.summary.as_deref(), Some("Three"));
+        assert_eq!(row.etag.as_deref(), Some("v+++"));
     }
 
     #[test]

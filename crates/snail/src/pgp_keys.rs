@@ -2,12 +2,18 @@
 //! secret key for this session with optional OS-keychain persistence. Key generation is
 //! intentionally absent in v1.
 
-use gpui_kit::component::input::{Input, InputState};
+use crate::crash::SpawnGuarded as _;
+use crate::reach;
+use crate::reach::{Press as _, spoken};
+use crate::style::px;
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::{Root, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use snail_core::pgp::KeySummary;
 use snail_ui::text::TextRole;
+use snail_ui::words::tr;
+use snail_ui::{tr, words};
 
 use crate::mail_model::MailModel;
 use crate::settings::{self, PassphrasePolicy};
@@ -25,6 +31,7 @@ pub fn open(mail: MailModel, cx: &mut App) {
             ..TitleBar::window_options()
         },
         move |window, cx| {
+            window.set_window_title(tr("PGP keys"));
             let view = cx.new(|cx| KeyManager::new(mail, window, cx));
             cx.new(|cx| Root::new(view, window, cx))
         },
@@ -47,11 +54,11 @@ impl KeyManager {
     fn new(mail: MailModel, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let passphrase = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Passphrase")
+                .placeholder(tr("Passphrase"))
                 .masked(true)
         });
         let wkd_address =
-            cx.new(|cx| InputState::new(window, cx).placeholder("person@example.com"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("person@example.com")));
         let keys = mail.pgp_keys();
         let pgp = settings::pgp(cx);
         Self {
@@ -69,8 +76,8 @@ impl KeyManager {
 
     fn choose_key(&mut self, cx: &mut Context<Self>) {
         let Some(path) = rfd::FileDialog::new()
-            .set_title("Import an existing OpenPGP key")
-            .add_filter("OpenPGP key", &["asc", "pgp", "gpg", "key"])
+            .set_title(tr("Import an existing OpenPGP key"))
+            .add_filter(tr("OpenPGP key"), &["asc", "pgp", "gpg", "key"])
             .pick_file()
         else {
             return;
@@ -78,14 +85,14 @@ impl KeyManager {
         let mail = self.mail.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { mail.import_pgp_key(&path) });
+            .spawn_guarded(async move { mail.import_pgp_key(&path) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.keys = this.mail.pgp_keys();
                 this.status = Some(match result {
-                    Ok(key) => format!("Imported {}", key.fingerprint),
-                    Err(error) => format!("Import failed: {error:#}"),
+                    Ok(key) => tr!("Imported {key}", key = key.fingerprint),
+                    Err(error) => tr!("Import failed: {error}", error = words::error_text(&error)),
                 });
                 cx.notify();
             })
@@ -108,10 +115,13 @@ impl KeyManager {
                 .unlock_pgp_key(&key.fingerprint, passphrase, self.remember)
             {
                 Ok(()) if self.remember => {
-                    "Unlocked for this session and saved in the OS keychain".into()
+                    tr("Unlocked for this session and saved in the OS keychain").into()
                 }
-                Ok(()) => "Unlocked for this session".into(),
-                Err(error) => format!("Could not store passphrase: {error:#}"),
+                Ok(()) => tr("Unlocked for this session").into(),
+                Err(error) => tr!(
+                    "Could not store passphrase: {error}",
+                    error = words::error_text(&error)
+                ),
             },
         );
         self.passphrase
@@ -124,19 +134,22 @@ impl KeyManager {
         if address.is_empty() {
             return;
         }
-        self.status = Some("Looking up WKD…".into());
+        self.status = Some(tr("Looking up WKD…").into());
         let mail = self.mail.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { mail.discover_pgp_key(&address) });
+            .spawn_guarded(async move { mail.discover_pgp_key(&address) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.keys = this.mail.pgp_keys();
                 this.status = Some(match result {
-                    Ok(Some(key)) => format!("Discovered {} with WKD", key.fingerprint),
-                    Ok(None) => "WKD has no key for that address".into(),
-                    Err(error) => format!("WKD lookup failed: {error:#}"),
+                    Ok(Some(key)) => tr!("Discovered {key} with WKD", key = key.fingerprint),
+                    Ok(None) => tr("WKD has no key for that address").into(),
+                    Err(error) => tr!(
+                        "WKD lookup failed: {error}",
+                        error = words::error_text(&error)
+                    ),
                 });
                 cx.notify();
             })
@@ -149,8 +162,9 @@ impl KeyManager {
 impl Render for KeyManager {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = style::palette(cx);
-        let button = |label: &str| {
+        let button = |label: &'static str| {
             div()
+                .id(SharedString::from(label.to_string()))
                 .px_3()
                 .py_1()
                 .rounded(px(palette.radii.button))
@@ -159,7 +173,7 @@ impl Render for KeyManager {
                 .text_size(px(12.0))
                 .text_color(style::color(palette.colors.secondary))
                 .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                .child(label.to_string())
+                .child(spoken(tr(label).to_string()))
         };
         let selected = self.selected_secret;
         div()
@@ -182,10 +196,7 @@ impl Render for KeyManager {
                     .border_color(style::color(palette.colors.border_hairline))
                     .child(style::text("OpenPGP keys", TextRole::ListHeaderTitle, cx))
                     .child(
-                        button("Import key…").on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| this.choose_key(cx)),
-                        ),
+                        button("Import key…").on_press(cx.listener(|this, _, _, cx| this.choose_key(cx))),
                     ),
             ))
             .when(!self.wkd_enabled, |this| {
@@ -214,11 +225,8 @@ impl Render for KeyManager {
                     .border_b_1()
                     .border_color(style::color(palette.colors.border_soft))
                     .child(style::text("Find with WKD", TextRole::ComposeLabel, cx))
-                    .child(div().flex_1().child(Input::new(&self.wkd_address)))
-                    .child(button("Look up").on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| this.lookup_wkd(cx)),
-                    )),
+                    .child(div().flex_1().child(reach::field(&self.wkd_address).named("Address to look up")))
+                    .child(button("Look up").on_press(cx.listener(|this, _, _, cx| this.lookup_wkd(cx)))),
             )
             .child(
                 div()
@@ -238,10 +246,10 @@ impl Render for KeyManager {
                         ))
                     })
                     .children(self.keys.clone().into_iter().enumerate().map(|(index, key)| {
-                        let title = key.user_ids.first().cloned().unwrap_or_else(|| "Unnamed key".into());
+                        let title = key.user_ids.first().cloned().unwrap_or_else(|| tr("Unnamed key").into());
                         let expiry = key.expires_at.map_or_else(
-                            || "does not expire".into(),
-                            |epoch| format!("expires {epoch}"),
+                            || tr("does not expire").into(),
+                            |epoch| tr!("expires {when}", when = epoch),
                         );
                         div()
                             .p_3()
@@ -270,8 +278,8 @@ impl Render for KeyManager {
                                     .child(style::text(
                                         format!(
                                             "{} · {expiry}{}",
-                                            if key.secret { "secret + public" } else { "public" },
-                                            if key.revoked { " · revoked" } else { "" }
+                                            if key.secret { tr("secret + public") } else { tr("public") },
+                                            if key.revoked { tr(" · revoked") } else { "" }
                                         ),
                                         TextRole::ReadingMeta,
                                         cx,
@@ -280,14 +288,11 @@ impl Render for KeyManager {
                             .when(key.secret, |this| {
                                 this.child(
                                     button(if selected == Some(index) { "Selected" } else { "Unlock…" })
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
+                                        .on_press(cx.listener(move |this, _, _, cx| {
                                                 this.selected_secret = Some(index);
                                                 this.status = None;
                                                 cx.notify();
-                                            }),
-                                        ),
+                                            })),
                                 )
                             })
                     })),
@@ -302,21 +307,15 @@ impl Render for KeyManager {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(div().flex_1().child(Input::new(&self.passphrase)))
+                        .child(div().flex_1().child(reach::field(&self.passphrase)))
                         .child(
                             button(if self.remember { "✓ Remember in keychain" } else { "Remember in keychain" })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
+                                .on_press(cx.listener(|this, _, _, cx| {
                                         this.remember = !this.remember;
                                         cx.notify();
-                                    }),
-                                ),
+                                    })),
                         )
-                        .child(button("Unlock").on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| this.unlock(window, cx)),
-                        )),
+                        .child(button("Unlock").on_press(cx.listener(|this, _, window, cx| this.unlock(window, cx)))),
                 )
             })
             .when_some(self.status.clone(), |this, status| {

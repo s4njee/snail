@@ -231,7 +231,10 @@ fn a_feed_that_is_gone_is_never_asked_for_again() {
     let reader = Reader::new(format!("{}/feed", server.base));
     assert!(reader.refresh(NOW).error.is_some());
     assert!(reader.row().dead);
-    let due = reader.store.due_feeds(NOW + 365 * 86_400, 10).unwrap();
+    let due = reader
+        .store
+        .due_feeds(NOW + 365 * 86_400, false, 10)
+        .unwrap();
     assert!(due.is_empty());
 }
 

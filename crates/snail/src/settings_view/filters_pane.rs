@@ -1,12 +1,19 @@
 //! Settings → Filters (backlogv2 S7.1): each account's mail filters in the order they are tried,
 //! an editor, and a run over a folder with Undo.
 
+use crate::crash::SpawnGuarded as _;
+use crate::reach;
+use crate::reach::Press as _;
+use crate::style::px;
+use snail_ui::words::tr;
+use snail_ui::{tr, trn, words};
+use std::collections::HashMap;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -14,15 +21,19 @@ use snail_core::filters::{FilterPlace, MailFilter};
 use snail_ui::text::TextRole;
 
 use super::{clickable_toggle, confirm_block, labelled_button, primary_button};
-use crate::mail_model::{AccountRow, MailboxRow};
-use crate::settings_model::SettingsModel;
+use crate::mail_model::{AccountRow, MailboxRow, Tag};
+use crate::settings_model::{FiltersSent, ServerFilters, SettingsModel};
 use crate::style;
 use crate::sync_model::SyncHub;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Confirm {
     Delete(i64),
     Gmail(i64),
+    /// Put an account's filters on its server.
+    Send(i64),
+    /// The same, switching off the script with this name that runs there now.
+    Replace(i64, String),
 }
 
 pub struct FiltersPane {
@@ -30,6 +41,7 @@ pub struct FiltersPane {
     sync: Entity<SyncHub>,
     accounts: Vec<AccountRow>,
     folders: Vec<MailboxRow>,
+    tags: Vec<Tag>,
     filters: Vec<MailFilter>,
     editing: Option<MailFilter>,
     from: Entity<InputState>,
@@ -42,6 +54,10 @@ pub struct FiltersPane {
     undo: Vec<i64>,
     confirm: Option<Confirm>,
     google: Option<Arc<AtomicBool>>,
+    on_server: HashMap<i64, ServerFilters>,
+    /// The account whose server is being changed.
+    sending: Option<i64>,
+    server_note: HashMap<i64, String>,
     note: Option<String>,
 }
 
@@ -58,10 +74,6 @@ fn usable(folder: &MailboxRow) -> bool {
     snail_core::store::notification_mailbox_kind(&folder.kind)
 }
 
-fn plural(count: usize, one: &str) -> String {
-    format!("{count} {one}{}", if count == 1 { "" } else { "s" })
-}
-
 impl FiltersPane {
     pub fn new(
         model: SettingsModel,
@@ -70,7 +82,7 @@ impl FiltersPane {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut input = |placeholder: &'static str| {
-            cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr(placeholder)))
         };
         Self {
             from: input("Name or address"),
@@ -81,6 +93,7 @@ impl FiltersPane {
             sync,
             accounts: Vec::new(),
             folders: Vec::new(),
+            tags: Vec::new(),
             filters: Vec::new(),
             editing: None,
             choosing_folder: None,
@@ -88,6 +101,9 @@ impl FiltersPane {
             undo: Vec::new(),
             confirm: None,
             google: None,
+            on_server: HashMap::new(),
+            sending: None,
+            server_note: HashMap::new(),
             note: None,
         }
     }
@@ -95,12 +111,270 @@ impl FiltersPane {
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.accounts = self.model.mail_accounts();
         self.folders = self.model.folders().unwrap_or_default();
+        self.load_tags();
         match self.model.filters() {
             Ok(filters) => self.filters = filters,
-            Err(error) => self.note = Some(format!("Could not load filters. {error:#}")),
+            Err(error) => {
+                self.note = Some(tr!(
+                    "Could not load filters. {error}",
+                    error = words::error_text(&error)
+                ))
+            }
         }
         self.confirm = None;
+        self.load_server_state();
+        // Filters already on a server follow every change made here.
+        if let Some(account) = self
+            .accounts
+            .iter()
+            .map(|account| account.id)
+            .find(|id| self.on_server.get(id) == Some(&ServerFilters::Changed))
+        {
+            self.send(account, false, cx);
+        }
         cx.notify();
+    }
+
+    fn load_server_state(&mut self) {
+        self.on_server = self
+            .accounts
+            .iter()
+            .map(|account| (account.id, self.model.server_filters(account.id)))
+            .collect();
+    }
+
+    fn send(&mut self, account: i64, replace: bool, cx: &mut Context<Self>) {
+        if self.sending.is_some() {
+            return;
+        }
+        self.sending = Some(account);
+        self.server_note.remove(&account);
+        let model = self.model.clone();
+        let task = cx
+            .background_executor()
+            .spawn_guarded(async move { model.send_filters(account, replace) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.sending = None;
+                this.load_server_state();
+                match result {
+                    Ok(FiltersSent::Done { .. }) => {
+                        // A change made while this one was on its way.
+                        if this.on_server.get(&account) == Some(&ServerFilters::Changed) {
+                            this.send(account, false, cx);
+                        }
+                    }
+                    Ok(FiltersSent::InTheWay(name)) => {
+                        this.confirm = Some(Confirm::Replace(account, name));
+                    }
+                    Err(error) => {
+                        this.server_note.insert(
+                            account,
+                            tr!(
+                                "The filters on the server were not changed. {error}",
+                                error = words::error_text(&error)
+                            ),
+                        );
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn take_off_server(&mut self, account: i64, cx: &mut Context<Self>) {
+        if self.sending.is_some() {
+            return;
+        }
+        self.sending = Some(account);
+        self.server_note.remove(&account);
+        let model = self.model.clone();
+        let task = cx
+            .background_executor()
+            .spawn_guarded(async move { model.take_filters_off_server(account) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.sending = None;
+                this.load_server_state();
+                this.server_note.insert(
+                    account,
+                    match result {
+                        Ok(()) => tr("The filters are off the server and run only here.").into(),
+                        Err(error) => tr!(
+                            "The filters are still on the server. {error}",
+                            error = words::error_text(&error)
+                        ),
+                    },
+                );
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The line under an account that offers its mail server (S7.10).
+    fn server_row(&self, account: i64, any: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let palette = style::palette(cx);
+        let state = *self.on_server.get(&account)?;
+        if state == ServerFilters::Unavailable || (state == ServerFilters::Off && !any) {
+            return None;
+        }
+        let on = state != ServerFilters::Off;
+        let text = if self.sending == Some(account) {
+            tr("Talking to the mail server…").to_string()
+        } else {
+            match state {
+                ServerFilters::Off => {
+                    tr("These filters run while Snail is open. Your mail server may be able to run them all the time.").into()
+                }
+                ServerFilters::Changed => tr("The mail server still has an older version of these filters.").into(),
+                ServerFilters::Current { included: 0, left_out } if left_out > 0 => {
+                    tr("The mail server can’t do the first filter, so all of them run only while Snail is open.").into()
+                }
+                ServerFilters::Current { included, left_out } if left_out > 0 => tr!("The first {included} also run on the mail server. It can’t do the next one, so the rest run only while Snail is open.", included = included),
+                _ => tr("These filters also run on the mail server, when Snail is closed too.").into(),
+            }
+        };
+        let question = match &self.confirm {
+            Some(Confirm::Send(asked)) if *asked == account => Some(
+                tr("Put these filters on the mail server? It works on servers with ManageSieve. Later changes to the filters are sent by themselves.").to_string(),
+            ),
+            Some(Confirm::Replace(asked, name)) if *asked == account => {
+                Some(if name == snail_core::sieve::SCRIPT_NAME {
+                    tr("The server already has filters from Snail that this computer did not send, perhaps from another computer. Replace them with the ones here?").to_string()
+                } else {
+                    tr!("The server is running another set of rules, “{name}”, and it can only run one. Switch that off and run Snail’s filters instead? It stays on the server, and comes back on if you take Snail’s off.", name = name)
+                })
+            }
+            _ => None,
+        };
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(div().flex_1().min_w_0().child(style::text(
+                            text,
+                            TextRole::ReadingMeta,
+                            cx,
+                        )))
+                        .when(self.sending.is_none() && !on, |this| {
+                            this.child(
+                                labelled_button(
+                                    format!("filter-server-{account}"),
+                                    "Also run on the server…",
+                                    palette,
+                                    cx,
+                                )
+                                .on_press(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.confirm = Some(Confirm::Send(account));
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                        })
+                        .when(
+                            self.sending.is_none() && state == ServerFilters::Changed,
+                            |this| {
+                                this.child(
+                                    labelled_button(
+                                        format!("filter-server-again-{account}"),
+                                        "Try again",
+                                        palette,
+                                        cx,
+                                    )
+                                    .on_press(cx.listener(
+                                        move |this, _, _, cx| this.send(account, false, cx),
+                                    )),
+                                )
+                            },
+                        )
+                        .when(self.sending.is_none() && on, |this| {
+                            this.child(
+                                labelled_button(
+                                    format!("filter-server-off-{account}"),
+                                    "Take off the server",
+                                    palette,
+                                    cx,
+                                )
+                                .on_press(cx.listener(
+                                    move |this, _, _, cx| this.take_off_server(account, cx),
+                                )),
+                            )
+                        }),
+                )
+                .children(
+                    self.server_note
+                        .get(&account)
+                        .map(|note| style::text(note.clone(), TextRole::ReadingMeta, cx)),
+                )
+                .when_some(question, |this, question| {
+                    let replace = matches!(self.confirm, Some(Confirm::Replace(..)));
+                    this.child(confirm_block(
+                        question,
+                        labelled_button(
+                            format!("filter-server-yes-{account}"),
+                            "Go ahead",
+                            palette,
+                            cx,
+                        )
+                        .on_press(cx.listener(move |this, _, _, cx| {
+                            this.confirm = None;
+                            this.send(account, replace, cx);
+                        })),
+                        labelled_button(
+                            format!("filter-server-no-{account}"),
+                            "Cancel",
+                            palette,
+                            cx,
+                        )
+                        .on_press(cx.listener(|this, _, _, cx| {
+                            this.confirm = None;
+                            cx.notify();
+                        })),
+                        palette,
+                        cx,
+                    ))
+                })
+                .into_any_element(),
+        )
+    }
+
+    fn load_tags(&mut self) {
+        self.tags = self
+            .accounts
+            .iter()
+            .flat_map(|account| self.model.tags(account.id))
+            .collect();
+    }
+
+    fn choose_tag(&mut self, tag: &Tag, cx: &mut Context<Self>) {
+        match self.model.tag_id(tag) {
+            Ok(id) => {
+                self.load_tags();
+                self.change(
+                    |filter| filter.tag = (filter.tag != Some(id)).then_some(id),
+                    cx,
+                );
+            }
+            Err(error) => {
+                self.note = Some(words::error_text(&error));
+                cx.notify();
+            }
+        }
     }
 
     pub fn edit(&mut self, filter: MailFilter, window: &mut Window, cx: &mut Context<Self>) {
@@ -141,12 +415,12 @@ impl FiltersPane {
                 self.editing = None;
                 self.reload(cx);
                 self.note = Some(if new {
-                    "Filter added. It applies to new mail. Use Run on a folder for mail you already have.".into()
+                    tr("Filter added. It applies to new mail. Use Run on a folder for mail you already have.").into()
                 } else {
-                    "Filter saved".into()
+                    tr("Filter saved").into()
                 });
             }
-            Err(error) => self.note = Some(format!("{error:#}")),
+            Err(error) => self.note = Some(words::error_text(&error)),
         }
         cx.notify();
     }
@@ -155,7 +429,7 @@ impl FiltersPane {
         self.note = None;
         self.reload(cx);
         if let Err(error) = result {
-            self.note = Some(format!("{error:#}"));
+            self.note = Some(words::error_text(&error));
         }
     }
 
@@ -166,9 +440,12 @@ impl FiltersPane {
         self.running = true;
         self.choosing_folder = None;
         self.undo.clear();
-        self.note = Some(format!("Running filters on {}…", folder.name));
+        self.note = Some(tr!(
+            "Running filters on {name}…",
+            name = words::mailbox(&folder.name)
+        ));
         let model = self.model.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             model
                 .filter_folder(folder.id)
                 .map(|done| (folder.name, done))
@@ -181,12 +458,22 @@ impl FiltersPane {
                     Ok((name, (count, operations))) => {
                         this.undo = operations;
                         this.note = Some(if count == 0 {
-                            format!("Nothing to change in {name}")
+                            tr!("Nothing to change in {name}", name = name)
                         } else {
-                            format!("Filtered {} in {name}", plural(count, "message"))
+                            trn!(
+                                count,
+                                "Filtered {count} message in {name}",
+                                "Filtered {count} messages in {name}",
+                                name = name
+                            )
                         });
                     }
-                    Err(error) => this.note = Some(format!("Could not run the filters. {error:#}")),
+                    Err(error) => {
+                        this.note = Some(tr!(
+                            "Could not run the filters. {error}",
+                            error = words::error_text(&error)
+                        ))
+                    }
                 }
                 this.mail_changed(cx);
             })
@@ -202,18 +489,21 @@ impl FiltersPane {
             return;
         }
         self.running = true;
-        self.note = Some("Undoing…".into());
+        self.note = Some(tr("Undoing…").into());
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.undo_filters(&operations) });
+            .spawn_guarded(async move { model.undo_filters(&operations) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.running = false;
                 this.note = Some(match result {
-                    Ok(()) => "The messages are back as they were".into(),
-                    Err(error) => format!("Could not undo everything. {error:#}"),
+                    Ok(()) => tr("The messages are back as they were").into(),
+                    Err(error) => tr!(
+                        "Could not undo everything. {error}",
+                        error = words::error_text(&error)
+                    ),
                 });
                 this.mail_changed(cx);
             })
@@ -242,11 +532,14 @@ impl FiltersPane {
         let cancel = Arc::new(AtomicBool::new(false));
         self.google = Some(cancel.clone());
         self.confirm = None;
-        self.note = Some(format!("Choose {address} in the Google sign-in window."));
+        self.note = Some(tr!(
+            "Choose {address} in the Google sign-in window.",
+            address = address
+        ));
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.edit_gmail_rule(id, &cancel) });
+            .spawn_guarded(async move { model.edit_gmail_rule(id, &cancel) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -264,17 +557,21 @@ impl FiltersPane {
         let mut parts = Vec::new();
         match filter.place {
             FilterPlace::Stay => {}
-            FilterPlace::Folder(id) => parts.push(format!(
-                "Move to {}",
-                self.folders
+            FilterPlace::Folder(id) => parts.push(tr!(
+                "Move to {what}",
+                what = self
+                    .folders
                     .iter()
                     .find(|folder| folder.id == id)
-                    .map_or("a folder", |folder| folder.name.as_str())
+                    .map_or_else(
+                        || tr("a folder").into(),
+                        |folder| words::mailbox(&folder.name)
+                    )
             )),
-            FilterPlace::Archive => parts.push("Archive".into()),
-            FilterPlace::Trash => parts.push("Move to Trash".into()),
+            FilterPlace::Archive => parts.push(tr("Archive").into()),
+            FilterPlace::Trash => parts.push(tr("Move to Trash").into()),
             FilterPlace::MissingFolder => {
-                parts.push("Off: its folder is gone. Edit it to choose another".into())
+                parts.push(tr("Off: its folder is gone. Edit it to choose another").into())
             }
         }
         for (on, text) in [
@@ -283,11 +580,17 @@ impl FiltersPane {
             (filter.quiet, "No notification"),
         ] {
             if on {
-                parts.push(text.into());
+                parts.push(tr(text).into());
             }
         }
+        if let Some(tag) = filter
+            .tag
+            .and_then(|id| self.tags.iter().find(|tag| tag.id == id))
+        {
+            parts.push(tr!("Tag {name}", name = tag.name));
+        }
         if filter.gmail_filter.is_some() {
-            parts.push("Also a Gmail filter".into());
+            parts.push(tr("Also a Gmail filter").into());
         }
         parts.join(" · ")
     }
@@ -301,6 +604,7 @@ impl FiltersPane {
         let palette = style::palette(cx);
         div()
             .id(id)
+            .chosen(selected)
             .h(px(28.0))
             .px_3()
             .flex()
@@ -331,7 +635,7 @@ impl FiltersPane {
                     TextRole::ButtonLabel,
                     cx,
                 )))
-                .child(div().w(px(340.0)).child(Input::new(input)))
+                .child(div().w(px(340.0)).child(reach::field(input).named(label)))
         };
         let switch = |id: &'static str,
                       label: &'static str,
@@ -345,6 +649,7 @@ impl FiltersPane {
                 .child(clickable_toggle(
                     id,
                     on,
+                    label,
                     cx.listener(move |this, _, _, cx| this.change(change, cx)),
                     palette,
                 ))
@@ -363,11 +668,11 @@ impl FiltersPane {
                 places.child(
                     Self::chip(
                         ("filter-place", index),
-                        label.into(),
+                        tr(label).into(),
                         filter.place == place,
                         cx,
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_press(cx.listener(move |this, _, _, cx| {
                         this.change(|filter| filter.place = place, cx)
                     })),
                 );
@@ -382,15 +687,34 @@ impl FiltersPane {
                 places.child(
                     Self::chip(
                         ("filter-folder", folder.id as usize),
-                        folder.name.clone(),
+                        words::mailbox(&folder.name),
                         filter.place == place,
                         cx,
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_press(cx.listener(move |this, _, _, cx| {
                         this.change(|filter| filter.place = place, cx)
                     })),
                 );
         }
+        let mut tags = div().flex().flex_wrap().items_center().gap_2();
+        for (index, tag) in self
+            .tags
+            .iter()
+            .filter(|tag| tag.account_id == filter.account)
+            .cloned()
+            .enumerate()
+        {
+            tags = tags.child(
+                Self::chip(
+                    ("filter-tag", index),
+                    tag.name.clone(),
+                    tag.id != 0 && filter.tag == Some(tag.id),
+                    cx,
+                )
+                .on_press(cx.listener(move |this, _, _, cx| this.choose_tag(&tag, cx))),
+            );
+        }
+        let has_tags = self.tags.iter().any(|tag| tag.account_id == filter.account);
         let mut accounts = div().flex().flex_wrap().gap_2();
         if filter.id == 0 && self.accounts.len() > 1 {
             for account in &self.accounts {
@@ -402,11 +726,12 @@ impl FiltersPane {
                         filter.account == id,
                         cx,
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_press(cx.listener(move |this, _, _, cx| {
                         this.change(
                             |filter| {
                                 if filter.account != id {
                                     filter.account = id;
+                                    filter.tag = None;
                                     // Folders belong to one account.
                                     if !matches!(
                                         filter.place,
@@ -458,6 +783,10 @@ impl FiltersPane {
             ))
             .child(style::text("Do this:", TextRole::ReadingMeta, cx))
             .child(places)
+            .when(has_tags, |this| {
+                this.child(style::text("Add a tag:", TextRole::ReadingMeta, cx))
+                    .child(tags)
+            })
             .child(
                 div()
                     .flex()
@@ -499,7 +828,7 @@ impl FiltersPane {
                             }),
                     )
                     .child(
-                        labelled_button("filter-cancel".into(), "Cancel", palette, cx).on_click(
+                        labelled_button("filter-cancel".into(), "Cancel", palette, cx).on_press(
                             cx.listener(|this, _, _, cx| {
                                 this.editing = None;
                                 this.note = None;
@@ -509,7 +838,7 @@ impl FiltersPane {
                     )
                     .child(
                         primary_button("Save filter", palette, cx)
-                            .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
+                            .on_press(cx.listener(|this, _, _, cx| this.save(cx))),
                     ),
             )
             .into_any_element()
@@ -530,14 +859,14 @@ impl FiltersPane {
         let mut buttons = div().flex().flex_wrap().gap_2();
         if !in_gmail {
             buttons = buttons.child(
-                labelled_button(format!("filter-edit-{id}"), "Edit", palette, cx).on_click(
+                labelled_button(format!("filter-edit-{id}"), "Edit", palette, cx).on_press(
                     cx.listener(move |this, _, window, cx| this.edit(edited.clone(), window, cx)),
                 ),
             );
         }
         if !first {
             buttons = buttons.child(
-                labelled_button(format!("filter-up-{id}"), "Move up", palette, cx).on_click(
+                labelled_button(format!("filter-up-{id}"), "Move up", palette, cx).on_press(
                     cx.listener(move |this, _, _, cx| {
                         let result = this.model.raise_filter(id);
                         this.apply(result, cx);
@@ -557,7 +886,7 @@ impl FiltersPane {
                     palette,
                     cx,
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_press(cx.listener(move |this, _, _, cx| {
                     this.confirm = Some(Confirm::Gmail(id));
                     cx.notify();
                 })),
@@ -565,7 +894,7 @@ impl FiltersPane {
         }
         if !in_gmail {
             buttons = buttons.child(
-                labelled_button(format!("filter-delete-{id}"), "Delete…", palette, cx).on_click(
+                labelled_button(format!("filter-delete-{id}"), "Delete…", palette, cx).on_press(
                     cx.listener(move |this, _, _, cx| {
                         this.confirm = Some(Confirm::Delete(id));
                         cx.notify();
@@ -573,11 +902,11 @@ impl FiltersPane {
                 ),
             );
         }
-        let question = match self.confirm {
-            Some(Confirm::Delete(asked)) if asked == id => {
+        let question = match &self.confirm {
+            Some(Confirm::Delete(asked)) if *asked == id => {
                 Some("Delete this filter? Mail it already handled stays as it is.")
             }
-            Some(Confirm::Gmail(asked)) if asked == id => Some(if in_gmail {
+            Some(Confirm::Gmail(asked)) if *asked == id => Some(if in_gmail {
                 "Remove this filter from Gmail? It keeps working in Snail."
             } else {
                 "Create this filter in Gmail too, so it works on every device and when Snail is closed? Gmail matches whole words, where Snail matches any part of the text. Google will ask for permission to manage filters."
@@ -617,6 +946,7 @@ impl FiltersPane {
                     .child(clickable_toggle(
                         ("filter-enabled", id as usize),
                         enabled,
+                        "Filter is on",
                         cx.listener(move |this, _, _, cx| {
                             let result = this.model.set_filter_enabled(id, !enabled);
                             this.apply(result, cx);
@@ -628,17 +958,17 @@ impl FiltersPane {
             .when_some(question, |this, question| {
                 this.child(confirm_block(
                     question,
-                    labelled_button(format!("filter-yes-{id}"), "Go ahead", palette, cx).on_click(
+                    labelled_button(format!("filter-yes-{id}"), "Go ahead", palette, cx).on_press(
                         cx.listener(move |this, _, _, cx| match this.confirm.take() {
                             Some(Confirm::Delete(id)) => {
                                 let result = this.model.delete_filter(id);
                                 this.apply(result, cx);
                             }
                             Some(Confirm::Gmail(id)) => this.change_gmail(id, cx),
-                            None => {}
+                            _ => {}
                         }),
                     ),
-                    labelled_button(format!("filter-no-{id}"), "Cancel", palette, cx).on_click(
+                    labelled_button(format!("filter-no-{id}"), "Cancel", palette, cx).on_press(
                         cx.listener(|this, _, _, cx| {
                             this.confirm = None;
                             cx.notify();
@@ -682,7 +1012,7 @@ impl Render for FiltersPane {
                     .when(!self.undo.is_empty() && !self.running, |this| {
                         this.child(
                             labelled_button("filter-undo".into(), "Undo", palette, cx)
-                                .on_click(cx.listener(|this, _, _, cx| this.undo(cx))),
+                                .on_press(cx.listener(|this, _, _, cx| this.undo(cx))),
                         )
                     })
                     .when_some(self.google.clone(), |this, cancel| {
@@ -693,7 +1023,7 @@ impl Render for FiltersPane {
                                 palette,
                                 cx,
                             )
-                            .on_click(move |_, _, _| cancel.store(true, Ordering::Relaxed)),
+                            .on_press(move |_, _, _| cancel.store(true, Ordering::Relaxed)),
                         )
                     }),
             );
@@ -727,7 +1057,7 @@ impl Render for FiltersPane {
                                 palette,
                                 cx,
                             )
-                            .on_click(cx.listener(
+                            .on_press(cx.listener(
                                 move |this, _, _, cx| {
                                     this.choosing_folder =
                                         (this.choosing_folder != Some(id)).then_some(id);
@@ -738,7 +1068,7 @@ impl Render for FiltersPane {
                     })
                     .child(
                         labelled_button(format!("filter-new-{id}"), "New filter", palette, cx)
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                            .on_press(cx.listener(move |this, _, window, cx| {
                                 this.edit(
                                     MailFilter {
                                         account: id,
@@ -762,11 +1092,11 @@ impl Render for FiltersPane {
                     chips = chips.child(
                         Self::chip(
                             ("filter-run-folder", folder.id as usize),
-                            folder.name.clone(),
+                            words::mailbox(&folder.name),
                             false,
                             cx,
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| this.run(folder.clone(), cx))),
+                        .on_press(cx.listener(move |this, _, _, cx| this.run(folder.clone(), cx))),
                     );
                 }
                 section = section
@@ -777,6 +1107,7 @@ impl Render for FiltersPane {
                     ))
                     .child(chips);
             }
+            section = section.children(self.server_row(id, !filters.is_empty(), cx));
             if filters.is_empty() {
                 section = section.child(style::text("No filters yet.", TextRole::ReadingMeta, cx));
             }

@@ -28,7 +28,8 @@ impl Edit {
                 "Choose a folder from this account."
             );
             ensure!(
-                matches!(folder.kind.as_str(), "other" | "label"),
+                matches!(folder.kind.as_str(), "other" | "label")
+                    || account.kind == "local" && folder.kind == "archive",
                 "Built-in folders can’t be renamed or deleted here."
             );
         }
@@ -81,9 +82,22 @@ pub fn apply(
         "imap" | "microsoft" => {
             crate::imap_account::open(store, accounts, account)?.change_mailbox(edit)?
         }
+        "local" => match edit {
+            Edit::Create { name } => {
+                store.local_folder(&name, chrono::Utc::now().timestamp())?;
+            }
+            Edit::Rename { folder, name } => store.rename_local_folder(&folder, &name)?,
+            Edit::Delete { folder } => store.delete_local_folder(&folder)?,
+        },
         _ => anyhow::bail!("This account does not have server mailboxes."),
     }
     Ok(())
+}
+
+/// Whether a mailbox is pulled on its own and so can be switched off. A tag, or a Gmail label
+/// read over IMAP, comes with the messages that carry it.
+pub fn synced(account_kind: &str, mailbox_kind: &str) -> bool {
+    mailbox_kind != "tag" && (mailbox_kind != "label" || account_kind == "gmail")
 }
 
 fn imap_base64() -> GeneralPurpose {

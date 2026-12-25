@@ -178,7 +178,7 @@ impl<D: DnsProbe> WkdClient<D> {
                 attempt.follow()
             }
         });
-        let http = reqwest::blocking::Client::builder()
+        let http = snail_core::proxy::http()
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(15))
             .redirect(redirect)

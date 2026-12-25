@@ -1,9 +1,13 @@
 //! Settings → From addresses (backlogv2 S7.2): every address each account can send from, with
 //! its own name, reply-to and signature.
 
-use gpui_kit::component::input::{Input, Textarea};
+use crate::reach;
+use crate::reach::Press as _;
+use crate::style::px;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use snail_ui::words::tr;
+use snail_ui::{tr, trn, words};
 
 use snail_ui::text::{Family, TextRole};
 
@@ -71,7 +75,7 @@ impl SettingsWorkspace {
         if saved.is_ok() {
             settings::set_signature(&address, signature, cx);
         }
-        self.identity_result(saved, format!("{address} saved"), cx);
+        self.identity_result(saved, tr!("{address} saved", address = address), cx);
     }
 
     fn identity_result(
@@ -88,7 +92,7 @@ impl SettingsWorkspace {
             }
             Err(error) => {
                 self.notice = None;
-                self.error = Some(format!("{error:#}"));
+                self.error = Some(words::error_text(&error));
             }
         }
         cx.notify();
@@ -102,11 +106,11 @@ impl SettingsWorkspace {
                     .update(cx, |state, cx| state.set_value("", window, cx));
                 self.reload();
                 self.select_identity(id, window, cx);
-                self.notice = Some(format!("{address} added"));
+                self.notice = Some(tr!("{address} added", address = address));
             }
             Err(error) => {
                 self.notice = None;
-                self.error = Some(format!("{error:#}"));
+                self.error = Some(words::error_text(&error));
             }
         }
         cx.notify();
@@ -124,10 +128,10 @@ impl SettingsWorkspace {
         };
         let removed = self.model.delete_identity(id);
         let done = removed.is_ok();
-        self.identity_result(removed, format!("{address} removed"), cx);
+        self.identity_result(removed, tr!("{address} removed", address = address), cx);
         if done {
             self.select_identity(own, window, cx);
-            self.notice = Some(format!("{address} removed"));
+            self.notice = Some(tr!("{address} removed", address = address));
         }
     }
 
@@ -137,7 +141,7 @@ impl SettingsWorkspace {
         }
         self.reading_addresses = Some(account);
         self.error = None;
-        self.notice = Some("Reading addresses from Gmail…".into());
+        self.notice = Some(tr("Reading addresses from Gmail…").into());
         let task = self
             .sync
             .update(cx, |hub, cx| hub.read_send_as(account, cx));
@@ -152,7 +156,10 @@ impl SettingsWorkspace {
                     }
                     Err(error) => {
                         this.notice = None;
-                        this.error = Some(format!("Could not read addresses from Gmail. {error}"));
+                        this.error = Some(tr!(
+                            "Could not read addresses from Gmail. {error}",
+                            error = error
+                        ));
                     }
                 }
                 cx.notify();
@@ -188,13 +195,14 @@ impl SettingsWorkspace {
                 let selected = self.selected_identity == Some(identity.id);
                 let id = identity.id;
                 let label = if identity.is_default && account.identities.len() > 1 {
-                    format!("{} · default", identity.address)
+                    tr!("{address} · default", address = identity.address)
                 } else {
                     identity.address.clone()
                 };
                 chips = chips.child(
                     div()
                         .id(("from-address", id as usize))
+                        .chosen(selected)
                         .h(px(32.0))
                         .px_3()
                         .flex()
@@ -206,7 +214,7 @@ impl SettingsWorkspace {
                         .when(selected, |this| {
                             this.bg(style::color(palette.colors.accent_tint))
                         })
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                        .on_press(cx.listener(move |this, _, window, cx| {
                             this.select_identity(id, window, cx)
                         }))
                         .child(style::text(label, TextRole::ButtonLabel, cx)),
@@ -235,7 +243,7 @@ impl SettingsWorkspace {
                                         palette,
                                         cx,
                                     )
-                                    .on_click(cx.listener(
+                                    .on_press(cx.listener(
                                         move |this, _, _, cx| {
                                             this.read_gmail_addresses(account_id, cx)
                                         },
@@ -246,18 +254,17 @@ impl SettingsWorkspace {
                     .child(chips),
             );
         }
-        let mut add = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(div().w(px(260.0)).child(Input::new(&self.new_address)));
+        let mut add = div().flex().flex_wrap().items_center().gap_2().child(
+            div()
+                .w(px(260.0))
+                .child(reach::field(&self.new_address).named("New From address")),
+        );
         for account in &accounts {
             let id = account.id;
             let button = if several {
-                format!("Add to {}", account.address)
+                tr!("Add to {address}", address = account.address)
             } else {
-                "Add address".into()
+                tr("Add address").into()
             };
             add = add.child(
                 div()
@@ -272,7 +279,7 @@ impl SettingsWorkspace {
                     .bg(style::color(palette.colors.card))
                     .cursor_pointer()
                     .child(style::text(button, TextRole::ButtonLabel, cx))
-                    .on_click(
+                    .on_press(
                         cx.listener(move |this, _, window, cx| this.add_address(id, window, cx)),
                     ),
             );
@@ -320,12 +327,16 @@ impl SettingsWorkspace {
                     .child(style::text(address.clone(), TextRole::EventTitle, cx))
                     .child(field(
                         "Name",
-                        Input::new(&self.identity_name).into_any_element(),
+                        reach::field(&self.identity_name)
+                            .named("Name")
+                            .into_any_element(),
                         cx,
                     ))
                     .child(field(
                         "Reply to",
-                        Input::new(&self.identity_reply_to).into_any_element(),
+                        reach::field(&self.identity_reply_to)
+                            .named("Replies go to")
+                            .into_any_element(),
                         cx,
                     ))
                     .child(style::text("Signature", TextRole::EventTitle, cx))
@@ -336,7 +347,8 @@ impl SettingsWorkspace {
                             .border_1()
                             .border_color(style::color(palette.colors.border_soft))
                             .child(
-                                Textarea::new(&self.signature)
+                                reach::text_area(&self.signature)
+                                    .named("Signature")
                                     .size_full()
                                     .font_family(style::family_name(Family::Serif, cx))
                                     .text_size(px(15.0))
@@ -352,7 +364,7 @@ impl SettingsWorkspace {
                             .when(!own, |this| {
                                 this.child(
                                     labelled_button("remove-address".into(), "Remove", palette, cx)
-                                        .on_click(cx.listener(|this, _, window, cx| {
+                                        .on_press(cx.listener(|this, _, window, cx| {
                                             this.remove_address(window, cx)
                                         })),
                                 )
@@ -365,12 +377,15 @@ impl SettingsWorkspace {
                                         palette,
                                         cx,
                                     )
-                                    .on_click(cx.listener(
+                                    .on_press(cx.listener(
                                         move |this, _, _, cx| {
                                             let result = this.model.set_default_identity(id);
                                             this.identity_result(
                                                 result,
-                                                format!("New mail comes from {address}"),
+                                                tr!(
+                                                    "New mail comes from {address}",
+                                                    address = address
+                                                ),
                                                 cx,
                                             );
                                         },
@@ -379,7 +394,7 @@ impl SettingsWorkspace {
                             })
                             .child(
                                 primary_button("Save", palette, cx)
-                                    .on_click(cx.listener(|this, _, _, cx| this.save_identity(cx))),
+                                    .on_press(cx.listener(|this, _, _, cx| this.save_identity(cx))),
                             ),
                     ),
             )
@@ -389,14 +404,18 @@ impl SettingsWorkspace {
 
 fn read_summary(added: &[String], unknown: &[String]) -> String {
     let mut text = match added {
-        [] => "No new addresses in Gmail.".to_owned(),
-        [one] => format!("Added {one}."),
-        many => format!("Added {} addresses.", many.len()),
+        [] => tr("No new addresses in Gmail.").to_owned(),
+        [one] => tr!("Added {address}.", address = one),
+        many => trn!(
+            many.len(),
+            "Added {count} address.",
+            "Added {count} addresses."
+        ),
     };
     if !unknown.is_empty() {
-        text.push_str(&format!(
-            " Gmail isn’t set up to send from {}.",
-            unknown.join(", ")
+        text.push_str(&tr!(
+            " Gmail isn’t set up to send from {addresses}.",
+            addresses = unknown.join(", ")
         ));
     }
     text

@@ -3,6 +3,9 @@
 //! This entity is not attached to a window. Closing the last window does not discard its timer;
 //! durable deliveries are reloaded after sleep or process restart.
 
+use crate::crash::SpawnGuarded as _;
+use snail_ui::tr;
+use snail_ui::words::tr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -58,7 +61,7 @@ impl ReminderHub {
                 let worker_store = store.clone();
                 let worker_model = model.clone();
                 let settings = cx.update(|cx| crate::settings::calendar(cx));
-                let result = cx.background_executor().spawn(async move {
+                let result = cx.background_executor().spawn_guarded(async move {
                     let now = Utc::now().timestamp();
                     let timezone = settings.timezone.clone().unwrap_or_else(CalendarModel::local_timezone);
                     if settings.prune_reminder_history
@@ -100,9 +103,9 @@ impl ReminderHub {
                                 tag: crate::notify::event_alert_tag(reminder, starts.is_some_and(|at| at > now)),
                                 title: reminder.title.clone(),
                                 body: match (reminder.due_utc < now.saturating_sub(30), &link) {
-                                    (true, _) => "Calendar reminder · delivered after wake".into(),
-                                    (false, Some(link)) => format!("Calendar reminder · {}", link.service),
-                                    (false, None) => "Calendar reminder".into(),
+                                    (true, _) => tr("Calendar reminder · delivered after wake").into(),
+                                    (false, Some(link)) => tr!("Calendar reminder · {service}", service = link.service),
+                                    (false, None) => tr("Calendar reminder").into(),
                                 },
                                 join: link.map(|link| link.service),
                             }
@@ -128,8 +131,8 @@ impl ReminderHub {
                 }
                 if let Some(day) = plan_day {
                     cx.update(|cx| cx.post_notification(Note {
-                        tag: crate::notify::day_plan_tag(day), title: "Plan my day".into(),
-                        body: "Review overdue reminders and the Inbox, then decide what fits today.".into(), join: None,
+                        tag: crate::notify::day_plan_tag(day), title: tr("Plan my day").into(),
+                        body: tr("Review overdue reminders and the Inbox, then decide what fits today.").into(), join: None,
                     }));
                 }
                 match delivery {
@@ -141,7 +144,7 @@ impl ReminderHub {
                                 cx.post_notification(Note {
                                     tag: crate::notify::reminder_item_tag(item),
                                     title: item.title.clone(),
-                                    body: "Reminder".into(),
+                                    body: tr("Reminder").into(),
                                     join: None,
                                 });
                             }
@@ -149,7 +152,7 @@ impl ReminderHub {
                                 cx.post_notification(note);
                             }
                         });
-                        cx.background_executor().spawn(async move {
+                        cx.background_executor().spawn_guarded(async move {
                             if let Err(error) = worker_store.acknowledge_reminder_item_deliveries(&items, now) {
                                 log::warn!("could not acknowledge reminder alert: {error:#}");
                             }
@@ -196,7 +199,7 @@ fn summary_day(now: i64, timezone: &str, minute: u16) -> Option<NaiveDate> {
 fn post_summary(day: NaiveDate, summary: &DaySummary, cx: &mut App) {
     cx.post_notification(Note {
         tag: crate::notify::morning_summary_tag(day),
-        title: "Morning summary".into(),
+        title: tr("Morning summary").into(),
         body: summary.message(),
         join: None,
     });
@@ -212,7 +215,7 @@ pub(crate) fn snooze_event(
     let zone = crate::settings::calendar(cx)
         .timezone
         .unwrap_or_else(CalendarModel::local_timezone);
-    let work = cx.background_executor().spawn(async move {
+    let work = cx.background_executor().spawn_guarded(async move {
         reminders::snooze_event_alert(&store, &delivery, choice, Utc::now().timestamp(), &zone)
     });
     cx.spawn(async move |cx| match work.await {
@@ -241,7 +244,7 @@ pub fn respond(
     );
     let id = delivery.reminder_id;
     if open {
-        cx.activate(true);
+        crate::background::show(cx);
         if let Some(hub) = SyncHub::global(cx) {
             hub.update(cx, |hub, cx| {
                 hub.notify_reminder(
@@ -260,7 +263,7 @@ pub fn respond(
     let zone = crate::settings::calendar(cx)
         .timezone
         .unwrap_or_else(crate::calendar_model::CalendarModel::local_timezone);
-    let work = cx.background_executor().spawn(async move {
+    let work = cx.background_executor().spawn_guarded(async move {
         let now = Utc::now();
         let tz: chrono_tz::Tz = zone.parse().unwrap_or(chrono_tz::UTC);
         let today = now.with_timezone(&tz).date_naive();

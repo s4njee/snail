@@ -1,5 +1,6 @@
 //! Launch/day release checks, signed package staging, and installation after Snail exits.
 
+use crate::crash::SpawnGuarded as _;
 use anyhow::{Context as _, Result, ensure};
 use chrono::Utc;
 use gpui_kit::*;
@@ -7,6 +8,7 @@ use snail_core::{
     paths::Paths,
     release::{Feed, Release, Staged},
 };
+use snail_ui::{tr, words};
 use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -118,7 +120,7 @@ impl UpdateHub {
         self.state = State::Checking;
         let dir = self.directory.clone();
         let can_install = self.install.is_some();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let now = Utc::now().timestamp();
             if can_install {
                 match feed.pending(&platform(), &dir, now) {
@@ -137,7 +139,7 @@ impl UpdateHub {
             this.update(cx, |this, cx| {
                 this.state = match result {
                     Ok(state) => state,
-                    Err(error) => State::Failed(format!("{error:#}")),
+                    Err(error) => State::Failed(words::error_text(&error)),
                 };
                 cx.notify();
             })
@@ -157,15 +159,15 @@ impl UpdateHub {
         let release = release.clone();
         let dir = self.directory.clone();
         self.state = State::Downloading;
-        let task = cx
-            .background_executor()
-            .spawn(async move { feed.stage(&release, &platform(), &dir, Utc::now().timestamp()) });
+        let task = cx.background_executor().spawn_guarded(async move {
+            feed.stage(&release, &platform(), &dir, Utc::now().timestamp())
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.state = match result {
                     Ok(staged) => State::Ready(staged),
-                    Err(error) => State::Failed(format!("{error:#}")),
+                    Err(error) => State::Failed(words::error_text(&error)),
                 };
                 cx.notify();
             })
@@ -182,7 +184,7 @@ impl UpdateHub {
         if let Err(error) = std::fs::remove_file(self.directory.join("pending.json"))
             && error.kind() != std::io::ErrorKind::NotFound
         {
-            self.state = State::Failed(format!("Could not discard the update: {error}"));
+            self.state = State::Failed(tr!("Could not discard the update: {error}", error = error));
             cx.notify();
             return;
         }

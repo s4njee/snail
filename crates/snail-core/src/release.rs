@@ -82,7 +82,7 @@ impl Feed {
     pub fn new(address: &str, key: &str, version: &str) -> Result<Self> {
         let address = https_url(address)?;
         let key = VerifyingKey::from_bytes(&hex::<32>(key)?)?;
-        let client = Client::builder()
+        let client = crate::proxy::http()
             .https_only(true)
             .redirect(Policy::custom(|attempt| {
                 if attempt.previous().len() >= 5 || !secure_url(attempt.url()) {

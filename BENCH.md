@@ -299,6 +299,22 @@ of mail, from 8 of 115 account-months. It took 4 min 42 s.
 zstd at every size: 0.05 ms for a loose zstd 3 file, 1.6 ms from a 1 MiB zstd frame, 25 ms from a
 1 MiB xz frame.
 
+## S9.4 — idle cost, 2026-12-24
+
+A release build on the cloud container, window open on the Inbox, with three IMAP accounts on a local
+Dovecot, each holding its own connection for new mail. Processor time from `/proc`, for the whole
+program.
+
+| State | One core | Wake-ups a second |
+|---|---|---|
+| Three accounts connected, one hour | 0.76 % | 109 |
+| No sync, window open, 30 s | 0.87 % | — |
+| No sync, minimized, 30 s | 0.23 % | — |
+
+This is inside §4's floor of 1 % and over its target of 0.5 %. Most of it (0.49 %, 72 wake-ups) is
+GPUI's X11 loop, which ticks while a window is showing. Memory was 206 MB after 38 minutes. Battery
+use needs a laptop, and was not measured.
+
 ## After the first fixes, 2026-12-24
 
 Machine: cloud container, with the same stores and commands as the S9.2, R11.3 and C8.2 runs above.

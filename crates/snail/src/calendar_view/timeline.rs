@@ -1,5 +1,9 @@
 //! The day as a single, compressed planning line, with a tray for work not yet placed.
 
+use crate::reach::Press as _;
+use crate::style::px;
+use snail_ui::words::tr;
+use snail_ui::{tr, trn};
 use std::sync::Arc;
 
 use gpui_kit::prelude::*;
@@ -8,6 +12,7 @@ use snail_core::store::{Reminder, TimelineTray};
 use snail_ui::calendar::{CivilDate, Interval, timeline as layout};
 use snail_ui::text::TextRole;
 
+use super::read_out;
 use super::{
     CalendarOccurrence, CalendarWorkspace, calendar_color, calendar_tint, event_accent, event_tint,
 };
@@ -192,7 +197,7 @@ impl CalendarWorkspace {
                             cx,
                         )))
                         .child(style::text(
-                            format!("○  {title}"),
+                            format!("○  {}", tr(title)),
                             TextRole::WeekdayLabel,
                             cx,
                         )),
@@ -215,7 +220,7 @@ impl CalendarWorkspace {
                     .gap_3()
                     .pl_3()
                     .child(style::text(
-                        format!("{} free", duration_text(gap.end - gap.start)),
+                        tr!("{time} free", time = duration_text(gap.end - gap.start)),
                         TextRole::TimelineBody,
                         cx,
                     ))
@@ -251,7 +256,7 @@ impl CalendarWorkspace {
                             .w(px(GUTTER - 15.0))
                             .bg(style::color(palette.colors.canvas))
                             .child(style::text(
-                                format!("Now {}", clock(now)),
+                                tr!("Now {time}", time = clock(now)),
                                 TextRole::EventTime,
                                 cx,
                             )),
@@ -285,14 +290,12 @@ impl CalendarWorkspace {
                     .px_5()
                     .pb_2()
                     .child(style::text(
-                        format!(
-                            "{event_count} {} · {reminder_count} {} · {free} free",
-                            if event_count == 1 { "event" } else { "events" },
-                            if reminder_count == 1 {
-                                "reminder"
-                            } else {
-                                "reminders"
-                            }
+                        tr!(
+                            "{events} · {reminders} · {time} free",
+                            events = trn!(event_count, "{count} event", "{count} events"),
+                            reminders =
+                                trn!(reminder_count, "{count} reminder", "{count} reminders"),
+                            time = free
                         ),
                         TextRole::ReadingMeta,
                         cx,
@@ -366,7 +369,7 @@ impl CalendarWorkspace {
                             })
                             .on_drop(cx.listener(move |this, drag: &Drag, window, cx| {
                                 let scroll = &this.timeline.scroll;
-                                let y = f32::from(
+                                let y = style::units(
                                     window.mouse_position().y
                                         - scroll.bounds().top()
                                         - scroll.offset().y,
@@ -387,7 +390,7 @@ impl CalendarWorkspace {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let palette = style::palette(cx);
-        let (title, accent, tint, icon, done, writable) = match node.id {
+        let (title, name, accent, tint, icon, done, writable) = match node.id {
             ItemKey::Event(id, at) => {
                 let event = self
                     .occurrences()
@@ -395,6 +398,7 @@ impl CalendarWorkspace {
                     .find(|event| event.event_id == id && event.occurrence_start_utc == at)?;
                 (
                     event.title.clone(),
+                    read_out::event(event),
                     event_accent(event, palette),
                     event_tint(event, palette),
                     "●",
@@ -409,6 +413,11 @@ impl CalendarWorkspace {
                     .map_or(1, |id| self.timeline_project_swatch(id));
                 (
                     item.title.clone(),
+                    read_out::reminder(
+                        item,
+                        u16::try_from(node.minutes.start).ok(),
+                        self.project_name(item),
+                    ),
                     calendar_color(swatch, palette),
                     calendar_tint(swatch, palette),
                     if item.is_done() { "✓" } else { "□" },
@@ -489,6 +498,8 @@ impl CalendarWorkspace {
                         .child(
                             div()
                                 .id("timeline-card")
+                                .named(name)
+                                .chosen(selection)
                                 .relative()
                                 .size_full()
                                 .flex()
@@ -502,10 +513,10 @@ impl CalendarWorkspace {
                                     accent.opacity(0.45)
                                 })
                                 .bg(tint)
-                                .on_click(cx.listener(
+                                .on_press(cx.listener(
                                     move |this, event: &ClickEvent, window, cx| {
                                         this.select_timeline(key, window, cx);
-                                        if event.click_count() > 1 {
+                                        if event.click_count() > 1 || event.is_keyboard() {
                                             this.open_timeline_item(key, window, cx);
                                         }
                                     },
@@ -557,9 +568,9 @@ impl CalendarWorkspace {
                                         .min_w_0()
                                         .when(current, |this| {
                                             this.child(style::text(
-                                                format!(
-                                                    "{} left",
-                                                    duration_text(node.minutes.end - now)
+                                                tr!(
+                                                    "{time} left",
+                                                    time = duration_text(node.minutes.end - now)
                                                 ),
                                                 TextRole::EventTime,
                                                 cx,
@@ -644,7 +655,10 @@ impl CalendarWorkspace {
                                                 let url = meeting.url;
                                                 this.child(self.timeline_button(
                                                     SharedString::from(format!("join-{index}")),
-                                                    format!("Join {}", meeting.service),
+                                                    tr!(
+                                                        "Join {service}",
+                                                        service = meeting.service
+                                                    ),
                                                     move |_, _, _, cx| cx.open_url(&url),
                                                     cx,
                                                 ))
@@ -745,8 +759,9 @@ impl CalendarWorkspace {
                                     .child(self.timeline_button(
                                         ("timeline-tray-group", ix),
                                         format!(
-                                            "{} {name}  {}",
+                                            "{} {}  {}",
                                             if collapsed { "▸" } else { "▾" },
+                                            tr(name),
                                             items.len()
                                         ),
                                         move |this, _, _, cx| {
@@ -803,8 +818,9 @@ impl CalendarWorkspace {
             .child(self.timeline_button(
                 "timeline-mail-toggle",
                 format!(
-                    "{} Mail to answer  {}",
+                    "{} {}  {}",
                     if collapsed { "▸" } else { "▾" },
+                    tr("Mail to answer"),
                     messages.len()
                 ),
                 |this, _, _, cx| {
@@ -819,9 +835,9 @@ impl CalendarWorkspace {
                 })
                 .children(messages.iter().map(|message| {
                     let id = message.id;
-                    let title = format!(
-                        "Reply to {}",
-                        message.sender.as_deref().unwrap_or(&message.subject)
+                    let title = tr!(
+                        "Reply to {who}",
+                        who = message.sender.as_deref().unwrap_or(&message.subject)
                     );
                     let key = message.message_key.clone();
                     let zone = zone.clone();
@@ -880,6 +896,7 @@ impl CalendarWorkspace {
         };
         div()
             .id(("timeline-tray-item", item.id as u64))
+            .named(read_out::reminder(item, None, self.project_name(item)))
             .px_2()
             .py_2()
             .flex()
@@ -893,9 +910,9 @@ impl CalendarWorkspace {
             })
             .cursor_move()
             .on_drag(drag, |drag, _, _, cx| cx.new(|_| DragPreview(*drag)))
-            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+            .on_press(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.select_timeline(key, window, cx);
-                if event.click_count() > 1 {
+                if event.click_count() > 1 || event.is_keyboard() {
                     this.open_timeline_item(key, window, cx);
                 }
             }))
@@ -913,7 +930,7 @@ impl CalendarWorkspace {
     fn timeline_button(
         &self,
         id: impl Into<ElementId>,
-        label: impl Into<SharedString>,
+        label: impl crate::style::Words,
         click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -927,7 +944,7 @@ impl CalendarWorkspace {
             .cursor_pointer()
             .rounded(px(palette.radii.label))
             .hover(|div| div.bg(style::color(palette.colors.accent_tint)))
-            .on_click(cx.listener(move |this, event, window, cx| {
+            .on_press(cx.listener(move |this, event, window, cx| {
                 cx.stop_propagation();
                 click(this, event, window, cx);
             }))
@@ -969,7 +986,7 @@ fn clock(minute: i32) -> String {
 
 fn duration_text(minutes: i32) -> String {
     match (minutes.max(0) / 60, minutes.max(0) % 60) {
-        (0, mins) => format!("{mins} min"),
+        (0, mins) => tr!("{mins} min", mins = mins),
         (hours, 0) => format!("{hours} h"),
         (hours, mins) => format!("{hours} h {mins:02}"),
     }

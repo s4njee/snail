@@ -37,6 +37,7 @@ fn d2_setup_and_reconnect_keep_the_same_mailbox_and_reject_wrong_credentials() {
             Settings::import_bridge_certificate(Path::new(&certificate)).unwrap(),
         ),
         microsoft_client_id: None,
+        trusted: Vec::new(),
     };
     let store = Arc::new(Store::open_in_memory().unwrap());
     let accounts = Arc::new(AccountStore::new(

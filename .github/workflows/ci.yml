@@ -181,6 +181,9 @@ jobs:
       - name: cargo test --test imap_dovecot
         run: cargo test -p snail-services --test imap_dovecot --locked -- --ignored --test-threads 4
 
+      - name: Check filters on the mail server
+        run: cargo test -p snail-services --lib --locked managesieve -- --ignored
+
       - name: Check IMAP and SMTP setup and reconnect over STARTTLS
         run: scripts/imap-test/run-d2.sh
 

@@ -121,6 +121,148 @@ impl Store {
         })
     }
 
+    /// Record a name and colour the provider has accepted, in place of any kept only here.
+    pub fn set_provider_calendar(
+        &self,
+        calendar_id: i64,
+        name: Option<&str>,
+        colour: Option<&str>,
+    ) -> Result<()> {
+        self.with_db(|conn| {
+            conn.execute(
+                "UPDATE calendar SET
+                    name = COALESCE(?2, name),
+                    display_name = CASE WHEN ?2 IS NULL THEN display_name END,
+                    color = COALESCE(?3, color),
+                    swatch = CASE WHEN ?3 IS NULL THEN swatch END
+                 WHERE id = ?1",
+                params![calendar_id, name, colour],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Every stored event with this UID that has not been deleted: the same meeting can be in
+    /// several calendars, and a series can have rows for its changed occurrences.
+    pub fn events_by_ical_uid(&self, uid: &str) -> Result<Vec<super::EventRow>> {
+        let ids: Vec<i64> = self.with_db(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT id FROM event WHERE ical_uid = ?1
+                 AND COALESCE(lower(status), '') != 'cancelled' ORDER BY id",
+            )?;
+            let rows = statement.query_map([uid], |row| row.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })?;
+        let mut rows = Vec::new();
+        for id in ids {
+            rows.extend(self.event_by_id(id)?);
+        }
+        Ok(rows)
+    }
+
+    /// What a queued operation would send now.
+    pub fn op_payload(&self, operation: i64) -> Result<Option<String>> {
+        self.with_db(|conn| {
+            Ok(conn.query_row(
+                "SELECT payload_json FROM pending_op WHERE id = ?1",
+                [operation],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
+    /// The provider took a write. Later writes for the same event were made against the version
+    /// before it, so they get its address and version, or an event edited twice before a sync
+    /// would conflict with itself or be created twice.
+    pub fn settle_calendar_write(
+        &self,
+        operation: i64,
+        event_id: i64,
+        sent: &crate::calendar::CalendarWrite,
+        accepted: &CalendarEvent,
+    ) -> Result<()> {
+        use crate::calendar::CalendarWrite;
+        let CalendarWrite::Put {
+            event: sent,
+            base_etag: sent_base,
+            ..
+        } = sent
+        else {
+            return Ok(());
+        };
+        let later = self.transaction(|tx| {
+            let mut statement = tx.prepare(
+                "SELECT id, target_id, payload_json FROM pending_op
+                 WHERE id > ?1 AND target_kind = 'event' AND state IN ('pending', 'failed')
+                   AND operation IN ('calendar_put', 'calendar_delete')",
+            )?;
+            let waiting: Vec<(i64, Option<i64>, String)> = statement
+                .query_map([operation], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut later = false;
+            for (id, target, payload) in waiting {
+                let mut write: CalendarWrite = serde_json::from_str(&payload)?;
+                let (event, base) = match &mut write {
+                    CalendarWrite::Put {
+                        event, base_etag, ..
+                    }
+                    | CalendarWrite::Delete {
+                        event, base_etag, ..
+                    } => (event, base_etag),
+                };
+                if target == Some(event_id) {
+                    later = true;
+                    if *base != *sent_base {
+                        continue;
+                    }
+                    event.remote_id.clone_from(&accepted.remote_id);
+                    event.href.clone_from(&accepted.href);
+                    event.etag.clone_from(&accepted.etag);
+                    base.clone_from(&accepted.etag);
+                } else if event.recurring_event_id.as_ref() == Some(&sent.remote_id)
+                    && sent.remote_id != accepted.remote_id
+                {
+                    event.recurring_event_id = Some(accepted.remote_id.clone());
+                } else {
+                    continue;
+                }
+                tx.execute(
+                    "UPDATE pending_op SET payload_json = ?2 WHERE id = ?1",
+                    params![id, serde_json::to_string(&write)?],
+                )?;
+            }
+            if sent.remote_id != accepted.remote_id {
+                tx.execute(
+                    "UPDATE event SET recurring_event_id = ?3 WHERE recurring_event_id = ?2
+                       AND calendar_id = (SELECT calendar_id FROM event WHERE id = ?1)",
+                    params![event_id, sent.remote_id, accepted.remote_id],
+                )?;
+            }
+            if later {
+                // The row already shows the later edit.
+                tx.execute(
+                    "UPDATE event SET remote_id = ?2, href = ?3, etag = ?4, server_ical = ?5
+                     WHERE id = ?1",
+                    params![
+                        event_id,
+                        accepted.remote_id,
+                        accepted.href,
+                        accepted.etag,
+                        accepted.raw_ical
+                    ],
+                )?;
+            }
+            Ok(later)
+        })?;
+        if later {
+            Ok(())
+        } else {
+            self.accept_calendar_write(event_id, accepted)
+        }
+    }
+
     /// Pick one of the theme's calendar colours, or `None` for the one chosen by id.
     pub fn set_calendar_swatch(&self, calendar_id: i64, swatch: Option<u8>) -> Result<()> {
         self.with_db(|conn| {
@@ -427,6 +569,25 @@ fn unique_suffix() -> String {
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     )
+}
+
+/// Only Google says which guest is the user. Elsewhere it is the guest with the address of the
+/// calendar's account, or else with any address the user has here.
+pub(super) fn find_own_answer(tx: &rusqlite::Transaction, event_id: i64) -> Result<()> {
+    tx.execute(
+        "UPDATE attendee SET is_self = 1 WHERE id = (
+            SELECT a.id FROM attendee a
+            JOIN event e ON e.id = a.event_id
+            JOIN calendar c ON c.id = e.calendar_id
+            JOIN account owner ON owner.id = c.account_id
+            WHERE a.event_id = ?1 AND c.provider != 'google'
+              AND NOT EXISTS (SELECT 1 FROM attendee WHERE event_id = ?1 AND is_self = 1)
+              AND (EXISTS (SELECT 1 FROM account WHERE address = a.email COLLATE NOCASE)
+                OR EXISTS (SELECT 1 FROM identity WHERE address = a.email COLLATE NOCASE))
+            ORDER BY owner.address = a.email COLLATE NOCASE DESC, a.id LIMIT 1)",
+        [event_id],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

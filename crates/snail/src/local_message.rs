@@ -1,11 +1,16 @@
 //! Read a local .eml in a separate window. No account, cache entry, or import is involved.
 
+use crate::crash::SpawnGuarded as _;
+use crate::reach::Press as _;
+use crate::style::px;
 use anyhow::{Context as _, Result, ensure};
 use gpui_kit::component::{Root, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use snail_core::mime::{self, Body, ParsedMessage};
 use snail_ui::text::TextRole;
+use snail_ui::words::tr;
+use snail_ui::{tr, words};
 use std::{io::Read, path::PathBuf, sync::Arc};
 
 use crate::{
@@ -16,7 +21,7 @@ use crate::{
 const MAX_MESSAGE_BYTES: u64 = 64 * 1024 * 1024;
 
 pub fn open(path: PathBuf, mail: crate::mail_model::MailModel, cx: &mut App) {
-    let job = cx.background_executor().spawn(async move {
+    let job = cx.background_executor().spawn_guarded(async move {
         let mut message = load(path)?;
         message.show_smime(&mail);
         Ok::<_, anyhow::Error>(message)
@@ -25,7 +30,7 @@ pub fn open(path: PathBuf, mail: crate::mail_model::MailModel, cx: &mut App) {
         let result = job.await;
         cx.update(|cx| match result {
             Ok(message) => open_window(Some(message), None, cx),
-            Err(error) => show_error(format!("{error:#}"), cx),
+            Err(error) => show_error(words::error_text(&error), cx),
         })
     })
     .detach();
@@ -52,7 +57,7 @@ fn open_stored_by(
     cx: &mut App,
 ) {
     let load = mail.clone();
-    let job = cx.background_executor().spawn(async move {
+    let job = cx.background_executor().spawn_guarded(async move {
         let id = choose(&load)?;
         let raw = load
             .raw(id)
@@ -64,7 +69,7 @@ fn open_stored_by(
             .parsed
             .subject
             .clone()
-            .unwrap_or_else(|| "(No subject)".into());
+            .unwrap_or_else(|| tr("(No subject)").into());
         message.stored = Some((mail, id));
         message.title = subject;
         Ok::<_, anyhow::Error>(message)
@@ -73,7 +78,7 @@ fn open_stored_by(
         let result = job.await;
         cx.update(|cx| match result {
             Ok(message) => open_window(Some(message), None, cx),
-            Err(error) => show_error(format!("{error:#}"), cx),
+            Err(error) => show_error(words::error_text(&error), cx),
         })
     })
     .detach();
@@ -84,7 +89,7 @@ pub fn open_remote(
     mail: crate::mail_model::MailModel,
     cx: &mut App,
 ) {
-    let job = cx.background_executor().spawn(async move {
+    let job = cx.background_executor().spawn_guarded(async move {
         let remote = task.await?;
         let mut message = parse(remote.bytes, None)?;
         if remote.received_gmail {
@@ -95,7 +100,7 @@ pub fn open_remote(
             .parsed
             .subject
             .clone()
-            .unwrap_or_else(|| "(No subject)".into());
+            .unwrap_or_else(|| tr("(No subject)").into());
         message.server = Some(remote.provider);
         Ok::<_, anyhow::Error>(message)
     });
@@ -103,7 +108,7 @@ pub fn open_remote(
         let result = job.await;
         cx.update(|cx| match result {
             Ok(message) => open_window(Some(message), None, cx),
-            Err(error) => show_error(format!("{error:#}"), cx),
+            Err(error) => show_error(words::error_text(&error), cx),
         })
     })
     .detach();
@@ -206,7 +211,7 @@ fn parse(raw: Vec<u8>, title: Option<String>) -> Result<Message> {
     };
     Ok(Message {
         raw: Arc::new(raw),
-        title: title.unwrap_or_else(|| "Message".into()),
+        title: title.unwrap_or_else(|| tr("Message").into()),
         stored: None,
         server: None,
         parsed,
@@ -235,12 +240,12 @@ impl Reader {
         };
         if let Some(op) = self.archive_op.take() {
             mail.undo_triage(op);
-            self.error = Some("Archive undone".into());
+            self.error = Some(tr("Archive undone").into());
         } else if let Some(op) = mail.triage(id, &snail_core::triage::TriageAction::Archive) {
             self.archive_op = Some(op);
-            self.error = Some("Message archived".into());
+            self.error = Some(tr("Message archived").into());
         } else {
-            self.error = Some("Couldn’t archive the message".into());
+            self.error = Some(tr("Couldn’t archive the message").into());
         }
         if let Some(hub) = crate::sync_model::SyncHub::global(cx) {
             hub.update(cx, |hub, cx| hub.local_mail_changed(cx));
@@ -273,7 +278,7 @@ impl Reader {
             .attachments
             .get(index)
             .and_then(|item| item.filename.as_deref())
-            .unwrap_or("Attachment");
+            .unwrap_or(tr("Attachment"));
         let Some(destination) = rfd::FileDialog::new()
             .set_file_name(crate::shell::safe_attachment_name(filename))
             .save_file()
@@ -281,7 +286,7 @@ impl Reader {
             return;
         };
         let raw = message.raw.clone();
-        let work = cx.background_executor().spawn(async move {
+        let work = cx.background_executor().spawn_guarded(async move {
             let data = mime::attachment_bytes(&raw, index).context("Missing attachment data")?;
             std::fs::write(destination, data)?;
             Ok::<_, anyhow::Error>(())
@@ -289,7 +294,10 @@ impl Reader {
         cx.spawn(async move |this, cx| {
             if let Err(error) = work.await {
                 this.update(cx, |this, cx| {
-                    this.error = Some(format!("Couldn’t save the attachment: {error:#}"));
+                    this.error = Some(tr!(
+                        "Couldn’t save the attachment: {error}",
+                        error = words::error_text(&error)
+                    ));
                     cx.notify();
                 })
                 .ok();
@@ -303,7 +311,8 @@ impl Render for Reader {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = style::palette(cx);
         let body = if let Some(message) = &self.message {
-            let width = (crate::shell::content_width(window) - 48.).max(240.);
+            let width =
+                style::message_units(px((crate::shell::content_width(window) - 48.).max(240.)));
             if let Some(doc) = &message.html
                 && self
                     .laid_out
@@ -318,8 +327,8 @@ impl Render for Reader {
                 html_view::paint_mail(
                     view,
                     &message.images,
-                    (-f32::from(self.scroll.offset().y)).max(0.),
-                    f32::from(window.viewport_size().height),
+                    style::message_units(-self.scroll.offset().y).max(0.),
+                    style::message_units(window.viewport_size().height),
                     &self.link_status,
                     message.linked_plain.then_some(palette),
                 )
@@ -333,29 +342,28 @@ impl Render for Reader {
                         .or_else(|| message.html.as_ref().map(|doc| doc.plain_text.clone()))
                         .unwrap_or_default(),
                 };
-                gpui_kit::component::text::TextView::html(
-                    "local-message-body",
-                    snail_core::html::literal_plain_html(&text),
-                )
-                .selectable(true)
-                .scrollable(false)
-                .text_size(px(15.0))
-                .into_any_element()
+                crate::reach::article(crate::reach::paragraphs(&text))
+                    .child(
+                        gpui_kit::component::text::TextView::html(
+                            "local-message-body",
+                            snail_core::html::literal_plain_html(&text),
+                        )
+                        .selectable(true)
+                        .scrollable(false)
+                        .text_size(style::message_px(15.0)),
+                    )
+                    .into_any_element()
             };
             let from = match (&message.parsed.from_name, &message.parsed.from_addr) {
                 (Some(name), Some(address)) => format!("{name} <{address}>"),
                 (None, Some(address)) => address.clone(),
-                _ => "(Unknown sender)".into(),
+                _ => tr("(Unknown sender)").into(),
             };
             let date = message
                 .parsed
                 .date
                 .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
-                .map(|ts| {
-                    ts.with_timezone(&chrono::Local)
-                        .format("%a, %d %b %Y · %H:%M")
-                        .to_string()
-                });
+                .map(|ts| words::date(&ts.with_timezone(&chrono::Local), "%a, %d %b %Y · %H:%M"));
             let to = message
                 .parsed
                 .to
@@ -386,26 +394,26 @@ impl Render for Reader {
                                 .parsed
                                 .subject
                                 .as_deref()
-                                .unwrap_or("(No subject)")
+                                .unwrap_or(tr("(No subject)"))
                                 .to_string(),
                             TextRole::ReadingSubject,
                             cx,
                         ))
                         .child(style::text(
-                            format!("From  {from}"),
+                            tr!("From  {sender}", sender = from),
                             TextRole::ReadingMeta,
                             cx,
                         ))
                         .when(!to.is_empty(), |view| {
-                            view.child(style::text(format!("To  {to}"), TextRole::ReadingMeta, cx))
+                            view.child(style::text(tr!("To  {people}", people = to), TextRole::ReadingMeta, cx))
                         })
                         .when_some(date, |view, date| {
                             view.child(style::text(date, TextRole::ReadingMeta, cx))
                         })
                         .when(message.stored.is_none(), |view| {
                             view.child(style::text(
-                                message.server.map(|provider| format!("Opened from {} · not saved · remote images are blocked", provider.label()))
-                                    .unwrap_or_else(|| "Local message file · remote images are blocked".into()),
+                                message.server.map(|provider| tr!("Opened from {account} · not saved · remote images are blocked", account = provider.label()))
+                                    .unwrap_or_else(|| tr("Local message file · remote images are blocked").into()),
                                 TextRole::ReadingMeta,
                                 cx,
                             ))
@@ -426,13 +434,10 @@ impl Render for Reader {
                                 div()
                                     .flex()
                                     .gap_2()
-                                    .child(action("reader-reply", "Reply").on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
+                                    .child(action("reader-reply", "Reply").on_press(cx.listener(|this, _, _, cx| {
                                             this.reply_or_forward(false, cx)
-                                        }),
-                                    ))
-                                    .child(action("reader-forward", "Forward").on_click(
+                                        })))
+                                    .child(action("reader-forward", "Forward").on_press(
                                         cx.listener(|this, _, _, cx| {
                                             this.reply_or_forward(true, cx)
                                         }),
@@ -446,7 +451,7 @@ impl Render for Reader {
                                                 "Archive"
                                             },
                                         )
-                                        .on_click(cx.listener(|this, _, _, cx| this.archive(cx))),
+                                        .on_press(cx.listener(|this, _, _, cx| this.archive(cx))),
                                     ),
                             )
                         })
@@ -471,14 +476,11 @@ impl Render for Reader {
                                     .cursor_pointer()
                                     .hover(|row| row.bg(style::color(palette.colors.sunken)))
                                     .child(style::text(
-                                        format!(
-                                            "Save {}",
-                                            attachment.filename.as_deref().unwrap_or("attachment")
-                                        ),
+                                        tr!("Save {file}", file = attachment.filename.as_deref().unwrap_or("attachment")),
                                         TextRole::ButtonLabel,
                                         cx,
                                     ))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_press(cx.listener(move |this, _, _, cx| {
                                         this.save_attachment(index, cx)
                                     }))
                             },
@@ -491,7 +493,7 @@ impl Render for Reader {
                 .child(style::text(
                     self.error
                         .as_deref()
-                        .unwrap_or("Couldn’t open the message")
+                        .unwrap_or(tr("Couldn’t open the message"))
                         .to_string(),
                     TextRole::ReadingMeta,
                     cx,
@@ -502,7 +504,7 @@ impl Render for Reader {
             .message
             .as_ref()
             .map(|message| message.title.clone())
-            .unwrap_or_else(|| "Open in Snail".into());
+            .unwrap_or_else(|| tr("Open in Snail").into());
         div()
             .relative()
             .flex()

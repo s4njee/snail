@@ -109,20 +109,8 @@ pub fn site_feed(url: &str) -> Option<String> {
 /// Every feed a page advertises in `<link rel="alternate">`, resolved against `page_url`.
 pub fn feed_links(html: &str, page_url: &str) -> Vec<FeedLink> {
     let base = Url::parse(page_url).ok();
-    let lower = html.to_ascii_lowercase();
-    // Only the head matters, and pages can be large.
-    let head_end = lower
-        .find("</head")
-        .unwrap_or_else(|| lower.floor_char_boundary(512 * 1024));
     let mut links = Vec::new();
-    let mut from = 0;
-    while let Some(found) = lower[from..head_end].find("<link") {
-        let start = from + found;
-        let Some(end) = lower[start..head_end].find('>') else {
-            break;
-        };
-        let tag = &html[start..start + end + 1];
-        from = start + end + 1;
+    for tag in link_tags(html) {
         let rel = attr(tag, "rel").unwrap_or_default().to_ascii_lowercase();
         if !rel.split_whitespace().any(|word| word == "alternate") {
             continue;
@@ -162,6 +150,67 @@ pub fn feed_links(html: &str, page_url: &str) -> Vec<FeedLink> {
             .is_some_and(|title| title.to_lowercase().contains("comments"))
     });
     links
+}
+
+/// The `<link>` tags in a page's head. Pages can be large and only the head matters.
+fn link_tags(html: &str) -> Vec<&str> {
+    let lower = html.to_ascii_lowercase();
+    let mut head_end = lower.find("</head").unwrap_or(lower.len().min(512 * 1024));
+    while !lower.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tags = Vec::new();
+    let mut from = 0;
+    while let Some(found) = lower[from..head_end].find("<link") {
+        let start = from + found;
+        let Some(end) = lower[start..head_end].find('>') else {
+            break;
+        };
+        from = start + end + 1;
+        tags.push(&html[start..from]);
+    }
+    tags
+}
+
+/// The icons a page names, best first for a small square: the smallest that is at least 32
+/// pixels, then a touch icon, then the rest. SVG icons are left out, since Snail's picture
+/// decoder has none (backlog-rss R4.1).
+pub fn icon_links(html: &str, page_url: &str) -> Vec<String> {
+    let base = Url::parse(page_url).ok();
+    let mut found: Vec<(u32, String)> = Vec::new();
+    for tag in link_tags(html) {
+        let rel = attr(tag, "rel").unwrap_or_default().to_ascii_lowercase();
+        let touch = rel.contains("apple-touch-icon");
+        if !touch && !rel.split_whitespace().any(|word| word == "icon") {
+            continue;
+        }
+        let kind = attr(tag, "type").unwrap_or_default().to_ascii_lowercase();
+        let Some(url) = attr(tag, "href").and_then(|href| {
+            super::resolve(&super::content::decode_entities(&href), base.as_ref())
+        }) else {
+            continue;
+        };
+        let path = url.split(['?', '#']).next().unwrap_or_default();
+        if kind.contains("svg") || path.to_ascii_lowercase().ends_with(".svg") {
+            continue;
+        }
+        let size = attr(tag, "sizes")
+            .unwrap_or_default()
+            .split(['x', 'X', ' '])
+            .next()
+            .and_then(|size| size.parse::<u32>().ok());
+        let rank = match size {
+            Some(size) if size >= 32 => size,
+            _ if touch => 180,
+            Some(size) => 2_000 - size,
+            None => 1_000,
+        };
+        if !found.iter().any(|(_, seen)| *seen == url) {
+            found.push((rank, url));
+        }
+    }
+    found.sort_by_key(|(rank, _)| *rank);
+    found.into_iter().map(|(_, url)| url).collect()
 }
 
 /// Common feed locations to try when a page advertises none.
@@ -229,6 +278,27 @@ fn attr(tag: &str, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icons_come_best_first_without_svg() {
+        let html = r#"<head><link rel="icon" href="/i.svg" type="image/svg+xml">
+            <link rel="shortcut icon" href="/favicon.ico">
+            <link rel="apple-touch-icon" href="/touch.png">
+            <link rel="icon" sizes="16x16" href="16.png">
+            <link rel="icon" sizes="192x192" href="/192.png">
+            <link rel="icon" sizes="32x32" href="//cdn.test/32.png?a=1&amp;b=2">
+            <link rel="mask-icon" href="/mask.png"></head>"#;
+        assert_eq!(
+            icon_links(html, "https://site.test/blog/"),
+            [
+                "https://cdn.test/32.png?a=1&b=2",
+                "https://site.test/touch.png",
+                "https://site.test/192.png",
+                "https://site.test/favicon.ico",
+                "https://site.test/blog/16.png",
+            ]
+        );
+    }
 
     #[test]
     fn typed_addresses_are_normalized() {

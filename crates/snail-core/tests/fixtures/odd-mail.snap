@@ -219,8 +219,8 @@ body: html "<p>You have been invited to <b>Café catch-up</b>.</p>"
 attachment: "(no name)" text/calendar 926 bytes, Some(926) readable
 attachment: "invite.ics" application/ics 899 bytes, Some(899) readable
 invite: "Café catch-up" Some(1765306800) to Some(1765308600), zone None, at "", status Some("CONFIRMED"), rule None
-attendee: CalendarAttendee { email: "sam@example.net", display_name: Some("sam@example.net"), role: "req-participant", status: "needs-action", is_self: false }
-attendee: CalendarAttendee { email: "maya@example.com", display_name: Some("Maya Okonkwo"), role: "req-participant", status: "accepted", is_self: false }
+attendee: CalendarAttendee { email: "sam@example.net", display_name: Some("sam@example.net"), role: "required", status: "needs-action", is_self: false }
+attendee: CalendarAttendee { email: "maya@example.com", display_name: Some("Maya Okonkwo"), role: "required", status: "accepted", is_self: false }
 join: https://meet.google.com/abc-defg-hij
 
 === invite-outlook-cancel.eml
@@ -234,7 +234,7 @@ preview: "You are invited."
 body: html "<p>You are invited.</p>"
 attachment: "(no name)" text/calendar 1319 bytes, Some(1319) readable
 invite: "Budget review" Some(1765306800) to Some(1765310400), zone Some("America/New_York"), at "Room 4; west wing", status Some("CANCELLED"), rule None
-attendee: CalendarAttendee { email: "sam@example.net", display_name: Some("Lee, Sam: Ops"), role: "req-participant", status: "needs-action", is_self: false }
+attendee: CalendarAttendee { email: "sam@example.net", display_name: Some("Lee, Sam: Ops"), role: "required", status: "needs-action", is_self: false }
 join: https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc/0
 
 === invite-outlook-custom-zone.eml
@@ -248,7 +248,7 @@ preview: "You are invited."
 body: html "<p>You are invited.</p>"
 attachment: "(no name)" text/calendar 1317 bytes, Some(1317) readable
 invite: "Budget review" Some(1765306800) to Some(1765310400), zone Some("America/New_York"), at "Room 4; west wing", status Some("CONFIRMED"), rule None
-attendee: CalendarAttendee { email: "sam@example.net", display_name: Some("Lee, Sam: Ops"), role: "req-participant", status: "needs-action", is_self: false }
+attendee: CalendarAttendee { email: "sam@example.net", display_name: Some("Lee, Sam: Ops"), role: "required", status: "needs-action", is_self: false }
 join: https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc/0
 
 === invite-outlook-series.eml
@@ -262,7 +262,7 @@ preview: "You are invited."
 body: html "<p>You are invited.</p>"
 attachment: "(no name)" text/calendar 1390 bytes, Some(1390) readable
 invite: "Budget review" Some(1765306800) to Some(1765310400), zone Some("America/New_York"), at "Room 4; west wing", status Some("CONFIRMED"), rule Some("FREQ=WEEKLY;UNTIL=20260331T130000Z;INTERVAL=1;BYDAY=TU;WKST=SU")
-attendee: CalendarAttendee { email: "sam@example.net", display_name: Some("Lee, Sam: Ops"), role: "req-participant", status: "needs-action", is_self: false }
+attendee: CalendarAttendee { email: "sam@example.net", display_name: Some("Lee, Sam: Ops"), role: "required", status: "needs-action", is_self: false }
 join: https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc/0
 
 === invite-outlook.eml
@@ -276,7 +276,7 @@ preview: "You are invited."
 body: html "<p>You are invited.</p>"
 attachment: "(no name)" text/calendar 1320 bytes, Some(1320) readable
 invite: "Budget review" Some(1765306800) to Some(1765310400), zone Some("America/New_York"), at "Room 4; west wing", status Some("CONFIRMED"), rule None
-attendee: CalendarAttendee { email: "sam@example.net", display_name: Some("Lee, Sam: Ops"), role: "req-participant", status: "needs-action", is_self: false }
+attendee: CalendarAttendee { email: "sam@example.net", display_name: Some("Lee, Sam: Ops"), role: "required", status: "needs-action", is_self: false }
 join: https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc/0
 
 === lines-lf-only.eml

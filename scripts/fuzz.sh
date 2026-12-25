@@ -12,9 +12,7 @@ seconds=${1:-60}
 shift || true
 targets=("$@")
 if [ ${#targets[@]} -eq 0 ]; then
-  # html_css joins these once PR 11 is merged. Until then it stops at once on deep nesting in the
-  # sanitizer and on a colour that is not ASCII, both fixed there.
-  targets=(mime_parse ical_parse vcard_parse feed_parse pack_read pgp_parse)
+  targets=(mime_parse html_css ical_parse vcard_parse feed_parse pack_read pgp_parse)
 fi
 
 triple=$(rustc +nightly -vV | sed -n 's/^host: //p')

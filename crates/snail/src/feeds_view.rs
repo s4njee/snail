@@ -4,11 +4,17 @@
 //! like the mail list. Nothing is fetched until the workspace is first opened (product decision
 //! 6), so switching the experimental flag on contacts no site by itself.
 
+use crate::crash::SpawnGuarded as _;
+use crate::reach;
+use crate::reach::{Press as _, spoken};
+use crate::style::px;
+use snail_ui::words::tr;
+use snail_ui::{tr, trn, words};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -38,6 +44,8 @@ const MIN_SLEEP: u64 = 30;
 const NOTIFY_MAX_AGE_SECS: i64 = 2 * 24 * 60 * 60;
 /// Thumbnails are decoded at this size (twice the drawn size, for HiDPI).
 const THUMB_PX: u32 = 112;
+/// A site icon beside a feed or an article.
+const ICON_SIZE: f32 = 14.0;
 /// Remote images fetched at once for an open article.
 const IMAGE_WORKERS: usize = 4;
 
@@ -137,6 +145,9 @@ struct Reader {
     /// Podcast artwork: the episode's own, else the feed's (R8.1).
     artwork: Option<String>,
     view: Option<crate::html_view::HtmlView>,
+    /// The document and width that could not be laid out in time: its text is shown instead, and
+    /// the same is not tried again at every frame.
+    too_slow: Option<(bool, f32)>,
     images: crate::html_view::Images,
     enclosures: Vec<Enclosure>,
     paywalled: bool,
@@ -211,6 +222,23 @@ enum Side {
     Below,
 }
 
+/// The unread rows between two positions of the list's top edge, going down.
+fn scrolled_past(
+    items: &[FeedItemRow],
+    before: usize,
+    top: usize,
+    kept: &HashSet<i64>,
+) -> Vec<FeedItemRow> {
+    let end = top.min(items.len());
+    items
+        .get(before..end)
+        .unwrap_or_default()
+        .iter()
+        .filter(|row| !row.read && !kept.contains(&row.id))
+        .cloned()
+        .collect()
+}
+
 /// The unread articles on one side of `items[cursor]`. `all` is the whole source in the same
 /// order, when the list shows only its start: what comes after the list's last article is below.
 fn unread_beside(
@@ -256,6 +284,18 @@ enum Thumb {
     Loading,
     Ready(Arc<RenderImage>),
     Failed,
+}
+
+/// What stands before a source's name: one of Snail's glyphs, or the site's own icon.
+enum Mark {
+    Glyph(Icon),
+    Picture(Arc<RenderImage>),
+}
+
+impl From<Icon> for Mark {
+    fn from(glyph: Icon) -> Self {
+        Self::Glyph(glyph)
+    }
 }
 
 /// A feed being dragged onto a folder (R2.4).
@@ -305,6 +345,14 @@ pub struct FeedsWorkspace {
     relayout: Option<Task<()>>,
     refreshing: bool,
     last_refresh: Option<i64>,
+    /// Each feed's site icon (R4.1).
+    site_icons: Arc<Mutex<HashMap<i64, Thumb>>>,
+    /// The first article in view when the list was last drawn, to see what scrolls past (R4.4).
+    list_top: Option<usize>,
+    /// Articles set back to unread by hand: scrolling past them leaves them so.
+    kept_unread: HashSet<i64>,
+    /// The last refresh found no network, so the feeds are waiting for it (R3.3).
+    offline: bool,
     status: Option<String>,
     defaults_banner: bool,
     add: Option<AddSheet>,
@@ -340,7 +388,7 @@ impl FeedsWorkspace {
     pub fn new(model: FeedsModel, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Search articles")
+                .placeholder(tr("Search articles"))
                 .clean_on_escape()
         });
         let search_sub = cx.subscribe(&search_input, |this: &mut Self, state, event, cx| {
@@ -370,6 +418,10 @@ impl FeedsWorkspace {
             relayout: None,
             refreshing: false,
             last_refresh: None,
+            site_icons: Arc::default(),
+            list_top: None,
+            kept_unread: HashSet::new(),
+            offline: false,
             status: None,
             defaults_banner: false,
             add: None,
@@ -395,8 +447,8 @@ impl FeedsWorkspace {
         }
     }
 
-    /// The workspace was shown. The first time, subscribe to the defaults (R2.7), prune old items
-    /// and start the refresh loop; every time, take focus so its shortcuts work.
+    /// The workspace was shown. The first time, subscribe to the defaults (R2.7) and start
+    /// the refresh loop; every time, take focus so its shortcuts work.
     pub fn activate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.add.is_none() && self.settings.is_none() && self.folder_sheet.is_none() {
             window.focus(&self.focus, cx);
@@ -406,8 +458,7 @@ impl FeedsWorkspace {
         }
         self.activated = true;
         let model = self.model.clone();
-        let setup = cx.background_executor().spawn(async move {
-            model.prune();
+        let setup = cx.background_executor().spawn_guarded(async move {
             let added = model.apply_defaults();
             let banner = model.defaults_banner_pending();
             (added, banner)
@@ -516,12 +567,13 @@ impl FeedsWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.sources() });
+            .spawn_guarded(async move { model.sources() });
         cx.spawn(async move |this, cx| {
             let sources = task.await;
             this.update(cx, |this, cx| {
                 if this.sources.feeds.is_empty() {
                     this.sources = sources;
+                    this.fetch_site_icons(cx);
                     this.announce_unread(cx);
                     cx.notify();
                 }
@@ -570,7 +622,7 @@ impl FeedsWorkspace {
         let generation = self.list_generation;
         let model = self.model.clone();
         let query = self.query();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let sources = model.sources();
             let items = model.items(&query, LIST_LIMIT);
             (sources, items)
@@ -588,8 +640,10 @@ impl FeedsWorkspace {
                     _ => true,
                 };
                 this.sources = sources;
+                this.fetch_site_icons(cx);
                 this.announce_unread(cx);
                 this.items = Arc::new(items);
+                this.list_top = None;
                 this.list_loading = false;
                 if this.dev_open_article
                     && let Some(first) = this.items.first().map(|item| item.id)
@@ -636,7 +690,7 @@ impl FeedsWorkspace {
                 };
                 let (reports, wait) = cx
                     .background_executor()
-                    .spawn(async move {
+                    .spawn_guarded(async move {
                         let reports = model.refresh_due();
                         (reports, model.seconds_until_due())
                     })
@@ -673,7 +727,7 @@ impl FeedsWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.refresh_now(scope) });
+            .spawn_guarded(async move { model.refresh_now(scope) });
         cx.spawn(async move |this, cx| {
             let reports = task.await;
             this.update(cx, |this, cx| this.after_refresh(reports, cx))
@@ -689,7 +743,10 @@ impl FeedsWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.refreshing = false;
-        self.last_refresh = Some(now_epoch());
+        self.offline = reports.iter().any(|report| report.offline);
+        if !self.offline {
+            self.last_refresh = Some(now_epoch());
+        }
         if !reports.is_empty() {
             let new: usize = reports.iter().map(|report| report.new_items).sum();
             let failed = reports
@@ -715,7 +772,7 @@ impl FeedsWorkspace {
         // Late arrivals that are days old are not news.
         let since = self.refresh_started;
         let oldest = now_epoch() - NOTIFY_MAX_AGE_SECS;
-        let notify = cx.background_executor().spawn({
+        let notify = cx.background_executor().spawn_guarded({
             let model = model.clone();
             async move {
                 let mut rows = model.items_to_notify(since);
@@ -733,7 +790,7 @@ impl FeedsWorkspace {
             .ok();
             let fetched = cx
                 .background_executor()
-                .spawn(async move { model.fetch_pending_full_articles() })
+                .spawn_guarded(async move { model.fetch_pending_full_articles() })
                 .await;
             if fetched > 0 {
                 log::info!("feeds: fetched {fetched} full article(s)");
@@ -745,9 +802,9 @@ impl FeedsWorkspace {
     /// Open an article from a notification (R7.1): show its feed and select it.
     pub fn open_item(&mut self, id: i64, _window: &mut Window, cx: &mut Context<Self>) {
         let model = self.model.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { model.article(id).map(|article| article.detail.row.feed_id) });
+        let task = cx.background_executor().spawn_guarded(async move {
+            model.article(id).map(|article| article.detail.row.feed_id)
+        });
         cx.spawn(async move |this, cx| {
             let feed_id = task.await;
             this.update(cx, |this, cx| {
@@ -768,7 +825,7 @@ impl FeedsWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.set_read(&[id], true) });
+            .spawn_guarded(async move { model.set_read(&[id], true) });
         cx.spawn(async move |this, cx| {
             task.await;
             this.update(cx, |this, cx| this.reload(cx)).ok();
@@ -787,7 +844,7 @@ impl FeedsWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.sync_mail() });
+            .spawn_guarded(async move { model.sync_mail() });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -828,7 +885,7 @@ impl FeedsWorkspace {
                 .scroll_to_item(index, ScrollStrategy::Nearest);
         }
         let model = self.model.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let article = model.article(id)?;
             // Mark read when opened (R4.4's default).
             if !article.detail.row.read {
@@ -845,8 +902,7 @@ impl FeedsWorkspace {
                 crate::html_view::prepare_document(&html.unwrap_or_default())
             } else {
                 article_document(&html.unwrap_or_else(|| {
-                    "<p>This feed sends only a headline. Open it in your browser to read it.</p>"
-                        .into()
+                    tr("<p>This feed sends only a headline. Open it in your browser to read it.</p>").into()
                 }))
             };
             let full = article.detail.full_html.as_deref().map(article_document);
@@ -922,6 +978,7 @@ impl FeedsWorkspace {
             mail_message_id: detail.mail_message_id,
             artwork,
             view: None,
+            too_slow: None,
             images: crate::html_view::Images::default(),
             enclosures: detail.enclosures,
             paywalled,
@@ -958,7 +1015,7 @@ impl FeedsWorkspace {
         reader.full = FullStatus::Loading;
         let id = reader.id;
         let model = self.model.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let state = model.load_full_article(id);
             let document = model
                 .article(id)
@@ -1055,7 +1112,7 @@ impl FeedsWorkspace {
         match found {
             Some(id) => self.select_item(id, cx),
             None => {
-                self.status = Some("No more unread articles here".into());
+                self.status = Some(tr("No more unread articles here").into());
                 cx.notify();
             }
         }
@@ -1073,7 +1130,7 @@ impl FeedsWorkspace {
         match found {
             Some(id) => self.select_item(id, cx),
             None => {
-                self.status = Some("No more unread articles here".into());
+                self.status = Some(tr("No more unread articles here").into());
                 cx.notify();
             }
         }
@@ -1087,9 +1144,9 @@ impl FeedsWorkspace {
         }
         let offset = self.reader_scroll.offset();
         let max = self.reader_scroll.max_offset().y;
-        let page: f32 = self.reader_scroll.bounds().size.height.into();
-        let top: f32 = (-offset.y).into();
-        let bottom: f32 = max.into();
+        let page = style::units(self.reader_scroll.bounds().size.height);
+        let top = style::units(-offset.y);
+        let bottom = style::units(max);
         if top + 1.0 >= bottom {
             self.next_unread(cx);
             return;
@@ -1105,6 +1162,11 @@ impl FeedsWorkspace {
             return;
         };
         let read = !row.read;
+        if read {
+            self.kept_unread.remove(&id);
+        } else {
+            self.kept_unread.insert(id);
+        }
         self.set_row(id, |item| item.read = read);
         if let Some(reader) = self.reader.as_mut().filter(|reader| reader.id == id) {
             reader.row.read = read;
@@ -1112,7 +1174,7 @@ impl FeedsWorkspace {
         self.adjust_unread(row.feed_id, if read { -1 } else { 1 }, row.published, cx);
         let model = self.model.clone();
         cx.background_executor()
-            .spawn(async move { model.set_read(&[id], read) })
+            .spawn_guarded(async move { model.set_read(&[id], read) })
             .detach();
         cx.notify();
     }
@@ -1130,7 +1192,7 @@ impl FeedsWorkspace {
         self.sources.counts.starred += if starred { 1 } else { -1 };
         let model = self.model.clone();
         cx.background_executor()
-            .spawn(async move { model.set_starred(id, starred) })
+            .spawn_guarded(async move { model.set_starred(id, starred) })
             .detach();
         cx.notify();
     }
@@ -1159,7 +1221,7 @@ impl FeedsWorkspace {
             .and_then(|reader| reader.row.link.clone())
         {
             cx.write_to_clipboard(ClipboardItem::new_string(link));
-            self.status = Some("Link copied".into());
+            self.status = Some(tr("Link copied").into());
             cx.notify();
         }
     }
@@ -1170,7 +1232,7 @@ impl FeedsWorkspace {
             .row
             .title
             .clone()
-            .unwrap_or_else(|| "An article".into());
+            .unwrap_or_else(|| tr("An article").into());
         let excerpt = reader
             .row
             .summary
@@ -1187,40 +1249,79 @@ impl FeedsWorkspace {
     }
 
     /// Mark every unread item in the selected source read, optionally only older ones (R4.4).
+    /// Mark the articles that have just scrolled off the top as read, when Settings → Feeds says
+    /// so (R4.4). Runs in render, which a scroll of the list causes.
+    fn note_scrolled_past(&mut self, cx: &mut Context<Self>) {
+        let row_height = {
+            let state = self.list_scroll.0.borrow();
+            match state.last_item_size {
+                Some(size) if !self.items.is_empty() => {
+                    f32::from(size.contents.height) / self.items.len() as f32
+                }
+                _ => return,
+            }
+        };
+        if row_height <= 0.0 {
+            return;
+        }
+        let offset = -f32::from(self.list_scroll.0.borrow().base_handle.offset().y);
+        let top = ((offset.max(0.0) / row_height) as usize).min(self.items.len());
+        let before = self.list_top.replace(top);
+        if !crate::settings::feeds(cx).read_on_scroll {
+            return;
+        }
+        let Some(before) = before else { return };
+        let passed: Vec<FeedItemRow> = scrolled_past(&self.items, before, top, &self.kept_unread);
+        if passed.is_empty() {
+            return;
+        }
+        let ids: Vec<i64> = passed.iter().map(|row| row.id).collect();
+        for row in Arc::make_mut(&mut self.items)[before..top].iter_mut() {
+            row.read |= ids.contains(&row.id);
+        }
+        for row in passed {
+            self.adjust_unread(row.feed_id, -1, row.published, cx);
+        }
+        let model = self.model.clone();
+        cx.background_executor()
+            .spawn_guarded(async move { model.set_read(&ids, true) })
+            .detach();
+    }
+
     fn mark_all_read(&mut self, older_than: Option<i64>, cx: &mut Context<Self>) {
         self.mark_menu = false;
         let scope = self.selected.scope();
         let before = older_than.map(|seconds| now_epoch() - seconds);
-        let label = match older_than {
-            Some(seconds) if seconds >= 7 * 86_400 => "older than a week",
-            Some(_) => "older than a day",
-            None => "",
-        };
         let model = self.model.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let ids = model.unread_ids(scope, before);
             model.set_read(&ids, true);
             ids
         });
-        let label = label.to_string();
         cx.spawn(async move |this, cx| {
             let ids = task.await;
             this.update(cx, |this, cx| {
                 if ids.is_empty() {
-                    this.status = Some("Nothing unread here".into());
+                    this.status = Some(tr("Nothing unread here").into());
                 } else {
-                    let noun = if ids.len() == 1 {
-                        "article"
-                    } else {
-                        "articles"
-                    };
-                    let qualifier = if label.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" {label}")
-                    };
                     this.undo = Some(UndoBar {
-                        label: format!("Marked {} {noun}{qualifier} as read", ids.len()),
+                        label: match older_than {
+                            None => trn!(
+                                ids.len(),
+                                "Marked {count} article as read",
+                                "Marked {count} articles as read"
+                            ),
+                            Some(seconds) if seconds >= 7 * 86_400 => trn!(
+                                ids.len(),
+                                "Marked {count} article older than a week as read",
+                                "Marked {count} articles older than a week as read"
+                            ),
+                            Some(_) => trn!(
+                                ids.len(),
+                                "Marked {count} article older than a day as read",
+                                "Marked {count} articles older than a day as read"
+                            ),
+                        },
                         ids,
                         at: Instant::now(),
                     });
@@ -1239,7 +1340,7 @@ impl FeedsWorkspace {
     fn mark_beside_read(&mut self, side: Side, cx: &mut Context<Self>) {
         self.mark_menu = false;
         let Some(cursor) = self.cursor_index() else {
-            self.status = Some("Pick an article first".into());
+            self.status = Some(tr("Pick an article first").into());
             cx.notify();
             return;
         };
@@ -1248,7 +1349,7 @@ impl FeedsWorkspace {
         let rest =
             (side == Side::Below && items.len() >= LIST_LIMIT as usize).then(|| self.query());
         let model = self.model.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let all = rest.map(|query| model.items(&query, u32::MAX));
             let ids = unread_beside(&items, cursor, side, all.as_deref());
             model.set_read(&ids, true);
@@ -1257,20 +1358,28 @@ impl FeedsWorkspace {
         cx.spawn(async move |this, cx| {
             let ids = task.await;
             this.update(cx, |this, cx| {
-                let place = match side {
-                    Side::Above => "above",
-                    Side::Below => "below",
-                };
                 if ids.is_empty() {
-                    this.status = Some(format!("Nothing unread {place}"));
+                    this.status = Some(
+                        match side {
+                            Side::Above => tr("Nothing unread above"),
+                            Side::Below => tr("Nothing unread below"),
+                        }
+                        .into(),
+                    );
                 } else {
-                    let noun = if ids.len() == 1 {
-                        "article"
-                    } else {
-                        "articles"
-                    };
                     this.undo = Some(UndoBar {
-                        label: format!("Marked {} {noun} {place} as read", ids.len()),
+                        label: match side {
+                            Side::Above => trn!(
+                                ids.len(),
+                                "Marked {count} article above as read",
+                                "Marked {count} articles above as read"
+                            ),
+                            Side::Below => trn!(
+                                ids.len(),
+                                "Marked {count} article below as read",
+                                "Marked {count} articles below as read"
+                            ),
+                        },
                         ids,
                         at: Instant::now(),
                     });
@@ -1289,7 +1398,7 @@ impl FeedsWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.set_read(&undo.ids, false) });
+            .spawn_guarded(async move { model.set_read(&undo.ids, false) });
         cx.spawn(async move |this, cx| {
             task.await;
             this.update(cx, |this, cx| this.reload(cx)).ok();
@@ -1369,7 +1478,7 @@ impl FeedsWorkspace {
     pub fn open_add_address(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Website or feed address, e.g. bbc.co.uk")
+                .placeholder(tr("Website or feed address, e.g. bbc.co.uk"))
                 .default_value(url)
         });
         let sub = cx.subscribe_in(
@@ -1412,7 +1521,7 @@ impl FeedsWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.discover(&text) });
+            .spawn_guarded(async move { model.discover(&text) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -1424,7 +1533,7 @@ impl FeedsWorkspace {
                         this.subscribe(candidate.url, None, cx);
                     }
                     Ok(candidates) => add.state = AddState::Choices(candidates),
-                    Err(error) => add.state = AddState::Error(error.to_string()),
+                    Err(error) => add.state = AddState::Error(words::error_text(&error)),
                 }
                 cx.notify();
             })
@@ -1443,21 +1552,21 @@ impl FeedsWorkspace {
         let label = title.clone().unwrap_or_else(|| url.clone());
         let task = cx
             .background_executor()
-            .spawn(async move { model.subscribe(&url, title, folder) });
+            .spawn_guarded(async move { model.subscribe(&url, title, folder) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
                 match result {
                     Ok(id) => {
                         this.add = None;
-                        this.status = Some(format!("Subscribed to {label}"));
+                        this.status = Some(tr!("Subscribed to {label}", label = label));
                         this.selected = Source::Feed(id);
                         this.list_loading = true;
                         this.reload(cx);
                     }
                     Err(error) => {
                         if let Some(add) = this.add.as_mut() {
-                            add.state = AddState::Error(error.to_string());
+                            add.state = AddState::Error(words::error_text(&error));
                         }
                     }
                 }
@@ -1482,17 +1591,18 @@ impl FeedsWorkspace {
             return;
         };
         let title = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).placeholder("Name");
+            let mut state = InputState::new(window, cx).placeholder(tr("Name"));
             state.set_value(feed.title.clone(), window, cx);
             state
         });
         let address = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Feed address")
+                .placeholder(tr("Feed address"))
                 .default_value(feed.url.clone())
         });
-        let new_folder = cx.new(|cx| InputState::new(window, cx).placeholder("New folder"));
-        let mute_input = cx.new(|cx| InputState::new(window, cx).placeholder("A word or phrase"));
+        let new_folder = cx.new(|cx| InputState::new(window, cx).placeholder(tr("New folder")));
+        let mute_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("A word or phrase")));
         self.settings = Some(SettingsSheet {
             folder_id: feed.folder_id,
             refresh_minutes: feed.refresh_minutes,
@@ -1517,7 +1627,9 @@ impl FeedsWorkspace {
     /// Load the muted phrases (R6.2) for the feed sheet and the Settings pane.
     fn load_mutes(&mut self, cx: &mut Context<Self>) {
         let model = self.model.clone();
-        let task = cx.background_executor().spawn(async move { model.mutes() });
+        let task = cx
+            .background_executor()
+            .spawn_guarded(async move { model.mutes() });
         cx.spawn(async move |this, cx| {
             let mutes = task.await;
             this.update(cx, |this, cx| {
@@ -1553,7 +1665,7 @@ impl FeedsWorkspace {
         cx: &mut Context<Self>,
     ) {
         let model = self.model.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let mut error = None;
             if let Some((feed_id, phrase, action)) = add
                 && let Err(failed) = model.add_mute(feed_id, &phrase, action)
@@ -1590,7 +1702,7 @@ impl FeedsWorkspace {
             (sheet.feed.mail_list.is_none() && !address.is_empty() && address != sheet.feed.url)
                 .then_some(address);
         if new_address.is_some() {
-            self.status = Some("Checking the new address…".into());
+            self.status = Some(tr("Checking the new address…").into());
         }
         // An empty name, or the feed's own name left as it was, means "use the feed's name".
         let custom_title = if title.is_empty()
@@ -1615,7 +1727,7 @@ impl FeedsWorkspace {
         let archive = (sheet.feed.mail_list.is_some()
             && sheet.mail_archive != sheet.feed.mail_archive)
             .then_some(sheet.mail_archive);
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             let mut settings = settings;
             if !new_folder.is_empty() {
                 settings.folder_id = model.create_folder(&new_folder).ok();
@@ -1630,22 +1742,33 @@ impl FeedsWorkspace {
             this.update(cx, |this, cx| {
                 match address {
                     None => {}
-                    Some(Ok(())) => this.status = Some("Changed the feed's address".into()),
+                    Some(Ok(())) => this.status = Some(tr("Changed the feed's address").into()),
                     Some(Err(error)) => {
-                        this.status = Some(format!("Couldn't change the address: {error}"))
+                        this.status =
+                            Some(tr!("Couldn't change the address: {error}", error = error))
                     }
                 }
                 match moved {
                     Some(Ok(0)) | None => {}
                     Some(Ok(count)) => {
                         this.status = Some(if archive == Some(true) {
-                            format!("Archived {count} message(s) from the Inbox")
+                            trn!(
+                                count,
+                                "Archived {count} message from the Inbox",
+                                "Archived {count} messages from the Inbox"
+                            )
                         } else {
-                            format!("Put {count} message(s) back in the Inbox")
+                            trn!(
+                                count,
+                                "Put {count} message back in the Inbox",
+                                "Put {count} messages back in the Inbox"
+                            )
                         });
                         cx.emit(FeedsEvent::MailMoved);
                     }
-                    Some(Err(error)) => this.status = Some(format!("Couldn't move mail: {error}")),
+                    Some(Err(error)) => {
+                        this.status = Some(tr!("Couldn't move mail: {error}", error = error))
+                    }
                 }
                 this.reload(cx);
             })
@@ -1672,12 +1795,12 @@ impl FeedsWorkspace {
         }
         let task = cx
             .background_executor()
-            .spawn(async move { model.unsubscribe(id) });
+            .spawn_guarded(async move { model.unsubscribe(id) });
         let mail = sheet.feed.mail_list.is_some();
         self.status = Some(if mail {
-            format!("Removed {} from Feeds", sheet.feed.title)
+            tr!("Removed {title} from Feeds", title = sheet.feed.title)
         } else {
-            format!("Unsubscribed from {}", sheet.feed.title)
+            tr!("Unsubscribed from {title}", title = sheet.feed.title)
         });
         cx.spawn(async move |this, cx| {
             task.await;
@@ -1705,7 +1828,7 @@ impl FeedsWorkspace {
             return;
         };
         let name = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).placeholder("Folder name");
+            let mut state = InputState::new(window, cx).placeholder(tr("Folder name"));
             state.set_value(folder.name.clone(), window, cx);
             state
         });
@@ -1723,7 +1846,7 @@ impl FeedsWorkspace {
         };
         let name = sheet.name.read(cx).value().trim().to_string();
         let model = self.model.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             if !name.is_empty() {
                 let _ = model.rename_folder(sheet.id, &name);
             }
@@ -1744,7 +1867,7 @@ impl FeedsWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.delete_folder(sheet.id) });
+            .spawn_guarded(async move { model.delete_folder(sheet.id) });
         cx.spawn(async move |this, cx| {
             task.await;
             this.update(cx, |this, cx| this.reload(cx)).ok();
@@ -1766,7 +1889,7 @@ impl FeedsWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.move_to_folder(feed_id, folder_id) });
+            .spawn_guarded(async move { model.move_to_folder(feed_id, folder_id) });
         cx.spawn(async move |this, cx| {
             task.await;
             this.update(cx, |this, cx| this.reload(cx)).ok();
@@ -1781,7 +1904,7 @@ impl FeedsWorkspace {
         self.defaults_banner = false;
         let model = self.model.clone();
         cx.background_executor()
-            .spawn(async move { model.dismiss_defaults_banner() })
+            .spawn_guarded(async move { model.dismiss_defaults_banner() })
             .detach();
         cx.notify();
     }
@@ -1791,16 +1914,17 @@ impl FeedsWorkspace {
         self.reader = None;
         self.cursor = None;
         let model = self.model.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn_guarded(async move {
             model.dismiss_defaults_banner();
             model.remove_defaults()
         });
         cx.spawn(async move |this, cx| {
             let removed = task.await;
             this.update(cx, |this, cx| {
-                this.status = Some(format!(
-                    "Removed {removed} default feed{}",
-                    if removed == 1 { "" } else { "s" }
+                this.status = Some(trn!(
+                    removed,
+                    "Removed {count} default feed",
+                    "Removed {count} default feeds"
                 ));
                 this.selected = Source::Today;
                 this.reload(cx);
@@ -1818,17 +1942,17 @@ impl FeedsWorkspace {
         }
         let name = enclosure_file_name(url);
         let Some(path) = rfd::FileDialog::new()
-            .set_title("Download episode")
+            .set_title(tr("Download episode"))
             .set_file_name(&name)
             .save_file()
         else {
             return;
         };
         self.downloading.push(url.to_string());
-        self.status = Some(format!("Downloading {name}…"));
+        self.status = Some(tr!("Downloading {name}…", name = name));
         let model = self.model.clone();
         let (feed_url, url) = (feed_url.to_string(), url.to_string());
-        let task = cx.background_executor().spawn({
+        let task = cx.background_executor().spawn_guarded({
             let url = url.clone();
             async move {
                 model
@@ -1841,14 +1965,15 @@ impl FeedsWorkspace {
             this.update(cx, |this, cx| {
                 this.downloading.retain(|busy| *busy != url);
                 this.status = Some(match result {
-                    Ok((path, bytes)) => format!(
-                        "Saved {} ({})",
-                        path.file_name()
+                    Ok((path, bytes)) => tr!(
+                        "Saved {name} ({size})",
+                        name = path
+                            .file_name()
                             .map(|name| name.to_string_lossy().into_owned())
                             .unwrap_or(name),
-                        size_label(bytes)
+                        size = size_label(bytes)
                     ),
-                    Err(error) => format!("Couldn't download: {error}"),
+                    Err(error) => tr!("Couldn't download: {error}", error = error),
                 });
                 cx.notify();
             })
@@ -1861,7 +1986,7 @@ impl FeedsWorkspace {
     fn import_opml(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.more_menu = false;
         let Some(path) = rfd::FileDialog::new()
-            .set_title("Import subscriptions")
+            .set_title(tr("Import subscriptions"))
             .add_filter("OPML", &["opml", "xml"])
             .pick_file()
         else {
@@ -1881,23 +2006,33 @@ impl FeedsWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.import_opml(&path) });
+            .spawn_guarded(async move { model.import_opml(&path) });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             this.update_in(cx, |this, window, cx| {
                 this.activate(window, cx);
                 this.status = Some(match result {
                     Ok(report) => {
-                        let mut text = format!("Imported {} feed(s)", report.added);
+                        let mut text = trn!(
+                            report.added,
+                            "Imported {count} feed",
+                            "Imported {count} feeds"
+                        );
                         if report.already_subscribed > 0 {
-                            text.push_str(&format!(", {} already here", report.already_subscribed));
+                            text.push_str(&tr!(
+                                ", {count} already here",
+                                count = report.already_subscribed
+                            ));
                         }
                         if !report.skipped.is_empty() {
-                            text.push_str(&format!(", skipped {}", report.skipped.join(", ")));
+                            text.push_str(&tr!(
+                                ", skipped {names}",
+                                names = report.skipped.join(", ")
+                            ));
                         }
                         text
                     }
-                    Err(error) => format!("Couldn't import: {error}"),
+                    Err(error) => tr!("Couldn't import: {error}", error = error),
                 });
                 this.reload(cx);
                 // The new feeds are due now; the loop is asleep, so fetch them here.
@@ -1913,7 +2048,7 @@ impl FeedsWorkspace {
         self.more_menu = false;
         self.folder_sheet = None;
         let Some(path) = rfd::FileDialog::new()
-            .set_title("Export subscriptions")
+            .set_title(tr("Export subscriptions"))
             .set_file_name("Snail feeds.opml")
             .save_file()
         else {
@@ -1922,13 +2057,13 @@ impl FeedsWorkspace {
         let model = self.model.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { model.export_opml(&path, folder) });
+            .spawn_guarded(async move { model.export_opml(&path, folder) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.status = Some(match result {
-                    Ok(()) => "Subscriptions exported".into(),
-                    Err(error) => format!("Couldn't export: {error}"),
+                    Ok(()) => tr("Subscriptions exported").into(),
+                    Err(error) => tr!("Couldn't export: {error}", error = error),
                 });
                 cx.notify();
             })
@@ -1987,10 +2122,13 @@ impl FeedsWorkspace {
             applied = true;
         }
         let needs = applied
-            || reader
-                .view
-                .as_ref()
-                .is_none_or(|view| snail_ui::layout::width_changed(view.width(), width));
+            || match (&reader.view, reader.too_slow) {
+                (Some(view), _) => snail_ui::layout::width_changed(view.width(), width),
+                (None, Some((full, tried))) => {
+                    full != reader.showing_full || snail_ui::layout::width_changed(tried, width)
+                }
+                (None, None) => true,
+            };
         if needs {
             let selection = reader.view.as_ref().map(|view| view.selection());
             match crate::html_view::layout_document(
@@ -2002,8 +2140,14 @@ impl FeedsWorkspace {
                 true,
                 cx,
             ) {
-                Ok(view) => reader.view = Some(view),
-                Err(error) => log::warn!("feeds: could not lay out article: {error:?}"),
+                Ok(view) => {
+                    reader.view = Some(view);
+                    reader.too_slow = None;
+                }
+                Err(error) => {
+                    reader.too_slow = Some((reader.showing_full, width));
+                    log::warn!("feeds: could not lay out article: {error:?}");
+                }
             }
         }
         if let Some(view) = reader.view.as_mut() {
@@ -2043,7 +2187,7 @@ impl FeedsWorkspace {
             let sender = sender.clone();
             let model = self.model.clone();
             cx.background_executor()
-                .spawn(async move {
+                .spawn_guarded(async move {
                     loop {
                         let job = queue.lock().unwrap_or_else(|p| p.into_inner()).pop_front();
                         let Some((token, url)) = job else { break };
@@ -2091,6 +2235,72 @@ impl FeedsWorkspace {
     }
 
     /// Fetch thumbnails the list asked for while it was drawn.
+    /// Look for the icons of feeds that have none yet, a few at a time. With pictures off,
+    /// nothing is asked of any site.
+    fn fetch_site_icons(&mut self, cx: &mut Context<Self>) {
+        if !crate::settings::feeds(cx).load_images {
+            return;
+        }
+        let wanted: std::collections::VecDeque<FeedRow> = {
+            let mut icons = self.site_icons.lock().unwrap_or_else(|p| p.into_inner());
+            self.sources
+                .feeds
+                .iter()
+                // A feed says where its site is once it has been fetched.
+                .filter(|feed| feed.last_success_at.is_some())
+                .filter(|feed| feed.mail_list.is_none() && !icons.contains_key(&feed.id))
+                .cloned()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .inspect(|feed| {
+                    icons.insert(feed.id, Thumb::Loading);
+                })
+                .collect()
+        };
+        let workers = IMAGE_WORKERS.min(wanted.len());
+        let queue = Arc::new(Mutex::new(wanted));
+        for _ in 0..workers {
+            let queue = queue.clone();
+            let icons = self.site_icons.clone();
+            let model = self.model.clone();
+            cx.spawn(async move |this, cx| {
+                loop {
+                    let job = queue.lock().unwrap_or_else(|p| p.into_inner()).pop_front();
+                    let Some(feed) = job else { return };
+                    let model = model.clone();
+                    let id = feed.id;
+                    let icon = cx
+                        .background_executor()
+                        .spawn_guarded(async move {
+                            model.site_icon(&feed).and_then(|bytes| site_icon(&bytes))
+                        })
+                        .await;
+                    let found = icon.is_some();
+                    icons
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(id, icon.map_or(Thumb::Failed, Thumb::Ready));
+                    if found && this.update(cx, |_, cx| cx.notify()).is_err() {
+                        return;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn site_icon(&self, feed_id: i64) -> Option<Arc<RenderImage>> {
+        match self
+            .site_icons
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&feed_id)
+        {
+            Some(Thumb::Ready(image)) => Some(image.clone()),
+            _ => None,
+        }
+    }
+
     fn fetch_wanted_thumbs(&mut self, cx: &mut Context<Self>) {
         let wanted: Vec<String> =
             std::mem::take(&mut *self.wanted_thumbs.lock().unwrap_or_else(|p| p.into_inner()));
@@ -2102,7 +2312,7 @@ impl FeedsWorkspace {
             let queue = queue.clone();
             let thumbs = self.thumbs.clone();
             let model = self.model.clone();
-            let task = cx.background_executor().spawn(async move {
+            let task = cx.background_executor().spawn_guarded(async move {
                 let mut any = false;
                 loop {
                     let job = queue.lock().unwrap_or_else(|p| p.into_inner()).pop_front();
@@ -2167,32 +2377,48 @@ fn enclosure_file_name(url: &str) -> String {
     path.rsplit('/')
         .find(|segment| !segment.is_empty())
         .map(|segment| segment.replace("%20", " ").replace('\\', "_"))
-        .unwrap_or_else(|| "episode".into())
+        .unwrap_or_else(|| tr("episode").into())
 }
 
 fn thumbnail(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     let decoded = image::load_from_memory(bytes).ok()?;
-    let small = decoded.thumbnail(THUMB_PX, THUMB_PX);
-    let mut rgba = small.to_rgba8();
+    Some(render_rgba(
+        decoded.thumbnail(THUMB_PX, THUMB_PX).to_rgba8(),
+    ))
+}
+
+/// A site's icon, small enough to stay sharp at [`ICON_SIZE`] on any screen.
+fn site_icon(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    let decoded = image::load_from_memory(bytes).ok()?;
+    let largest = (ICON_SIZE * 3.0) as u32;
+    let small = if decoded.width().max(decoded.height()) > largest {
+        decoded.resize(largest, largest, image::imageops::FilterType::Triangle)
+    } else {
+        decoded
+    };
+    Some(render_rgba(small.to_rgba8()))
+}
+
+fn render_rgba(mut rgba: image::RgbaImage) -> Arc<RenderImage> {
     for pixel in rgba.pixels_mut() {
         pixel.0.swap(0, 2);
     }
-    Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
+    Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]))
 }
 
 /// "3 min ago", "2 h ago", "Mar 4".
 pub fn ago(epoch: i64) -> String {
     let seconds = (now_epoch() - epoch).max(0);
     match seconds {
-        0..60 => "just now".into(),
-        60..3600 => format!("{} min ago", seconds / 60),
-        3600..86_400 => format!("{} h ago", seconds / 3600),
+        0..60 => tr("just now").into(),
+        60..3600 => tr!("{count} min ago", count = seconds / 60),
+        3600..86_400 => tr!("{count} h ago", count = seconds / 3600),
         _ => {
             use chrono::TimeZone;
             chrono::Local
                 .timestamp_opt(epoch, 0)
                 .single()
-                .map(|at| at.format("%b %-d").to_string())
+                .map(|at| words::date(&at, "%b %-d"))
                 .unwrap_or_default()
         }
     }
@@ -2205,11 +2431,11 @@ fn row_time(epoch: i64) -> String {
     };
     let now = Local::now();
     if at.date_naive() == now.date_naive() {
-        at.format("%-I:%M %p").to_string()
+        words::date(&at, "%-I:%M %p")
     } else if (now - at).num_days() < 7 {
-        at.format("%a").to_string()
+        words::date(&at, "%a")
     } else {
-        at.format("%b %-d").to_string()
+        words::date(&at, "%b %-d")
     }
 }
 
@@ -2218,35 +2444,35 @@ fn reading_time(epoch: i64) -> String {
     Local
         .timestamp_opt(epoch, 0)
         .single()
-        .map(|value| value.format("%a, %b %-d · %-I:%M %p").to_string())
+        .map(|value| words::date(&value, "%a, %b %-d · %-I:%M %p"))
         .unwrap_or_default()
 }
 
 fn duration_label(seconds: u64) -> String {
     let (hours, minutes) = (seconds / 3600, (seconds % 3600) / 60);
     if hours > 0 {
-        format!("{hours} h {minutes} min")
+        tr!("{hours} h {minutes} min", hours = hours, minutes = minutes)
     } else {
-        format!("{} min", minutes.max(1))
+        tr!("{minutes} min", minutes = minutes.max(1))
     }
 }
 
 fn size_label(bytes: u64) -> String {
     const MB: f64 = 1024.0 * 1024.0;
     if bytes as f64 >= MB {
-        format!("{:.1} MB", bytes as f64 / MB)
+        tr!("{number} MB", number = words::decimal(bytes as f64 / MB, 1))
     } else {
-        format!("{} KB", (bytes / 1024).max(1))
+        tr!("{number} KB", number = (bytes / 1024).max(1))
     }
 }
 
 /// The feed's health in plain words (R3.5).
 fn health(feed: &FeedRow) -> Option<String> {
     if feed.dead {
-        return Some("The site says this feed is gone.".into());
+        return Some(tr("The site says this feed is gone.").into());
     }
     if let Some(error) = &feed.last_error {
-        return Some(error.clone());
+        return Some(words::kept_error_text(error));
     }
     if let Some(last) = feed.last_new_item_at.or(feed.last_success_at)
         && now_epoch() - last > 180 * 86_400
@@ -2255,9 +2481,9 @@ fn health(feed: &FeedRow) -> Option<String> {
         let when = chrono::Local
             .timestamp_opt(last, 0)
             .single()
-            .map(|at| at.format("%B %Y").to_string())
+            .map(|at| words::date(&at, "%B %Y"))
             .unwrap_or_default();
-        return Some(format!("Not updated since {when}."));
+        return Some(tr!("Not updated since {when}.", when = when));
     }
     None
 }
@@ -2284,13 +2510,14 @@ impl FeedsWorkspace {
     fn chip(
         &self,
         id: impl Into<ElementId>,
-        label: impl Into<SharedString>,
+        label: impl crate::style::Words,
         selected: bool,
         cx: &App,
     ) -> Stateful<Div> {
         let palette = style::palette(cx);
         div()
             .id(id)
+            .chosen(selected)
             .h(px(28.0))
             .px_3()
             .flex()
@@ -2306,18 +2533,18 @@ impl FeedsWorkspace {
                 this.border_color(style::color(palette.colors.border_soft))
                     .hover(|this| this.bg(style::color(palette.colors.sunken)))
             })
-            .child(style::text(label.into(), TextRole::ButtonLabel, cx))
+            .child(style::text(label, TextRole::ButtonLabel, cx))
     }
 
     fn button(
         &self,
         id: impl Into<ElementId>,
-        label: impl Into<SharedString>,
+        label: impl crate::style::Words,
         filled: bool,
         cx: &App,
     ) -> Stateful<Div> {
         let palette = style::palette(cx);
-        let label: SharedString = label.into();
+        let label = label.words();
         let outline = label.clone();
         div()
             .id(id)
@@ -2343,10 +2570,17 @@ impl FeedsWorkspace {
             })
     }
 
-    fn icon_button(&self, id: impl Into<ElementId>, glyph: Icon, cx: &App) -> Stateful<Div> {
+    fn icon_button(
+        &self,
+        id: impl Into<ElementId>,
+        glyph: Icon,
+        name: impl crate::style::Words,
+        cx: &App,
+    ) -> Stateful<Div> {
         let palette = style::palette(cx);
         div()
             .id(id)
+            .named(name)
             .size(px(28.0))
             .flex()
             .flex_none()
@@ -2363,7 +2597,7 @@ impl FeedsWorkspace {
         &self,
         id: impl Into<ElementId>,
         source: Source,
-        glyph: Icon,
+        mark: impl Into<Mark>,
         label: String,
         count: i64,
         indent: bool,
@@ -2378,6 +2612,7 @@ impl FeedsWorkspace {
         };
         div()
             .id(id)
+            .chosen(selected)
             .flex()
             .items_center()
             .gap_2()
@@ -2392,12 +2627,24 @@ impl FeedsWorkspace {
             .when(!selected, |this| {
                 this.hover(|this| this.bg(style::color(palette.colors.sunken)))
             })
-            .on_click(cx.listener(move |this, _, _, cx| this.select_source(source, cx)))
-            .child(icon(glyph).text_color(style::color(if selected {
-                palette.colors.accent
-            } else {
-                palette.colors.muted
-            })))
+            .on_press(cx.listener(move |this, _, _, cx| this.select_source(source, cx)))
+            .child(match mark.into() {
+                Mark::Glyph(glyph) => icon(glyph)
+                    .text_color(style::color(if selected {
+                        palette.colors.accent
+                    } else {
+                        palette.colors.muted
+                    }))
+                    .into_any_element(),
+                // As wide as a glyph, so the names line up.
+                Mark::Picture(picture) => div()
+                    .flex_none()
+                    .w(px(16.0))
+                    .flex()
+                    .justify_center()
+                    .child(site_picture(picture))
+                    .into_any_element(),
+            })
             .child(
                 div()
                     .flex_1()
@@ -2431,7 +2678,11 @@ impl FeedsWorkspace {
         self.source_row(
             ("feed-source", feed_id as u64),
             Source::Feed(feed_id),
-            if troubled { Icon::Bell } else { Icon::List },
+            match self.site_icon(feed_id) {
+                _ if troubled => Icon::Bell.into(),
+                Some(picture) => Mark::Picture(picture),
+                None => Icon::List.into(),
+            },
             feed.title.clone(),
             feed.unread,
             indent,
@@ -2442,16 +2693,21 @@ impl FeedsWorkspace {
             cx.new(|_| DraggedFeedPreview(drag.title.clone()))
         })
         .child(
-            self.icon_button(("feed-settings", feed_id as u64), Icon::Overflow, cx)
-                .size(px(20.0))
-                .when(!selected, |this| {
-                    this.invisible()
-                        .group_hover("feed-row", |this| this.visible())
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.open_settings(feed_id, window, cx);
-                })),
+            self.icon_button(
+                ("feed-settings", feed_id as u64),
+                Icon::Overflow,
+                "Feed settings",
+                cx,
+            )
+            .size(px(20.0))
+            .when(!selected, |this| {
+                this.invisible()
+                    .group_hover("feed-row", |this| this.visible())
+            })
+            .on_press(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.open_settings(feed_id, window, cx);
+            })),
         )
         .when(troubled, |this| {
             this.text_color(style::color(palette.colors.danger))
@@ -2472,10 +2728,12 @@ impl FeedsWorkspace {
         // folders, and while a feed is dragged with nowhere loose yet, say what dropping does.
         if loose.is_empty() {
             if dragging {
-                rows.push(SourceRow::Label("Drop here to take it out of its folder"));
+                rows.push(SourceRow::Label(tr(
+                    "Drop here to take it out of its folder",
+                )));
             }
         } else if !self.sources.folders.is_empty() {
-            rows.push(SourceRow::Label("Other feeds"));
+            rows.push(SourceRow::Label(tr("Other feeds")));
         }
         rows.extend(loose.into_iter().map(SourceRow::Feed));
         rows.push(SourceRow::End);
@@ -2504,7 +2762,7 @@ impl FeedsWorkspace {
                 "feeds-today",
                 Source::Today,
                 Icon::Clock,
-                "Today".into(),
+                tr("Today").into(),
                 counts.today,
                 false,
                 cx,
@@ -2513,7 +2771,7 @@ impl FeedsWorkspace {
                 "feeds-unread",
                 Source::AllUnread,
                 Icon::Inbox,
-                "All Unread".into(),
+                tr("All Unread").into(),
                 counts.unread,
                 false,
                 cx,
@@ -2522,7 +2780,7 @@ impl FeedsWorkspace {
                 "feeds-starred",
                 Source::Starred,
                 Icon::Bell,
-                "Starred".into(),
+                tr("Starred").into(),
                 counts.starred,
                 false,
                 cx,
@@ -2559,29 +2817,39 @@ impl FeedsWorkspace {
             this.move_feed(dragged.id, Some(folder_id), cx);
         }))
         .child(
-            self.icon_button(("folder-toggle", folder_id as u64), Icon::List, cx)
-                .size(px(20.0))
-                .invisible()
-                .group_hover("folder-row", |this| this.visible())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    if !this.collapsed.remove(&folder_id) {
-                        this.collapsed.insert(folder_id);
-                    }
-                    cx.notify();
-                })),
+            self.icon_button(
+                ("folder-toggle", folder_id as u64),
+                Icon::List,
+                "Show or hide this folder’s feeds",
+                cx,
+            )
+            .size(px(20.0))
+            .invisible()
+            .group_hover("folder-row", |this| this.visible())
+            .on_press(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                if !this.collapsed.remove(&folder_id) {
+                    this.collapsed.insert(folder_id);
+                }
+                cx.notify();
+            })),
         )
         .child(
-            self.icon_button(("folder-settings", folder_id as u64), Icon::Overflow, cx)
-                .size(px(20.0))
-                .when(!selected, |this| {
-                    this.invisible()
-                        .group_hover("folder-row", |this| this.visible())
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.open_folder_sheet(folder_id, window, cx);
-                })),
+            self.icon_button(
+                ("folder-settings", folder_id as u64),
+                Icon::Overflow,
+                "Folder settings",
+                cx,
+            )
+            .size(px(20.0))
+            .when(!selected, |this| {
+                this.invisible()
+                    .group_hover("folder-row", |this| this.visible())
+            })
+            .on_press(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.open_folder_sheet(folder_id, window, cx);
+            })),
         )
         .into_any_element()
     }
@@ -2654,13 +2922,15 @@ impl FeedsWorkspace {
         .min_h_0();
 
         let status = if self.refreshing {
-            "Refreshing…".to_string()
+            tr("Refreshing…").to_string()
         } else if let Some(status) = &self.status {
             status.clone()
+        } else if self.offline {
+            tr("You're offline").to_string()
         } else if let Some(error) = &self.sources.service_error {
-            format!("Couldn’t sync. {error}")
+            tr!("Couldn’t sync. {error}", error = error)
         } else if let Some(at) = self.last_refresh {
-            format!("Updated {}", ago(at))
+            tr!("Updated {when}", when = ago(at))
         } else {
             String::new()
         };
@@ -2692,19 +2962,30 @@ impl FeedsWorkspace {
                         div()
                             .flex()
                             .gap_1()
-                            .child(self.icon_button("feeds-add", Icon::Plus, cx).on_click(
-                                cx.listener(|this, _, window, cx| this.open_add(window, cx)),
-                            ))
                             .child(
-                                self.icon_button("feeds-refresh", Icon::Repeat, cx)
-                                    .on_click(cx.listener(|this, _, _, cx| this.refresh_now(cx))),
+                                self.icon_button("feeds-add", Icon::Plus, "Add feed", cx)
+                                    .on_press(
+                                        cx.listener(|this, _, window, cx| {
+                                            this.open_add(window, cx)
+                                        }),
+                                    ),
                             )
-                            .child(self.icon_button("feeds-more", Icon::Overflow, cx).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.more_menu = !this.more_menu;
-                                    cx.notify();
-                                }),
-                            )),
+                            .child(
+                                self.icon_button(
+                                    "feeds-refresh",
+                                    Icon::Repeat,
+                                    "Check feeds now",
+                                    cx,
+                                )
+                                .on_press(cx.listener(|this, _, _, cx| this.refresh_now(cx))),
+                            )
+                            .child(
+                                self.icon_button("feeds-more", Icon::Overflow, "More", cx)
+                                    .on_press(cx.listener(|this, _, _, cx| {
+                                        this.more_menu = !this.more_menu;
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
             .child(column)
@@ -2721,9 +3002,10 @@ impl FeedsWorkspace {
                     .child(style::text(status, TextRole::ListHeaderMeta, cx))
                     .when(failing > 0, |this| {
                         this.child(style::text(
-                            format!(
-                                "{failing} feed{} not updating",
-                                if failing == 1 { "" } else { "s" }
+                            trn!(
+                                failing,
+                                "{count} feed not updating",
+                                "{count} feeds not updating"
                             ),
                             TextRole::ListHeaderMeta,
                             cx,
@@ -2735,12 +3017,12 @@ impl FeedsWorkspace {
 
     fn list_title(&self) -> String {
         if !self.search.is_empty() {
-            return "Search".into();
+            return tr("Search").into();
         }
         match self.selected {
-            Source::Today => "Today".into(),
-            Source::AllUnread => "All Unread".into(),
-            Source::Starred => "Starred".into(),
+            Source::Today => tr("Today").into(),
+            Source::AllUnread => tr("All Unread").into(),
+            Source::Starred => tr("Starred").into(),
             Source::Folder(id) => self
                 .sources
                 .folders
@@ -2762,11 +3044,11 @@ impl FeedsWorkspace {
         let palette = style::palette(cx);
         let unread = self.items.iter().filter(|item| !item.read).count();
         let meta = if self.list_loading {
-            "loading…".to_string()
+            tr("loading…").to_string()
         } else if !self.search.is_empty() {
-            format!("{} results", self.items.len())
+            trn!(self.items.len(), "{count} result", "{count} results")
         } else {
-            format!("{unread} unread")
+            tr!("{count} unread", count = unread)
         };
         let feed_health = match self.selected {
             Source::Feed(id) => self
@@ -2796,8 +3078,8 @@ impl FeedsWorkspace {
                     ))
                     .child(style::text(meta, TextRole::ListHeaderMeta, cx))
                     .child(
-                        self.icon_button("feeds-mark-menu", Icon::Archive, cx)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                        self.icon_button("feeds-mark-menu", Icon::Archive, "Mark as read", cx)
+                            .on_press(cx.listener(|this, _, _, cx| {
                                 this.mark_menu = !this.mark_menu;
                                 cx.notify();
                             })),
@@ -2813,11 +3095,9 @@ impl FeedsWorkspace {
                     .rounded(px(palette.radii.control))
                     .bg(style::color(palette.colors.search_fill))
                     .child(icon(Icon::Search).text_color(style::color(palette.colors.muted)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(Input::new(&self.search_input).appearance(false)),
-                    ),
+                    .child(div().flex_1().child(
+                        reach::field(&self.search_input).with(|input| input.appearance(false)),
+                    )),
             )
             .when_some(feed_health, |this, health| {
                 this.child(style::text(health, TextRole::ListHeaderMeta, cx))
@@ -2848,11 +3128,11 @@ impl FeedsWorkspace {
                         .gap_2()
                         .child(
                             self.button("defaults-keep", "Keep", true, cx)
-                                .on_click(cx.listener(|this, _, _, cx| this.keep_defaults(cx))),
+                                .on_press(cx.listener(|this, _, _, cx| this.keep_defaults(cx))),
                         )
                         .child(
                             self.button("defaults-remove", "Remove all", false, cx)
-                                .on_click(cx.listener(|this, _, _, cx| this.remove_defaults(cx))),
+                                .on_press(cx.listener(|this, _, _, cx| this.remove_defaults(cx))),
                         ),
                 )
         });
@@ -2905,6 +3185,7 @@ impl FeedsWorkspace {
             let weak = cx.entity().downgrade();
             let thumbs = self.thumbs.clone();
             let wanted = self.wanted_thumbs.clone();
+            let site_icons = self.site_icons.clone();
             div()
                 .flex_1()
                 .min_h_0()
@@ -2936,6 +3217,14 @@ impl FeedsWorkspace {
                                     item,
                                     cursor == Some(item.id),
                                     thumb,
+                                    match site_icons
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .get(&item.feed_id)
+                                    {
+                                        Some(Thumb::Ready(image)) => Some(image.clone()),
+                                        _ => None,
+                                    },
                                     weak.clone(),
                                     cx,
                                 )
@@ -2980,7 +3269,7 @@ impl FeedsWorkspace {
                     .rounded(px(palette.radii.button))
                     .cursor_pointer()
                     .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                    .on_click(cx.listener(move |this, _, _, cx| this.mark_all_read(older, cx)))
+                    .on_press(cx.listener(move |this, _, _, cx| this.mark_all_read(older, cx)))
                     .child(style::text(label, TextRole::SidebarItem, cx))
             };
         let beside = |id: &'static str, label: &'static str, side: Side, cx: &mut Context<Self>| {
@@ -2991,7 +3280,7 @@ impl FeedsWorkspace {
                 .rounded(px(palette.radii.button))
                 .cursor_pointer()
                 .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                .on_click(cx.listener(move |this, _, _, cx| this.mark_beside_read(side, cx)))
+                .on_press(cx.listener(move |this, _, _, cx| this.mark_beside_read(side, cx)))
                 .child(style::text(label, TextRole::SidebarItem, cx))
         };
         div()
@@ -3054,8 +3343,8 @@ impl FeedsWorkspace {
         }
         meta.push(reading_time(row.published));
         let has_link = row.link.is_some();
-        let view_height: f32 = self.reader_scroll.bounds().size.height.into();
-        let visible_top: f32 = (-self.reader_scroll.offset().y).into();
+        let view_height = style::message_units(self.reader_scroll.bounds().size.height);
+        let visible_top = style::message_units(-self.reader_scroll.offset().y);
         let weak = cx.entity().downgrade();
 
         let full_label = match reader.full {
@@ -3073,7 +3362,7 @@ impl FeedsWorkspace {
             .when_some(reader.mail_message_id, |this, message| {
                 this.child(
                     self.button("article-mail", "Open in Mail", true, cx)
-                        .on_click(cx.listener(move |_this, _, _, cx| {
+                        .on_press(cx.listener(move |_this, _, _, cx| {
                             cx.emit(FeedsEvent::OpenMessage(message))
                         })),
                 )
@@ -3081,22 +3370,22 @@ impl FeedsWorkspace {
             .when(has_link, |this| {
                 this.child(
                     self.button("article-open", "Open in browser", true, cx)
-                        .on_click(cx.listener(|this, _, _, cx| this.open_in_browser(cx))),
+                        .on_press(cx.listener(|this, _, _, cx| this.open_in_browser(cx))),
                 )
                 .when_some(full_label, |this, label| {
                     this.child(
                         self.button("article-full", label, false, cx)
-                            .on_click(cx.listener(|this, _, _, cx| this.load_full_article(cx))),
+                            .on_press(cx.listener(|this, _, _, cx| this.load_full_article(cx))),
                     )
                 })
                 .child(
                     self.button("article-copy", "Copy link", false, cx)
-                        .on_click(cx.listener(|this, _, _, cx| this.copy_link(cx))),
+                        .on_press(cx.listener(|this, _, _, cx| this.copy_link(cx))),
                 )
             })
             .child(
                 self.button("article-email", "Email this article", false, cx)
-                    .on_click(cx.listener(|this, _, _, cx| this.email_article(cx))),
+                    .on_press(cx.listener(|this, _, _, cx| this.email_article(cx))),
             )
             .child(
                 self.button(
@@ -3109,7 +3398,7 @@ impl FeedsWorkspace {
                     false,
                     cx,
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_star(cx))),
+                .on_press(cx.listener(|this, _, _, cx| this.toggle_star(cx))),
             )
             .child(
                 self.button(
@@ -3118,7 +3407,7 @@ impl FeedsWorkspace {
                     false,
                     cx,
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_read(cx))),
+                .on_press(cx.listener(|this, _, _, cx| this.toggle_read(cx))),
             );
 
         let artwork = reader.artwork.as_ref().and_then(|url| {
@@ -3219,10 +3508,11 @@ impl FeedsWorkspace {
                                                 self.icon_button(
                                                     ("enclosure-save", index),
                                                     Icon::Download,
+                                                    "Save a copy…",
                                                     cx,
                                                 )
                                                 .tooltip(tip("Save a copy…"))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                .on_press(cx.listener(move |this, _, _, cx| {
                                                     this.download_enclosure(
                                                         &feed_url, &download, cx,
                                                     )
@@ -3233,7 +3523,7 @@ impl FeedsWorkspace {
                                     // Video plays in the system's player (R8.1).
                                     card.child(
                                         self.button(("enclosure-play", index), "Play", true, cx)
-                                            .on_click(move |_, _, cx| cx.open_url(&url)),
+                                            .on_press(move |_, _, cx| cx.open_url(&url)),
                                     )
                                     .child(
                                         self.button(
@@ -3246,7 +3536,7 @@ impl FeedsWorkspace {
                                             false,
                                             cx,
                                         )
-                                        .on_click(
+                                        .on_press(
                                             cx.listener(move |this, _, _, cx| {
                                                 this.download_enclosure(&feed_url, &download, cx)
                                             }),
@@ -3255,11 +3545,11 @@ impl FeedsWorkspace {
                                 })
                                 .child(
                                     self.button(("enclosure-copy", index), "Copy link", false, cx)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                        .on_press(cx.listener(move |this, _, _, cx| {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
                                                 copy.clone(),
                                             ));
-                                            this.status = Some("Link copied".into());
+                                            this.status = Some(tr("Link copied").into());
                                             cx.notify();
                                         })),
                                 )
@@ -3289,6 +3579,13 @@ impl FeedsWorkspace {
             _ => None,
         };
 
+        // A newsletter keeps the layout it came with; an article may be held to a readable line.
+        let widest = crate::settings::feeds(cx)
+            .article_width
+            .units()
+            .filter(|_| reader.mail_message_id.is_none())
+            .map(style::message_px);
+
         div()
             .flex_1()
             .min_w_0()
@@ -3306,7 +3603,7 @@ impl FeedsWorkspace {
                     .border_b_1()
                     .border_color(style::color(palette.colors.border_hairline))
                     .child(style::wrapping_text(
-                        row.title.clone().unwrap_or_else(|| "(untitled)".into()),
+                        row.title.clone().unwrap_or_else(|| tr("(untitled)").into()),
                         TextRole::ReadingSubject,
                         cx,
                     ))
@@ -3333,13 +3630,14 @@ impl FeedsWorkspace {
                         canvas(
                             move |bounds, _window, cx| {
                                 weak.update(cx, |this, cx| {
-                                    this.note_width(bounds.size.width.into(), cx)
+                                    this.note_width(style::message_units(bounds.size.width), cx)
                                 })
                                 .ok();
                             },
                             |_, _, _, _| {},
                         )
                         .w_full()
+                        .when_some(widest, |this, widest| this.max_w(widest))
                         .h(px(0.0)),
                     )
                     .child(
@@ -3347,6 +3645,7 @@ impl FeedsWorkspace {
                             .flex()
                             .flex_col()
                             .gap_4()
+                            .when_some(widest, |this, widest| this.max_w(widest))
                             .when_some(enclosures, |this, enclosures| this.child(enclosures))
                             .when_some(paywall_note, |this, note| this.child(note))
                             .when_some(full_note, |this, note| {
@@ -3368,6 +3667,9 @@ impl FeedsWorkspace {
                                         view_height,
                                     )
                                     .into_any_element(),
+                                    None if reader.too_slow.is_some() => {
+                                        article_text(&reader.document().plain_text, cx)
+                                    }
                                     None => div().into_any_element(),
                                 })
                             }),
@@ -3376,7 +3678,7 @@ impl FeedsWorkspace {
             .into_any_element()
     }
 
-    fn sheet_frame(&self, title: &str, width: f32, cx: &mut Context<Self>) -> Div {
+    fn sheet_frame(&self, title: &'static str, width: f32, cx: &mut Context<Self>) -> Div {
         let palette = style::palette(cx);
         div()
             .w(px(width))
@@ -3391,7 +3693,7 @@ impl FeedsWorkspace {
             .bg(style::color(palette.colors.card))
             .shadow_lg()
             .child(style::text(
-                title.to_string(),
+                tr(title).to_string(),
                 TextRole::ListHeaderTitle,
                 cx,
             ))
@@ -3408,7 +3710,11 @@ impl FeedsWorkspace {
             .border_1()
             .border_color(style::color(palette.colors.border))
             .bg(style::color(palette.colors.canvas))
-            .child(div().flex_1().child(Input::new(input).appearance(false)))
+            .child(
+                div()
+                    .flex_1()
+                    .child(reach::field(input).with(|input| input.appearance(false))),
+            )
     }
 
     fn add_sheet(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -3446,7 +3752,7 @@ impl FeedsWorkspace {
                             .rounded(px(palette.radii.button))
                             .cursor_pointer()
                             .hover(|this| this.bg(style::color(palette.colors.sunken)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_press(cx.listener(move |this, _, _, cx| {
                                 this.subscribe(url.clone(), None, cx)
                             }))
                             .child(style::text(
@@ -3485,7 +3791,7 @@ impl FeedsWorkspace {
                     .child(div().flex_1().child(self.input_box(&add.input, cx)))
                     .child(
                         self.button("add-find", "Subscribe", true, cx)
-                            .on_click(cx.listener(|this, _, _, cx| this.discover(cx))),
+                            .on_press(cx.listener(|this, _, _, cx| this.discover(cx))),
                     ),
             )
             .child(state)
@@ -3499,7 +3805,7 @@ impl FeedsWorkspace {
                         .child(style::text("Folder", TextRole::SectionLabel, cx))
                         .child(
                             self.chip("add-folder-none", "None", current_folder.is_none(), cx)
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_press(cx.listener(|this, _, _, cx| {
                                     if let Some(add) = this.add.as_mut() {
                                         add.folder = None;
                                     }
@@ -3514,7 +3820,7 @@ impl FeedsWorkspace {
                                 current_folder.as_deref() == Some(folder.name.as_str()),
                                 cx,
                             )
-                            .on_click(cx.listener(
+                            .on_press(cx.listener(
                                 move |this, _, _, cx| {
                                     if let Some(add) = this.add.as_mut() {
                                         add.folder = Some(name.clone());
@@ -3537,13 +3843,18 @@ impl FeedsWorkspace {
             ))
             .child(div().flex().flex_wrap().gap_2().children(
                 directory.topics.iter().enumerate().map(|(index, topic)| {
-                    self.chip(("topic", index), topic.name.clone(), index == add.topic, cx)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(add) = this.add.as_mut() {
-                                add.topic = index;
-                            }
-                            cx.notify();
-                        }))
+                    self.chip(
+                        ("topic", index),
+                        words::tr_known(&topic.name).into_owned(),
+                        index == add.topic,
+                        cx,
+                    )
+                    .on_press(cx.listener(move |this, _, _, cx| {
+                        if let Some(add) = this.add.as_mut() {
+                            add.topic = index;
+                        }
+                        cx.notify();
+                    }))
                 }),
             ))
             .child(
@@ -3584,7 +3895,11 @@ impl FeedsWorkspace {
                                         cx,
                                     ))
                                     .child(style::text(
-                                        format!("{} · {kind}", feed.description),
+                                        format!(
+                                            "{} · {}",
+                                            words::tr_known(&feed.description),
+                                            tr(kind)
+                                        ),
                                         TextRole::ListHeaderMeta,
                                         cx,
                                     )),
@@ -3594,7 +3909,7 @@ impl FeedsWorkspace {
                                     .into_any_element()
                             } else {
                                 self.button(("directory-add", index), "Add", false, cx)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_press(cx.listener(move |this, _, _, cx| {
                                         this.subscribe(url.clone(), Some(title.clone()), cx)
                                     }))
                                     .into_any_element()
@@ -3604,7 +3919,7 @@ impl FeedsWorkspace {
             .child(
                 div().flex().justify_end().child(
                     self.button("add-close", "Done", false, cx)
-                        .on_click(cx.listener(|this, _, window, cx| {
+                        .on_press(cx.listener(|this, _, window, cx| {
                             this.cancel(window, cx);
                         })),
                 ),
@@ -3619,16 +3934,16 @@ impl FeedsWorkspace {
         let is_mail = feed.mail_list.is_some();
         let mut facts = Vec::new();
         if is_mail {
-            facts.push("A newsletter from your mail".to_string());
+            facts.push(tr("A newsletter from your mail").to_string());
         }
         if feed.from_service {
-            facts.push("Synced with your feed service".to_string());
+            facts.push(tr("Synced with your feed service").to_string());
         }
         if let Some(at) = feed.last_success_at {
-            facts.push(format!("Last updated {}", ago(at)));
+            facts.push(tr!("Last updated {when}", when = ago(at)));
         }
         if let Some(at) = feed.last_new_item_at {
-            facts.push(format!("Last new article {}", ago(at)));
+            facts.push(tr!("Last new article {when}", when = ago(at)));
         }
         let problem = health(feed);
         let folder_choice = sheet.folder_id;
@@ -3710,7 +4025,7 @@ impl FeedsWorkspace {
                                             folder_choice.is_none(),
                                             cx,
                                         )
-                                        .on_click(
+                                        .on_press(
                                             cx.listener(|this, _, _, cx| {
                                                 if let Some(sheet) = this.settings.as_mut() {
                                                     sheet.folder_id = None;
@@ -3727,7 +4042,7 @@ impl FeedsWorkspace {
                                             folder_choice == Some(id),
                                             cx,
                                         )
-                                        .on_click(
+                                        .on_press(
                                             cx.listener(move |this, _, _, cx| {
                                                 if let Some(sheet) = this.settings.as_mut() {
                                                     sheet.folder_id = Some(id);
@@ -3761,7 +4076,7 @@ impl FeedsWorkspace {
                                         refresh_choice == minutes,
                                         cx,
                                     )
-                                    .on_click(cx.listener(
+                                    .on_press(cx.listener(
                                         move |this, _, _, cx| {
                                             if let Some(sheet) = this.settings.as_mut() {
                                                 sheet.refresh_minutes = minutes;
@@ -3793,7 +4108,7 @@ impl FeedsWorkspace {
                                         retention_choice == days,
                                         cx,
                                     )
-                                    .on_click(cx.listener(
+                                    .on_press(cx.listener(
                                         move |this, _, _, cx| {
                                             if let Some(sheet) = this.settings.as_mut() {
                                                 sheet.retention_days = days;
@@ -3813,7 +4128,7 @@ impl FeedsWorkspace {
                     .child(label("Show", cx))
                     .child(
                         self.chip("settings-images", "Images", sheet.load_images, cx)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_press(cx.listener(|this, _, _, cx| {
                                 if let Some(sheet) = this.settings.as_mut() {
                                     sheet.load_images = !sheet.load_images;
                                 }
@@ -3822,7 +4137,7 @@ impl FeedsWorkspace {
                     )
                     .child(
                         self.chip("settings-oldest", "Oldest first", sheet.oldest_first, cx)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_press(cx.listener(|this, _, _, cx| {
                                 if let Some(sheet) = this.settings.as_mut() {
                                     sheet.oldest_first = !sheet.oldest_first;
                                 }
@@ -3837,7 +4152,7 @@ impl FeedsWorkspace {
                                 sheet.mail_archive,
                                 cx,
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_press(cx.listener(|this, _, _, cx| {
                                 if let Some(sheet) = this.settings.as_mut() {
                                     sheet.mail_archive = !sheet.mail_archive;
                                 }
@@ -3848,7 +4163,7 @@ impl FeedsWorkspace {
                     .when(!sheet.paywalled && !is_mail, |this| {
                         this.child(
                             self.chip("settings-full", "Full articles", sheet.full_article, cx)
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_press(cx.listener(|this, _, _, cx| {
                                     if let Some(sheet) = this.settings.as_mut() {
                                         sheet.full_article = !sheet.full_article;
                                     }
@@ -3858,7 +4173,7 @@ impl FeedsWorkspace {
                     })
                     .child(
                         self.chip("settings-notify", "Notifications", sheet.notify, cx)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_press(cx.listener(|this, _, _, cx| {
                                 if let Some(sheet) = this.settings.as_mut() {
                                     sheet.notify = !sheet.notify;
                                 }
@@ -3886,11 +4201,11 @@ impl FeedsWorkspace {
                                         let text = match mute.action {
                                             MuteAction::Hide => format!("{}  ×", mute.phrase),
                                             MuteAction::MarkRead => {
-                                                format!("{} (mark read)  ×", mute.phrase)
+                                                tr!("{words} (mark read)  ×", words = mute.phrase)
                                             }
                                         };
                                         self.chip(("settings-mute", id as u64), text, false, cx)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            .on_press(cx.listener(move |this, _, _, cx| {
                                                 this.change_mutes(None, Some(id), cx)
                                             }))
                                     }),
@@ -3906,14 +4221,14 @@ impl FeedsWorkspace {
                                             .min_w_0()
                                             .child(self.input_box(&sheet.mute_input, cx)),
                                     )
-                                    .child(self.button("settings-mute-hide", "Hide", false, cx).on_click(
+                                    .child(self.button("settings-mute-hide", "Hide", false, cx).on_press(
                                         cx.listener(|this, _, window, cx| {
                                             this.add_feed_mute(MuteAction::Hide, window, cx)
                                         }),
                                     ))
                                     .child(
                                         self.button("settings-mute-read", "Mark read", false, cx)
-                                            .on_click(cx.listener(|this, _, window, cx| {
+                                            .on_press(cx.listener(|this, _, window, cx| {
                                                 this.add_feed_mute(MuteAction::MarkRead, window, cx)
                                             })),
                                     ),
@@ -3947,7 +4262,7 @@ impl FeedsWorkspace {
                                     cx,
                                 )
                                 .text_color(style::color(palette.colors.danger))
-                                .on_click(cx.listener(
+                                .on_press(cx.listener(
                                     |this, _, window, cx| {
                                         let confirm = this
                                             .settings
@@ -3965,7 +4280,7 @@ impl FeedsWorkspace {
                             .when_some(site, |this, site| {
                                 this.child(
                                     self.button("settings-site", "Open site", false, cx)
-                                        .on_click(move |_, _, cx| cx.open_url(&site)),
+                                        .on_press(move |_, _, cx| cx.open_url(&site)),
                                 )
                             }),
                     )
@@ -3975,11 +4290,11 @@ impl FeedsWorkspace {
                             .gap_2()
                             .child(
                                 self.button("settings-cancel", "Cancel", false, cx)
-                                    .on_click(cx.listener(|this, _, window, cx| {
+                                    .on_press(cx.listener(|this, _, window, cx| {
                                         this.cancel(window, cx);
                                     })),
                             )
-                            .child(self.button("settings-save", "Save", true, cx).on_click(
+                            .child(self.button("settings-save", "Save", true, cx).on_press(
                                 cx.listener(|this, _, window, cx| this.save_settings(window, cx)),
                             )),
                     ),
@@ -4020,7 +4335,7 @@ impl FeedsWorkspace {
                                     cx,
                                 )
                                 .text_color(style::color(palette.colors.danger))
-                                .on_click(cx.listener(
+                                .on_press(cx.listener(
                                     |this, _, window, cx| {
                                         let confirm = this
                                             .folder_sheet
@@ -4037,7 +4352,7 @@ impl FeedsWorkspace {
                             )
                             .child(
                                 self.button("folder-export", "Export OPML…", false, cx)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_press(cx.listener(move |this, _, _, cx| {
                                         this.export_opml(Some(id), cx)
                                     })),
                             ),
@@ -4046,12 +4361,12 @@ impl FeedsWorkspace {
                         div()
                             .flex()
                             .gap_2()
-                            .child(self.button("folder-cancel", "Cancel", false, cx).on_click(
+                            .child(self.button("folder-cancel", "Cancel", false, cx).on_press(
                                 cx.listener(|this, _, window, cx| {
                                     this.cancel(window, cx);
                                 }),
                             ))
-                            .child(self.button("folder-save", "Save", true, cx).on_click(
+                            .child(self.button("folder-save", "Save", true, cx).on_press(
                                 cx.listener(|this, _, window, cx| this.save_folder(window, cx)),
                             )),
                     ),
@@ -4090,9 +4405,9 @@ impl FeedsWorkspace {
                 .shadow_lg()
                 .child(
                     entry("more-add", "Add feed…")
-                        .on_click(cx.listener(|this, _, window, cx| this.open_add(window, cx))),
+                        .on_press(cx.listener(|this, _, window, cx| this.open_add(window, cx))),
                 )
-                .child(entry("more-folder", "New folder").on_click(cx.listener(
+                .child(entry("more-folder", "New folder").on_press(cx.listener(
                     |this, _, window, cx| {
                         this.more_menu = false;
                         let model = this.model.clone();
@@ -4105,14 +4420,14 @@ impl FeedsWorkspace {
                         let name = (1..)
                             .map(|n| {
                                 if n == 1 {
-                                    "New folder".to_string()
+                                    tr("New folder").to_string()
                                 } else {
-                                    format!("New folder {n}")
+                                    tr!("New folder {n}", n = n)
                                 }
                             })
                             .find(|name| !existing.contains(&name.to_lowercase()))
-                            .unwrap_or_else(|| "New folder".into());
-                        let task = cx.background_executor().spawn(async move {
+                            .unwrap_or_else(|| tr("New folder").into());
+                        let task = cx.background_executor().spawn_guarded(async move {
                             let created = model.create_folder(&name);
                             (created, name)
                         });
@@ -4134,21 +4449,18 @@ impl FeedsWorkspace {
                 )))
                 .child(
                     entry("more-import", "Import OPML…")
-                        .on_click(cx.listener(|this, _, window, cx| this.import_opml(window, cx))),
+                        .on_press(cx.listener(|this, _, window, cx| this.import_opml(window, cx))),
                 )
                 .child(
                     entry("more-export", "Export OPML…")
-                        .on_click(cx.listener(|this, _, _, cx| this.export_opml(None, cx))),
+                        .on_press(cx.listener(|this, _, _, cx| this.export_opml(None, cx))),
                 )
                 .into_any_element(),
         )
     }
 
     fn overlay(&self, content: Div, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .id("feeds-overlay")
-            .absolute()
-            .inset_0()
+        reach::dialog("feeds-overlay", "Feeds")
             .flex()
             .items_center()
             .justify_center()
@@ -4199,8 +4511,8 @@ impl FeedsWorkspace {
                                 .text_color(style::color(palette.colors.accent_tint))
                                 .text_size(px(13.0))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .on_click(cx.listener(|this, _, _, cx| this.undo_mark_all(cx)))
-                                .child("Undo"),
+                                .on_press(cx.listener(|this, _, _, cx| this.undo_mark_all(cx)))
+                                .child(spoken("Undo")),
                         ),
                 )
                 .into_any_element(),
@@ -4208,11 +4520,36 @@ impl FeedsWorkspace {
     }
 }
 
+/// An article's words alone, as Mail shows a plain message.
+fn article_text(text: &str, cx: &App) -> AnyElement {
+    crate::reach::article(crate::reach::paragraphs(text))
+        .child(
+            gpui_kit::component::text::TextView::html(
+                "plain-article-body",
+                snail_core::html::literal_plain_html(text),
+            )
+            .selectable(true)
+            .scrollable(false)
+            .font_family(style::family_name(snail_ui::text::Family::Serif, cx))
+            .text_size(style::message_px(15.0))
+            .line_height(style::message_px(25.5)),
+        )
+        .into_any_element()
+}
+
+fn site_picture(picture: Arc<RenderImage>) -> Img {
+    img(ImageSource::Render(picture))
+        .flex_none()
+        .size(px(ICON_SIZE))
+        .object_fit(ObjectFit::Contain)
+}
+
 fn article_row(
     palette: &snail_ui::theme::Theme,
     item: &FeedItemRow,
     selected: bool,
     thumb: Option<Arc<RenderImage>>,
+    site_icon: Option<Arc<RenderImage>>,
     weak: WeakEntity<FeedsWorkspace>,
     cx: &App,
 ) -> AnyElement {
@@ -4225,6 +4562,15 @@ fn article_row(
     }
     div()
         .id(("feed-item", id as u64))
+        .in_list(
+            format!(
+                "{}{}, {}",
+                if unread { tr("Unread, ") } else { "" },
+                single_line(item.title.as_deref().unwrap_or(tr("Untitled"))),
+                single_line(&source)
+            ),
+            selected,
+        )
         .relative()
         .w_full()
         .h(px(ROW_HEIGHT))
@@ -4277,10 +4623,18 @@ fn article_row(
                         .items_baseline()
                         .gap_2()
                         .child(
-                            div().flex_1().min_w_0().child(
-                                style::text(single_line(&source), TextRole::RowTimestamp, cx)
-                                    .truncate(),
-                            ),
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .children(site_icon.map(site_picture))
+                                .child(
+                                    style::text(single_line(&source), TextRole::RowTimestamp, cx)
+                                        .min_w_0()
+                                        .truncate(),
+                                ),
                         )
                         .when(item.starred, |this| {
                             this.child(
@@ -4307,7 +4661,7 @@ fn article_row(
                 )
                 .child(
                     style::text(
-                        single_line(item.title.as_deref().unwrap_or("(untitled)")),
+                        single_line(item.title.as_deref().unwrap_or(tr("(untitled)"))),
                         if unread {
                             TextRole::RowSubjectUnread
                         } else {
@@ -4349,6 +4703,7 @@ fn article_row(
 impl Render for FeedsWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.layout_reader(window, cx);
+        self.note_scrolled_past(cx);
         self.fetch_wanted_thumbs(cx);
         if let Some(undo) = &self.undo {
             let left = Duration::from_secs(6).saturating_sub(undo.at.elapsed());
@@ -4376,6 +4731,9 @@ impl Render for FeedsWorkspace {
             .size_full()
             .flex()
             .flex_col()
+            .id("feeds")
+            .role(Role::Group)
+            .aria_label(tr("Feeds"))
             .track_focus(&self.focus)
             .child(
                 div()
@@ -4402,7 +4760,8 @@ impl Render for FeedsWorkspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{FeedItemRow, Side, unread_beside};
+    use super::{FeedItemRow, Side, scrolled_past, unread_beside};
+    use std::collections::HashSet;
 
     fn item(id: i64, read: bool) -> FeedItemRow {
         FeedItemRow {
@@ -4420,6 +4779,28 @@ mod tests {
             updated_after_read: false,
             has_enclosures: false,
         }
+    }
+
+    #[test]
+    fn scrolling_marks_what_passed_the_top_and_nothing_kept_unread() {
+        let items = [
+            item(1, false),
+            item(2, true),
+            item(3, false),
+            item(4, false),
+            item(5, false),
+        ];
+        let kept = HashSet::from([3]);
+        let ids = |before, top| -> Vec<i64> {
+            scrolled_past(&items, before, top, &kept)
+                .iter()
+                .map(|row| row.id)
+                .collect()
+        };
+        assert_eq!(ids(0, 4), [1, 4]);
+        assert_eq!(ids(3, 4), [4]);
+        assert!(ids(4, 1).is_empty(), "scrolling back marks nothing");
+        assert_eq!(ids(4, 90), [5]);
     }
 
     #[test]
