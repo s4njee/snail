@@ -164,6 +164,8 @@ pub struct SettingsWorkspace {
     /// Each Gmail account's offline history (backlog E20.2), loaded off the UI thread.
     offline: HashMap<i64, OfflineSnapshot>,
     offline_loading: bool,
+    /// Whether stored mail has been measured, which waits until Settings is first shown.
+    offline_measured: bool,
     /// The account whose All mail choice is waiting for confirmation.
     history_confirm: Option<i64>,
     /// The account whose Remove downloaded history is waiting for confirmation.
@@ -292,7 +294,7 @@ impl SettingsWorkspace {
         if let Some(updates) = crate::updates::UpdateHub::global(cx) {
             subscriptions.push(cx.observe(&updates, |_, _, cx| cx.notify()));
         }
-        let mut workspace = Self {
+        Self {
             storage: model.storage().unwrap_or_default(),
             general: settings::general(cx),
             system_search_folder: model.system_search_folder().ok().flatten(),
@@ -342,6 +344,7 @@ impl SettingsWorkspace {
             clear_confirm: false,
             offline: HashMap::new(),
             offline_loading: false,
+            offline_measured: false,
             history_confirm: None,
             remove_history_confirm: None,
             objects: None,
@@ -354,9 +357,7 @@ impl SettingsWorkspace {
             notice: None,
             error: None,
             _subscriptions: subscriptions,
-        };
-        workspace.refresh_offline(true, cx);
-        workspace
+        }
     }
 
     /// Re-read every Gmail account's offline history off the UI thread. `storage` also measures
@@ -3292,6 +3293,12 @@ impl SettingsWorkspace {
 
 impl Render for SettingsWorkspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Not when the app starts: it reads every message's header, and the first frame would
+        // wait for the store meanwhile.
+        if !self.offline_measured {
+            self.offline_measured = true;
+            self.refresh_offline(true, cx);
+        }
         let palette = style::palette(cx);
         let notice = self.notice.clone();
         let error = self.error.clone();

@@ -332,8 +332,8 @@ budgets in `plan.md` §4 have not been measured end to end.
       measured.)*
 - [x] **S9.2 — Half a million messages (E20.11).** The synthetic benchmark, plus memory.
       *(Measured in a cloud container, with results in `BENCH.md`. The download holds up: 18
-      minutes in 18 MB of memory. The window does not yet: up to 10 s to the first frame, and
-      404 MB with the list open.)*
+      minutes in 18 MB of memory. The window opens in 0.16 s, but the list
+      takes several seconds to follow and memory is over budget, at 404 MB with the list open.)*
 - [x] **S9.3 — First sync of a large IMAP account.** A 100,000-message folder on Dovecot: time
       to first usable inbox, time to complete, memory, and the same numbers for Thunderbird on
       the same machine. Publish the comparison if it is favourable.

@@ -7,6 +7,7 @@
 use std::str::FromStr;
 
 use anyhow::{Context, Result, anyhow, bail};
+use calcard::common::PartialDateTime;
 use calcard::common::timezone::Tz;
 use calcard::icalendar::dates::TimeOrDelta;
 use calcard::icalendar::{ICalendar, ICalendarComponentType, ICalendarProperty, ICalendarValue};
@@ -64,7 +65,14 @@ pub fn expand_event_between(
         .map_err(|error| anyhow!("invalid recurring iCalendar: {error:?}"))?;
     zones::name_custom_zones(&mut calendar);
     let utc = Tz::from_str("Etc/UTC").expect("calcard knows UTC");
-    let expanded = calendar.expand_dates(utc, MAX_RANGE_OCCURRENCES);
+    let mut bounded = calendar.clone();
+    end_rules_after(&mut bounded, range_end_utc.max(base_start));
+    let mut expanded = bounded.expand_dates(utc, MAX_RANGE_OCCURRENCES);
+    if !expanded.errors.is_empty() {
+        // The early end can be before the start of another event in the same file. What the file
+        // itself says decides whether that is an error.
+        expanded = calendar.expand_dates(utc, MAX_RANGE_OCCURRENCES);
+    }
     if !expanded.errors.is_empty() {
         bail!(
             "recurrence expansion failed: {:?}",
@@ -102,6 +110,36 @@ pub fn expand_event_between(
         bail!("recurrence expansion exceeded {MAX_RANGE_OCCURRENCES} occurrences before range");
     }
     Ok(occurrences)
+}
+
+/// End every event's rule soon after `range_end_utc`. Without an end, expansion runs to its cap
+/// however short the range is, which takes about a hundred times as long as a year of a series.
+///
+/// Rules are compared in the event's local time, so two days are added: more than any zone's
+/// distance from UTC. A rule that already ends sooner, or after a count, keeps its own end.
+fn end_rules_after(calendar: &mut ICalendar, range_end_utc: i64) {
+    let end = range_end_utc.saturating_add(2 * 86_400);
+    // Only events: a VTIMEZONE's rules say when its clocks change.
+    let events = calendar
+        .components
+        .iter_mut()
+        .filter(|component| component.component_type == ICalendarComponentType::VEvent);
+    for value in events
+        .flat_map(|event| &mut event.entries)
+        .flat_map(|entry| &mut entry.values)
+    {
+        let ICalendarValue::RecurrenceRule(rule) = value else {
+            continue;
+        };
+        let ends_sooner = rule
+            .until
+            .as_ref()
+            .and_then(|until| until.to_date_time())
+            .is_some_and(|until| until.date_time.and_utc().timestamp() < end);
+        if rule.count.is_none() && !ends_sooner {
+            rule.until = Some(PartialDateTime::from_utc_timestamp(end));
+        }
+    }
 }
 
 fn synthetic_calendar(event: &CalendarEvent) -> Result<String> {
@@ -985,6 +1023,73 @@ BEGIN:VEVENT\r\nSUMMARY:No start\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
             })
             .collect();
         assert_eq!(utc_hours, vec![14, 13, 13, 13]);
+    }
+
+    /// What `expand_event_between` answered when it expanded every rule to the cap first.
+    fn expanded_to_the_cap(event: &CalendarEvent, start: i64, end: i64) -> Vec<(i64, i64)> {
+        let calendar = ICalendar::parse(synthetic_calendar(event).unwrap()).unwrap();
+        let utc = Tz::from_str("Etc/UTC").unwrap();
+        let mut found: Vec<_> = calendar
+            .expand_dates(utc, 20_000)
+            .events
+            .into_iter()
+            .map(|occurrence| {
+                let starts = occurrence.start.timestamp();
+                let ends = match occurrence.end {
+                    TimeOrDelta::Time(ends) => ends.timestamp(),
+                    TimeOrDelta::Delta(delta) => starts + delta.num_seconds(),
+                };
+                (starts, ends)
+            })
+            .filter(|(starts, ends)| *starts < end && *ends > start)
+            .collect();
+        found.sort_unstable();
+        found
+    }
+
+    #[test]
+    fn ending_rules_after_the_range_changes_no_occurrence_in_it() {
+        const DAY: i64 = 86_400;
+        // 1 January 2026, 04:30 UTC: still New Year's Eve in the Americas.
+        let base = 1_767_241_800;
+        for rule in [
+            "FREQ=DAILY",
+            "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,TH",
+            "FREQ=MONTHLY;BYMONTHDAY=-1",
+            "FREQ=MONTHLY;BYDAY=2TU",
+            "FREQ=YEARLY",
+            "FREQ=DAILY;COUNT=20",
+            "FREQ=DAILY;UNTIL=20260120T120000Z",
+        ] {
+            for zone in ["UTC", "Pacific/Kiritimati", "America/Los_Angeles"] {
+                for all_day in [false, true] {
+                    let start = if all_day { base - base % DAY } else { base };
+                    let event = CalendarEvent {
+                        remote_id: "series".into(),
+                        start_utc: Some(start),
+                        end_utc: Some(start + if all_day { DAY } else { 3_600 }),
+                        tz: (!all_day).then(|| zone.into()),
+                        all_day,
+                        rrule: Some(rule.into()),
+                        ..Default::default()
+                    };
+                    for (from, days) in [(-30, 10), (-1, 2), (0, 1), (10, 31), (400, 7)] {
+                        let from = start + from * DAY;
+                        let to = from + days * DAY;
+                        let found: Vec<_> = expand_event_between(&event, from, to)
+                            .unwrap()
+                            .into_iter()
+                            .map(|occurrence| (occurrence.start_utc, occurrence.end_utc))
+                            .collect();
+                        assert_eq!(
+                            found,
+                            expanded_to_the_cap(&event, from, to),
+                            "{rule} in {zone}, all day {all_day}, from {from} for {days} days"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

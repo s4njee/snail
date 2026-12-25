@@ -7019,6 +7019,10 @@ impl Render for Shell {
                 }
                 if this.execute_command(action.0, window, cx) {
                     cx.stop_propagation();
+                } else {
+                    // An action stops here unless told otherwise. Let the key reach what is
+                    // focused, such as the reminder list, which has arrow keys of its own.
+                    cx.propagate();
                 }
             }))
             .child(self.titlebar(palette, window, cx))

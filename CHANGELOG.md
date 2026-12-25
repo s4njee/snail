@@ -29,6 +29,11 @@ On `main`, and not in a download yet.
 
 ### Fixed
 
+- With a very large mailbox, the window took up to ten seconds to appear. It now opens at once and
+  the mail follows.
+- Long reminder lists and hundreds of feeds scroll smoothly, and repeating dates such as "every 1st"
+  no longer stall quick add.
+- Arrow keys, Enter, Space and Delete did nothing in the reminder list.
 - Reply all kept only some recipients. It now keeps the people in Cc.
 - Importing a calendar file into a Google or CalDAV calendar passed on its guests, so the server could
   email them an invitation. Guests are now left out.

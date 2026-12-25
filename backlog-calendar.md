@@ -403,13 +403,11 @@ The morning summary, titlebar preview and reminder badge count are opt-in under
       *(Done: 403 phrases in `snail-core/tests/fixtures/quick-add.txt`. Two behave differently from
       this list: "12/03" is always day first, because the parser is not told the locale, and "in 2
       hours" stays in the title, because it is told the date but not the time.)*
-- [ ] **C8.2 — Budgets.** Quick add parses and highlights in under 1 ms per keystroke. Timeline
+- [x] **C8.2 — Budgets.** Quick add parses and highlights in under 1 ms per keystroke. Timeline
       lays out a day of 50 items in under 2 ms. Reminder lists of 10,000 items scroll at full
       frame rate (virtualized like the mail list).
-      *(Partly: `c8_bench.rs` and `c8_timeline_bench.rs` measure it, with results in `BENCH.md`.
-      The Timeline is within budget, and so is quick add except while it reads some repeating
-      dates, "every 1st" at 60 ms. The reminder list is not virtualized yet: 10,000 rows take
-      2 s for each scroll step.)*
+      *(Done: `c8_bench.rs` and `c8_timeline_bench.rs` measure it, with results in `BENCH.md`. The
+      reminder list builds only the rows on screen, and scrolls like the mail list.)*
 - [ ] **C8.3 — Time-zone and DST tests** for floating and zoned reminders, recurring reminders
       across DST in both directions, "every! N days" across a DST change, and alerts while the
       laptop was asleep (E13.7's rules).

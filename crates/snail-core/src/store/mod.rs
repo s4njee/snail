@@ -171,6 +171,38 @@ impl OpCounts {
     }
 }
 
+/// What the sync footer shows of one account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountState {
+    pub kind: String,
+    pub last_sync: Option<i64>,
+    pub ops: OpCounts,
+}
+
+fn read_account_states(conn: &Connection) -> Result<Vec<AccountState>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT a.kind,
+                coalesce((SELECT last_success FROM account_connection WHERE account_id = a.id),
+                         (SELECT max(last_sync) FROM sync_state WHERE account_id = a.id)),
+                (SELECT count(*) FROM pending_op WHERE account_id = a.id AND state = 'pending'),
+                (SELECT count(*) FROM pending_op WHERE account_id = a.id AND state = 'failed'),
+                (SELECT count(*) FROM pending_op WHERE account_id = a.id AND state = 'dead')
+         FROM account a ORDER BY a.id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok(AccountState {
+            kind: row.get(0)?,
+            last_sync: row.get(1)?,
+            ops: OpCounts {
+                pending: row.get(2)?,
+                failed: row.get(3)?,
+                dead: row.get(4)?,
+            },
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 /// A per (account, kind, collection) cursor, plus the first-class full-resync flag (E2.6).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SyncState {
@@ -2475,6 +2507,15 @@ impl Store {
             })?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
+    }
+
+    /// Every account with its sync state in short, or `None` while something else is using the
+    /// store: for drawing, which must not wait for a long read.
+    pub fn account_states_if_free(&self) -> Option<Result<Vec<AccountState>>> {
+        self.conn
+            .try_lock()
+            .ok()
+            .map(|conn| read_account_states(&conn))
     }
 
     pub fn account_by_address(&self, kind: &str, address: &str) -> Result<Option<AccountRow>> {
@@ -5291,6 +5332,36 @@ mod tests {
             store.mailbox_id(account, "Trash").unwrap().is_none(),
             "no local-only Trash folder is invented"
         );
+    }
+
+    #[test]
+    fn drawing_does_not_wait_for_a_long_read() {
+        let (store, account, inbox) = icloud_with_inbox();
+        let message = store
+            .insert_message(&imap_message(account, inbox, 1, "<a@x>"))
+            .unwrap();
+        store
+            .apply_triage(
+                message,
+                &crate::triage::TriageAction::MarkRead(true),
+                "k",
+                10,
+            )
+            .unwrap();
+        store
+            .record_account_connection(account, Some(42), None, false)
+            .unwrap();
+        store
+            .with_db(|_| {
+                assert!(store.account_states_if_free().is_none());
+                Ok(())
+            })
+            .unwrap();
+        let states = store.account_states_if_free().unwrap().unwrap();
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0].last_sync, Some(42));
+        assert_eq!(states[0].ops, store.op_counts_for_account(account).unwrap());
+        assert_eq!(states[0].ops.outstanding(), 1);
     }
 
     #[test]

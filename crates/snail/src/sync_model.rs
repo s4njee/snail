@@ -8,6 +8,7 @@
 //! progress and results back to the main thread, where the shell hears about them as
 //! [`SyncChanged`].
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -16,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::*;
 
-use snail_core::store::{AccountRow, OfflineHistory, Store};
+use snail_core::store::{AccountRow, AccountState, OfflineHistory, Store};
 use snail_services::auth::{AccountStore, AuthError, GoogleOAuth};
 use snail_services::caldav_account::CALDAV_KIND;
 use snail_services::icloud_mail::ICloudMail;
@@ -123,6 +124,8 @@ pub struct SyncHub {
     notified_through: HashMap<i64, i64>,
     /// Gmail accounts whose complete-history download has another slice ready (E20.3).
     history_due: HashSet<i64>,
+    /// Each account as last read: what drawing uses while the store is busy.
+    account_states: RefCell<Vec<AccountState>>,
     _loop: Task<()>,
 }
 
@@ -369,6 +372,16 @@ impl SyncHub {
             .into_iter()
             .filter(|account| account.kind != "local")
             .collect::<Vec<_>>();
+        let account_states = RefCell::new(
+            remote_accounts
+                .iter()
+                .map(|account| AccountState {
+                    kind: account.kind.clone(),
+                    last_sync: None,
+                    ops: Default::default(),
+                })
+                .collect(),
+        );
         let account_status = remote_accounts
             .into_iter()
             .map(|account| (account.id, SyncStatus::Starting))
@@ -400,6 +413,7 @@ impl SyncHub {
             notification_start,
             notified_through: HashMap::new(),
             history_due: HashSet::new(),
+            account_states,
             _loop: run,
         }
     }
@@ -575,16 +589,29 @@ impl SyncHub {
             .collect()
     }
 
+    /// The accounts for drawing. Every frame asks, so this never waits for the store: on a large
+    /// mailbox another read can hold it for seconds.
+    fn account_states(&self) -> std::cell::Ref<'_, Vec<AccountState>> {
+        if let Some(Ok(mut states)) = self.store.account_states_if_free() {
+            states.retain(|account| account.kind != "local");
+            self.account_states.replace(states);
+        }
+        self.account_states.borrow()
+    }
+
     pub fn overview(&self) -> SyncOverview {
-        let accounts = self.account_summaries();
+        let accounts = self.account_states();
         SyncOverview {
             accounts: accounts.len(),
             last_sync: accounts
                 .iter()
                 .filter_map(|account| account.last_sync)
                 .max(),
-            pending: accounts.iter().map(|account| account.pending).sum(),
-            dead: accounts.iter().map(|account| account.dead).sum(),
+            pending: accounts
+                .iter()
+                .map(|account| account.ops.outstanding())
+                .sum(),
+            dead: accounts.iter().map(|account| account.ops.dead).sum(),
         }
     }
 
@@ -603,7 +630,7 @@ impl SyncHub {
     pub fn needs_onboarding(&self) -> bool {
         self.reconnecting
             || self
-                .remote_accounts()
+                .account_states()
                 .iter()
                 .all(|account| account.kind == CALDAV_KIND)
     }

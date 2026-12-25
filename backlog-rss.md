@@ -415,9 +415,9 @@ So read state matches the phone. Local feeds keep working; one service account a
       of 1,000 feeds finishes within 5 minutes on a normal connection without UI stalls.
       Benchmarks run like `tests/e21_bench.rs`, against a generated store.
       *(Partly: `r11_bench.rs` and `r11_refresh.rs` measure it, with results in `BENCH.md`. The
-      refresh takes 89 s and most lists are well within 50 ms. Still over: one feed's unread
-      articles, a folder of 50 feeds, the source list's unread counts, and scrolling, because the
-      sidebar draws every feed on every frame.)*
+      refresh takes 89 s, scrolling matches the mail list, and most lists are well within 50 ms.
+      Still over: one feed's unread articles, a folder of 50 feeds, and the source list's unread
+      counts.)*
 - [x] **R11.4 — Hostile input.** Fuzz the parser (alongside the existing MIME, HTML and PGP fuzz
       targets). Prove that entity expansion ("billion laughs") and external entities are not
       processed, and that a 10 MB cap holds while streaming, not after.
