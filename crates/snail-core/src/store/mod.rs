@@ -16,6 +16,7 @@ mod newsletters;
 mod notifications;
 mod offline_history;
 mod reminders;
+mod safety;
 mod search_support;
 pub use search_support::{DesktopSearchRow, SuggestionPool};
 pub use notifications::{AlertAction, AlertResponse, MailAlert, NotificationRange, notification_account_kind, notification_mailbox_kind, valid_alert_token};
@@ -35,10 +36,11 @@ pub use identities::{IdentityRow, NewIdentity};
 pub use newsletters::{MailFeedSync, Newsletter};
 pub use offline_history::*;
 pub use reminders::*;
+pub use safety::{Recovery, directory as backup_directory, is_damage};
 
 #[cfg(test)]
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result};
 use rusqlite::types::Value;
@@ -408,10 +410,11 @@ impl Store {
     /// Open (creating if needed) the store at the configured location.
     pub fn open(paths: &Paths) -> Result<Self> {
         paths.ensure()?;
-        let mut conn = Connection::open(paths.store_db())
+        safety::finish_interrupted(paths)?;
+        let conn = Connection::open(paths.store_db())
             .with_context(|| format!("open {}", paths.store_db().display()))?;
         configure(&conn)?;
-        schema::migrate(&mut conn, None)?;
+        let conn = safety::upgrade(conn, paths, None)?;
         let cache = CacheStore::new(paths.cache_files());
         // Packed mail (E23) reads through its own read-only connection.
         let cache = match crate::archive::ArchiveReader::open(
@@ -447,13 +450,14 @@ impl Store {
 
     /// The only way to touch SQLite. Runs on the caller's thread — the background executor.
     pub fn with_db<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        // A panic in an earlier call rolled its transaction back, so the connection is still good.
+        let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         f(&conn)
     }
 
     /// A transaction, for an optimistic change and its queued op in one commit (E2.5).
     pub fn transaction<T>(&self, f: impl FnOnce(&rusqlite::Transaction) -> Result<T>) -> Result<T> {
-        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         let tx = conn.transaction()?;
         let out = f(&tx)?;
         tx.commit()?;

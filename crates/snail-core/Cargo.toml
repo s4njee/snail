@@ -13,7 +13,7 @@ log = { workspace = true }
 anyhow = { workspace = true }
 dirs = "6"
 env_logger = { workspace = true }
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled", "backup"] }
 sha2 = "0.10"
 ed25519-dalek = "2.2"
 semver = "1"

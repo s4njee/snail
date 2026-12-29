@@ -29,6 +29,11 @@ On `main`, and not in a download yet.
 
 ### Changed
 
+- Snail copies its mail database before an update changes it, keeps the last two copies, and puts
+  the copy back if the update fails.
+- Snail checks its database for damage and repairs it at the next start, keeping every draft, unsent
+  message, snooze and reminder that can still be read. If the database can't be opened, it says so
+  and stops. Before, it carried on with an empty one that was lost when you quit.
 - A message that breaks the renderer is shown as plain text, and a failure while syncing no longer
   stops Snail.
 - A reply goes to the sender's Reply-To address, and starts from the address the message was sent to.

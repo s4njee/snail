@@ -57,7 +57,7 @@ update client, RSVP from mail, CalDAV tasks.
 | Builds are unsigned | macOS is ad-hoc signed, Windows unsigned (`docs/DISTRIBUTION.md`) | S1 |
 | Linux needs a Vulkan driver, with no fallback | `BUILDING.md`; no software path in the code | S1 |
 | No screen-reader support, no localisation, no text-size setting | no accessibility or i18n code in `crates/`; D10 is entirely open | S4 |
-| No panic capture, no store backup before migration | no store backup code; panic capture *closed 2026-12-29 by S3.2* | S3 |
+| No panic capture, no store backup before migration | *Closed 2026-12-29 by S3.1 and S3.2* | S3 |
 | HTML mail is laid out by a deliberate CSS subset | `docs/html-css-subset.md`: no `position`, flexbox or grid | S5 |
 | Nothing imports from Thunderbird | declined in `plan.md`; mbox *export* exists (`archive/export.rs`), import does not | S6 |
 | No tags on IMAP accounts | no IMAP keyword handling in the code | S7 |
@@ -173,10 +173,13 @@ benchmarks were left opt-in. See [test commands](BUILDING.md#tests) for prerequi
 
 A mail client that loses or corrupts mail once is uninstalled and not forgiven.
 
-- [ ] **S3.1 — Store safety (D11.2, E18.7).** Back up the store before each migration, keep two,
+- [x] **S3.1 — Store safety (D11.2, E18.7).** Back up the store before each migration, keep two,
       roll back on failure and say so. Detect corruption and rebuild from the server while
       keeping the outbox, drafts, snoozes and local reminders. Test kill -9 during sync and a
-      full disk.
+      full disk. *Done (`store/safety.rs`, `store_care.rs`). A repair copies every readable row
+      into a fresh store and syncs again. A store nothing can be read from goes back to the last
+      copy, without its outbox so nothing is sent twice. The kill test stops a process in the
+      middle of a write, not during a live sync.*
 - [x] **S3.2 — Panic capture (D11.1, E17.6).** A panic hook that writes the panic and the last
       log lines to a file, a sync-worker or renderer panic that does not take the app down, and
       *Copy diagnostics* in Settings. Nothing is uploaded. *Done (`crash.rs`). Mail sync, HTML

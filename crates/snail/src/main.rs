@@ -57,6 +57,7 @@ mod settings_view;
 mod shell;
 mod smime_keys;
 mod startup;
+mod store_care;
 mod style;
 mod sync_model;
 mod system_open;
@@ -115,13 +116,10 @@ fn main() {
     let theme_pref = settings::load(&paths);
     let settings_store = snail_core::settings::SettingsStore::new(&paths);
 
-    // One store, opened before the window. A failure falls back to in-memory so the UI still opens.
-    let store = match Store::open(&paths) {
-        Ok(store) => Arc::new(store),
-        Err(error) => {
-            log::warn!("could not open the store ({error:#}); using an in-memory one");
-            Arc::new(Store::open_in_memory().expect("in-memory store"))
-        }
+    // One store, opened before the window. Without it there is nowhere to keep a draft or a
+    // reminder, so Snail says what is wrong and stops rather than carry on and lose them.
+    let Some(store) = store_care::open(&paths, tool_mode) else {
+        std::process::exit(1);
     };
     // New stored mail is written at the chosen zstd level (backlog E20.5).
     let storage = settings::load_storage(&paths);
@@ -271,6 +269,7 @@ fn main() {
             .detach();
         }
         let sync = sync_model::SyncHub::install(store.clone(), sync_enabled, cx);
+        store_care::watch(store.clone(), paths.clone(), cx);
         updates::UpdateHub::install(&paths, sync_enabled, cx);
         // Before anything posts: GPUI's own permission request leaves out badges.
         notify::request_permission();
