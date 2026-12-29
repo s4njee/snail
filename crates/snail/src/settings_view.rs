@@ -22,6 +22,7 @@ use snail_ui::commands::{CommandId, ShortcutPlatform, commands, display_binding}
 use snail_ui::text::TextRole;
 use snail_ui::theme::{self, Tint};
 
+use crate::background::{self, LoginItem};
 use crate::feeds_model::{FeedMute, FeedsModel, MuteAction};
 use crate::mail_model::ContactAccess;
 use crate::settings::{self, FeedsSettings, GeneralSettings, PassphrasePolicy, PgpSettings};
@@ -120,6 +121,7 @@ pub struct SettingsWorkspace {
     accounts: Arc<Vec<SettingsAccount>>,
     storage: StorageSnapshot,
     general: GeneralSettings,
+    login_item: LoginItem,
     system_search_folder: Option<std::path::PathBuf>,
     system_search_busy: bool,
     pgp: PgpSettings,
@@ -297,6 +299,7 @@ impl SettingsWorkspace {
         Self {
             storage: model.storage().unwrap_or_default(),
             general: settings::general(cx),
+            login_item: background::login_item(),
             system_search_folder: model.system_search_folder().ok().flatten(),
             system_search_busy: false,
             pgp: settings::pgp(cx),
@@ -1524,6 +1527,10 @@ impl SettingsWorkspace {
                         this.pane = pane;
                         this.notice = None;
                         this.error = None;
+                        if pane == Pane::General {
+                            // Windows has its own switch for this, so look again.
+                            this.login_item = background::login_item();
+                        }
                         if pane == Pane::Filters {
                             this.filters.update(cx, |filters, cx| filters.reload(cx));
                         }
@@ -2089,6 +2096,43 @@ impl SettingsWorkspace {
                 )
                 .into_any_element(),
             ))
+            .when(background::supported(), |this| {
+                this.child(row(
+                    "Keep Snail running when the window is closed",
+                    Some("Closing the window leaves Snail in the tray, so mail, Send Later and alerts go on"),
+                    clickable_toggle(
+                        "general-keep-running",
+                        self.general.keep_running,
+                        cx.listener(|this, _, _, cx| this.toggle_keep_running(cx)),
+                        palette,
+                    )
+                    .into_any_element(),
+                ))
+                .child(row(
+                    "Start Snail when you sign in",
+                    Some(match self.login_item {
+                        LoginItem::BlockedBySystem => {
+                            "Turned off in Windows Settings, under Apps, Startup"
+                        }
+                        _ if self.general.keep_running => "Starts in the tray, without opening the window",
+                        _ => "Opens the window. Turn on the setting above to start in the tray",
+                    }),
+                    match self.login_item {
+                        LoginItem::BlockedBySystem => button("Open Startup apps…", palette, cx)
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.open_url("ms-settings:startupapps")
+                            }))
+                            .into_any_element(),
+                        state => clickable_toggle(
+                            "general-start-at-login",
+                            state == LoginItem::On,
+                            cx.listener(|this, _, _, cx| this.toggle_login_item(cx)),
+                            palette,
+                        )
+                        .into_any_element(),
+                    },
+                ))
+            })
             .child(
                 div()
                     .min_h(px(54.0))
@@ -2118,6 +2162,32 @@ impl SettingsWorkspace {
                 this.child(self.system_search_settings(cx))
             })
             .into_any_element()
+    }
+
+    fn toggle_keep_running(&mut self, cx: &mut Context<Self>) {
+        self.general.keep_running = !self.general.keep_running;
+        self.save_general(cx);
+        self.error = None;
+        if !background::apply(cx) && self.general.keep_running {
+            self.general.keep_running = false;
+            self.save_general(cx);
+            self.notice = None;
+            self.error = Some("Windows did not accept a tray icon, so this stays off.".into());
+        }
+        cx.notify();
+    }
+
+    fn toggle_login_item(&mut self, cx: &mut Context<Self>) {
+        let on = self.login_item != LoginItem::On;
+        self.error = None;
+        self.notice = None;
+        if let Err(error) = background::set_login_item(on) {
+            self.error = Some(format!(
+                "Could not change what starts with Windows. {error:#}"
+            ));
+        }
+        self.login_item = background::login_item();
+        cx.notify();
     }
 
     fn system_search_settings(&self, cx: &mut Context<Self>) -> AnyElement {

@@ -63,7 +63,7 @@ update client, RSVP from mail, CalDAV tasks.
 | No tags on IMAP accounts | no IMAP keyword handling in the code | S7 |
 | Contacts are read-only and limited to Google and iCloud | `snail-services/src/contacts.rs:140` | S8 |
 | Self-hosted servers with a private certificate cannot connect | certificate trust exists only for Proton Bridge on loopback (`bridge_tls.rs`) | S7 |
-| Snail must be open for Send Later, snooze and notifications | no tray, background or launch-at-login code | S7 |
+| Snail must be open for Send Later, snooze and notifications | *closed on Windows 2026-12-29*; no menu bar, tray or launch-at-login code on macOS and Linux | S7 |
 | No `LICENSE` file | `Cargo.toml` says `MIT OR Apache-2.0`; the repository has no licence text | S0 |
 
 ## Decisions to make first
@@ -290,7 +290,8 @@ and a way out.
       appear with their names.
 - [ ] **S7.4 — Keep working when the window is closed.** An option to close to the tray or menu
       bar and to start at login, so Send Later, snooze and notifications do not depend on a
-      visible window. The Send Later text already admits this limitation.
+      visible window. The Send Later text already admits this limitation. *Done on Windows
+      (`tray.rs`, `background.rs`). macOS and Linux remain.*
 - [ ] **S7.5 — Move and copy between accounts.** Drag and drop moves within one account today.
 - [ ] **S7.6 — Finish drag-out (D3.2, D3.8)** on Windows and X11.
 - [ ] **S7.7 — Saved searches (P2, Adapt).** Pin a search to the sidebar. This is the narrow

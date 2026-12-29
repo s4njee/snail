@@ -98,7 +98,8 @@ Thunderbird's keys are from its
 - show or set tags on IMAP accounts
 - save a search as a folder
 - move or copy mail between accounts
-- run in the background after you quit
+- run in the background after you close the window, on macOS and Linux (Windows has it, in
+  **Settings → General**)
 - accept a private or self-signed certificate, apart from Proton Bridge
 - edit or delete contacts, or read contacts from other CardDAV servers
 - change the text size

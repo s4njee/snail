@@ -218,7 +218,7 @@ pub fn respond_mail_alert(
             dismiss_mail_alert(&tag, cx);
             match response {
                 Ok((Some(AlertResponse::Open(id)), _)) => {
-                    cx.activate(true);
+                    crate::background::bring_forward(cx);
                     if let Some(hub) = crate::sync_model::SyncHub::global(cx) {
                         hub.update(cx, |hub, cx| hub.open_message(id, cx));
                     }

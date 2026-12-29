@@ -16,6 +16,9 @@ On `main`, and not in a download yet.
 - **From addresses.** Give an account several addresses, each with its own name, reply-to and
   signature, and pick one in Compose. Snail can read the addresses set up in Gmail.
 - **Save all…** writes every attachment of a message into one folder.
+- **Keep running in the tray** (Windows). Snail can stay in the notification area when you close its
+  window, and start when you sign in, so mail, Send Later and alerts go on. Both are off until you
+  turn them on in Settings → General.
 - Open `.ics` files from the desktop or from a message, and follow `webcal:` links.
 - Export a calendar for a range of days.
 - In Feeds, mark articles above or below the current one as read, change a feed's address, follow

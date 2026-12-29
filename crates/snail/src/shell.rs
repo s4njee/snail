@@ -723,7 +723,7 @@ impl Shell {
                     this.feeds
                         .update(cx, |feeds, cx| feeds.open_item(id, window, cx));
                 }
-                cx.activate(true);
+                crate::background::bring_forward(cx);
                 cx.notify();
             },
         );
@@ -3421,10 +3421,16 @@ impl Shell {
                     button("□", WindowControlArea::Max)
                         .on_mouse_down(MouseButton::Left, |_, window, _| window.zoom_window()),
                 )
-                .child(
-                    button("×", WindowControlArea::Close)
-                        .on_mouse_down(MouseButton::Left, |_, window, _| window.remove_window()),
-                )
+                .child(button("×", WindowControlArea::Close).on_mouse_down(
+                    MouseButton::Left,
+                    |_, window, cx| {
+                        // Handled here, or Windows would also act on the release.
+                        cx.stop_propagation();
+                        if crate::background::close_main(window, cx) {
+                            window.remove_window();
+                        }
+                    },
+                ))
                 .into_any_element()
         }
     }
