@@ -30,6 +30,7 @@ pub fn is_smime(raw: &[u8]) -> bool {
 }
 
 pub fn envelope(raw: &[u8]) -> Option<Envelope> {
+    let raw = &*crate::mime::bounded(raw);
     let message = MessageParser::default().parse(raw)?;
     let root = message.parts.first()?;
     let content = root.content_type()?;

@@ -42,6 +42,7 @@ On `main`, and not in a download yet.
 
 ### Fixed
 
+- A mail with thousands of messages attached inside one another could close Snail.
 - With a very large mailbox, the window took up to ten seconds to appear. It now opens at once and
   the mail follows.
 - Long reminder lists and hundreds of feeds scroll smoothly, and repeating dates such as "every 1st"

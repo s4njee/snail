@@ -12,8 +12,8 @@ seconds=${1:-60}
 shift || true
 targets=("$@")
 if [ ${#targets[@]} -eq 0 ]; then
-  # html_css joins these once PR 11 is merged. Until then it stops at once on deep nesting in the
-  # sanitizer and on a colour that is not ASCII, both fixed there.
+  # html_css joins these once a run of it holds. It used to stop at once on deep nesting in the
+  # sanitizer, which is capped now, and on a colour that is not ASCII.
   targets=(mime_parse ical_parse vcard_parse feed_parse pack_read pgp_parse)
 fi
 
