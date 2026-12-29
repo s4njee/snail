@@ -93,8 +93,9 @@ Press **N** for a new event. For a reminder, press **Ctrl+Shift+T** anywhere and
 
 ## 7. Before you rely on it
 
-- **Snail works only while it's open.** Filters, Send Later, snoozed mail and new-mail notifications
-  all wait until you open it again.
+- **Snail works only while it's running.** Filters, Send Later, snoozed mail and new-mail
+  notifications all wait until you open it again. On Windows, **Settings → General** can keep it
+  running in the tray when you close the window, and start it when you sign in.
 - **It isn't a backup.** Snail copies what's on the server, so mail deleted there is deleted here too.
   **Settings → Storage → Export all mail…** saves the mail on this computer as a standard mbox file.
 - **Your mail isn't encrypted on disk.** Use your system's disk encryption and screen lock.

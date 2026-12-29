@@ -123,7 +123,13 @@ pub fn register_web_font(bytes: Vec<u8>, cx: &App) -> bool {
 }
 
 pub fn prepare_document(html: &str) -> SanitizedDocument {
-    snail_core::html::sanitize_document(html)
+    snail_core::crash::contained(|| snail_core::html::sanitize_document(html)).unwrap_or_else(
+        || {
+            snail_core::html::sanitize_document(
+                "<p>Snail could not read this message. View source shows it as it was sent.</p>",
+            )
+        },
+    )
 }
 
 /// Decode an image to BGRA bytes plus its size, ready for gpui's `RenderImage`.
@@ -435,13 +441,17 @@ fn layout_on(
     dark_theme: Option<&snail_ui::theme::Theme>,
     cx: &mut App,
 ) -> Result<HtmlView, layout::LayoutError> {
-    let (mut dom, page) = styled_page(document, images, show_quotes, width, dark_theme);
-    resolve_font_families(&mut dom, &images.font_aliases, window.text_system());
-    let measure = GpuiMeasure {
-        text_system: window.text_system(),
-    };
-    let result =
-        layout::layout_with_limits(&dom, width, &measure, layout::LayoutLimits::default())?;
+    // A stranger wrote this message; one the renderer breaks on falls back to plain text.
+    let (result, page) = snail_core::crash::contained(|| {
+        let (mut dom, page) = styled_page(document, images, show_quotes, width, dark_theme);
+        resolve_font_families(&mut dom, &images.font_aliases, window.text_system());
+        let measure = GpuiMeasure {
+            text_system: window.text_system(),
+        };
+        layout::layout_with_limits(&dom, width, &measure, layout::LayoutLimits::default())
+            .map(|result| (result, page))
+    })
+    .ok_or(layout::LayoutError::Failed)??;
     let selection = selection.unwrap_or_else(|| {
         gpui_kit::base::TextSelectionHandle::new(document.plain_text.clone(), cx)
     });

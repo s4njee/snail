@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 mod account_form;
 mod archive_cli;
+mod background;
 mod calendar_model;
 mod calendar_view;
 mod commands;
@@ -56,10 +57,12 @@ mod settings_view;
 mod shell;
 mod smime_keys;
 mod startup;
+mod store_care;
 mod style;
 mod sync_model;
 mod system_open;
 mod tracked;
+mod tray;
 mod updates;
 
 fn main() {
@@ -70,6 +73,7 @@ fn main() {
     let paths = Paths::resolve();
     let _ = paths.ensure();
     let _ = snail_core::paths::init_logging(&paths);
+    snail_core::crash::install(&paths);
     log::info!(
         "snail starting; config={:?} cache={:?}",
         paths.config,
@@ -94,11 +98,13 @@ fn main() {
                 | "--drain-sends"
         )
     });
+    // Started at login, to wait in the tray (backlogv2 S7.4).
+    let in_background = args.iter().any(|arg| arg == background::ARGUMENT);
     let desktop_args = system_open::arguments(std::env::args_os().skip(1));
     let primary = if tool_mode {
         None
     } else {
-        match system_open::elect(&paths.config, &desktop_args) {
+        match system_open::elect(&paths.config, &desktop_args, in_background) {
             Ok(system_open::Instance::Primary(primary)) => Some(primary),
             Ok(system_open::Instance::Forwarded) => return,
             Err(error) => {
@@ -110,13 +116,10 @@ fn main() {
     let theme_pref = settings::load(&paths);
     let settings_store = snail_core::settings::SettingsStore::new(&paths);
 
-    // One store, opened before the window. A failure falls back to in-memory so the UI still opens.
-    let store = match Store::open(&paths) {
-        Ok(store) => Arc::new(store),
-        Err(error) => {
-            log::warn!("could not open the store ({error:#}); using an in-memory one");
-            Arc::new(Store::open_in_memory().expect("in-memory store"))
-        }
+    // One store, opened before the window. Without it there is nowhere to keep a draft or a
+    // reminder, so Snail says what is wrong and stops rather than carry on and lose them.
+    let Some(store) = store_care::open(&paths, tool_mode) else {
+        std::process::exit(1);
     };
     // New stored mail is written at the chosen zstd level (backlog E20.5).
     let storage = settings::load_storage(&paths);
@@ -266,6 +269,7 @@ fn main() {
             .detach();
         }
         let sync = sync_model::SyncHub::install(store.clone(), sync_enabled, cx);
+        store_care::watch(store.clone(), paths.clone(), cx);
         updates::UpdateHub::install(&paths, sync_enabled, cx);
         // Before anything posts: GPUI's own permission request leaves out badges.
         notify::request_permission();
@@ -285,14 +289,14 @@ fn main() {
                 return;
             }
             if let Some(day) = notify::morning_summary_from_tag(&response.tag) {
-                cx.activate(true);
+                background::bring_forward(cx);
                 if let Some(hub) = sync_model::SyncHub::global(cx) {
                     hub.update(cx, |hub, cx| hub.open_timeline_day(day, cx));
                 }
                 return;
             }
             if let Some(day) = notify::day_plan_from_tag(&response.tag) {
-                cx.activate(true);
+                background::bring_forward(cx);
                 if let Some(hub) = sync_model::SyncHub::global(cx) {
                     hub.update(cx, |hub, cx| hub.open_day_plan(day, cx));
                 }
@@ -343,7 +347,7 @@ fn main() {
                 let mark_read = response.action_id.as_deref() == Some(notify::MARK_READ_ACTION);
                 // Marking read from the notification leaves the app where it is.
                 if !mark_read {
-                    cx.activate(true);
+                    background::bring_forward(cx);
                 }
                 if let Some(hub) = sync_model::SyncHub::global(cx) {
                     hub.update(cx, |hub, cx| {
@@ -352,7 +356,7 @@ fn main() {
                 }
                 return;
             }
-            cx.activate(true);
+            background::bring_forward(cx);
             if let (Some(id), Some(hub)) = (
                 notify::message_from_tag(&response.tag),
                 sync_model::SyncHub::global(cx),
@@ -374,8 +378,16 @@ fn main() {
             1240.
         };
         let bounds = Bounds::centered(None, size(px(initial_width), px(820.)), cx);
-        cx.open_window(
+        if !fixture_mode {
+            background::repair_login_item();
+        }
+        // Without the icon there would be no way back to a hidden window, so then it shows.
+        let hidden = background::apply(cx) && in_background && desktop_args.is_empty();
+        let tray_mail = mail.clone();
+        let main_window = cx.open_window(
             WindowOptions {
+                show: !hidden,
+                focus: !hidden,
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(680.), px(600.))),
                 // Otherwise labwc and other compositors draw their own title bar over ours
@@ -418,8 +430,9 @@ fn main() {
                 window.on_next_frame(|_window, _cx| startup::mark("first_frame"));
                 root
             },
-        )
-        .expect("the main window opens");
+        );
+        let main_window = main_window.expect("the main window opens");
+        background::install(main_window.into(), tray_mail, cx);
 
         system_open::install(
             primary.expect("GUI instance"),
@@ -428,7 +441,9 @@ fn main() {
             external_mail,
             cx,
         );
-        cx.activate(true);
+        if !hidden {
+            cx.activate(true);
+        }
 
         // `--test-notification`: post one sample notification, to check delivery and the
         // permission prompt from a bundle (`scripts/bundle.sh`) without waiting for mail.

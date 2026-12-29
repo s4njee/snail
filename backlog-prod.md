@@ -271,12 +271,12 @@ screen-reader support and dozens of languages.
 
 What lets other people trust it with their mail, and lets you help them when something breaks.
 
-- [ ] **D11.1 — Crash and panic capture (Adapt).** `plan.md` declined crash *reporting*. Keep it
+- [x] **D11.1 — Crash and panic capture (Adapt).** `plan.md` declined crash *reporting*. Keep it
       local: write panics and the last log lines to a file, and add *Copy diagnostics* in Settings
-      so the user can choose to send it. Nothing is uploaded automatically.
-- [ ] **D11.2 — Store safety.** Back up the store before every migration (v10 rebuilt the message
+      so the user can choose to send it. Nothing is uploaded automatically. *Done as S3.2.*
+- [x] **D11.2 — Store safety.** Back up the store before every migration (v10 rebuilt the message
       table), keep the last two backups, and on a failed migration roll back and say so. Detect a
-      corrupt store and rebuild it from the server, keeping the outbox and drafts.
+      corrupt store and rebuild it from the server, keeping the outbox and drafts. *Done as S3.1.*
 - [ ] **D11.3 — Verification still owed against live accounts.**
   - iCloud: how the sent copy is filed and what the over-quota SMTP reply is (E4.17 and E4.20 work
     around both without assuming).

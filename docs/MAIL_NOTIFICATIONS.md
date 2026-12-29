@@ -20,7 +20,8 @@ senders, and snoozed mail do not produce new-mail alerts.
 
 The macOS build must run from the app bundle. The Windows installer registers new-mail
 actions so they can open Snail after it exits. In the Windows portable build and on Linux,
-Snail must still be running. On Linux, the desktop notification service must support action
+Snail must still be running. On Windows, **Settings → General** can keep it running in the tray
+when you close the window, and start it when you sign in. On Linux, the desktop notification service must support action
 buttons. The operating system may require you to expand a notification to see the buttons.
 
 ## Quiet hours

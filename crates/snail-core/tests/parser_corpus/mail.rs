@@ -317,6 +317,23 @@ fn deeply_nested_parts_do_not_exhaust_the_stack() {
         let _ = mime::parse_raw(messages.as_bytes());
         let _ = mime::inline_images(messages.as_bytes());
 
+        let encoded = format!(
+            "Content-Type: message/rfc822\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n{messages}"
+        );
+        assert_eq!(
+            mime::parse_raw(encoded.as_bytes())
+                .unwrap()
+                .attachments
+                .len(),
+            1
+        );
+        assert!(mime::attachment_bytes(encoded.as_bytes(), 0).is_some());
+        let _ = snail_core::pgp_mime::envelope(encoded.as_bytes());
+        let _ = snail_core::pgp_mime::attached_public_keys(encoded.as_bytes());
+        let _ = snail_core::smime_mime::envelope(encoded.as_bytes());
+        let _ = mime::smtp_envelope(encoded.as_bytes());
+        let _ = mime::draft_revision(encoded.as_bytes());
+
         let nested = format!(
             "{}{}",
             "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\n".repeat(20_000),
@@ -328,7 +345,6 @@ fn deeply_nested_parts_do_not_exhaust_the_stack() {
 }
 
 #[test]
-#[ignore = "aborts the test run until PR 11 caps nesting in sanitize_document (backlogv2 S3.3)"]
 fn deeply_nested_html_does_not_exhaust_the_stack() {
     on_a_worker_stack(|| {
         for tag in ["div", "b", "table><tr><td", "blockquote"] {

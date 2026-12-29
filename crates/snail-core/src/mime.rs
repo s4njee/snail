@@ -8,6 +8,9 @@ use base64::Engine;
 use mail_parser::{Encoding, MessageParser, MessagePart, MimeHeaders, PartType};
 use serde::{Deserialize, Serialize};
 
+mod nesting;
+pub(crate) use nesting::bounded;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recipient {
     pub name: Option<String>,
@@ -48,6 +51,7 @@ pub struct Attachment {
 /// the metadata from [`ParsedMessage::attachments`]; bytes stay in the content-addressed raw
 /// message until the user opens or saves the attachment (E5.7).
 pub fn attachment_bytes(raw: &[u8], index: usize) -> Option<Vec<u8>> {
+    let raw = &*bounded(raw);
     let message = MessageParser::default().parse(raw)?;
     message
         .attachments()
@@ -84,6 +88,7 @@ impl Default for Body {
 pub const PREVIEW_CHARS: usize = 240;
 
 pub fn draft_revision(raw: &[u8]) -> Option<String> {
+    let raw = &*bounded(raw);
     let message = MessageParser::default().parse(raw)?;
     let tag = message.header_raw("X-Snail-Draft-Revision")?.trim();
     (tag.len() == 64 && tag.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| tag.to_owned())
@@ -110,6 +115,7 @@ pub fn parse_raw_with_preference(
     bytes: &[u8],
     preference: BodyPreference,
 ) -> Result<ParsedMessage> {
+    let bytes = &*bounded(bytes);
     let message = MessageParser::default()
         .parse(bytes)
         .context("mail-parser rejected the message")?;
@@ -506,6 +512,7 @@ pub struct InlineImage {
 /// Every part with a `Content-ID`, for resolving `cid:` references (E6.8). mail-parser classifies
 /// non-text parts as attachments, which is where inline images live.
 pub fn inline_images(raw: &[u8]) -> Vec<InlineImage> {
+    let raw = &*bounded(raw);
     let Some(message) = MessageParser::default().parse(raw) else {
         return Vec::new();
     };
@@ -538,6 +545,7 @@ pub fn inline_images(raw: &[u8]) -> Vec<InlineImage> {
 /// Extract the first iMIP `text/calendar` VEVENT from a mail message (E13.8). The event is parsed
 /// through the same iCalendar boundary as CalDAV, so RSVP UI never trusts ad-hoc header scraping.
 pub fn calendar_invite(raw: &[u8]) -> Option<crate::calendar::CalendarEvent> {
+    let raw = &*bounded(raw);
     let message = MessageParser::default().parse(raw)?;
     message.parts.iter().find_map(|part| {
         let content_type = part.content_type()?;
@@ -652,6 +660,7 @@ pub fn smtp_envelope(raw: &[u8]) -> Result<SmtpEnvelope> {
 }
 
 fn standard_smtp_envelope(raw: &[u8]) -> Result<SmtpEnvelope> {
+    let raw = &*bounded(raw);
     let message = MessageParser::default()
         .parse(raw)
         .context("mail-parser rejected the outgoing message")?;

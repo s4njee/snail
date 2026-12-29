@@ -46,6 +46,7 @@ pub fn set_app_id(id: &'static str) {
 }
 
 pub fn set_unread(unread: i64) {
+    crate::tray::set_unread(unread);
     if SHOWN.load(Ordering::Relaxed) != unread && platform::set_label(unread) {
         SHOWN.store(unread, Ordering::Relaxed);
     }

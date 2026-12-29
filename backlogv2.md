@@ -57,13 +57,13 @@ update client, RSVP from mail, CalDAV tasks.
 | Builds are unsigned | macOS is ad-hoc signed, Windows unsigned (`docs/DISTRIBUTION.md`) | S1 |
 | Linux needs a Vulkan driver, with no fallback | `BUILDING.md`; no software path in the code | S1 |
 | No screen-reader support, no localisation, no text-size setting | no accessibility or i18n code in `crates/`; D10 is entirely open | S4 |
-| No panic capture, no store backup before migration | no `panic::set_hook`, no backup code; D11 is entirely open | S3 |
+| No panic capture, no store backup before migration | *Closed 2026-12-29 by S3.1 and S3.2* | S3 |
 | HTML mail is laid out by a deliberate CSS subset | `docs/html-css-subset.md`: no `position`, flexbox or grid | S5 |
 | Nothing imports from Thunderbird | declined in `plan.md`; mbox *export* exists (`archive/export.rs`), import does not | S6 |
 | No tags on IMAP accounts | no IMAP keyword handling in the code | S7 |
 | Contacts are read-only and limited to Google and iCloud | `snail-services/src/contacts.rs:140` | S8 |
 | Self-hosted servers with a private certificate cannot connect | certificate trust exists only for Proton Bridge on loopback (`bridge_tls.rs`) | S7 |
-| Snail must be open for Send Later, snooze and notifications | no tray, background or launch-at-login code | S7 |
+| Snail must be open for Send Later, snooze and notifications | *closed on Windows 2026-12-29*; no menu bar, tray or launch-at-login code on macOS and Linux | S7 |
 | No `LICENSE` file | `Cargo.toml` says `MIT OR Apache-2.0`; the repository has no licence text | S0 |
 
 ## Decisions to make first
@@ -173,20 +173,26 @@ benchmarks were left opt-in. See [test commands](BUILDING.md#tests) for prerequi
 
 A mail client that loses or corrupts mail once is uninstalled and not forgiven.
 
-- [ ] **S3.1 — Store safety (D11.2, E18.7).** Back up the store before each migration, keep two,
+- [x] **S3.1 — Store safety (D11.2, E18.7).** Back up the store before each migration, keep two,
       roll back on failure and say so. Detect corruption and rebuild from the server while
       keeping the outbox, drafts, snoozes and local reminders. Test kill -9 during sync and a
-      full disk.
-- [ ] **S3.2 — Panic capture (D11.1, E17.6).** A panic hook that writes the panic and the last
+      full disk. *Done (`store/safety.rs`, `store_care.rs`). A repair copies every readable row
+      into a fresh store and syncs again. A store nothing can be read from goes back to the last
+      copy, without its outbox so nothing is sent twice. The kill test stops a process in the
+      middle of a write, not during a live sync.*
+- [x] **S3.2 — Panic capture (D11.1, E17.6).** A panic hook that writes the panic and the last
       log lines to a file, a sync-worker or renderer panic that does not take the app down, and
-      *Copy diagnostics* in Settings. Nothing is uploaded.
+      *Copy diagnostics* in Settings. Nothing is uploaded. *Done (`crash.rs`). Mail sync, HTML
+      sanitizing and message layout are contained; other background work is written up but not
+      contained.*
 - [ ] **S3.3 — Fuzz every untrusted parser (E17.5).** Only the pack reader and PGP parser are
       fuzzed. Add MIME, HTML and CSS, iCalendar, vCard and feeds, and run them in CI.
       *(Done but for one: `scripts/fuzz.sh` runs MIME, iCalendar, vCard, feeds, PGP and packs, and
-      CI gives each two minutes. The HTML and CSS target is written but not in CI, because it
-      crashes at once on deep nesting and on a colour that is not ASCII. PR 11 fixes both; add
-      `html_css` to the script's list, and run the ignored `deeply_nested_html` test, once it is
-      merged. The stylesheet parser in
+      CI gives each two minutes. The HTML and CSS target is written but not in CI. It
+      stopped at once on deep nesting and on a colour that is not ASCII. Nesting is capped now and
+      `deeply_nested_html` runs with the other tests; run `scripts/fuzz.sh 120 html_css`, and add it
+      to the script's list if it holds. Messages attached inside messages are capped too
+      (`mime/nesting.rs`). The stylesheet parser in
       `html_view.rs` is in the app crate, out of its reach.)*
 - [ ] **S3.4 — Outbox guarantees.** A test for each provider that a message is sent exactly once
       across a crash, a network drop mid-send and a token expiry, and that the sent copy is
@@ -290,7 +296,8 @@ and a way out.
       appear with their names.
 - [ ] **S7.4 — Keep working when the window is closed.** An option to close to the tray or menu
       bar and to start at login, so Send Later, snooze and notifications do not depend on a
-      visible window. The Send Later text already admits this limitation.
+      visible window. The Send Later text already admits this limitation. *Done on Windows
+      (`tray.rs`, `background.rs`). macOS and Linux remain.*
 - [ ] **S7.5 — Move and copy between accounts.** Drag and drop moves within one account today.
 - [ ] **S7.6 — Finish drag-out (D3.2, D3.8)** on Windows and X11.
 - [ ] **S7.7 — Saved searches (P2, Adapt).** Pin a search to the sidebar. This is the narrow

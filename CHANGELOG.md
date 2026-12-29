@@ -16,6 +16,12 @@ On `main`, and not in a download yet.
 - **From addresses.** Give an account several addresses, each with its own name, reply-to and
   signature, and pick one in Compose. Snail can read the addresses set up in Gmail.
 - **Save all…** writes every attachment of a message into one folder.
+- **Keep running in the tray** (Windows). Snail can stay in the notification area when you close its
+  window, and start when you sign in, so mail, Send Later and alerts go on. Both are off until you
+  turn them on in Settings → General.
+- **Copy diagnostics** in Settings → Advanced copies the version, the last crash and recent log
+  lines for a bug report, without mail addresses. A crash is written to a file beside the log.
+  Nothing is sent.
 - Open `.ics` files from the desktop or from a message, and follow `webcal:` links.
 - Export a calendar for a range of days.
 - In Feeds, mark articles above or below the current one as read, change a feed's address, follow
@@ -23,12 +29,20 @@ On `main`, and not in a download yet.
 
 ### Changed
 
+- Snail copies its mail database before an update changes it, keeps the last two copies, and puts
+  the copy back if the update fails.
+- Snail checks its database for damage and repairs it at the next start, keeping every draft, unsent
+  message, snooze and reminder that can still be read. If the database can't be opened, it says so
+  and stops. Before, it carried on with an empty one that was lost when you quit.
+- A message that breaks the renderer is shown as plain text, and a failure while syncing no longer
+  stops Snail.
 - A reply goes to the sender's Reply-To address, and starts from the address the message was sent to.
 - The line above quoted text shows a readable date.
 - Sent mail carries the From address's name when it has one.
 
 ### Fixed
 
+- A mail with thousands of messages attached inside one another could close Snail.
 - With a very large mailbox, the window took up to ten seconds to appear. It now opens at once and
   the mail follows.
 - Long reminder lists and hundreds of feeds scroll smoothly, and repeating dates such as "every 1st"

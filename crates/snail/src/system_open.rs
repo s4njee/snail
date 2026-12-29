@@ -141,7 +141,9 @@ pub struct Primary {
     inbox: PathBuf,
 }
 
-pub fn elect(config: &Path, args: &[String]) -> Result<Instance> {
+/// Take the profile, or hand `args` to the instance that has it. A `quiet` start (at login) leaves
+/// a running Snail as it is.
+pub fn elect(config: &Path, args: &[String], quiet: bool) -> Result<Instance> {
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -153,7 +155,9 @@ pub fn elect(config: &Path, args: &[String]) -> Result<Instance> {
     match lock.try_lock() {
         Ok(()) => Ok(Instance::Primary(Primary { _lock: lock, inbox })),
         Err(std::fs::TryLockError::WouldBlock) => {
-            enqueue(&inbox, args)?;
+            if !quiet || !args.is_empty() {
+                enqueue(&inbox, args)?;
+            }
             Ok(Instance::Forwarded)
         }
         Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
@@ -237,7 +241,9 @@ pub fn install(
     mail: MailModel,
     cx: &mut App,
 ) {
-    dispatch(args, &mail, cx);
+    if !args.is_empty() {
+        dispatch(args, &mail, cx);
+    }
     cx.spawn(async move |cx| {
         // Keep the per-profile OS lock for as long as this UI process runs.
         let primary = primary;
@@ -268,6 +274,7 @@ pub fn install(
 
 /// Calendars and feeds open in the main window, which listens to the sync hub.
 fn hand_over(target: OpenExternal, cx: &mut App) {
+    crate::background::bring_forward(cx);
     if let Some(hub) = SyncHub::global(cx) {
         hub.update(cx, |hub, cx| hub.open_external(target, cx));
     }
@@ -275,7 +282,7 @@ fn hand_over(target: OpenExternal, cx: &mut App) {
 
 fn dispatch(args: Vec<String>, mail: &MailModel, cx: &mut App) {
     if args.is_empty() {
-        cx.activate(true);
+        crate::background::bring_forward(cx);
     }
     for item in args.into_iter().take(MAX_TARGETS) {
         match parse(&item) {
@@ -379,18 +386,32 @@ mod tests {
         let inbox =
             std::env::temp_dir().join(format!("snail-open-{:032x}", rand::random::<u128>()));
         fs::create_dir(&inbox).unwrap();
-        let Instance::Primary(primary) = elect(&inbox, &[]).unwrap() else {
+        let Instance::Primary(primary) = elect(&inbox, &[], false).unwrap() else {
             panic!("primary")
         };
         let request = vec!["mailto:example@example.test".to_string()];
         assert!(matches!(
-            elect(&inbox, &request).unwrap(),
+            elect(&inbox, &request, false).unwrap(),
             Instance::Forwarded
         ));
         assert_eq!(take(&primary.inbox), vec![request]);
         assert!(take(&primary.inbox).is_empty());
+        // Opening Snail again brings it forward; starting at login does not.
+        assert!(matches!(
+            elect(&inbox, &[], true).unwrap(),
+            Instance::Forwarded
+        ));
+        assert!(take(&primary.inbox).is_empty());
+        assert!(matches!(
+            elect(&inbox, &[], false).unwrap(),
+            Instance::Forwarded
+        ));
+        assert_eq!(take(&primary.inbox), vec![Vec::<String>::new()]);
         drop(primary);
-        assert!(matches!(elect(&inbox, &[]).unwrap(), Instance::Primary(_)));
+        assert!(matches!(
+            elect(&inbox, &[], false).unwrap(),
+            Instance::Primary(_)
+        ));
         fs::remove_dir_all(inbox).unwrap();
     }
 }

@@ -386,6 +386,31 @@ impl SettingsModel {
         })
     }
 
+    /// The text *Copy diagnostics* copies (backlogv2 S3.2). Reads the log, so not on the UI thread.
+    pub fn diagnostics(&self) -> String {
+        let mut facts = Vec::new();
+        if let Ok(accounts) = self.store.accounts() {
+            let kinds: Vec<_> = accounts
+                .iter()
+                .map(|account| account.kind.as_str())
+                .collect();
+            facts.push(format!("Accounts: {}", kinds.join(", ")));
+        }
+        if let Ok(storage) = self.storage() {
+            facts.push(format!(
+                "Store: {} messages, {} events, {} tasks, {} MB",
+                storage.messages,
+                storage.events,
+                storage.tasks,
+                storage.database_bytes / 1_000_000
+            ));
+        }
+        if let Ok(version) = self.store.schema_version() {
+            facts.push(format!("Store version: {version}"));
+        }
+        snail_core::crash::diagnostics(&self.paths, &facts.join("\n"))
+    }
+
     /// Clear cache (E20.8): remote images and other objects nothing refers to. Stored mail,
     /// drafts, queued sends and feed articles stay.
     pub fn clear_cache(&self) -> Result<()> {

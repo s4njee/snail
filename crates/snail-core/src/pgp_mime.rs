@@ -15,6 +15,7 @@ pub enum CryptoEnvelope {
 /// Locate the OpenPGP payload without reserializing MIME. For multipart/signed the first child is
 /// sliced from the original raw message so its headers and transfer encoding remain exact.
 pub fn envelope(raw: &[u8]) -> CryptoEnvelope {
+    let raw = &*crate::mime::bounded(raw);
     let Some(message) = MessageParser::default().parse(raw) else {
         return CryptoEnvelope::None;
     };
@@ -91,6 +92,7 @@ pub fn envelope(raw: &[u8]) -> CryptoEnvelope {
 /// Public keys attached to mail are discovery candidates only. Import still verifies their binding
 /// chain and does not grant trust merely because a message carried them.
 pub fn attached_public_keys(raw: &[u8]) -> Vec<Vec<u8>> {
+    let raw = &*crate::mime::bounded(raw);
     let Some(message) = MessageParser::default().parse(raw) else {
         return Vec::new();
     };

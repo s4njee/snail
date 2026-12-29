@@ -76,6 +76,22 @@ By default, durable data is under `%APPDATA%\dev.snail.app`; cache and logs are 
 `%LOCALAPPDATA%\dev.snail.app`. `SNAIL_CONFIG_DIR`, `SNAIL_CACHE_DIR`, and `SNAIL_LOG_DIR` override
 those roots for disposable test profiles. Snail must never write beside the executable.
 
+`%APPDATA%\dev.snail.app\store-backups` holds the last two copies of the mail database made before an
+update changed it, and any damaged database Snail replaced. Those damaged files are never deleted
+for you. A crash leaves `crash-<time>.txt` beside the log; the newest five are kept.
+
+## Running in the tray
+
+**Settings → General** has two switches, both off at first:
+
+- **Keep Snail running when the window is closed** puts an icon in the notification area. Closing the
+  window hides it. Click the icon to bring it back, or right-click for **New message** and **Quit
+  Snail**. Windows may keep the icon under the **^** arrow until you drag it out.
+- **Start Snail when you sign in** adds Snail to your own startup list
+  (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`). With the first switch on, it starts in the
+  tray. If Windows has Snail turned off under **Settings → Apps → Startup**, turn it on there.
+  Uninstalling removes the entry. For the portable build, turn the switch off before deleting it.
+
 ## Known support boundaries
 
 - A physical DirectX adapter supported by GPUI is required. Software rendering is not enabled.

@@ -8,7 +8,8 @@ OpenPGP encryption are saved on this device only.
 
 **Send Later** uses the local time shown by the computer. Snail keeps the message in the outbox
 across restarts and sends it when the scheduled time has arrived and Snail is running and online.
-If Snail is closed at that time, the message waits. Open the scheduled count in the mail sidebar
+If Snail isn’t running at that time, the message waits. On Windows, **Settings → General → Keep Snail
+running when the window is closed** lets it send from the tray. Open the scheduled count in the mail sidebar
 to move a queued message back to Drafts.
 
 The body editor uses the system’s spelling dictionaries. Right-click an underlined word to see
