@@ -229,6 +229,36 @@ struct PassResult {
     history_only: bool,
 }
 
+impl PassResult {
+    fn failed(job: &Job) -> Self {
+        let attempted: Vec<_> = job
+            .rows
+            .iter()
+            .chain(&job.imap_rows)
+            .chain(&job.caldav_rows)
+            .cloned()
+            .collect();
+        Self {
+            live: job.live.clone(),
+            imap_live: job.imap_live.clone(),
+            no_client: false,
+            notification_accounts: Vec::new(),
+            outcomes: attempted
+                .iter()
+                .map(|row| {
+                    let error = anyhow::anyhow!(
+                        "Snail ran into a problem while syncing. Settings, Advanced, Copy \
+                         diagnostics has the details."
+                    );
+                    (row.clone(), Err(SyncError::Other(error)))
+                })
+                .collect(),
+            attempted,
+            history_only: job.history_only,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SetupCollectionKind {
     Mailbox,
@@ -325,7 +355,11 @@ impl SyncHub {
                     let finished = finished.clone();
                     cx.background_executor()
                         .spawn(async move {
-                            let result = run_pass(job, &progress);
+                            // A pass that panicked is a failed pass: the loop below waits for a
+                            // result, and the accounts are due again as after any other failure.
+                            let failed = PassResult::failed(&job);
+                            let result = snail_core::crash::contained(|| run_pass(job, &progress))
+                                .unwrap_or(failed);
                             *finished.lock().unwrap() = Some(result);
                         })
                         .detach();

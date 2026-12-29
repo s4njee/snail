@@ -387,6 +387,7 @@ fn findings(html: &str, width: f32) -> Findings {
         // The reader falls back to the plain text for both.
         Err(LayoutError::NodeBudget { .. }) => note("too large: shown as plain text", true),
         Err(LayoutError::TimeBudget) => note("too slow: shown as plain text", true),
+        Err(LayoutError::Failed) => note("the renderer failed", true),
         // List numbers are placed without being written, so only a shortfall counts.
         Ok((written, placed)) if placed + written / 50 < written => note("text left out", true),
         Ok(_) => {}

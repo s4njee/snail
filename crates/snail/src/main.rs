@@ -72,6 +72,7 @@ fn main() {
     let paths = Paths::resolve();
     let _ = paths.ensure();
     let _ = snail_core::paths::init_logging(&paths);
+    snail_core::crash::install(&paths);
     log::info!(
         "snail starting; config={:?} cache={:?}",
         paths.config,

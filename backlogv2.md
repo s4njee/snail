@@ -57,7 +57,7 @@ update client, RSVP from mail, CalDAV tasks.
 | Builds are unsigned | macOS is ad-hoc signed, Windows unsigned (`docs/DISTRIBUTION.md`) | S1 |
 | Linux needs a Vulkan driver, with no fallback | `BUILDING.md`; no software path in the code | S1 |
 | No screen-reader support, no localisation, no text-size setting | no accessibility or i18n code in `crates/`; D10 is entirely open | S4 |
-| No panic capture, no store backup before migration | no `panic::set_hook`, no backup code; D11 is entirely open | S3 |
+| No panic capture, no store backup before migration | no store backup code; panic capture *closed 2026-12-29 by S3.2* | S3 |
 | HTML mail is laid out by a deliberate CSS subset | `docs/html-css-subset.md`: no `position`, flexbox or grid | S5 |
 | Nothing imports from Thunderbird | declined in `plan.md`; mbox *export* exists (`archive/export.rs`), import does not | S6 |
 | No tags on IMAP accounts | no IMAP keyword handling in the code | S7 |
@@ -177,9 +177,11 @@ A mail client that loses or corrupts mail once is uninstalled and not forgiven.
       roll back on failure and say so. Detect corruption and rebuild from the server while
       keeping the outbox, drafts, snoozes and local reminders. Test kill -9 during sync and a
       full disk.
-- [ ] **S3.2 — Panic capture (D11.1, E17.6).** A panic hook that writes the panic and the last
+- [x] **S3.2 — Panic capture (D11.1, E17.6).** A panic hook that writes the panic and the last
       log lines to a file, a sync-worker or renderer panic that does not take the app down, and
-      *Copy diagnostics* in Settings. Nothing is uploaded.
+      *Copy diagnostics* in Settings. Nothing is uploaded. *Done (`crash.rs`). Mail sync, HTML
+      sanitizing and message layout are contained; other background work is written up but not
+      contained.*
 - [ ] **S3.3 — Fuzz every untrusted parser (E17.5).** Only the pack reader and PGP parser are
       fuzzed. Add MIME, HTML and CSS, iCalendar, vCard and feeds, and run them in CI.
       *(Done but for one: `scripts/fuzz.sh` runs MIME, iCalendar, vCard, feeds, PGP and packs, and

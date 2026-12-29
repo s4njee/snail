@@ -114,6 +114,8 @@ impl Default for LayoutLimits {
 pub enum LayoutError {
     NodeBudget { nodes: usize, limit: usize },
     TimeBudget,
+    /// The renderer broke on this document. The panic was contained and written up.
+    Failed,
 }
 
 /// The width a document is laid out at before the reading pane has been measured — only the

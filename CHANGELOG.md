@@ -19,6 +19,9 @@ On `main`, and not in a download yet.
 - **Keep running in the tray** (Windows). Snail can stay in the notification area when you close its
   window, and start when you sign in, so mail, Send Later and alerts go on. Both are off until you
   turn them on in Settings → General.
+- **Copy diagnostics** in Settings → Advanced copies the version, the last crash and recent log
+  lines for a bug report, without mail addresses. A crash is written to a file beside the log.
+  Nothing is sent.
 - Open `.ics` files from the desktop or from a message, and follow `webcal:` links.
 - Export a calendar for a range of days.
 - In Feeds, mark articles above or below the current one as read, change a feed's address, follow
@@ -26,6 +29,8 @@ On `main`, and not in a download yet.
 
 ### Changed
 
+- A message that breaks the renderer is shown as plain text, and a failure while syncing no longer
+  stops Snail.
 - A reply goes to the sender's Reply-To address, and starts from the address the message was sent to.
 - The line above quoted text shows a readable date.
 - Sent mail carries the From address's name when it has one.

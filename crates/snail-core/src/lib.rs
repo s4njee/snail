@@ -10,6 +10,7 @@ pub mod cache;
 pub mod calendar;
 pub mod compose;
 pub mod contacts;
+pub mod crash;
 pub mod disk;
 pub mod feeds;
 pub mod filters;

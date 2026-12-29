@@ -2164,6 +2164,24 @@ impl SettingsWorkspace {
             .into_any_element()
     }
 
+    fn copy_diagnostics(&mut self, cx: &mut Context<Self>) {
+        let model = self.model.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { model.diagnostics() });
+        cx.spawn(async move |this, cx| {
+            let text = task.await;
+            this.update(cx, |this, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                this.error = None;
+                this.notice = Some("Diagnostics copied".into());
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn toggle_keep_running(&mut self, cx: &mut Context<Self>) {
         self.general.keep_running = !self.general.keep_running;
         self.save_general(cx);
@@ -3257,6 +3275,35 @@ impl SettingsWorkspace {
                 .child(primary_button("Export…", palette, cx).on_click(
                     cx.listener(|_this, _, _, cx| cx.emit(SettingsEvent::ExportCalendars)),
                 )),
+        );
+        content = content.child(
+            div()
+                .p_4()
+                .flex()
+                .items_center()
+                .gap_4()
+                .rounded(px(palette.radii.card))
+                .border_1()
+                .border_color(style::color(palette.colors.border_soft))
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(style::text("Copy diagnostics", TextRole::EventTitle, cx))
+                        .child(style::text(
+                            "Version, the last crash and recent log lines, for a bug report. Mail \
+                             addresses are left out, and nothing is sent anywhere. Read it before \
+                             you share it.",
+                            TextRole::ReadingMeta,
+                            cx,
+                        )),
+                )
+                .child(
+                    button("Copy", palette, cx)
+                        .on_click(cx.listener(|this, _, _, cx| this.copy_diagnostics(cx))),
+                ),
         );
         content = content.child(self.episodes_card(cx));
         let mail_by_month = settings::mail_by_month(cx);

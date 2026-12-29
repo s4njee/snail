@@ -76,6 +76,8 @@ By default, durable data is under `%APPDATA%\dev.snail.app`; cache and logs are 
 `%LOCALAPPDATA%\dev.snail.app`. `SNAIL_CONFIG_DIR`, `SNAIL_CACHE_DIR`, and `SNAIL_LOG_DIR` override
 those roots for disposable test profiles. Snail must never write beside the executable.
 
+A crash leaves `crash-<time>.txt` beside the log; the newest five are kept.
+
 ## Running in the tray
 
 **Settings → General** has two switches, both off at first:
